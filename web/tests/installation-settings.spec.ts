@@ -29,6 +29,9 @@ test('standalone Codex needs only one path and disables desktop-only actions', a
   await expect(page.getByRole('button', { name: '读取配置：读取提供方', exact: true })).toBeEnabled();
   await page.reload();
   await expect(panel.getByText('D:\\tools\\codex.exe', { exact: true })).toBeVisible();
+  await expect(panel.getByText('原生后端版本')).toBeVisible();
+  await expect(panel.getByText('官方桌面版本')).toHaveCount(0);
+  await expect(panel).not.toContainText('26.1209.22210');
   await expect(panel).not.toContainText('应用归档路径');
 });
 
@@ -44,6 +47,10 @@ test('installation paths are visible and manual settings survive reload without 
   });
   await page.goto('/?view=settings&tab=diagnostics');
   const panel = page.getByRole('region', { name: '原生运行环境' });
+  await expect(panel.getByText('官方桌面版本')).toBeVisible();
+  await expect(panel.getByText('26.1209.22210')).toBeVisible();
+  await expect(panel.getByText('内置后端版本')).toBeVisible();
+  await expect(panel.getByText('0.177.1', { exact: true })).toBeVisible();
   await expect(panel.getByText(original.desktopExecutable!, { exact: true })).toBeVisible();
   await expect(panel.getByText(original.appServerExecutable, { exact: true })).toBeVisible();
   await expect(panel.getByText(original.archive!, { exact: true })).toBeVisible();
@@ -61,6 +68,17 @@ test('installation paths are visible and manual settings survive reload without 
   await page.reload();
   await expect(panel.getByText(desktop, { exact: true })).toBeVisible();
   await expect(panel).toContainText('独立模式');
+});
+
+test('a rejected startup cache shows its saved mode and recovery message', async ({ page }) => {
+  const state = await mockConsole(page);
+  state.data.installationError = { code: 'DESKTOP_SIGNATURE', message: '官方安装签名校验失败。' };
+  await page.goto('/?view=settings&tab=diagnostics');
+  const panel = page.getByRole('region', { name: '原生运行环境' });
+  await expect(panel.getByRole('alert')).toContainText('官方安装签名校验失败');
+  await expect(panel).toContainText('上次保存 · 自动模式');
+  await expect(panel).not.toContainText('当前生效');
+  await expect(panel.getByRole('button', { name: '重新检测安装' })).toBeEnabled();
 });
 
 test('invalid paths show inline errors, preserve saved paths and allow retry', async ({ page }) => {

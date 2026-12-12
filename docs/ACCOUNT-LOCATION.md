@@ -28,7 +28,7 @@ ChatGPT 诊断端点无法访问或返回无效 IP 时，才直接使用 `https:
 
 有效位置存在时，使用官方 `include_environment_context_time=false` 关闭原生环境日期、时区注入，由中转站每轮注入指定时区的当地日期。只改写完整且角色匹配的环境／桌面时间上下文，不替换普通消息中的日期、地点，不修改 Unix 时间戳。
 
-搜索配置同时使用该位置；不会因设置位置而启用搜索。客户端搜索工具的声明在参数归一化后应用位置，因此不会被兼容层清除。HTTP、原生会话和压缩共用 RPC 处理入口；原生 WebSocket 的搜索能力范围不变。
+搜索配置同时使用该位置；不会因设置位置而启用搜索。客户端搜索工具的声明在参数归一化后应用位置，因此不会被兼容层清除。普通 Responses 和原生会话在 RPC 中对齐位置。显式压缩通过原生账户认证的 HTTP 传输，在请求副本中对齐时区和搜索位置，并在最后一个 `compaction_trigger` 前插入账户时间上下文。原生 WebSocket 的搜索能力范围不变。
 
 该设置不改变系统时区、本机 Codex 全局配置、出口 IP 或账号所属地区。
 
@@ -48,7 +48,8 @@ node scripts/cargo-with-memory.mjs test --locked --lib account_location::
 node scripts/cargo-with-memory.mjs test --locked --lib admin::location::
 $env:BRIDGE_NATIVE_INSTALLATION = (Resolve-Path '.cache/launch-config.json').Path
 node scripts/cargo-with-memory.mjs test --locked --test native_location -- --ignored
+python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --explicit-compact-only
 pnpm test:web account-location.spec.ts account-proxy.spec.ts
 ```
 
-原生验证使用隔离目录和本地模拟模型，不使用真实账号凭据或模型额度。
+原生验证使用隔离目录和本地模拟模型，不使用真实账号凭据或模型额度。显式压缩测试读取本机已准备的 `.cache/launch-config.json`；macOS/Linux 将二进制路径改为 `target/debug/codex-relay`。

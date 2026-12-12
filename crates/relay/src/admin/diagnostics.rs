@@ -50,8 +50,13 @@ pub(super) async fn overview(State(state): State<Arc<AdminState>>) -> Json<Value
         .snapshot(installation.as_ref().ok(), |directory| {
             state.profiles.native_path_in_use(directory)
         });
+    let installation_error = match &installation {
+        Ok(install) => installation::startup_error(install),
+        Err(error) if error.code != "LAUNCH_CONFIG" => Some(error.clone()),
+        Err(_) => None,
+    };
     Json(
-        json!({"implementation":"rust","version":env!("CARGO_PKG_VERSION"),"inferenceEnabled":state.operations.has_inference_routes(),"installation":installation.ok(),"managedCodex":managed_codex,"automaticProxy":automatic_proxy,"desktop":desktop,"accounts":accounts,"operations":state.operations_snapshot(),"jobs":state.jobs.lock().await.clone(),"reports":reports,"busy":state.busy.load(Ordering::SeqCst)}),
+        json!({"implementation":"rust","version":env!("CARGO_PKG_VERSION"),"inferenceEnabled":state.operations.has_inference_routes(),"installation":installation.ok(),"installationError":installation_error,"managedCodex":managed_codex,"automaticProxy":automatic_proxy,"desktop":desktop,"accounts":accounts,"operations":state.operations_snapshot(),"jobs":state.jobs.lock().await.clone(),"reports":reports,"busy":state.busy.load(Ordering::SeqCst)}),
     )
 }
 #[derive(Deserialize)]
@@ -66,6 +71,87 @@ impl Drop for BusyGuard {
         self.0.busy.store(false, Ordering::SeqCst);
     }
 }
+
+// Keep native model fields intact, but never export the enclosing cache metadata.
+#[derive(Serialize)]
+pub struct ModelCatalog {
+    models: Vec<Value>,
+}
+
+impl TryFrom<Value> for ModelCatalog {
+    type Error = Error;
+
+    fn try_from(mut value: Value) -> Result<Self> {
+        let invalid = || {
+            Error::new(
+                "INVALID_MODEL_CATALOG",
+                "Codex 返回的模型目录为空或格式无效。",
+            )
+        };
+        let Some(Value::Array(models)) = value.get_mut("models").map(Value::take) else {
+            return Err(invalid());
+        };
+        if !(1..=512).contains(&models.len())
+            || models.iter().any(|model| {
+                ["slug", "display_name", "base_instructions"]
+                    .iter()
+                    .any(|field| {
+                        model[*field]
+                            .as_str()
+                            .is_none_or(|value| value.trim().is_empty())
+                    })
+            })
+        {
+            return Err(invalid());
+        }
+        Ok(Self { models })
+    }
+}
+
+async fn download_catalog(
+    installation: &installation::Installation,
+    home: Option<&std::path::Path>,
+) -> Result<ModelCatalog> {
+    if let Some(home) = home
+        && let Some(value) = crate::native_catalog::cached_export(installation, home).await
+        && let Ok(catalog) = ModelCatalog::try_from(value)
+    {
+        return Ok(catalog);
+    }
+    ModelCatalog::try_from(crate::native_catalog::bundled(installation).await?)
+}
+
+pub(super) async fn model_catalog(
+    State(state): State<Arc<AdminState>>,
+) -> Result<Json<ModelCatalog>> {
+    if state.shutdown.is_cancelled() {
+        return Err(Error::new("SERVICE_DRAINING", "服务正在停止。"));
+    }
+    if state.busy.swap(true, Ordering::SeqCst) {
+        return Err(Error::new("BUSY", "已有原生环境操作在运行，请稍后重试。"));
+    }
+    let busy = BusyGuard(state.clone());
+    // Finish reaping the CLI and cleaning its private home even if the browser disconnects.
+    state
+        .tasks
+        .spawn(async move {
+            let _busy = busy;
+            let installation = installation::read().await?;
+            installation::validate(&installation).await.map_err(|_| {
+                Error::new(
+                    "DESKTOP_INSTALLATION_STALE",
+                    "原生安装校验失败，请在“系统设置 → 环境与诊断”重新检测 Codex 后下载。",
+                )
+            })?;
+            let home = crate::native_catalog::local_home();
+            download_catalog(&installation, home.as_deref())
+                .await
+                .map(Json)
+        })
+        .await
+        .map_err(|_| Error::new("MODEL_CATALOG_UNAVAILABLE", "导出模型目录失败。"))?
+}
+
 pub(super) async fn start_job(
     State(state): State<Arc<AdminState>>,
     Json(input): Json<NewJob>,
@@ -186,4 +272,76 @@ async fn run_job_with_paths(kind: &str, paths: Option<installation::CodexPath>) 
     )
     .await?;
     Ok(value)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn native_catalog_prefers_local_cache_and_falls_back_on_invalid_exports() {
+        let home = tempfile::tempdir().unwrap();
+        let executable = home.path().join("mock-codex");
+        std::fs::write(&executable, r#"#!/bin/sh
+set -eu
+case "$*" in
+  'debug models --bundled')
+    test ! -e models.json
+    echo '{"models":[{"slug":"bundled","display_name":"Default","base_instructions":"Default"}]}'
+    ;;
+  'debug models')
+    test ! -e "$CODEX_HOME/auth.json"
+    grep -q 'model_catalog_json = "models.json"' "$CODEX_HOME/config.toml"
+    if grep -q 'private-tag' models.json; then exit 1; fi
+    if grep -q 'unreadable' models.json; then exit 1; fi
+    if grep -q 'incomplete' models.json; then cat models.json; exit 0; fi
+    echo '{"models":[{"slug":"new-model","display_name":"New","base_instructions":"Resolved","tool_mode":"code_mode_only"}]}'
+    ;;
+  *) exit 1 ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let installation = serde_json::from_value(json!({
+            "format":1,"preparedAt":0,"appServerExecutable":executable,
+            "appServerSha256":"fixture","sourceFiles":[],"appServerVersion":"codex-cli 0.177.1"
+        }))
+        .unwrap();
+        let load = || download_catalog(&installation, Some(home.path()));
+        assert_eq!(load().await.unwrap().models[0]["slug"], "bundled");
+        let path = home.path().join("models_cache.json");
+        let cache = json!({"client_version":"0.177.1","fetched_at":chrono::Utc::now().to_rfc3339(),
+            "identity":"private-tag","models":[{"slug":"new-model","display_name":"New"}]});
+        std::fs::write(home.path().join("auth.json"), "private-tag").unwrap();
+        std::fs::write(
+            home.path().join("config.toml"),
+            "model_catalog_json='other.json'",
+        )
+        .unwrap();
+        std::fs::write(&path, cache.to_string()).unwrap();
+        let result = load().await.unwrap();
+        assert_eq!(result.models[0]["slug"], "new-model");
+        assert_eq!(result.models[0]["base_instructions"], "Resolved");
+        assert_eq!(result.models[0]["tool_mode"], "code_mode_only");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), cache.to_string());
+
+        for (field, value) in [
+            ("client_version", json!("0.100.0")),
+            ("fetched_at", json!("2000-01-01T00:00:00Z")),
+            ("models", json!([])),
+            ("models", json!([{"slug":"unreadable"}])),
+            (
+                "models",
+                json!([{"slug":"incomplete","display_name":"Incomplete"}]),
+            ),
+            ("models", json!([{"slug":"unexpected"}])),
+        ] {
+            let mut invalid = cache.clone();
+            invalid[field] = value;
+            std::fs::write(&path, invalid.to_string()).unwrap();
+            assert_eq!(load().await.unwrap().models[0]["slug"], "bundled");
+        }
+        std::fs::write(&path, "not JSON").unwrap();
+        assert_eq!(load().await.unwrap().models[0]["slug"], "bundled");
+    }
 }

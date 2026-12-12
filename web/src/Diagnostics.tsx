@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import type { Job, Overview, Report } from './api';
+import { InstallationVersions } from './InstallationVersions';
 
 const diagnosticItems = [
   {
@@ -131,10 +132,7 @@ function DesktopCheckResult({ report }: { report: Report }) {
         </div>
         {installation ? (
           <>
-            <div>
-              <dt>Codex 版本</dt>
-              <dd>{installation.appServerVersion ?? '未读取到版本'}</dd>
-            </div>
+            <InstallationVersions installation={installation} />
             <div className="diagnostic-desktop-path">
               <dt>Codex 路径</dt>
               <dd><code>{installation.appServerExecutable}</code></dd>

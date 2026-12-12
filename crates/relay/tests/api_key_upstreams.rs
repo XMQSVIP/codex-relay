@@ -1764,11 +1764,15 @@ async fn mixed_group_admits_once_and_native_sessions_exclude_direct_accounts() {
 #[tokio::test]
 async fn history_effort_is_recorded_without_rewriting_direct_upstream_payload() {
     let f = Fixture::new("http-sse").await;
-    for (context, expected) in [(json!("all_turns"), "high"), (Value::Null, "low")] {
+    for (context, last, expected) in [
+        (json!("all_turns"), "high", "high"),
+        (json!("all_turns"), "persistent", "persistent"),
+        (Value::Null, "high", "low"),
+    ] {
         let body = json!({"model":"test-model","reasoning":{"effort":"low","context":context},"input":[
             {"role":"user","content":"synthetic prompt"},
             {"type":"configuration_update","reasoning":{"effort":"medium"}},
-            {"type":"configuration_update","reasoning":{"effort":"high"}}
+            {"type":"configuration_update","reasoning":{"effort":last}}
         ]});
         let (status, response) = f.json("/v1/responses", body.clone()).await;
         assert_eq!(status, StatusCode::OK, "{response}");

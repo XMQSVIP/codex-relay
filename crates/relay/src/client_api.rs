@@ -17,7 +17,7 @@ pub(crate) fn client_error_payload(error: &Error) -> (StatusCode, Value) {
         "API_KEY_GROUP_DISABLED" | "MODEL_NOT_ALLOWED" | "ORIGIN_REJECTED" => {
             (StatusCode::FORBIDDEN, "permission_error")
         }
-        "INVALID_INPUT" | "SERVICE_TIER_UNAVAILABLE" => {
+        "INVALID_INPUT" | "SERVICE_TIER_UNAVAILABLE" | "REASONING_EFFORT_UNAVAILABLE" => {
             (StatusCode::BAD_REQUEST, "invalid_request_error")
         }
         "ENDPOINT_NOT_SUPPORTED" => (StatusCode::NOT_FOUND, "invalid_request_error"),

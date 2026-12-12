@@ -7,6 +7,8 @@ import {
   accountMembershipSchema,
   accountBackupSchema,
   nativeCapabilitiesSchema,
+  installationSchema,
+  installationErrorSchema,
 } from '../contracts/admin';
 import { mockConsole, nativeCapabilities, nativeId, overview } from './fixtures';
 
@@ -94,6 +96,10 @@ test('console mocks obey the same account, quota and statistics contracts as Rus
     );
   }, nativeId);
   const accounts = responses[0].accounts as unknown[];
+  expect(installationSchema.parse(responses[0].installation).nativeClientInfo?.version).toBe(
+    '26.1209.22210',
+  );
+  expect(installationErrorSchema.parse(responses[0].installationError)).toBeNull();
   expect(nativeAffinitySettingsSchema.parse(responses[0].operations).nativeAffinityTtlHours).toBe(
     24,
   );

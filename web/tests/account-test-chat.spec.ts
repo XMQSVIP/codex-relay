@@ -3,6 +3,34 @@ import { mockConsole, nativeCapabilities, nativeId, oauthId } from './fixtures';
 import { readTestChat } from '../src/testChatStream';
 
 const events = (...items: object[]) => items.map(item => `data: ${JSON.stringify(item)}\n\n`).join('');
+
+test('persistent is model-specific and a hidden choice is never sent', async ({ page }) => {
+  const state = await mockConsole(page);
+  const caps = nativeCapabilities();
+  caps.models.push({ ...caps.models[0], id: 'gpt-6.3-astra', model: 'gpt-6.3-astra',
+    supportedReasoningEfforts: [{ reasoningEffort: 'persistent', description: 'Persistent' }] });
+  state.data.operations.accounts[0].capabilities = caps;
+  const efforts: (string | null)[] = [];
+  await page.route(`**/api/accounts/${nativeId}/chat-test`, route => {
+    efforts.push(route.request().postDataJSON().reasoningEffort);
+    return route.fulfill({ contentType: 'text/event-stream', body: success });
+  });
+  await page.goto('/?view=accounts');
+  await page.getByRole('button', { name: '测试对话：本机 Codex', exact: true }).click();
+  const dialog = page.getByRole('dialog');
+  const effort = dialog.getByLabel('推理强度');
+  await expect(effort.locator('option')).toHaveText(['默认', '高（high）']);
+  await dialog.getByLabel('测试模型').selectOption('gpt-6.3-astra');
+  await effort.selectOption('persistent');
+  await dialog.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(dialog.getByRole('status')).toContainText('测试成功');
+  await dialog.getByRole('button', { name: '清空对话' }).click();
+  await dialog.getByLabel('测试模型').selectOption('test-model');
+  await expect(effort).toHaveValue('');
+  await dialog.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(dialog.getByRole('status')).toContainText('测试成功');
+  expect(efforts).toEqual(['persistent', null]);
+});
 const success = events({ type: 'ready', model: 'test-model' }, { type: 'delta', text: 'OK <script>text</script>' }, { type: 'done', firstResponseMs: 42, totalMs: 1250, usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 } });
 
 test('reasoning selection and both puzzle shortcuts send immediately without duplicate requests', async ({ page }, info) => {

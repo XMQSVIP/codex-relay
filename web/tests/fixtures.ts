@@ -1,5 +1,13 @@
 import type { Page } from '@playwright/test';
-import type { Account, AccountPolicy, ClientKey, NativeCapabilities, Overview, RequestRecord, Statistics, UsageRanking } from '../src/api';
+import type { Account, AccountPolicy, ClientKey, ModelCatalog, NativeCapabilities, Overview, RequestRecord, Statistics, UsageRanking } from '../src/api';
+
+export const modelCatalog = (): ModelCatalog => ({
+  models: ['test-model', 'second-model'].map(slug => ({
+    slug, display_name: slug, base_instructions: 'Example', context_window: 123456,
+    supported_reasoning_levels: [{ effort: 'high', description: 'High' }],
+    tool_mode: 'code_mode_only', experimental_supported_tools: ['clock'],
+  })),
+});
 
 export const nativeCapabilities = (): NativeCapabilities => ({
   installation: 'fixture', provider: 'fixture', checkedAt: Date.now(), stale: false,
@@ -22,7 +30,8 @@ export function overview(count = 3): Overview {
     implementation: 'rust', version: '0.2.3', inferenceEnabled: !!count, busy: false,
     managedCodex: { supported: false, architecture: null, activeVersion: null, latestVersion: null, downloadUrl: null, checkedAt: null, lastAttemptAt: null, versions: [], operation: null, error: null },
     automaticProxy: { state: 'direct', http: null, https: null },
-    installation: { manuallyConfigured: false, desktopExecutable: 'C:\\Program Files\\Codex\\Codex.exe', archive: 'C:\\Program Files\\Codex\\resources\\app.asar', appServerVersion: 'fixture-version', appServerExecutable: 'C:\\Program Files\\Codex\\resources\\codex.exe', appServerSha256: 'fixture' },
+    installationError: null,
+    installation: { manuallyConfigured: false, desktopExecutable: 'C:\\Program Files\\Codex\\Codex.exe', archive: 'C:\\Program Files\\Codex\\resources\\app.asar', nativeClientInfo: { name: 'codex_desktop', title: 'Codex Desktop', version: '26.1209.22210' }, appServerVersion: 'codex-cli 0.177.1', appServerExecutable: 'C:\\Program Files\\Codex\\resources\\codex.exe', appServerSha256: 'fixture' },
     desktop: { state: 'stopped' }, accounts, jobs: [], reports: {},
     operations: { revision: 1, globalLimit: count * 5, globalLimitAuto: true, manualGlobalLimit: 5, accountCapacity: count * 5, active: 0, queued: 1, queueLimit: 64, queueTimeoutSeconds: 30, nativeAffinityTtlHours: 24, storageHealthy: true, draining: false, retentionDays: 30, groups: [{ id: groupId, name: '默认分组', enabled: true, active: 0, queued: 1, memberCount: count }, { id: '20000000-0000-0000-0000-000000000001', name: '开发测试', enabled: true, active: 0, queued: 0, memberCount: 0 }], accounts: policies },
   };
@@ -136,6 +145,7 @@ export async function mockConsole(page: Page, options: { count?: number; emptyRe
       resetAutomation.set(path, current);
       return reply(current);
     }
+    if (path === '/model-catalog' && method === 'GET') return reply(modelCatalog());
     if (path === '/api-keys' && method === 'GET') return reply({ keys, baseUrl: 'http://127.0.0.1:4317/v1', localBaseUrl: 'http://127.0.0.1:4317/v1', networkEndpoints: [], inferenceEnabled: !!data.accounts.length });
     if (path === '/api-keys' && method === 'POST') { const created = { ...key, ...body, id: crypto.randomUUID() }; keys.unshift(created); return reply({ key: created, secret: created.secret }, 201); }
     if (path.startsWith('/api-keys/')) { const item = keys.find(item => path.endsWith(item.id)); if (!item) return reply({}, 404); if (method === 'DELETE') keys.splice(keys.indexOf(item), 1); else Object.assign(item, body, { revision: item.revision + 1 }); return reply(item); }

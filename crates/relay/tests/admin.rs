@@ -3,11 +3,53 @@ use axum::{
     http::{Request, StatusCode},
 };
 use codex_relay::{
-    admin::{AdminState, router},
+    admin::{AdminState, ModelCatalog, router},
     profiles::Profiles,
 };
 use serde_json::json;
 use tower::ServiceExt;
+
+#[test]
+fn model_catalog_preserves_client_definitions_and_excludes_cache_fields() {
+    let models = json!([{"slug":"demo","display_name":"Demo","base_instructions":"Example",
+        "tool_mode":"code_mode_only","experimental_supported_tools":["clock"],
+        "future_field":{"keep":true}}]);
+    let catalog =
+        ModelCatalog::try_from(json!({"models":models,"identity":"private","etag":"tag"})).unwrap();
+    assert_eq!(
+        serde_json::to_value(catalog).unwrap(),
+        json!({"models":models})
+    );
+    for invalid in [
+        json!({"object":"list","data":[]}),
+        json!({"models":[]}),
+        json!({"models":[null]}),
+        json!({"models":[{"slug":"demo"}]}),
+        json!({"models":vec![models[0].clone();513]}),
+    ] {
+        assert!(ModelCatalog::try_from(invalid).is_err());
+    }
+}
+
+#[tokio::test]
+async fn model_catalog_requires_management_authorization() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = AdminState::new(4317, temp.path().join("accounts"), "admin".into())
+        .await
+        .unwrap();
+    let response = router(state, temp.path().join("web"))
+        .oneshot(
+            Request::builder()
+                .uri("/api/model-catalog")
+                .header("host", "127.0.0.1:4317")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+}
 
 #[tokio::test]
 async fn native_runtime_actions_require_admin_authorization_and_reject_invalid_input() {

@@ -13,17 +13,8 @@ use tokio_util::sync::CancellationToken;
 
 async fn model(State(captures): State<Arc<Mutex<Vec<Value>>>>, body: Bytes) -> impl IntoResponse {
     let request: Value = serde_json::from_slice(&body).unwrap();
-    let compact = request["input"].as_array().is_some_and(|items| {
-        items
-            .last()
-            .is_some_and(|v| v["type"] == "compaction_trigger")
-    });
     captures.lock().unwrap().push(request);
-    let item = if compact {
-        json!({"type":"compaction","id":"cmp_location","encrypted_content":"SYNTHETIC_LOCATION_COMPACTION"})
-    } else {
-        json!({"type":"message","id":"m_location","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Captured","annotations":[]}]})
-    };
+    let item = json!({"type":"message","id":"m_location","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Captured","annotations":[]}]});
     let events = [
         json!({"type":"response.output_item.done","output_index":0,"item":item}),
         json!({"type":"response.completed","response":{"id":"r_location","status":"completed","output":[item],"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}}),
@@ -104,11 +95,7 @@ async fn native_location_reaches_model_search_and_each_turn() {
         let reader=tokio::spawn(async move{while rx.recv().await.is_some(){}});
         let result=responses::run(&backend.rpc,&provider,&cwd,&request,&request.input,tx,CancellationToken::new()).await;
         reader.await.unwrap();result.unwrap();
-        let compact=responses::Request::parse(json!({"model":"gpt-6.1-sol","store":false,"input":[{"role":"user","content":"Keep account location during compaction"},{"type":"compaction_trigger"}]})).unwrap();
-        let (tx,mut rx)=tokio::sync::mpsc::channel(128);
-        let reader=tokio::spawn(async move{while rx.recv().await.is_some(){}});
-        let result=responses::run(&backend.rpc,&provider,&cwd,&compact,&compact.input,tx,CancellationToken::new()).await;
-        reader.await.unwrap();result.unwrap();
+        // Explicit HTTP compaction location is tested in test_native_explicit_compaction.py.
         // A second turn on the SAME raw native thread gets a fresh managed context.
         let started=backend.rpc.request("thread/start",json!({"model":"gpt-6.1-sol","modelProvider":"synthetic","cwd":cwd,"ephemeral":true,"approvalPolicy":"never","sandbox":"read-only","config":{"web_search":"disabled"}})).await.unwrap();
         let thread=started["thread"]["id"].as_str().unwrap();
@@ -152,17 +139,6 @@ async fn native_location_reaches_model_search_and_each_turn() {
             .all(|l| l["timezone"] == "America/New_York" && l["city"] == "New York"),
         "search location must survive native serialization: {locations:?}"
     );
-    let compact = captures
-        .iter()
-        .find(|body| {
-            body["input"].as_array().is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|item| item["type"] == "compaction_trigger")
-            })
-        })
-        .expect("compaction request captured");
-    assert!(compact["input"].to_string().contains("America/New_York"));
     let last = captures.last().unwrap()["input"].to_string();
     assert!(
         last.matches("codex_apps_client_time_context").count() >= 4,

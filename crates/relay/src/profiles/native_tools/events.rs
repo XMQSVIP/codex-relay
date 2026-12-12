@@ -80,6 +80,11 @@ impl Output {
                         return Err(invalid("官方搜索工具结果重复或无效。"));
                     }
                     call.output_received = true;
+                    if crate::search::native_output_failed(item) {
+                        // Drain the turn to retain confirmed usage for all model steps.
+                        self.failed = true;
+                        return Ok(());
+                    }
                     if let Some(s) = item["output"].as_str() {
                         self.text.push(s.into());
                     }
@@ -171,6 +176,9 @@ impl Output {
         Ok(())
     }
     fn finish(self, image: bool) -> Result<Value> {
+        if !image && self.failed {
+            return Err(invalid("官方搜索工具执行失败，未重发请求。"));
+        }
         if self.failed {
             return Err(Error::new(
                 "UPSTREAM_REQUEST_FAILED",
@@ -320,12 +328,33 @@ mod tests {
         }
     }
     #[test]
+    fn partial_search_failure_never_returns_a_success_or_provider_details() {
+        let mut output = Output::default();
+        for e in [
+            search_call("ok"),
+            search_output("ok"),
+            search_done("ok"),
+            search_call("failed"),
+            event(
+                json!({"type":"function_call_output","call_id":"failed","output":"http 503 Service Unavailable: PRIVATE_DETAILS"}),
+            ),
+            search_done("failed"),
+        ] {
+            output.consume(&e, false).unwrap();
+        }
+        assert_eq!(output.text, ["real search"]);
+        let error = output.finish(false).unwrap_err();
+        assert_eq!(error.code, "NATIVE_TOOL_PROTOCOL");
+        assert!(!error.message.contains("PRIVATE_DETAILS"));
+    }
+
+    #[test]
     fn search_uses_only_the_output_of_the_requested_tool() {
         let mut output = Output::default();
         for item in [
             json!({"type":"function_call","namespace":"web","name":"run","call_id":"s"}),
-            json!({"type":"function_call_output","call_id":"other","output":"wrong"}),
-            json!({"type":"function_call_output","call_id":"s","output":[{"type":"input_text","text":"real search"}]}),
+            json!({"type":"function_call_output","call_id":"other","output":"http 400 Bad Request"}),
+            json!({"type":"function_call_output","call_id":"s","output":[{"type":"input_text","text":"HTTP 400 Bad Request reference"}]}),
         ] {
             output
                 .consume(
@@ -336,7 +365,7 @@ mod tests {
         }
         output.consume(&search_done("s"), false).unwrap();
         let value = output.finish(false).unwrap();
-        assert_eq!(value["output"], "real search");
+        assert_eq!(value["output"], "HTTP 400 Bad Request reference");
         assert!(value.get("encrypted_output").is_none());
     }
 

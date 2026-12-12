@@ -1,0 +1,32 @@
+.model-catalog {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 18px;
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+  font-size: 13px;
+}
+.model-catalog .helper {
+  margin-top: 4px;
+}
+.model-catalog code {
+  display: inline-block;
+  max-width: 100%;
+  color: var(--secondary);
+  user-select: all;
+}
+.model-catalog .button {
+  flex-shrink: 0;
+}
+@media (max-width: 760px) {
+  .model-catalog {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .model-catalog .button {
+    min-height: 44px;
+  }
+}

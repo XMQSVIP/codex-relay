@@ -3,9 +3,11 @@ import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import {
   installationSchema,
+  installationErrorSchema,
   managedCodexSchema,
   debugSettingsSchema,
   nativeCapabilitiesSchema,
+  modelCatalogSchema,
   requestContentSchema,
   nativeAffinitySettingsSchema,
   accountMembershipSchema,
@@ -20,7 +22,9 @@ const cases = <T extends z.ZodType>(schema: T) =>
   z.array(z.object({ name: z.string(), value: schema })).nonempty();
 const corpusSchema = z.object({
   overviewInstallation: installationSchema.nullable(),
+  installationError: installationErrorSchema,
   managedCodex: managedCodexSchema,
+  modelCatalog: modelCatalogSchema,
   installations: cases(installationSchema),
   debugSettings: cases(debugSettingsSchema),
   requestContents: cases(requestContentSchema),
@@ -47,6 +51,12 @@ if (!result.success) {
   process.exit(1);
 }
 const corpus = result.data;
+assert.equal(corpus.installationError, null);
+const desktop = corpus.installations.find((row) => row.name === 'automatic')?.value;
+assert.equal(desktop?.nativeClientInfo?.version, '26.1209.22210');
+assert.equal(desktop?.appServerVersion, 'codex-cli 0.177.1');
+assert.equal(corpus.modelCatalog.models[0].tool_mode, 'code_mode_only');
+assert.equal(corpus.modelCatalog.models[0].context_window, 123456);
 assert.ok(
   corpus.operations.accounts.some((account) =>
     account.capabilities?.models.some((model) =>

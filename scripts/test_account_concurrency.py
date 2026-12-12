@@ -43,7 +43,7 @@ def main():
     parser.add_argument("--group-continuation-only", action="store_true", help="check authorized group moves preserve HTTP and WebSocket native continuations")
     parser.add_argument("--desktop-first-reasoning", action="store_true", help="include a reasoning item only in the first desktop reply")
     from native_cache_audit_cases import CASES, response_items
-    parser.add_argument("--desktop-case", choices=CASES, default="text", help="installed client response roundtrip variant")
+    parser.add_argument("--desktop-case", choices=(*CASES, "persistent"), default="text", help="installed client response roundtrip variant; persistent requires GPT-6.3 Astra in the native catalog")
     args = parser.parse_args()
     binary = args.binary.resolve()
     assert binary.is_file()

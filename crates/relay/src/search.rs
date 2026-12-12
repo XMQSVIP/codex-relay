@@ -17,6 +17,29 @@ use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(300);
+
+/// A webSearch completion can lack a status even on failure. The native
+/// transport then returns a plain HTTP error in the matching function output.
+/// Never scan search snippets or expose the provider's diagnostic body.
+pub(crate) fn native_output_failed(item: &Value) -> bool {
+    if item["success"] == false || !item["error"].is_null() || item["status"] == "failed" {
+        return true;
+    }
+    let Some(text) = item["output"].as_str() else {
+        return false;
+    };
+    let mut fields = text.split_ascii_whitespace();
+    fields
+        .next()
+        .is_some_and(|s| s.eq_ignore_ascii_case("http"))
+        && fields.next().is_some_and(|code| {
+            matches!(
+                code.trim_end_matches(':').as_bytes(),
+                [b'4' | b'5', b'0'..=b'9', b'0'..=b'9']
+            )
+        })
+}
+
 pub(crate) struct SearchRequest {
     pub model: String,
     pub binding: String,

@@ -416,12 +416,11 @@ impl Operations {
         request: RoutingRequest,
         account: Option<Uuid>,
     ) -> Result<Lease> {
-        if request.reasoning_effort.as_deref().is_some_and(|effort| {
-            ![
-                "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-            ]
-            .contains(&effort)
-        }) {
+        if request
+            .reasoning_effort
+            .as_deref()
+            .is_some_and(|effort| !crate::responses::valid_effort(effort))
+        {
             return Err(Error::new("INVALID_INPUT", "推理强度无效。"));
         }
         if request.model.is_empty()

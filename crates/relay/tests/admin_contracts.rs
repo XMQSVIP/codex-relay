@@ -6,7 +6,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use codex_relay::{
-    admin::{AdminState, router},
+    admin::{AdminState, ModelCatalog, router},
     error::Error,
     operations::{DEFAULT_GROUP, quota::normalize_reading},
     provider::Provider,
@@ -299,12 +299,23 @@ async fn management_responses_cover_console_contract_variants() {
                 "desktopExecutable":(mode != "standalone").then(|| temp.path().join("Codex.exe")),
                 "appServerExecutable":temp.path().join("codex.exe"),
                 "archive":(mode != "standalone").then(|| temp.path().join("app.asar")),"appServerSha256":"fixture",
-                "appServerVersion":"codex-cli fixture","sourceFiles":[]
+                "appServerVersion":"codex-cli 0.177.1","sourceFiles":[],
+                "nativeClientInfo":{"name":"codex_desktop","title":"Codex Desktop",
+                    "version":if mode=="automatic" {"26.1209.22210"} else {"0.177.1"}}
             })).unwrap();
             json!({"name":mode,"value":installation})
         });
+    let model_catalog = ModelCatalog::try_from(json!({
+        "identity": "private-cache-tag",
+        "models": [{"slug":"test-model","display_name":"Test","base_instructions":"Test",
+            "context_window":123456,"tool_mode":"code_mode_only",
+            "supported_reasoning_levels":[{"effort":"high","description":"High"}]}]
+    }))
+    .unwrap();
     let corpus = json!({
+        "modelCatalog": model_catalog,
         "overviewInstallation": overview["installation"],
+        "installationError": overview.get("installationError").expect("startup check result"),
         "managedCodex": overview["managedCodex"],
         "installations": installations,
         "debugSettings":[{"name":"off","value":debug_off},{"name":"on","value":debug_on},{"name":"disabled","value":debug_disabled}],

@@ -369,6 +369,18 @@ fn compatibility_does_not_skip_required_fields_or_supported_value_validation() {
 }
 
 #[test]
+fn persistent_is_preserved_on_an_explicit_turn() {
+    for effort in ["persistent", "disabled"] {
+        let request = responses::Request::parse(json!({"model":"gpt-6.3-astra","input":"hi",
+        "reasoning":{"effort":effort}}))
+        .unwrap();
+        let mut turn = json!({});
+        request.apply_turn(&mut turn);
+        assert_eq!(turn["effort"], effort);
+    }
+}
+
+#[test]
 fn response_verbosity_and_service_tier_reach_native_parameters() {
     for verbosity in ["low", "medium", "high"] {
         for tier in ["auto", "default", "flex", "priority", "ultrafast"] {

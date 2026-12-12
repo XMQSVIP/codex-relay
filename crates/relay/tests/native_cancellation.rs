@@ -92,7 +92,8 @@ async fn native_cancel_and_interrupt_release_processes() {
         forward_headers: vec![],
         mcp_servers: vec![],
     };
-    for (websocket, compact) in [(false, false), (true, false), (false, true)] {
+    // Explicit HTTP compaction cancellation is exercised by test_native_explicit_compaction.py.
+    for websocket in [false, true] {
         let backend = Backend::start_direct(&installation, temp.path(), Some(&home))
             .await
             .unwrap();
@@ -141,7 +142,7 @@ async fn native_cancel_and_interrupt_release_processes() {
             .await
         } else {
             let request = responses::Request::parse(
-                json!({"model":"gpt-6.1-sol","input":if compact {json!([{"role":"user","content":"wait for cancellation"},{"type":"compaction_trigger"}])}else{json!("wait for cancellation")},"store":false}),
+                json!({"model":"gpt-6.1-sol","input":"wait for cancellation","store":false}),
             )
             .unwrap();
             let cancel = CancellationToken::new();
@@ -167,31 +168,8 @@ async fn native_cancel_and_interrupt_release_processes() {
         };
         backend.stop().await.unwrap();
         assert!(!backend.alive().await);
-        if compact {
-            assert_eq!(result.unwrap().unwrap_err().code, "REQUEST_CANCELLED");
-            fn session_files(path: &std::path::Path) -> usize {
-                std::fs::read_dir(path)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|e| e.ok())
-                    .map(|e| {
-                        if e.path().is_dir() {
-                            session_files(&e.path())
-                        } else {
-                            usize::from(e.path().extension().is_some_and(|s| s == "jsonl"))
-                        }
-                    })
-                    .sum()
-            }
-            assert_eq!(
-                session_files(&home.join("sessions")),
-                0,
-                "cancelled compaction left a persistent thread"
-            );
-        } else {
-            let summary = result.unwrap().unwrap();
-            assert_eq!(summary.outcome, "cancelled");
-        }
+        let summary = result.unwrap().unwrap();
+        assert_eq!(summary.outcome, "cancelled");
     }
     server.abort();
 }

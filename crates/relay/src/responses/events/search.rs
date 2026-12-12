@@ -107,6 +107,12 @@ impl Output {
         if search.output_received || !(raw["output"].is_string() || raw["output"].is_array()) {
             return Err(protocol());
         }
+        if crate::search::native_output_failed(raw) {
+            return Err(Error::new(
+                "UPSTREAM_TOOL_FAILED",
+                "原生网页搜索执行失败，未重发请求。",
+            ));
+        }
         search.output_received = true;
         // Account for internal output without exposing it as a client callback
         // or retaining the full search text in the public response.
@@ -191,6 +197,26 @@ mod tests {
             let mut history = vec![item.clone()];
             history.push(json!({"role":"user","content":"next"}));
             Request::parse(json!({"model":"m","input":history})).unwrap();
+        }
+    }
+
+    #[test]
+    fn native_search_transport_errors_fail_in_both_event_orders_without_leaking_text() {
+        for reversed in [false, true] {
+            let r = request();
+            let mut output = Output::new(&r);
+            output.consume(&call(), &r).unwrap();
+            if !reversed {
+                let mut done = completed();
+                done["params"]["item"]["results"] = Value::Null;
+                output.consume(&done, &r).unwrap();
+            }
+            let mut failure = result();
+            failure["params"]["item"]["output"] = json!("http 400 Bad Request: PRIVATE_DETAILS");
+            let error = output.consume(&failure, &r).unwrap_err();
+            assert_eq!(error.code, "UPSTREAM_TOOL_FAILED");
+            assert!(!error.message.contains("PRIVATE_DETAILS"));
+            assert!(output.completed().is_err());
         }
     }
 

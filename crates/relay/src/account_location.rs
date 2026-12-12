@@ -186,13 +186,16 @@ impl Location {
             if item["type"] == "additional_tools"
                 && let Some(tools) = item["tools"].as_array_mut()
             {
-                for tool in tools {
-                    if tool["type"] == "web_search" {
-                        let mut location = self.search_location();
-                        location["type"] = json!("approximate");
-                        tool["user_location"] = location;
-                    }
-                }
+                self.align_search_tools(tools);
+            }
+        }
+    }
+    pub(crate) fn align_search_tools(&self, tools: &mut [Value]) {
+        for tool in tools {
+            if tool["type"] == "web_search" {
+                let mut location = self.search_location();
+                location["type"] = json!("approximate");
+                tool["user_location"] = location;
             }
         }
     }

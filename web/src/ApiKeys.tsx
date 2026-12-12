@@ -135,7 +135,7 @@ export function ApiKeys({ token, operations, refreshVersion, onChange, allowPubl
   };
   return <div className="keys-page">
     <Tabs label="客户端接入分类" items={[{ label: 'API 密钥', href: '?view=keys', active: tab !== 'guide' }, { label: '接入指南', href: '?view=keys&tab=guide', active: tab === 'guide' }]} />
-    <div hidden={tab !== 'guide'}><ClientConnection data={data} allowPublicAccess={allowPublicAccess} /></div>
+    <div hidden={tab !== 'guide'}><ClientConnection token={token} data={data} allowPublicAccess={allowPublicAccess} /></div>
 
     {loadError ? <div className="message error" role="alert">{loadError}</div> : null}
 
@@ -166,7 +166,7 @@ export function ApiKeys({ token, operations, refreshVersion, onChange, allowPubl
       <div className="key-table-footer"><span>共 {filtered.length} 个密钥</span>{filtered.length > 10 ? <select aria-label="每页条数" value={pageSize} onChange={e => { setPageSize(Number(e.target.value)); setPage(1); }}>{[10,20,50].map(size => <option key={size} value={size}>{size} 条/页</option>)}</select> : null}{pages > 1 ? <><button className="icon-action" aria-label="上一页" disabled={currentPage <= 1} onClick={() => setPage(currentPage - 1)}><ChevronLeft size={17} /></button>{Array.from({length:Math.min(5,pages)},(_,i) => Math.min(Math.max(1,currentPage - 2), Math.max(1,pages - 4)) + i).map(number => <button key={number} className={`key-page-button ${currentPage === number ? 'selected' : ''}`} aria-current={currentPage === number ? 'page' : undefined} aria-label={`第 ${number} 页`} onClick={() => setPage(number)}>{number}</button>)}<button className="icon-action" aria-label="下一页" disabled={currentPage >= pages} onClick={() => setPage(currentPage + 1)}><ChevronRight size={17} /></button><span className="helper">{currentPage} / {pages}</span></> : null}</div>
     </section></div>
     {editing ? <KeyEditor value={editing} groups={operations.groups} disabled={busy} save={values => saveKey(editing, values)} close={() => { setEditing(null); if (editButton.current?.isConnected) editButton.current.focus(); else createButton.current?.focus(); }} /> : null}
-    {usingKeyId && data ? <KeyUsage key={usingKeyId} value={data.keys.find(key => key.id === usingKeyId)} data={data} operations={operations} allowPublicAccess={allowPublicAccess} close={closeUsage} /> : null}
+    {usingKeyId && data ? <KeyUsage token={token} key={usingKeyId} value={data.keys.find(key => key.id === usingKeyId)} data={data} operations={operations} allowPublicAccess={allowPublicAccess} close={closeUsage} /> : null}
     <dialog className="key-create-dialog" ref={createDialog} aria-labelledby="create-key-heading" aria-describedby="create-key-description" onClose={() => { setCreateOpen(false); createButton.current?.focus(); }} onCancel={event => { if (pending === 'create') event.preventDefault(); }}>
       <div className="section-heading"><div><h2 id="create-key-heading">创建 API Key</h2><p id="create-key-description">分配分组与调用权限，新密钥长期有效。</p></div><button type="button" className="button secondary key-dialog-close" aria-label="关闭创建窗口" disabled={pending === 'create'} onClick={() => createDialog.current?.close()}><X size={18} aria-hidden="true" /></button></div>
       <div className="dialog-body">

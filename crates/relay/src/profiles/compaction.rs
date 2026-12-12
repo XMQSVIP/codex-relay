@@ -26,7 +26,16 @@ impl Profiles {
         outgoing: mpsc::Sender<Value>,
         cancel: CancellationToken,
     ) -> ExecutionOutcome {
-        let body = payload(request, history);
+        let mut body = payload(request, history);
+        if let Some(settings) = &self.proxy_settings {
+            let location = tokio::select! {
+                _ = cancel.cancelled() => return ExecutionOutcome::failed(Error::new("REQUEST_CANCELLED", "压缩请求已取消。")),
+                location = settings.resolve_location(job.account, false) => location,
+            };
+            if let Some(location) = location {
+                align_location(&mut body, &location, chrono::Utc::now());
+            }
+        }
         let mut observed = None;
         let observation = &mut observed;
         let result = self
@@ -118,10 +127,26 @@ fn payload(request: &Request, history: &[Value]) -> Value {
     {
         input.push(json!({"type":"compaction_trigger"}));
     }
-    body["input"] = json!(input);
+    body["input"] = Value::Array(input);
     body["stream"] = json!(true);
     body["store"] = json!(false);
     body
+}
+
+// Explicit compaction bypasses thread/inject_items. Align only the wire copy
+// and leave the terminal trigger last so existing history bindings stay valid.
+fn align_location(
+    body: &mut Value,
+    location: &crate::account_location::Location,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    location.align_items(&mut body["input"], now);
+    if let Some(items) = body["input"].as_array_mut() {
+        items.insert(items.len().saturating_sub(1), location.time_item(now));
+    }
+    if let Some(tools) = body["tools"].as_array_mut() {
+        location.align_search_tools(tools);
+    }
 }
 
 fn invalid() -> Error {
@@ -407,6 +432,32 @@ mod tests {
         expected.push(json!({"type":"compaction_trigger"}));
         assert_eq!(body["input"], json!(expected));
         assert_eq!(history, original);
+    }
+
+    #[test]
+    fn location_is_aligned_on_the_wire_before_the_single_trigger() {
+        let location = crate::account_location::Location {
+            timezone: "America/New_York".into(),
+            country: "US".into(),
+            ..Default::default()
+        };
+        let request = Request::parse(json!({"model":"m","tools":[{"type":"web_search"}],"input":[
+            {"role":"user","content":"<environment_context><timezone>Asia/Shanghai</timezone></environment_context>"},
+            {"role":"user","content":"Keep Asia/Shanghai here"},
+            {"type":"compaction_trigger"}
+        ]})).unwrap();
+        let mut body = payload(&request, &request.input);
+        let now = chrono::Utc::now();
+        align_location(&mut body, &location, now);
+        assert_eq!(body["input"][2], location.time_item(now));
+        assert_eq!(body["input"][3]["type"], "compaction_trigger");
+        assert_eq!(
+            body["tools"][0]["user_location"]["timezone"],
+            "America/New_York"
+        );
+        assert!(body["input"][0].to_string().contains("America/New_York"));
+        assert!(request.input[0].to_string().contains("Asia/Shanghai"));
+        assert_eq!(body["input"][1], request.input[1]);
     }
 
     #[test]

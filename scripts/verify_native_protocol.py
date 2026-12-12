@@ -5,6 +5,22 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+
+def tool_reply_properties(schema):
+    """Require both fields in a single accepted reply, including local union refs."""
+    variants = schema.get("anyOf") or schema.get("oneOf") or [schema]
+    for variant in variants:
+        ref = variant.get("$ref", "")
+        if ref.startswith("#/definitions/"):
+            variant = schema["definitions"][ref.split("/")[-1]]
+        fields = variant.get("properties", {})
+        if (fields.get("success", {}).get("type") == "boolean"
+                and fields.get("contentItems", {}).get("type") == "array"
+                and {"success", "contentItems"} <= set(variant.get("required", []))):
+            return fields
+    raise AssertionError("DynamicToolCallResponse must accept success and contentItems together")
+
+
 ROOT = Path(__file__).resolve().parent.parent
 installation = json.loads((ROOT / ".cache/launch-config.json").read_text())
 executable = Path(installation["appServerExecutable"])
@@ -23,24 +39,34 @@ checks = {
     "ChatgptAuthTokensRefreshParams.json": ["previousAccountId", "reason"],
     "ChatgptAuthTokensRefreshResponse.json": ["accessToken", "chatgptAccountId"],
     "AttestationGenerateResponse.json": ["token"],
-    "CurrentTimeReadParams.json": ["threadId"],
-    "CurrentTimeReadResponse.json": ["currentTimeAt"],
 }
 with tempfile.TemporaryDirectory(prefix="native-schema-", dir=ROOT / ".cache") as directory:
     subprocess.run([str(executable), "app-server", "generate-json-schema", "--experimental", "--out", directory], check=True, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     schemas = Path(directory)
+    # Check only this export. A prior version may have left files in the cache.
+    requests = json.loads((schemas / "ServerRequest.json").read_text())
+    methods = {method for variant in requests["oneOf"]
+               for method in variant["properties"]["method"]["enum"]}
+    assert {"item/tool/call", "attestation/generate", "account/chatgptAuthTokens/refresh"} <= methods
+    host_time = "currentTime/read" in methods
+    if host_time:
+        checks["CurrentTimeReadParams.json"] = ["threadId"]
+        checks["CurrentTimeReadResponse.json"] = ["currentTimeAt"]
     hashes = {}
     for name, fields in checks.items():
         raw = (schemas / name).read_bytes()
         schema = json.loads(raw)
-        assert set(fields) <= schema["properties"].keys(), f"Native fields changed: {name}"
+        properties = (tool_reply_properties(schema) if name == "DynamicToolCallResponse.json"
+                      else schema.get("properties", {}))
+        assert set(fields) <= properties.keys(), f"Native fields changed: {name}"
         hashes[name] = hashlib.sha256(raw).hexdigest()
     initialize = json.loads((schemas / "v1/InitializeParams.json").read_text())
     attestation = initialize["definitions"]["InitializeCapabilities"]["properties"]["requestAttestation"]
     assert attestation["type"] == "boolean" and attestation["default"] is False
-    time_response = json.loads((schemas / "CurrentTimeReadResponse.json").read_text())
-    assert time_response["properties"]["currentTimeAt"]["type"] == "integer"
-    assert time_response["properties"]["currentTimeAt"]["format"] == "int64"
+    if host_time:
+        time_response = json.loads((schemas / "CurrentTimeReadResponse.json").read_text())
+        assert time_response["properties"]["currentTimeAt"]["type"] == "integer"
+        assert time_response["properties"]["currentTimeAt"]["format"] == "int64"
     params_raw = (schemas / "AttestationGenerateParams.json").read_bytes()
     params = json.loads(params_raw)
     assert params["type"] == "object" and not params.get("properties")
@@ -60,8 +86,9 @@ with tempfile.TemporaryDirectory(prefix="native-schema-", dir=ROOT / ".cache") a
 report = {
     "appServerVersion": installation["appServerVersion"],
     "appServerSha256": digest,
+    "hostTimeCallback": host_time,
     "schemas": hashes,
     "legacyAuthStatus": "getAuthStatus is not exported in this schema; verified separately by native OAuth tests and desktop binding.",
 }
 (ROOT / ".cache/native-protocol-check.json").write_text(json.dumps(report, indent=2) + "\n")
-print(f"PASS: {len(hashes)} installed native schemas; ChatGPT login, external tokens, refresh, tools, turns, attestation and host time.")
+print(f"PASS: {len(hashes)} installed native schemas; ChatGPT login, external tokens, refresh, tools, turns and attestation. currentTime/read: {host_time}.")

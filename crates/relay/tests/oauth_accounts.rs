@@ -575,21 +575,46 @@ async fn native_access_enables_without_inference_and_diagnostic_failure_preserve
     )
     .await
     .unwrap();
-    let response = client
-        .post(format!("{base}/api/accounts/{id}/connection-test"))
-        .json(&json!({"model":"client-selected-other-model"}))
-        .send()
-        .await
-        .unwrap();
-    assert!(!response.status().is_success());
-    let after: Value = client
-        .get(format!("{base}/api/operations"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    // Enabling also schedules a maintenance lease. Retry only an admission
+    // rejection, never a submitted diagnostic. A busy account proves nothing
+    // about the expired credential.
+    let error = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let response = client
+                .post(format!("{base}/api/accounts/{id}/connection-test"))
+                .json(&json!({"model":"client-selected-other-model"}))
+                .send()
+                .await
+                .unwrap();
+            assert!(!response.status().is_success());
+            let body: Value = response.json().await.unwrap();
+            if body["error"]["code"] != "CONCURRENCY_LIMIT" {
+                break body["error"]["code"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(error, "OAUTH_TOKEN_EXPIRED");
+    let after = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let snapshot: Value = client
+                .get(format!("{base}/api/operations"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if snapshot["active"] == 0 {
+                break snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("maintenance or diagnostic lease not released");
     assert_eq!(after["revision"], enabled["revision"]);
     assert_eq!(
         after["accounts"][0]["route"],

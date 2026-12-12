@@ -41,6 +41,98 @@ fn client_tools_only(catalog: &mut Value) -> crate::error::Result<()> {
     Ok(())
 }
 
+async fn read_models(mut command: tokio::process::Command) -> crate::error::Result<Value> {
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::AsyncReadExt;
+
+    crate::platform::hide(&mut command);
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdout = child.stdout.take().unwrap().take(MAX_BYTES + 1);
+    let mut bytes = vec![];
+    let result = tokio::time::timeout(Duration::from_secs(20), async {
+        stdout.read_to_end(&mut bytes).await?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Ok(false);
+        }
+        Ok::<_, std::io::Error>(child.wait().await?.success())
+    })
+    .await;
+    if !matches!(result, Ok(Ok(true))) {
+        let _ = child.kill().await;
+        return Err(crate::error::Error::new(
+            "NATIVE_TOOL_POLICY",
+            "原生模型目录导出失败或超时，未启动工具中转。请检查原生版本与模型配置。",
+        ));
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+pub(crate) fn local_home() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".codex")))
+}
+
+fn export_command(installation: &Installation, directory: &Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(&installation.app_server_executable);
+    crate::backend::clean_env(&mut command, true);
+    command
+        .args(["debug", "models"])
+        .env("CODEX_HOME", directory)
+        .current_dir(directory);
+    command
+}
+
+/// 由原生 CLI 补齐缓存中省略的字段（如 base_instructions）。不加载本机配置、
+/// 登录信息或工作进程的工具策略，也不把缓存身份字段写进临时目录。
+pub(crate) async fn cached_export(installation: &Installation, home: &Path) -> Option<Value> {
+    let cache = read_cache(home).await?;
+    let catalog = cached_catalog(cache, installation, chrono::Utc::now().timestamp())?;
+    let directory = tempfile::tempdir().ok()?;
+    tokio::fs::write(
+        directory.path().join("models.json"),
+        serde_json::to_vec(&catalog).ok()?,
+    )
+    .await
+    .ok()?;
+    tokio::fs::write(
+        directory.path().join("config.toml"),
+        "model_catalog_json = \"models.json\"\n",
+    )
+    .await
+    .ok()?;
+    let result = read_models(export_command(installation, directory.path()))
+        .await
+        .ok()?;
+    // Reject a partial catalog or a CLI that silently substituted its own models.
+    fn slugs(value: &Value) -> Option<std::collections::HashSet<&str>> {
+        value["models"]
+            .as_array()?
+            .iter()
+            .map(|m| m["slug"].as_str())
+            .collect()
+    }
+    (slugs(&result)? == slugs(&catalog)?).then_some(result)
+}
+
+pub(crate) async fn bundled(installation: &Installation) -> crate::error::Result<Value> {
+    let directory = tempfile::tempdir()?;
+    let mut command = export_command(installation, directory.path());
+    command.arg("--bundled");
+    read_models(command).await.map_err(|_| {
+        crate::error::Error::new(
+            "MODEL_CATALOG_UNAVAILABLE",
+            "无法导出内置模型目录，请确认服务端 Codex 支持 debug models --bundled。",
+        )
+    })
+}
+
 pub(crate) async fn response_snapshot(
     installation: &Installation,
     home: Option<&Path>,
@@ -48,8 +140,6 @@ pub(crate) async fn response_snapshot(
     model: &str,
     proxy: &crate::app_server_proxy::ProxyConfig,
 ) -> crate::error::Result<ResponseCatalog> {
-    use std::{process::Stdio, time::Duration};
-    use tokio::io::AsyncReadExt;
     let cached = match home {
         Some(home) => snapshot(installation, home, cwd, model).await,
         None => None,
@@ -60,36 +150,13 @@ pub(crate) async fn response_snapshot(
         // 由同一个原生程序解析用户模型目录（包括自定义目录），避免内置默认值
         // 或目录缺失时悄悄回退到带宿主工具的会话。此命令只发现模型，不发起推理。
         let mut command = tokio::process::Command::new(&installation.app_server_executable);
-        command
-            .args(["debug", "models"])
-            .current_dir(cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+        command.args(["debug", "models"]).current_dir(cwd);
         crate::backend::clean_env(&mut command, home.is_some());
         if let Some(home) = home {
             command.env("CODEX_HOME", home);
         }
         proxy.apply(&mut command).await?;
-        crate::platform::hide(&mut command);
-        let mut child = command.spawn()?;
-        let mut stdout = child.stdout.take().unwrap().take(MAX_BYTES + 1);
-        let mut bytes = vec![];
-        let result = tokio::time::timeout(Duration::from_secs(20), async {
-            stdout.read_to_end(&mut bytes).await?;
-            let status = child.wait().await?;
-            Ok::<_, std::io::Error>(status.success())
-        })
-        .await;
-        if !matches!(result, Ok(Ok(true))) || bytes.len() as u64 > MAX_BYTES {
-            let _ = child.kill().await;
-            return Err(crate::error::Error::new(
-                "NATIVE_TOOL_POLICY",
-                "原生模型目录导出失败或超时，未启动工具中转。请检查原生版本与模型配置。",
-            ));
-        }
-        serde_json::from_slice(&bytes)?
+        read_models(command).await?
     };
     client_tools_only(&mut catalog)?;
     // 未知模型会触发原生的 fallback metadata；不能让 fallback 恢复宿主工具。
@@ -112,7 +179,8 @@ pub(crate) async fn response_snapshot(
 
 async fn read_cache(home: &Path) -> Option<Value> {
     let source = home.join("models_cache.json");
-    if tokio::fs::metadata(&source).await.ok()?.len() > MAX_BYTES {
+    let metadata = tokio::fs::metadata(&source).await.ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES {
         return None;
     }
     let bytes = tokio::fs::read(&source).await.ok()?;
@@ -138,7 +206,7 @@ pub(crate) async fn invalidate(home: &Path) -> crate::error::Result<()> {
     }
 }
 
-fn catalog(cache: Value, installation: &Installation, model: &str, now: i64) -> Option<Value> {
+fn cached_catalog(mut cache: Value, installation: &Installation, now: i64) -> Option<Value> {
     let version = installation
         .app_server_version
         .as_deref()?
@@ -152,12 +220,21 @@ fn catalog(cache: Value, installation: &Installation, model: &str, now: i64) -> 
         return None;
     }
     let models = cache["models"].as_array()?;
-    if models.len() > 512 || !models.iter().any(|m| m["slug"] == model) {
+    if models.is_empty() || models.len() > 512 {
         return None;
     }
     // Keep the native model definitions unchanged. Auth and cache identity are
     // not part of a catalog, and never become configuration overrides here.
-    Some(json!({"models":models}))
+    Some(json!({"models":cache["models"].take()}))
+}
+
+fn catalog(cache: Value, installation: &Installation, model: &str, now: i64) -> Option<Value> {
+    let catalog = cached_catalog(cache, installation, now)?;
+    catalog["models"]
+        .as_array()?
+        .iter()
+        .any(|m| m["slug"] == model)
+        .then_some(catalog)
 }
 
 pub(crate) async fn snapshot(

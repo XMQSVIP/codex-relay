@@ -258,11 +258,24 @@ async fn native_config_reuses_each_auth_mode_through_the_client_api() {
             std::fs::create_dir(temp.path().join(dir)).unwrap();
         }
         std::fs::write(temp.path().join("web/index.html"), "fixture").unwrap();
-        std::fs::copy(
-            std::env::var("BRIDGE_NATIVE_INSTALLATION").unwrap(),
-            temp.path().join(".cache/launch-config.json"),
+        let config_path = temp.path().join(".cache/launch-config.json");
+        let mut installed: Value = serde_json::from_slice(
+            &std::fs::read(std::env::var("BRIDGE_NATIVE_INSTALLATION").unwrap()).unwrap(),
         )
         .unwrap();
+        let expected_version = installed["appServerVersion"].clone();
+        let expected_hash = installed["appServerSha256"].clone();
+        if mode == "relay" {
+            // Simulate an in-place upgrade of the configured standalone executable.
+            installed["manuallyConfigured"] = json!(true);
+            installed["desktopExecutable"] = Value::Null;
+            installed["archive"] = Value::Null;
+            installed["sourceFiles"] = json!([]);
+            installed["appServerVersion"] = json!("codex-cli 0.0.1");
+            installed["appServerSha256"] = json!("stale");
+            installed["nativeClientInfo"]["version"] = json!("0.0.1");
+        }
+        std::fs::write(&config_path, serde_json::to_vec(&installed).unwrap()).unwrap();
         let bearer = if mode == "chatgpt" {
             token("synthetic-native")
         } else {
@@ -372,6 +385,29 @@ async fn native_config_reuses_each_auth_mode_through_the_client_api() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let saved: Value = serde_json::from_slice(&std::fs::read(config_path).unwrap()).unwrap();
+        assert_eq!(
+            saved["appServerExecutable"],
+            installed["appServerExecutable"]
+        );
+        assert_eq!(saved["manuallyConfigured"], installed["manuallyConfigured"]);
+        assert_eq!(saved["appServerVersion"], expected_version);
+        assert_eq!(saved["appServerSha256"], expected_hash);
+        if mode == "relay" {
+            assert_eq!(
+                saved["nativeClientInfo"]["version"],
+                expected_version
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("codex-cli ")
+                    .unwrap()
+            );
+        } else {
+            assert_eq!(
+                saved, installed,
+                "unchanged installation should not be rewritten"
+            );
         }
         let account: Value = client
             .post(format!("{base}/api/accounts"))

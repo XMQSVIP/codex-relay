@@ -33,12 +33,11 @@ struct Message {
 }
 impl Input {
     fn validate(&self) -> Result<()> {
-        if self.reasoning_effort.as_deref().is_some_and(|effort| {
-            ![
-                "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-            ]
-            .contains(&effort)
-        }) {
+        if self
+            .reasoning_effort
+            .as_deref()
+            .is_some_and(|effort| !crate::responses::valid_effort(effort))
+        {
             return Err(Error::new("INVALID_INPUT", "测试推理强度无效。"));
         }
         if self.model.as_ref().is_some_and(|m| {

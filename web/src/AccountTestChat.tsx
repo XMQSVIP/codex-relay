@@ -12,6 +12,11 @@ type Props = { account: Account; policy?: AccountPolicy; proxy: string; token: s
 type Turn = { prompt: string; reply: string; state: 'pending' | 'done' | 'error' | 'stopped'; metrics?: ChatEvent; error?: string };
 const bytes = (text: string) => new TextEncoder().encode(text).length;
 
+const effortLabels = [
+  ['none', '不推理'], ['minimal', '最低'], ['low', '低'], ['medium', '中'], ['high', '高'],
+  ['xhigh', '更高'], ['max', '最大'], ['ultra', '极致'], ['persistent', '持续'],
+] as const;
+
 export function AccountTestChatButton(props: Props) {
   const [open, setOpen] = useState(false);
   return <><button type="button" className={props.iconOnly ? 'account-icon-button' : 'button secondary'} title="测试对话" aria-label={`测试对话：${props.account.name}`} disabled={props.disabled} onClick={() => setOpen(true)}><MessageSquare size={18} aria-hidden="true" />{props.iconOnly ? null : '测试对话'}</button>{open ? <TestChat {...props} close={() => setOpen(false)} /> : null}</>;
@@ -20,7 +25,15 @@ export function AccountTestChatButton(props: Props) {
 function TestChat({ account, policy, proxy, token, close }: Props & { close: () => void }) {
   const id = useId();
   const [model, setModel] = useState(policy?.route?.model ?? '');
-  const [reasoningEffort, setReasoningEffort] = useState('low');
+  const [preferredEffort, setReasoningEffort] = useState('low');
+  const modelId = model || policy?.route?.model;
+  const capabilities = policy?.capabilities;
+  const advertised = capabilities?.stale ? null : capabilities?.models
+    .find(item => item.model === modelId || item.id === modelId)?.supportedReasoningEfforts;
+  const efforts = advertised?.length
+    ? effortLabels.filter(([value]) => advertised.some(option => option.reasoningEffort === value))
+    : effortLabels;
+  const reasoningEffort = efforts.some(([value]) => value === preferredEffort) ? preferredEffort : '';
   const [actualModel, setActualModel] = useState('');
   const [draft, setDraft] = useState('ciallo');
   const [customModel, setCustomModel] = useState(false);
@@ -91,7 +104,13 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
       <div className="test-chat-context"><strong>{account.name}</strong><span title={proxy}>代理：{proxy}</span><small>仅测试当前账户 · 对话仅在窗口内保留，关闭即清空</small></div>
       <div className="test-chat-controls">
         <div className="test-chat-model"><label htmlFor={`${id}-model`}>测试模型</label>{models.length ? <select id={`${id}-model`} value={customModel ? '__custom__' : model} disabled={busy || turns.length > 0} onChange={event => { const custom = event.target.value === '__custom__'; setCustomModel(custom); setModel(custom ? '' : event.target.value); }}>{account.source !== 'api-key' ? <option value="">使用账户默认模型</option> : null}{models.map(value => <option key={value} value={value}>{value}</option>)}<option value="__custom__">手动输入模型 ID</option></select> : <input id={`${id}-model`} value={model} placeholder={account.source === 'api-key' ? '输入上游模型 ID' : '使用账户默认模型'} maxLength={128} disabled={busy || turns.length > 0} onChange={event => setModel(event.target.value)} />}</div>
-        <div className="test-chat-reasoning"><label htmlFor={`${id}-reasoning`}>推理强度</label><select id={`${id}-reasoning`} value={reasoningEffort} disabled={busy} onChange={event => setReasoningEffort(event.target.value)}>{[['', '默认'], ['none', '不推理（none）'], ['minimal', '最低（minimal）'], ['low', '低（low）'], ['medium', '中（medium）'], ['high', '高（high）'], ['xhigh', '更高（xhigh）'], ['max', '最大（max）'], ['ultra', '极致（ultra）']].map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></div>
+        <div className="test-chat-reasoning">
+          <label htmlFor={`${id}-reasoning`}>推理强度</label>
+          <select id={`${id}-reasoning`} value={reasoningEffort} disabled={busy} onChange={event => setReasoningEffort(event.target.value)}>
+            <option value="">默认</option>
+            {efforts.map(([value, label]) => <option key={value} value={value}>{label}（{value}）</option>)}
+          </select>
+        </div>
         <button type="button" className="text-button" onClick={clear} disabled={busy || !turns.length}><Trash2 size={15} aria-hidden="true" />清空对话</button>
       </div>
       {customModel && models.length ? <label className="test-chat-custom-model" htmlFor={`${id}-custom-model`}>自定义模型 ID<input id={`${id}-custom-model`} value={model} placeholder="输入上游模型 ID" maxLength={128} disabled={busy || turns.length > 0} onChange={event => setModel(event.target.value)} /></label> : null}

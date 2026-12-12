@@ -40,7 +40,7 @@ mod server;
 mod subscription;
 
 pub use access::authorize;
-pub use diagnostics::{Job, run_job};
+pub use diagnostics::{Job, ModelCatalog, run_job};
 pub use server::{serve, serve_with_network};
 
 use access::session;
@@ -174,6 +174,7 @@ pub fn router(state: Arc<AdminState>, web: PathBuf) -> Router {
         )
         .route("/session/logout", post(crate::admin_access::logout))
         .route("/overview", get(overview))
+        .route("/model-catalog", get(diagnostics::model_catalog))
         .route("/native-runtime/actions", post(native_runtime::start))
         .route("/native-runtime/cancel", post(native_runtime::cancel))
         .route("/service/stop", post(stop_service))

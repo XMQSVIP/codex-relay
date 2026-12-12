@@ -107,7 +107,7 @@ for (const theme of ['light', 'dark'] as const) {
         id: 'doctor-discovery', kind: 'doctor', state: 'completed', createdAt: 2000, error: null,
         report: {
           purpose: 'rust-read-only-discovery', checkedAt: 2000,
-          installation: { ...state.data.installation!, appServerVersion: 'codex 1.0.0' },
+          installation: { ...state.data.installation!, appServerVersion: 'codex-cli 1.0.0' },
           desktops: [{ pid: 1234, name: 'Codex.exe', executable }, { pid: 5678, name: 'Codex', executable: null }],
           native: { ownerPid: 1234, verified: true }, sharedDesktopVerified: false,
         },
@@ -127,7 +127,8 @@ for (const theme of ['light', 'dark'] as const) {
       await expect(desktop.getByText('已验证 · 桌面进程 PID 1234', { exact: true })).toBeVisible();
       await expect(desktop.getByText(executable, { exact: true })).toBeVisible();
       await expect(desktop.getByText('无法读取进程路径', { exact: true })).toBeVisible();
-      await expect(desktop.getByText('codex 1.0.0', { exact: true })).toBeVisible();
+      await expect(desktop.getByText('26.1209.22210', { exact: true })).toBeVisible();
+      await expect(desktop.getByText('1.0.0', { exact: true })).toBeVisible();
       const main = await runtime.boundingBox();
       const tools = await page
         .getByRole('region', { name: '请求原文调试', exact: true })

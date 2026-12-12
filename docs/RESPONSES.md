@@ -125,7 +125,7 @@ Responses HTTP 和 WebSocket 共用 custom 适配：裸工具及 namespace 内�
 
 `scripts/test_account_concurrency.py` 使用已安装 app-server、隔离账户与本地模拟上游，覆盖同 PID 的并发对话、跨 Key 历史隔离、多线程续聊、单请求取消、并发工具回调、轮换时保留在途请求及账户停止。`--thread-reclamation-only` 使用低容量配置验证同一对话较早历史状态的空闲线程优先回收、热点线程保留、连续创建超过 32 个线程时仍复用进程、增量预算和 256 个待清理目录轮换，并扫描隔离数据目录确认正文不落盘。关闭优化时单独验证原累计限制。以上验证不消耗真实模型额度。
 
-HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重复执行程序哈希、发布者签名和应用归档的完整安装校验。完整校验保留在安装检测、账户接入检查和显式诊断中；桌面升级后需重新 prepare 并刷新接入信息。
+HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重复执行程序哈希、发布者签名和应用归档的完整安装校验。服务启动时会在账户预热前校验已保存的安装。安装检测、账户接入检查和显式诊断也会执行完整校验。官方桌面升级后，保持桌面运行并重启中转站，自动模式会重新识别发生变化的安装。也可以在管理台点击“重新检测安装”。
 
 独立 OAuth 推理进程可以复用该账户目录中最近 24 小时、原生版本匹配且包含请求模型的 `models_cache.json`。桥仅把原始模型定义写入本次临时目录，通过原生 [`model_catalog_json`](https://learn.chatgpt.com/docs/config-file/config-reference) 启动选项装载。模型目录是模型能力及默认配置元数据，不是回答缓存，也不代替每轮认证或改变调用方指定的 `reasoning.effort`。目录缺失、超过上限、版本不匹配、已有自定义目录或原生拒绝装载时回退原路径。显式账户接入检查与诊断继续使用原生模型发现。
 
@@ -161,6 +161,7 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 | --- | --- |
 | `model`、`input`、`instructions` | 经鉴权、消息校验和转换交给原生后端；输入类型受本文限制 |
 | `reasoning.effort/summary`、`text.verbosity` | 原生配置/轮次参数，已覆盖参数映射测试 |
+| `reasoning.effort: "persistent"` | 原生线路在提交轮次或工具结果前检查当前后端 `model/list` 的 `supportedReasoningEfforts`。模型未声明时返回 `REASONING_EFFORT_UNAVAILABLE`。官方客户端也可发送已展开的持续任务上下文和 `disabled`，中转站保留这种输入，避免重复注入。API Key 直连保留原始参数。模型和账户的实际能力由上游决定 |
 | `reasoning.context: "all_turns"` | 推理强度采用完整历史中最后一条 `configuration_update.reasoning.effort`，没有更新则使用顶层 `effort`；请求记录与原生轮次参数采用相同解析规则。普通请求仍优先使用显式顶层 `effort` |
 | `text.format.type=text/json_schema` | 普通输出 / 原生 `outputSchema`；Schema 最终由上游校验 |
 | `text.format.type=json_object` | 适配层指令与 JSON 对象校验；不提供逐 token 正文，不伪造原生 JSON mode |
@@ -280,7 +281,7 @@ SQLite 中的续聊绑定只保存条目指纹及 Key/分组/账户/提供方/�
 
 namespace 工具格式为 `{"type":"namespace","name":"client","description":"...","tools":[{"type":"function","name":"echo","parameters":{"type":"object"},"strict":false}]}`。返回的 function_call 保留 namespace、name 和 call_id，调用方执行真实函数后回传 function_call_output。
 
-搜索/生图分别使用 `{"type":"web_search"}`、`{"type":"image_generation"}`；搜索支持的参数见上方兼容表，其余工具参数自动忽略。输出保留原生 web_search_call / image_generation_call、引用与 base64 结果。官方程序通过 `web.run` / `image_gen.imagegen` 执行时，中转站等待工具完成通知及对应结果，再转换为标准工具条目，不当作客户端函数。搜索来源 URL 写入 `action.sources`，原生回答中的引用标注原样保留；生图校验内联数据并保留 `revised_prompt`。工具失败或结果不完整时返回失败，不自动重放；与客户端函数并行时也须等服务端工具完成。原生 `savedPath` 不用于读取文件或返回给调用方；原生程序自行管理生成图片，请求工作目录在所属进程退出后清理，不开放本地文件下载接口。桌面 `image_gen` 使用的独立 Images 接口见 [图片接口](IMAGES.md)；桌面独立搜索见下节。文件、音视频、托管 MCP 与 file_search 不在此适配范围。
+搜索/生图分别使用 `{"type":"web_search"}`、`{"type":"image_generation"}`；搜索支持的参数见上方兼容表，其余工具参数自动忽略。输出保留原生 web_search_call / image_generation_call、引用与 base64 结果。官方程序通过 `web.run` / `image_gen.imagegen` 执行时，中转站等待工具完成通知及对应结果，再转换为标准工具条目，不当作客户端函数。搜索来源 URL 写入 `action.sources`，原生回答中的引用标注原样保留；生图校验内联数据并保留 `revised_prompt`。原生网页搜索即使缺少状态字段，也会检查对应工具输出中的 HTTP 失败信息。独立搜索的任一子调用失败时整次搜索失败，不把上游诊断正文拼接到结果中。工具失败或结果不完整时返回失败，不自动重放；与客户端函数并行时也须等服务端工具完成。原生 `savedPath` 不用于读取文件或返回给调用方；原生程序自行管理生成图片，请求工作目录在所属进程退出后清理，不开放本地文件下载接口。桌面 `image_gen` 使用的独立 Images 接口见 [图片接口](IMAGES.md)；桌面独立搜索见下节。文件、音视频、托管 MCP 与 file_search 不在此适配范围。
 
 ### 桌面独立搜索
 

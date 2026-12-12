@@ -10,9 +10,10 @@ import type {
   UsageRanking,
   Statistics,
   Installation,
+  InstallationError,
   ManagedCodex,
 } from '../contracts/admin';
-export type { AccountBackup, AccountBatchResult } from '../contracts/admin';
+export type { AccountBackup, AccountBatchResult, ModelCatalog } from '../contracts/admin';
 export type { Installation, InstallationPaths } from '../contracts/admin';
 export type { ManagedCodex } from '../contracts/admin';
 export type {
@@ -62,6 +63,7 @@ export interface Overview {
   inferenceEnabled: boolean;
   busy: boolean;
   installation: Installation | null;
+  installationError: InstallationError;
   managedCodex: ManagedCodex;
   desktop: {
     inferenceEnabled?: boolean;

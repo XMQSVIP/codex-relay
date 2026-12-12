@@ -4,6 +4,7 @@ import { copyText } from './clipboard';
 import { api } from './api';
 import type { Overview } from './api';
 import { ManagedCodexSettings } from './ManagedCodexSettings';
+import { InstallationVersions } from './InstallationVersions';
 
 const pathFields = [
   ['appServerExecutable', 'Codex 路径'],
@@ -38,6 +39,7 @@ export function InstallationSettings({
   const [copyStatus, setCopyStatus] = useState('');
   const [acceptedId, setAcceptedId] = useState<string | null>(null);
   const installation = data.installation;
+  const ready = installation && !data.installationError;
   const preparation = data.jobs.filter((job) => job.kind === 'prepare').at(-1);
   const accepted = data.jobs.find((job) => job.id === acceptedId);
   const waiting = accepted?.state === 'running' || (!!acceptedId && !accepted && data.busy);
@@ -75,27 +77,28 @@ export function InstallationSettings({
           <p>中转站启动原生进程时使用的 Codex 安装。</p>
         </div>
       </header>
-      <div className={`runtime-current ${installation ? 'ready' : 'unconfigured'}`}>
+      <div className={`runtime-current ${ready ? 'ready' : 'unconfigured'}`}>
         <div className="runtime-current-heading">
-          <span className={`badge ${installation ? 'success' : 'warning'}`}>
-            {installation ? (
+          <span className={`badge ${ready ? 'success' : 'warning'}`}>
+            {ready ? (
               <Check size={14} aria-hidden="true" />
             ) : (
               <CircleAlert size={14} aria-hidden="true" />
             )}
-            {installation ? '已配置' : '待配置'}
+            {data.installationError ? '校验失败' : ready ? '已配置' : '待配置'}
           </span>
           <span>
             {installation
-              ? `当前生效 · ${data.managedCodex.activeVersion ? '托管安装' : installation.manuallyConfigured ? '独立模式' : '自动模式'}`
+              ? `${ready ? '当前生效' : '上次保存'} · ${data.managedCodex.activeVersion ? '托管安装' : installation.manuallyConfigured ? '独立模式' : '自动模式'}`
               : '尚未准备原生环境'}
           </span>
-          {installation?.appServerVersion ? (
-            <code className="runtime-version">{installation.appServerVersion}</code>
-          ) : null}
         </div>
+        {data.installationError && (
+          <p className="field-error" role="alert">{data.installationError.message}</p>
+        )}
         {installation ? (
           <dl className="runtime-paths">
+            <InstallationVersions installation={installation} />
             {pathFields
               .filter(
                 ([key]) => installation[key] && (!standalone || key === 'appServerExecutable'),

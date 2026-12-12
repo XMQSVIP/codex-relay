@@ -5,13 +5,24 @@ use crate::{
 };
 use serde_json::{Value, json};
 
-// Native silently omits an unadvertised Ultrafast tier. Check the actual worker
-// catalog before submitting a turn or answering any pending tool callback.
+// Use the live worker's catalog before turn/start or any pending tool reply.
+// Both checks share the same bounded lookup. Ordinary requests need no RPC.
 pub(super) async fn verify(rpc: &Rpc, request: &Request) -> Result<()> {
-    if request.service_tier.as_deref() != Some("ultrafast") {
+    let ultrafast = request.service_tier.as_deref() == Some("ultrafast");
+    let persistent = request.reasoning["effort"] == "persistent";
+    if !ultrafast && !persistent {
         return Ok(());
     }
+    let effort_error = || {
+        Error::new(
+            "REASONING_EFFORT_UNAVAILABLE",
+            "当前原生模型目录未声明支持 persistent，请刷新账户模型目录或选择其他推理强度。",
+        )
+    };
     let unavailable = || {
+        if !ultrafast {
+            return effort_error();
+        }
         Error::new(
             "SERVICE_TIER_UNAVAILABLE",
             "当前原生模型目录未声明 Ultrafast；请刷新账户模型目录并确认模型与账户权限，或选择其他服务等级。",
@@ -31,14 +42,23 @@ pub(super) async fn verify(rpc: &Rpc, request: &Request) -> Result<()> {
                 .iter()
                 .find(|model| model["model"] == request.model || model["id"] == request.model)
             {
-                return if model["serviceTiers"]
-                    .as_array()
-                    .is_some_and(|tiers| tiers.iter().any(|tier| tier["id"] == "ultrafast"))
+                if persistent
+                    && !model["supportedReasoningEfforts"]
+                        .as_array()
+                        .is_some_and(|efforts| {
+                            efforts.iter().any(|v| v["reasoningEffort"] == "persistent")
+                        })
                 {
-                    Ok(())
-                } else {
-                    Err(unavailable())
-                };
+                    return Err(effort_error());
+                }
+                if ultrafast
+                    && !model["serviceTiers"]
+                        .as_array()
+                        .is_some_and(|tiers| tiers.iter().any(|tier| tier["id"] == "ultrafast"))
+                {
+                    return Err(unavailable());
+                }
+                return Ok(());
             }
             let next = page["nextCursor"].clone();
             if next.is_null() || next == cursor {
@@ -51,8 +71,12 @@ pub(super) async fn verify(rpc: &Rpc, request: &Request) -> Result<()> {
     .await
     .map_err(|_| {
         Error::new(
-            "SERVICE_TIER_UNAVAILABLE",
-            "读取原生服务等级目录超时，未发送模型请求。",
+            if ultrafast {
+                "SERVICE_TIER_UNAVAILABLE"
+            } else {
+                "REASONING_EFFORT_UNAVAILABLE"
+            },
+            "读取原生模型目录超时，未发送模型请求。",
         )
     })?
 }
@@ -108,6 +132,53 @@ mod tests {
             observe
         );
         assert_eq!(result.unwrap_err().code, "REQUEST_CANCELLED");
+    }
+
+    #[tokio::test]
+    async fn persistent_checks_the_effective_effort_and_both_capabilities_on_the_same_model() {
+        for (effort, tier, expected) in [
+            ("persistent", "ultrafast", None),
+            ("high", "ultrafast", Some("REASONING_EFFORT_UNAVAILABLE")),
+            ("persistent", "priority", Some("SERVICE_TIER_UNAVAILABLE")),
+        ] {
+            let (client, server) = tokio::io::duplex(8192);
+            let (r, w) = tokio::io::split(client);
+            let rpc = Rpc::from_io(r, w);
+            let task = tokio::spawn(async move {
+                let (r, mut w) = tokio::io::split(server);
+                let line = BufReader::new(r)
+                    .lines()
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(frame["method"], "model/list");
+                let result = json!({"data":[
+                    {"model":"other","supportedReasoningEfforts":[{"reasoningEffort":"persistent"}]},
+                    {"model":"gpt-6.3-astra","supportedReasoningEfforts":[{"reasoningEffort":effort}],"serviceTiers":[{"id":tier}]}
+                ]});
+                w.write_all(format!("{}\n", json!({"id":frame["id"],"result":result})).as_bytes())
+                    .await
+                    .unwrap();
+            });
+            let request = Request::parse(json!({"model":"gpt-6.3-astra","service_tier":"ultrafast",
+                "reasoning":{"context":"all_turns","effort":"low"},"input":[{"role":"user","content":"hi"},
+                    {"type":"configuration_update","reasoning":{"effort":"persistent"}}]})).unwrap();
+            let effective = request.with_history(&request.input).unwrap();
+            let mut turn = json!({});
+            effective.apply_turn(&mut turn);
+            assert_eq!(turn["effort"], "persistent");
+            assert_eq!(
+                verify(&rpc, &effective)
+                    .await
+                    .err()
+                    .map(|e| e.code)
+                    .as_deref(),
+                expected
+            );
+            task.await.unwrap();
+        }
     }
 
     #[tokio::test]

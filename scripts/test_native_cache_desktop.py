@@ -122,7 +122,8 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
                   "inputSchema": {"type": "object", "properties": {"case": {"type": "string"}}}}]
         if case == "namespace":
             tools = [{"type": "namespace", "name": "audit_ns", "description": "Synthetic namespace", "tools": [{"type": "function", **tools[0]}]}]
-        started = native.call("thread/start", {"model": "gpt-6.1-sol", "modelProvider": "synthetic",
+        model = "gpt-6.3-astra" if case == "persistent" else "gpt-6.1-sol"
+        started = native.call("thread/start", {"model": model, "modelProvider": "synthetic",
             "cwd": str(native.cwd), "ephemeral": True, "approvalPolicy": "never", "sandbox": "read-only",
             "baseInstructions": "Answer the synthetic fixture without using tools.", "developerInstructions": "",
             "dynamicTools": tools,
@@ -132,6 +133,8 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
         thread = started["result"]["thread"]["id"]
         for index in range(3):
             overrides = {"effort": ["low", "high", "low"][index]} if case in {"turn_effort", "tool_turn_settings"} else {"effort": "low"}
+            if case == "persistent":
+                overrides["effort"] = "persistent"
             if case == "turn_model":
                 overrides["model"] = ["gpt-6.1-sol", "gpt-6-luna", "gpt-6.1-sol"][index]
             if case in {"turn_tier", "tool_turn_settings"}:
@@ -160,6 +163,15 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
         print(json.dumps(evidence), flush=True)
         expected_calls = 4 if case in TOOL_CASES else 3
         assert len(ingress) == len(model_wire) == len(records) == expected_calls, evidence
+        if case == "persistent":
+            for incoming, outgoing in zip(ingress, model_wire):
+                original, forwarded = incoming["body"], outgoing["body"]
+                assert original["model"] == forwarded["model"] == model
+                assert original["reasoning"]["effort"] in ("persistent", "disabled")
+                if original["reasoning"]["effort"] == "disabled":
+                    assert forwarded["reasoning"]["effort"] == "disabled"
+                    modes = json.dumps(original["input"]).count("<persistent_mode>")
+                    assert modes and json.dumps(forwarded["input"]).count("<persistent_mode>") == modes
         if case == "turn_model":
             expected_models = ["gpt-6.1-sol", "gpt-6-luna", "gpt-6.1-sol"]
             assert [entry["body"]["model"] for entry in model_wire] == expected_models

@@ -174,7 +174,26 @@ def check(work, base, key, other_key, admin, wire, account):
             except OSError:
                 pass  # native .lock files are not readable while running
     assert not found, found
+    # Explicit compaction uses the authenticated HTTP route, outside the RPC turn.
+    admin(f"/api/accounts/{account}/location", {
+        "revision": admin("/api/operations")["revision"],
+        "config": {"enabled": True, "source": "custom", "custom": {
+            "timezone": "America/New_York", "country": "US", "city": "New York"}}})
+    for _ in range(300):
+        state = admin("/api/operations")
+        if state["accounts"][0]["proxyStatus"]["state"] == "applied" and state["active"] == 0:
+            break
+        time.sleep(.05)
+    else:
+        raise AssertionError("Location setup did not settle")
     before = len(wire)
+    assert post("/v1/responses/compact", body)["output"] == [expected]
+    assert len(wire) == before + 1
+    items = wire[-1]["body"]["input"]
+    assert items[-1]["type"] == "compaction_trigger"
+    assert "America/New_York" in items[-2]["content"][0]["text"]
+    before = len(wire)
+    sessions = set(work.rglob("*.jsonl"))
     with concurrent.futures.ThreadPoolExecutor() as pool:
         pending=pool.submit(post,"/v1/responses/compact",{**body,"input":CANARY+"TEST_HOLD"})
         for _ in range(300):
@@ -188,6 +207,9 @@ def check(work, base, key, other_key, admin, wire, account):
         except urllib.error.HTTPError:
             pass
     assert admin("/api/operations")["active"]==0
+    assert len(wire) == before + 1, "Cancelled compaction was replayed"
+    assert not set(work.rglob("*.jsonl")) - sessions, "Cancelled compaction left a persistent thread"
     return {"http_json_sse_websocket":"passed","official_remote_compaction_and_continue":"passed",
+            "location_and_cancelled_thread_cleanup":"passed",
             "translated_item_ids_and_existing_history":"passed",
             "no_replay_failure_and_account_stop":"passed","body_disk_scan":"passed"}

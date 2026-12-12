@@ -5,10 +5,11 @@ import { clientEndpoints } from './clientEndpoints';
 import { buildCodexConfig, keyModelChoices, keyUsageUnavailable, validCodexModel } from './codexConfig';
 import { copyText } from './clipboard';
 import { useToast } from './Toast';
+import { ModelCatalogDownload } from './ModelCatalogDownload';
 import './key-usage.css';
 
-export function KeyUsage({ value, data, operations, allowPublicAccess, close }: {
-  value: ClientKey | undefined; data: ClientKeys; operations: Operations;
+export function KeyUsage({ token, value, data, operations, allowPublicAccess, close }: {
+  token: string; value: ClientKey | undefined; data: ClientKeys; operations: Operations;
   allowPublicAccess: boolean; close: () => void;
 }) {
   const id = useId();
@@ -102,6 +103,7 @@ export function KeyUsage({ value, data, operations, allowPublicAccess, close }: 
         <p id={`${id}-model-help`} className="helper">{!validModel ? '请输入有效模型 ID（字母、数字或 . _ : / -，最多 128 个字符）。' : restricted ? '仅可选择此密钥允许的模型，实际支持情况由上游决定。' : '默认 gpt-6.1-sol；也可选择同分组的路由模型或输入其他模型 ID。'}</p>
       </div>
     </div>
+    <ModelCatalogDownload token={token} allowed={value?.models} />
     <div className="key-usage-options"><div role="group" aria-label="客户端操作系统" className="example-switch">
       <button type="button" aria-pressed={platform === 'windows'} onClick={() => setPlatform('windows')}><Monitor size={16} aria-hidden="true" />Windows</button>
       <button type="button" aria-pressed={platform === 'unix'} onClick={() => setPlatform('unix')}><Terminal size={16} aria-hidden="true" />macOS / Linux</button>

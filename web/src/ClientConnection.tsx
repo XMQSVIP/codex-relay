@@ -4,6 +4,7 @@ import type { ClientKeys } from './api';
 import { copyText } from './clipboard';
 import { useToast } from './Toast';
 import { clientEndpoints } from './clientEndpoints';
+import { ModelCatalogDownload } from './ModelCatalogDownload';
 import './client-examples.css';
 
 const firstInput = [{ role: 'user', content: '什么是缓存？' }];
@@ -22,7 +23,7 @@ const multiTurnRequest = (continuing: boolean) => JSON.stringify({
   store: false,
 }, null, 2);
 
-export function ClientConnection({ data, allowPublicAccess }: { data: ClientKeys | null; allowPublicAccess: boolean }) {
+export function ClientConnection({ token, data, allowPublicAccess }: { token: string; data: ClientKeys | null; allowPublicAccess: boolean }) {
   const id = useId();
   const notify = useToast();
   const [selected, setSelected] = useState('');
@@ -57,6 +58,7 @@ export function ClientConnection({ data, allowPublicAccess }: { data: ClientKeys
       <button type="button" className="button secondary" disabled={!data || !baseUrl || !!copying} onClick={() => void copy(baseUrl)}>{copying === baseUrl && baseUrl ? <LoaderCircle className="spin" size={16} aria-hidden="true" /> : copied === baseUrl && baseUrl ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}{copying === baseUrl && baseUrl ? '正在复制' : copied === baseUrl && baseUrl ? '已复制' : '复制地址'}</button>
     </div><p id={`${id}-help`} className="helper">{allowPublicAccess ? '其他设备可使用可达的 IP 或域名；监听地址不代表网络已连通。' : '其他设备接入前，需在“系统设置 → 访问安全”中开启外部访问。'}</p></div>
     {manualCopy ? <div className="client-copy-fallback"><p>请选择下方内容手动复制。</p><label className="visually-hidden" htmlFor={`${id}-manual`}>手动复制内容</label><textarea id={`${id}-manual`} readOnly autoFocus rows={manualCopy.includes('\n') ? 6 : 2} value={manualCopy} onFocus={event => event.currentTarget.select()} /></div> : null}
+    <ModelCatalogDownload token={token} />
     <details className="client-connection-advanced"><summary>WebSocket 与监听详情</summary><div className="client-advanced-content">
       <div className="client-native-address"><label htmlFor={`${id}-native`}><Radio size={15} aria-hidden="true" />原生 WebSocket</label><div className="client-address-controls"><input id={`${id}-native`} value={nativeUrl} readOnly onFocus={event => event.currentTarget.select()} /><button type="button" className="button secondary" disabled={!nativeUrl || !!copying} onClick={() => void copy(nativeUrl)}>{copied === nativeUrl && nativeUrl ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}{copied === nativeUrl && nativeUrl ? '已复制' : '复制 WebSocket'}</button></div><p className="helper">仅原生会话客户端需要；普通 HTTP / SSE 客户端使用上方 Base URL。</p></div>
       {data?.networkEndpoints.length ? <div><h3>已配置的监听入口</h3><ul className="client-listeners">{data.networkEndpoints.map((endpoint, index) => <li key={`${endpoint.baseUrl}-${index}`}><code>{endpoint.baseUrl}</code><span>{endpoint.transport === 'reverse-proxy' ? 'HTTPS 反向代理' : endpoint.transport.toUpperCase()} · 监听 {endpoint.listen}</span></li>)}</ul></div> : <p className="helper">尚未配置独立监听入口，当前使用后台所在端口。</p>}

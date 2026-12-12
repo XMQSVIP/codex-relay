@@ -27,6 +27,21 @@ export const nativeAffinitySettingsSchema = z.object({
 });
 export type NativeAffinitySettings = z.infer<typeof nativeAffinitySettingsSchema>;
 
+// Codex owns the remaining model fields. Preserve them across client versions.
+export const modelCatalogSchema = z.strictObject({
+  models: z
+    .array(
+      z.looseObject({
+        slug: z.string().trim().min(1),
+        display_name: z.string().trim().min(1),
+        base_instructions: z.string().min(1),
+      }),
+    )
+    .min(1)
+    .max(512),
+});
+export type ModelCatalog = z.infer<typeof modelCatalogSchema>;
+
 export const nativeCapabilitiesSchema = z.object({
   installation: z.string(),
   provider: z.string(),
@@ -370,11 +385,18 @@ export const installationSchema = installationPathsSchema.extend({
   desktopExecutable: z.string().min(1).nullable(),
   archive: z.string().min(1).nullable(),
   manuallyConfigured: z.boolean(),
+  nativeClientInfo: z
+    .object({ name: z.string(), title: z.string(), version: z.string().min(1) })
+    .nullable(),
   appServerVersion: z.string().nullable(),
   appServerSha256: z.string(),
 });
 export type InstallationPaths = z.infer<typeof installationPathsSchema>;
 export type Installation = z.infer<typeof installationSchema>;
+export const installationErrorSchema = z
+  .object({ code: z.string(), message: z.string() })
+  .nullable();
+export type InstallationError = z.infer<typeof installationErrorSchema>;
 
 export const managedCodexSchema = z.object({
   supported: z.boolean(),

@@ -123,6 +123,8 @@ python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe
 python scripts/probe_native_history_capabilities.py
 python scripts/probe_native_live_settings.py
 python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --explicit-compact-only
+# 仅在当前安装的模型目录提供 GPT-6.3 Astra 和 persistent 时执行
+python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --desktop-cache-only --desktop-case persistent
 python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --thread-reclamation-only
 python scripts/probe_native_memory_compaction.py
 ```
@@ -165,7 +167,7 @@ macOS 进程识别改动同时运行 `node scripts/cargo-with-memory.mjs test --
 | 范围 | 入口 | 边界 |
 | --- | --- | --- |
 | 内存 RPC 模拟 | `node scripts/cargo-with-memory.mjs run --locked --example desktop_protocol_lab -- --report .cache/desktop-protocol-lab.json`；自身测试使用 `test --locked --example desktop_protocol_lab` | 初始化、时间与工具回调、用量、完成及合成证明；不读取个人凭据或调用模型 |
-| 原生协议与证明 | `python scripts/verify_native_protocol.py`、`python scripts/probe_native_attestation.py` | 证明能力开关及私有 RPC 回调，不生成真实设备证明 |
+| 原生协议与证明 | `python scripts/verify_native_protocol.py`、`python scripts/probe_native_attestation.py` | 检查工具回复的 contentItems 分支和证明回调；仅当原生 ServerRequest 声明 currentTime/read 时校验时间回调。不会生成真实设备证明 |
 | HTTP/WS 抓包 | `node scripts/cargo-with-memory.mjs test --locked --lib wire_capture::captures_real_http_ws_and_native_initialization -- --ignored --nocapture --test-threads=1` | 设置 `BRIDGE_NATIVE_INSTALLATION`；本地合成 TCP 流量、初始化、请求头及工具往返，不等同于 TLS 或官方桌面 GUI 验收 |
 | 原始工具执行 | `python scripts/probe_native_original_tools.py` | 仅注入声明与动态回调的执行权差异；见 [工具协议](TOOL-PROTOCOL.md#原始工具声明与执行权) |
 | 内置图片与搜索 | `python scripts/test_native_standalone_tools.py` | 隔离验证原生工具、图片保存、引用续查与取消；实际客户端用法见 [本机工具实验](IMAGES.md#本机工具实验) |

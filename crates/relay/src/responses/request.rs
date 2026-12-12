@@ -210,14 +210,11 @@ impl Request {
             v["reasoning"].clone()
         };
         keys(&reasoning, &["effort", "summary"])?;
-        if let Some(e) = optional_string(&reasoning, "effort")? {
-            if ![
-                "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-            ]
-            .contains(&e.as_str())
-            {
-                return Err(invalid("reasoning.effort 无效。"));
-            }
+        if optional_string(&reasoning, "effort")?
+            .as_deref()
+            .is_some_and(|effort| !valid_effort(effort))
+        {
+            return Err(invalid("reasoning.effort 无效。"));
         }
         if let Some(s) = optional_string(&reasoning, "summary")? {
             if !["auto", "concise", "detailed", "none"].contains(&s.as_str()) {
@@ -422,6 +419,24 @@ impl Request {
     }
 }
 
+/// The official client can expand persistent into developer context and a
+/// disabled wire effort. Preserve that form to avoid injecting the mode twice.
+pub(crate) fn valid_effort(value: &str) -> bool {
+    matches!(
+        value,
+        "none"
+            | "minimal"
+            | "low"
+            | "medium"
+            | "high"
+            | "xhigh"
+            | "max"
+            | "ultra"
+            | "persistent"
+            | "disabled"
+    )
+}
+
 pub(super) fn effective_effort<'a>(
     reasoning: &'a Value,
     history: &'a [Value],
@@ -443,11 +458,7 @@ pub(super) fn configuration_effort(value: &Value) -> Result<&str> {
     keys(value, &["type", "reasoning"])?;
     keys(&value["reasoning"], &["effort"])?;
     let effort = value["reasoning"]["effort"].as_str().unwrap_or("");
-    if ![
-        "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-    ]
-    .contains(&effort)
-    {
+    if !valid_effort(effort) {
         return Err(invalid("configuration_update.reasoning.effort 无效。"));
     }
     Ok(effort)

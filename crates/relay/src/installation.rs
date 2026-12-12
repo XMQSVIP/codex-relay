@@ -30,7 +30,7 @@ pub struct ArchiveInspection {
     pub native_client_info: NativeClientInfo,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Installation {
     pub format: u32,
@@ -112,7 +112,7 @@ fn native_client_info(package: &Value, network_source: &str) -> Result<NativeCli
 
 pub fn hash_file(path: &Path) -> Result<String> {
     let mut file = std::fs::File::open(path)?;
-    let mut hash = Sha256::new();
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buffer = [0u8; 65536];
     loop {
         let count = file.read(&mut buffer)?;
@@ -121,7 +121,7 @@ pub fn hash_file(path: &Path) -> Result<String> {
         }
         hash.update(&buffer[..count]);
     }
-    Ok(hex::encode(hash.finalize()))
+    Ok(hex::encode(hash.finish()))
 }
 
 pub fn inspect_archive(path: &Path) -> Result<ArchiveInspection> {
@@ -301,11 +301,85 @@ fn paths_missing(installation: &Installation) -> bool {
             .any(|path| !path.is_file())
 }
 
+// A failed refresh leaves the user's saved paths intact for repair. Do not
+// start workers with a stale identity. A newly prepared installation supersedes
+// this entry without a process restart.
+static REJECTED: std::sync::Mutex<Option<(Installation, Error)>> = std::sync::Mutex::new(None);
+
+pub(crate) fn startup_error(installation: &Installation) -> Option<Error> {
+    REJECTED
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|(cached, _)| cached == installation)
+        .map(|(_, error)| error.clone())
+}
+
+pub(crate) async fn check_on_startup(manager: &managed::Manager) -> Result<()> {
+    let cached = match read().await {
+        Ok(cached) => cached,
+        Err(error) if error.code == "LAUNCH_CONFIG" => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let managed = manager
+        .snapshot(Some(&cached), |_| false)
+        .active_version
+        .is_some();
+    let result = check_cached(&cached, managed).await;
+    *REJECTED.lock().unwrap() = result.as_ref().err().map(|error| (cached, error.clone()));
+    result
+}
+
+async fn check_cached(cached: &Installation, managed: bool) -> Result<()> {
+    if cached.format != 1 {
+        return Err(Error::new(
+            "LAUNCH_FORMAT",
+            "原生安装记录格式无效，请重新检测安装。",
+        ));
+    }
+    if !paths_missing(cached) {
+        match validate(cached).await {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if managed
+                    || !matches!(
+                        e.code.as_str(),
+                        "CLI_VERSION" | "DESKTOP_VERSION" | "NATIVE_CLIENT_INFO"
+                    ) =>
+            {
+                return Err(e);
+            }
+            Err(_) => {}
+        }
+    }
+    if managed || (cached.manually_configured && paths_missing(cached)) {
+        return Err(Error::new(
+            "DESKTOP_PATH",
+            "已配置的原生文件不存在，请检查安装路径。",
+        ));
+    }
+    if cached.manually_configured {
+        prepare_standalone(cached.app_server_executable.clone()).await?;
+    } else {
+        prepare(None).await?;
+    }
+    Ok(())
+}
+
 /// Discover the installation on first use, or recover after Codex has been upgraded. Windows
 /// installs use versioned paths for both the desktop package and app-server,
 /// so an old launch-config can otherwise produce a generic process I/O error.
 pub async fn read_with_refresh() -> Result<Installation> {
-    refresh_installation(read().await, prepare(None)).await
+    let cached = read().await;
+    if let Ok(install) = &cached
+        && let Some(error) = startup_error(install)
+    {
+        if install.manually_configured || install.format != 1 {
+            return Err(error);
+        }
+        return prepare(None).await;
+    }
+    refresh_installation(cached, prepare(None)).await
 }
 
 async fn refresh_installation(
@@ -854,6 +928,30 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.code, "JSON_ERROR");
+    }
+
+    #[tokio::test]
+    async fn startup_preserves_verified_paths_and_rejects_changed_managed_binaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codex");
+        std::fs::write(&path, b"fixture").unwrap();
+        let mut cached = cached_installation(&path);
+        cached.manually_configured = true;
+        cached.archive = None;
+        cached.desktop_executable = None;
+        cached.app_server_sha256 = hex::encode(Sha256::digest(b"fixture"));
+        cached.native_client_info = Some(standalone_client_info("codex-cli 1").unwrap());
+        check_cached(&cached, false).await.unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert_eq!(
+            check_cached(&cached, true).await.unwrap_err().code,
+            "CLI_VERSION"
+        );
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            check_cached(&cached, false).await.unwrap_err().code,
+            "DESKTOP_PATH"
+        );
     }
 
     #[tokio::test]

@@ -103,12 +103,6 @@
   font-size: 12px;
 }
 
-.runtime-version {
-  margin-left: auto;
-  font-size: 12px;
-  color: var(--ink);
-}
-
 .runtime-paths {
   display: grid;
   gap: 12px;
@@ -740,11 +734,6 @@
   .runtime-current {
     margin-inline: 20px;
     padding: 12px;
-  }
-
-  .runtime-version {
-    flex-basis: 100%;
-    margin-left: 0;
   }
 
   .runtime-form {
