@@ -12,6 +12,8 @@ for (const action of ['filter', 'clear'] as const) {
     const initial = page.waitForResponse((response) => response.url().includes('/api/statistics?'));
     await page.goto('/?view=requests');
     const stale = await (await initial).json();
+    expect(state.statisticsQueries[0].get('recordsOnly')).toBe('true');
+    expect(stale).not.toHaveProperty('accountUsage');
     const rows = page.locator('.records-table tbody tr');
     await expect(rows).toHaveCount(1);
 

@@ -151,42 +151,12 @@ pub(crate) async fn refresh_models(
     access: &crate::operations::ClientAccess,
 ) {
     use futures_util::{StreamExt, stream};
-    let snapshot = state.operations.snapshot();
-    let accounts = snapshot["accounts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|a| {
-            a["enabled"] == true
-                && a["groupIds"]
-                    .as_array()
-                    .is_some_and(|ids| ids.iter().any(|id| id == &access.group_id.to_string()))
-                && a["route"]["execution"] == "api-key"
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    stream::iter(accounts)
-        .for_each_concurrent(4, |account| async move {
-            let Some(id) = account["id"]
-                .as_str()
-                .and_then(|s| uuid::Uuid::parse_str(s).ok())
-            else {
-                return;
-            };
-            if !state
-                .upstream_connections
-                .catalog_due(
-                    id,
-                    account["capabilities"]["checkedAt"].as_u64().unwrap_or(0),
-                )
-                .await
+    stream::iter(state.operations.catalog_candidates(access.group_id))
+        .for_each_concurrent(4, |(id, base, checked)| async move {
+            if !state.upstream_connections.catalog_due(id, checked).await
+                || state.check_route_loop(&base).await.is_err()
             {
                 return;
-            }
-            if let Some(base) = account["route"]["baseUrl"].as_str() {
-                if state.check_route_loop(base).await.is_err() {
-                    return;
-                }
             }
             if let Ok((_, caps, _)) = state
                 .profiles

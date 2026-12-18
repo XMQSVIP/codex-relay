@@ -25,6 +25,8 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
         let tx = db.unchecked_transaction().map_err(storage)?;
         tx.execute_batch(include_str!("schema.sql"))
             .map_err(storage)?;
+        tx.execute_batch(include_str!("derived/schema.sql"))
+            .map_err(storage)?;
         return tx.commit().map_err(storage);
     }
     if version != 7 {
@@ -70,6 +72,30 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
     if obsolete || triggers != 2 || missing_secrets {
         return Err(unsupported());
     }
+    let derived: i64 = db.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE
+         (type='table' AND name='response_affinity_usage') OR
+         (type='trigger' AND name IN ('affinity_insert','affinity_delete','affinity_update')) OR
+         (type='index' AND name IN ('response_affinity_lookup','request_inference_usage','request_inference_recent'))",
+        [], |row| row.get(0)
+    ).map_err(storage)?;
+    match derived {
+        0 => {
+            let tx = db.unchecked_transaction().map_err(storage)?;
+            tx.execute_batch(include_str!("derived/schema.sql"))
+                .map_err(storage)?;
+            tx.commit().map_err(storage)?;
+        }
+        7 => {
+            db.query_row(
+                "SELECT entries,bytes FROM response_affinity_usage WHERE id=1",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .map_err(|_| unsupported())?;
+        }
+        _ => return Err(unsupported()),
+    }
     Ok(())
 }
 
@@ -94,6 +120,37 @@ mod tests {
                 .unwrap(),
             7
         );
+    }
+
+    #[test]
+    fn binding_totals_follow_existing_rows_updates_and_rollback() {
+        let db = current();
+        db.execute_batch("INSERT INTO response_affinities VALUES ('o','g','m','k','a','abc',1)")
+            .unwrap();
+        initialize(&db).unwrap();
+        let totals = || {
+            db.query_row(
+                "SELECT entries,bytes FROM response_affinity_usage WHERE id=1",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(totals(), (1, 164));
+        db.execute_batch(
+            "UPDATE response_affinities SET expires=2;
+            INSERT INTO response_affinities VALUES ('o','g','m','k','a','xyz12',3)
+            ON CONFLICT(owner,group_id,model,fingerprint) DO UPDATE SET binding=excluded.binding",
+        )
+        .unwrap();
+        assert_eq!(totals(), (1, 166));
+        db.execute_batch("BEGIN; DELETE FROM response_affinities;")
+            .unwrap();
+        assert_eq!(totals(), (0, 0));
+        db.execute_batch("ROLLBACK;").unwrap();
+        assert_eq!(totals(), (1, 166));
+        db.execute_batch("DROP TRIGGER affinity_update;").unwrap();
+        assert_eq!(initialize(&db).unwrap_err().code, "DATABASE_SCHEMA");
     }
 
     #[test]

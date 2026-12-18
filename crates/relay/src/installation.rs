@@ -49,6 +49,15 @@ pub struct Installation {
 }
 
 impl Installation {
+    pub(crate) fn same_runtime(&self, other: &Self) -> bool {
+        self.app_server_sha256 == other.app_server_sha256
+            && self.app_server_executable == other.app_server_executable
+            && self.native_client_info == other.native_client_info
+            && self.desktop_executable == other.desktop_executable
+            && self.manually_configured == other.manually_configured
+            && self.source_files == other.source_files
+    }
+
     pub fn desktop_paths(&self) -> Result<(&Path, &Path)> {
         self.desktop_executable
             .as_deref()
@@ -108,6 +117,13 @@ fn native_client_info(package: &Value, network_source: &str) -> Result<NativeCli
         // Electron app.getVersion() reads package.json, not the Appx or CLI version.
         version: version.unwrap().into(),
     })
+}
+
+async fn backend_digest(path: &Path) -> Result<String> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || hash_file(&path))
+        .await
+        .map_err(|_| Error::new("CLI_HASH", "原生程序摘要校验任务异常退出。"))?
 }
 
 pub fn hash_file(path: &Path) -> Result<String> {
@@ -306,7 +322,7 @@ fn paths_missing(installation: &Installation) -> bool {
 // this entry without a process restart.
 static REJECTED: std::sync::Mutex<Option<(Installation, Error)>> = std::sync::Mutex::new(None);
 
-pub(crate) fn startup_error(installation: &Installation) -> Option<Error> {
+pub(crate) fn validation_error(installation: &Installation) -> Option<Error> {
     REJECTED
         .lock()
         .unwrap()
@@ -315,18 +331,16 @@ pub(crate) fn startup_error(installation: &Installation) -> Option<Error> {
         .map(|(_, error)| error.clone())
 }
 
-pub(crate) async fn check_on_startup(manager: &managed::Manager) -> Result<()> {
-    let cached = match read().await {
-        Ok(cached) => cached,
-        Err(error) if error.code == "LAUNCH_CONFIG" => return Ok(()),
-        Err(error) => return Err(error),
-    };
+pub(crate) async fn check_saved(manager: &managed::Manager, cached: &Installation) -> Result<()> {
     let managed = manager
-        .snapshot(Some(&cached), |_| false)
+        .snapshot(Some(cached), |_| false)
         .active_version
         .is_some();
-    let result = check_cached(&cached, managed).await;
-    *REJECTED.lock().unwrap() = result.as_ref().err().map(|error| (cached, error.clone()));
+    let result = check_cached(cached, managed).await;
+    *REJECTED.lock().unwrap() = result
+        .as_ref()
+        .err()
+        .map(|error| (cached.clone(), error.clone()));
     result
 }
 
@@ -372,12 +386,11 @@ async fn check_cached(cached: &Installation, managed: bool) -> Result<()> {
 pub async fn read_with_refresh() -> Result<Installation> {
     let cached = read().await;
     if let Ok(install) = &cached
-        && let Some(error) = startup_error(install)
+        && let Some(error) = validation_error(install)
     {
-        if install.manually_configured || install.format != 1 {
-            return Err(error);
-        }
-        return prepare(None).await;
+        // The monitor retries failed validation. Avoid a discovery storm on
+        // the request path while the desktop updater is replacing files.
+        return Err(error);
     }
     refresh_installation(cached, prepare(None)).await
 }
@@ -633,7 +646,7 @@ async fn inspect_paths(
         manually_configured,
         prepared_at: crate::now_ms().into(),
         desktop_executable,
-        app_server_sha256: hash_file(&app_server_executable)?,
+        app_server_sha256: backend_digest(&app_server_executable).await?,
         app_server_version: Some(app_server_version),
         app_server_executable,
         archive,
@@ -690,7 +703,8 @@ async fn verify_standalone(installation: &Installation) -> Result<()> {
 
 pub async fn validate(installation: &Installation) -> Result<()> {
     if installation.format != 1
-        || hash_file(&installation.app_server_executable)? != installation.app_server_sha256
+        || backend_digest(&installation.app_server_executable).await?
+            != installation.app_server_sha256
     {
         return Err(Error::new(
             "CLI_VERSION",

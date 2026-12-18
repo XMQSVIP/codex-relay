@@ -1,4 +1,5 @@
 //! Managed Linux Codex operations share diagnostic exclusion, not inference capacity.
+mod watch;
 use super::AdminState;
 use crate::{
     error::{Error, Result},
@@ -12,6 +13,7 @@ use std::{
     time::Duration,
 };
 use uuid::Uuid;
+pub(super) use watch::watch;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

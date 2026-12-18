@@ -58,7 +58,7 @@ impl Lease {
             model_error.as_ref().map(|e| e.code.as_str()),
             summary.and_then(|s| s.first_delta_at),
         );
-        let result=inner.db.execute("UPDATE requests SET status=?1,finished_at=?2,duration_ms=?3,error_code=?4,input_tokens=?5,output_tokens=?6,native_thread_id=?7,native_turn_id=?8,model_outcome=?9,failure_stage=?10,cleanup_error_code=?11,first_response_ms=CASE WHEN ?12 IS NULL THEN NULL ELSE MAX(0,?12-started_at) END,first_delta_ms=?18,delivery_status=?13,cached_input_tokens=?15,response_model=?16,response_service_tier=?17 WHERE id=?14 AND status='running'",
+        let result=inner.write_request("UPDATE requests SET status=?1,finished_at=?2,duration_ms=?3,error_code=?4,input_tokens=?5,output_tokens=?6,native_thread_id=?7,native_turn_id=?8,model_outcome=?9,failure_stage=?10,cleanup_error_code=?11,first_response_ms=CASE WHEN ?12 IS NULL THEN NULL ELSE MAX(0,?12-started_at) END,first_delta_ms=?18,delivery_status=?13,cached_input_tokens=?15,response_model=?16,response_service_tier=?17 WHERE id=?14 AND status='running'",
             params![status,crate::now_ms() as i64,self.started.elapsed().as_millis().min(i64::MAX as u128) as i64,code,
                 summary.and_then(|s|s.usage.as_ref()).map(|u|u.input_tokens as i64),summary.and_then(|s|s.usage.as_ref()).map(|u|u.output_tokens as i64),
                 summary.map(|s|s.thread_id.as_str()),summary.map(|s|s.turn_id.as_str()),summary.map(|s|s.outcome.as_str()).unwrap_or("failed"),
@@ -70,7 +70,7 @@ impl Lease {
         }
         inner.active.remove(&self.id);
         self.finished = true;
-        inner.changed.notify_waiters();
+        self.owner.capacity_changed(&inner);
         result.map_err(storage)?;
         drop(inner);
         if let Some(error) = error {
@@ -88,7 +88,7 @@ impl Lease {
 impl Operations {
     pub fn record_delivery(&self, id: uuid::Uuid, delivered: bool) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
-        let result = inner.db.execute(
+        let result = inner.write_request(
             "UPDATE requests SET delivery_status=?1 WHERE id=?2",
             params![
                 if delivered {

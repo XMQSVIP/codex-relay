@@ -31,7 +31,9 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
   const advertised = capabilities?.stale ? null : capabilities?.models
     .find(item => item.model === modelId || item.id === modelId)?.supportedReasoningEfforts;
   const efforts = advertised?.length
-    ? effortLabels.filter(([value]) => advertised.some(option => option.reasoningEffort === value))
+    ? [...new Set(advertised.map(option => option.reasoningEffort))]
+        .filter(value => /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value))
+        .map(value => [value, effortLabels.find(([id]) => id === value)?.[1]] as const)
     : effortLabels;
   const reasoningEffort = efforts.some(([value]) => value === preferredEffort) ? preferredEffort : '';
   const [actualModel, setActualModel] = useState('');
@@ -108,7 +110,7 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
           <label htmlFor={`${id}-reasoning`}>推理强度</label>
           <select id={`${id}-reasoning`} value={reasoningEffort} disabled={busy} onChange={event => setReasoningEffort(event.target.value)}>
             <option value="">默认</option>
-            {efforts.map(([value, label]) => <option key={value} value={value}>{label}（{value}）</option>)}
+            {efforts.map(([value, label]) => <option key={value} value={value}>{label ? `${label}（${value}）` : value}</option>)}
           </select>
         </div>
         <button type="button" className="text-button" onClick={clear} disabled={busy || !turns.length}><Trash2 size={15} aria-hidden="true" />清空对话</button>

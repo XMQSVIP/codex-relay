@@ -54,16 +54,26 @@ test('subscription column fits desktop and card layouts in both themes', async (
   data.accounts[2].account!.planType = 'plus';
   for (const account of data.accounts) account.subscription = { status: 'current', expiresAt: Date.UTC(2030, 10, 20, 12), willRenew: true };
   await page.goto('/?view=accounts');
-  for (const width of [1440, 1100, 375]) {
+  for (const width of [1638, 1440, 1360, 1280, 1100, 768, 375, 320]) {
     await page.setViewportSize({ width, height: 1000 });
     for (const theme of ['light', 'dark'] as const) {
       await page.emulateMedia({ colorScheme: theme, reducedMotion: 'reduce' });
       await expect(page.locator('.subscription-badge').first()).toBeVisible();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-      const cells = await page.locator('.account-console-row').first().locator(':scope > div').evaluateAll(nodes => nodes.map(node => {
+      const headings = page.locator('.account-column-headings > *');
+      const row = page.locator('.account-console-row').first();
+      const cells = await row.locator(':scope > div').evaluateAll(nodes => nodes.map(node => {
         const { x, y, width, height } = node.getBoundingClientRect();
         return { x, y, width, height };
       }));
+      if (width >= 1280) {
+        await expect(headings.filter({ hasText: '周期用量' })).toBeVisible();
+        const columns = await headings.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().left));
+        expect(cells.map(cell => cell.x)).toEqual(columns);
+      } else {
+        await expect(row.locator('.account-column-label').filter({ hasText: '周期用量' })).toBeVisible();
+        await expect(headings.getByRole('checkbox')).toBeVisible();
+      }
       for (let i = 0; i < cells.length; i++) for (let j = i + 1; j < cells.length; j++) {
         const a = cells[i], b = cells[j];
         expect(a.x + a.width <= b.x + 1 || b.x + b.width <= a.x + 1 || a.y + a.height <= b.y + 1 || b.y + b.height <= a.y + 1).toBe(true);

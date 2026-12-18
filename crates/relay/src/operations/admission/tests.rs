@@ -191,3 +191,62 @@ fn reopening_preserves_current_history_and_recovers_interrupted_work() {
     );
     assert_eq!(ops.clear_request_history().unwrap(), 3);
 }
+
+#[tokio::test]
+async fn queued_bytes_follow_pending_entries_on_cancel_drop_dispatch_and_shutdown() {
+    use crate::operations::{ApiKeyCreate, DEFAULT_GROUP};
+    let dir = tempfile::tempdir().unwrap();
+    let ops = Operations::open(dir.path()).unwrap();
+    let account = Uuid::new_v4();
+    ops.register_accounts(&[(account, "limited".into())])
+        .unwrap();
+    let revision = || ops.snapshot()["revision"].as_u64().unwrap();
+    ops.set_inference_route(account,revision(),Some(serde_json::from_value(serde_json::json!({"id":"test","model":"m","baseUrl":"http://127.0.0.1:9/v1","auth":"none","forwardHeaders":[],"requiredHeaders":[],"mcpServers":[]})).unwrap())).unwrap();
+    ops.set_global(revision(), 1).unwrap();
+    let key = ops
+        .create_api_key(ApiKeyCreate {
+            fast_mode: false,
+            name: "test".into(),
+            group_id: DEFAULT_GROUP,
+            models: vec![],
+            expires_in_days: None,
+            max_concurrency: 0,
+        })
+        .unwrap();
+    let access = ops.authenticate_api_key(&key.secret).unwrap();
+    let submit = |id, bytes| {
+        ops.acquire_sized(
+            &access,
+            RoutingRequest {
+                id,
+                model: "m".into(),
+                ..Default::default()
+            },
+            None,
+            bytes,
+        )
+    };
+    let held = submit(Uuid::new_v4(), 1).await.unwrap();
+    let id = Uuid::new_v4();
+    let mut pending = Box::pin(submit(id, QUEUE_BYTE_LIMIT));
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    assert_eq!(
+        submit(Uuid::new_v4(), 1).await.err().unwrap().code,
+        "QUEUE_FULL"
+    );
+    ops.cancel_queued(id).unwrap();
+    assert_eq!(pending.await.err().unwrap().code, "REQUEST_CANCELLED");
+    let mut dropped = Box::pin(submit(Uuid::new_v4(), QUEUE_BYTE_LIMIT));
+    assert!(futures_util::poll!(&mut dropped).is_pending());
+    drop(dropped);
+    let mut next = Box::pin(submit(Uuid::new_v4(), QUEUE_BYTE_LIMIT));
+    assert!(futures_util::poll!(&mut next).is_pending());
+    held.complete(Ok(())).unwrap();
+    let active = next.await.unwrap();
+    let mut last = Box::pin(submit(Uuid::new_v4(), QUEUE_BYTE_LIMIT));
+    assert!(futures_util::poll!(&mut last).is_pending());
+    ops.start_shutdown().unwrap();
+    assert_eq!(last.await.err().unwrap().code, "SERVICE_SHUTDOWN");
+    active.complete(Ok(())).unwrap();
+    assert_eq!(ops.snapshot()["queued"], 0);
+}

@@ -37,7 +37,7 @@ use axum::{
 };
 pub(crate) use body::decode as decode_body;
 pub use request::Request;
-pub(crate) use request::valid_effort;
+pub(crate) use request::{standard_effort, valid_effort};
 use serde_json::{Value, json};
 use std::{convert::Infallible, sync::Arc, time::Duration};
 pub use storage::Store;
@@ -338,7 +338,8 @@ async fn start_inner(
         ));
     }
     let mut history = previous.map(|p| p.history).unwrap_or_default();
-    history.extend(request.input.clone());
+    // The combined history is passed explicitly throughout native execution.
+    history.append(&mut request.input);
     if let Some(inferred) =
         state
             .responses
@@ -362,7 +363,8 @@ async fn start_inner(
     if let Some(control) = &request.control {
         control.prepare(&history);
     }
-    if serde_json::to_vec(&history)?.len() > crate::media::BODY_LIMIT {
+    let history_bytes = crate::media::json_size(&history)?;
+    if history_bytes > crate::media::BODY_LIMIT {
         return Err(invalid("会话历史超过 32 MiB；请精简历史后重试。"));
     }
     state
@@ -371,7 +373,8 @@ async fn start_inner(
     let lease = if let Some(lease) = context.take_admission() {
         lease
     } else {
-        let admission = state.operations.acquire_inference_on(
+        let features = request.required_features(&history)?;
+        let admission = state.operations.acquire_sized(
             &access,
             crate::operations::RoutingRequest {
                 id: context.id,
@@ -395,8 +398,7 @@ async fn start_inner(
                     .subagent_kind
                     .clone()
                     .or_else(|| context.subagent_kind.clone()),
-                features: request.required_features(&history)?,
-                class: if request.required_features(&history)?.iter().any(|f| {
+                class: if features.iter().any(|f| {
                     matches!(
                         f,
                         crate::operations::Feature::ImageInput
@@ -409,6 +411,7 @@ async fn start_inner(
                 } else {
                     crate::operations::RequestClass::Tools
                 },
+                features,
                 parent_affinity: affinity::parent(&context, &request),
                 soft_affinity: if crate::native_cache::enabled() || binding.is_none() {
                     affinity::routing(&context, &request, &history)
@@ -417,6 +420,7 @@ async fn start_inner(
                 },
             },
             binding.as_ref().map(|b| b.account),
+            history_bytes.max(request.body_bytes),
         );
         state
             .profiles

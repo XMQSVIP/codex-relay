@@ -68,13 +68,15 @@ node scripts/cargo-with-memory.mjs test --locked --lib profiles::
 pnpm test:web account-activation.spec.ts account-login.spec.ts
 ```
 
+在 macOS 或 Linux 上准备好安装记录后，运行 `python3 scripts/test_account_concurrency.py --binary target/debug/codex-relay --upgrade-only`。测试使用隔离目录中的临时启动器模拟同路径、同版本号的后端替换，检查新旧进程并存、在途请求、工具回调、模型目录更新和未声明推理等级的拒绝。保持默认原生缓存开启，仅访问本地模拟模型。
+
 安装了原生 app-server 时，可运行 `python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --default-model-change-only`。它使用隔离的本机配置与本地模拟上游，验证默认模型变化后的预热、显式模型及推理强度、刷新路由默认模型后的加密历史续聊、待答工具线程在启动实例及账户、接入检查时立即返回 `BUSY` 且仍能续接，以及上游地址变化时在派发前拒绝请求；不使用真实凭据或发送真实模型请求。
 
 前端测试启动独立 Vite 服务，默认端口为 5174，通过模拟 `/api` 响应验证界面交互，不连接现有中转站。端口占用时会直接失败，可设置 `BRIDGE_TEST_WEB_PORT` 为其他有效端口；不会自动接管或复用已有服务。失败截图和 trace 保存在 `.cache/ui-tests/`。
 
 修改管理 API 时，同步更新前端类型与模拟响应，并运行对应 Rust 接口测试。账户、额度、请求记录和统计相关类型统一从 `web/contracts/admin.ts` 推导，`web/src/api.ts` 保留导出入口；契约验证器只用于测试，不进入管理台的运行时请求路径。
 
-`pnpm test:contracts` 通过 `admin_contracts` Rust 集成测试调用真实管理路由，覆盖独立/本机/API Key 账户、未知/不支持/正常/阻断/读取失败额度，以及空统计、未知/零/已知用量、模型排行与趋势缓存字段、账户亲和时间设置、账户备份导出与重复账户导入结果。临时响应仅包含隔离测试数据，检查后清理。浏览器的 `api-contract.spec.ts` 用相同契约检查 `mockConsole` 的响应，并验证字段缺失、无效状态和数字字符串会被拒绝。允许额外响应字段，已声明字段仍按必填、可空和类型要求检查。
+`pnpm test:contracts` 通过 `admin_contracts` Rust 集成测试调用真实管理路由，覆盖独立/本机/API Key 账户、未知/不支持/正常/阻断/读取失败额度，以及仅含分页和计数的请求记录响应、空统计、未知/零/已知用量、模型排行与趋势缓存字段、账户亲和时间设置、账户备份导出与重复账户导入结果。临时响应仅包含隔离测试数据，检查后清理。浏览器的 `api-contract.spec.ts` 用相同契约检查 `mockConsole` 的响应，并验证字段缺失、无效状态和数字字符串会被拒绝。允许额外响应字段，已声明字段仍按必填、可空和类型要求检查。
 
 格式约定在 `.prettierrc.json`。当前逐步纳入 `api.ts`、账户详情、账户调度、统计页及 `web/src/statistics/`、用量排行、账户备份导入/凭据导出组件与辅助方法、`account-transfer.css`、`web/contracts/`、契约与账户迁移及统计加载浏览器测试和契约检查脚本；命令中的文件列表是检查范围。整理其他页面时同步扩展两个格式命令，先完成纯格式整理，再单独修改行为，避免一次改动混入大量无关差异。
 

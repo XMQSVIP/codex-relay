@@ -81,6 +81,30 @@ async fn queued(ops: &Operations) {
 }
 
 #[tokio::test]
+async fn admission_journals_routing_metadata_in_one_insert() {
+    let (temp, ops, _) = setup();
+    let access = key(&ops, "caller", 1);
+    let db = rusqlite::Connection::open(temp.path().join("operations.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER require_metadata BEFORE INSERT ON requests
+        WHEN NEW.kind='inference' AND (NEW.model IS NOT 'm' OR NEW.reasoning_effort IS NOT 'default'
+            OR NEW.streaming IS NOT 0 OR NEW.key_name IS NOT 'caller'
+            OR (NEW.status='running' AND NEW.scheduling IS NULL))
+        BEGIN SELECT RAISE(FAIL, 'incomplete journal'); END;",
+    )
+    .unwrap();
+    let held = ops.acquire_inference(&access, request()).await.unwrap();
+    let mut second = Box::pin(ops.acquire_inference(&access, request()));
+    assert!(futures_util::poll!(&mut second).is_pending());
+    held.complete(Ok(())).unwrap();
+    second.await.unwrap().complete(Ok(())).unwrap();
+    assert_eq!(
+        ops.statistics(Default::default()).unwrap()["summary"]["succeeded"],
+        2
+    );
+}
+
+#[tokio::test]
 async fn two_users_share_capacity_and_a_third_request_waits_until_release() {
     let (_temp, ops, id) = setup();
     let a = key(&ops, "A", 0);

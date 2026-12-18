@@ -10,6 +10,7 @@ mod usage;
 pub use benefits::{
     Credits, QuotaReading, ResetCredits, ResetRequest, normalize_reading, reset_context,
 };
+pub(super) use usage::UsageBatch;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -198,9 +199,11 @@ pub(super) fn load(db: &rusqlite::Connection) -> Result<HashMap<Uuid, QuotaSnaps
     }
     Ok(result)
 }
-pub(super) fn view(inner: &Inner, account: &AccountPolicy) -> Value {
-    current(inner,account).map_or_else(|| json!({"status":"unknown","windows":[],"blocked":false,"stale":true}), |q| {
-        json!({"status":q.status,"checkedAt":if q.checked_at==0 {None}else{Some(q.checked_at)},"lastAttemptAt":q.attempted_at,"windows":usage::windows(inner, account.id, &q.windows, crate::now_ms()),"errorCode":q.error_code,
+pub(super) fn view(inner: &Inner, account: &AccountPolicy, batch: &mut UsageBatch) -> Value {
+    let quota = current(inner, account);
+    batch.capture(account.id, quota.map_or(&[], |q| q.windows.as_slice()));
+    quota.map_or_else(|| json!({"status":"unknown","windows":[],"blocked":false,"stale":true}), |q| {
+        json!({"status":q.status,"checkedAt":if q.checked_at==0 {None}else{Some(q.checked_at)},"lastAttemptAt":q.attempted_at,"windows":q.windows,"errorCode":q.error_code,
             "credits":q.credits,"resetCredits":q.reset_credits,"resetContext":if q.verified && !q.identity.starts_with("account:") {Some(reset_context(account.id, &q.identity, &q.generation))}else{None},"blocked":q.blocked,"retryAt":q.retry_at,"stale":!q.verified || q.status!="supported" || crate::now_ms().saturating_sub(q.checked_at)>300_000})
     })
 }
@@ -279,7 +282,30 @@ impl Operations {
             .iter()
             .find(|a| a.id == id)
             .ok_or_else(|| Error::new("NOT_FOUND", "账户不存在。"))?;
-        Ok(view(&inner, account))
+        let mut batch = UsageBatch::default();
+        let mut value = view(&inner, account, &mut batch);
+        drop(inner);
+        batch.fill(self, std::iter::once(&mut value));
+        Ok(value)
+    }
+    // The maintenance loop needs only scheduling evidence, never display totals.
+    pub(crate) fn quota_refresh_state(&self, id: Uuid) -> Option<Value> {
+        let inner = self.inner.lock().unwrap();
+        let account = inner
+            .settings
+            .accounts
+            .iter()
+            .find(|a| a.id == id && a.enabled && a.route.is_some())?;
+        Some(
+            current(&inner, account)
+                .map(|q| {
+                    json!({
+                        "lastAttemptAt":q.attempted_at,"status":q.status,"errorCode":q.error_code,
+                        "blocked":q.blocked,"retryAt":q.retry_at
+                    })
+                })
+                .unwrap_or_default(),
+        )
     }
     pub fn publish_quota(
         &self,
@@ -487,6 +513,52 @@ mod tests {
     }
     fn raw(percent: f64, reached: bool) -> Value {
         json!({"rateLimits":{"limitId":"codex","rateLimitReachedType":if reached {Some("rate_limit_reached")}else{None},"primary":{"usedPercent":percent,"windowDurationMins":300,"resetsAt":1}}})
+    }
+    #[test]
+    fn display_totals_are_read_after_policy_capture_and_maintenance_skips_usage() {
+        let (_dir, ops, id, p) = fixture();
+        let second = Uuid::new_v4();
+        ops.register_accounts(&[(id, "test".into()), (second, "second".into())])
+            .unwrap();
+        ops.set_inference_route(
+            second,
+            ops.snapshot()["revision"].as_u64().unwrap(),
+            Some(p.clone()),
+        )
+        .unwrap();
+        let now = crate::now_ms();
+        let window = QuotaWindow {
+            bucket: "codex".into(),
+            window: "primary".into(),
+            duration_mins: Some(60),
+            resets_at: Some(now + 100_000),
+            ..Default::default()
+        };
+        ops.publish_quota(second, &p, "second".into(), Ok(vec![window]))
+            .unwrap();
+        ops.inner.lock().unwrap().db.execute("INSERT INTO requests(id,account_id,started_at,kind,action,status,input_tokens,output_tokens) VALUES ('entry',?1,?2,'inference','responses','succeeded',120,40)", rusqlite::params![second.to_string(),now as i64]).unwrap();
+        let snapshot = ops.snapshot();
+        let account = snapshot["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == second.to_string())
+            .unwrap();
+        assert_eq!(account["quota"]["windows"][0]["usage"]["totalTokens"], 160);
+        assert_eq!(
+            ops.quota(second).unwrap()["windows"][0]["usage"]["totalTokens"],
+            160
+        );
+        assert!(
+            ops.quota(id).unwrap()["windows"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(ops.enabled_route_ids().contains(&second));
+        let state = ops.quota_refresh_state(second).unwrap();
+        assert_eq!(state["status"], "supported");
+        assert!(state.get("windows").is_none());
     }
     #[test]
     fn default_model_changes_preserve_quota_identity_and_reset_context() {

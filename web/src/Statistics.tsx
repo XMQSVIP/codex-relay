@@ -79,7 +79,8 @@ export function StatisticsPage({
   const [page, setPage] = useQueryNumber('page', 1);
   const [requestedPageSize, setPageSize] = useQueryNumber('pageSize', 20);
   const pageSize = [20, 50, 100].includes(requestedPageSize) ? requestedPageSize : 20;
-  const { data, error, loading, refresh, invalidateRecords } = useStatisticsData({
+  const { data, pageData, error, loading, refresh, invalidateRecords } = useStatisticsData({
+    recordsOnly: mode === 'records',
     token,
     startDate,
     endDate,
@@ -379,7 +380,7 @@ export function StatisticsPage({
               tabIndex={0}
               title="首响与总耗时包含排队时间，模型首响不含本地排队和提交前准备；点击详情查看完整记录。"
             >
-              请求记录 <span className="count">{s?.total ?? 0} 条</span>
+              请求记录 <span className="count">{pageData?.summary.total ?? 0} 条</span>
             </h2>
             <RequestFilters
               fields={[
@@ -441,8 +442,8 @@ export function StatisticsPage({
               <RequestPagination
                 page={page}
                 pageSize={pageSize}
-                displayedPage={data?.page}
-                total={s?.total ?? 0}
+                displayedPage={pageData?.page}
+                total={pageData?.summary.total ?? 0}
                 loading={loading}
                 error={!!error}
                 setPage={setPage}
@@ -459,7 +460,7 @@ export function StatisticsPage({
           </div>
           <div
             ref={recordsRegion}
-            className={`records-scroll${data?.records.length ? '' : ' is-empty'}`}
+            className={`records-scroll${pageData?.records.length ? '' : ' is-empty'}`}
             tabIndex={0}
             role="region"
             aria-label="请求记录，可横向滚动"
@@ -487,7 +488,7 @@ export function StatisticsPage({
                 </tr>
               </thead>
               <RequestRows
-                records={data?.records ?? []}
+                records={pageData?.records ?? []}
                 onOpen={(record, trigger) => {
                   detailTrigger.current = trigger;
                   setSelected(record);
@@ -495,7 +496,7 @@ export function StatisticsPage({
               />
             </table>
           </div>
-          {!data?.records.length ? (
+          {!pageData?.records.length ? (
             <div className="compact-empty records-empty">
               <Activity size={28} aria-hidden="true" />
               <h3>
@@ -506,7 +507,7 @@ export function StatisticsPage({
                   ? '正在同步所选时间范围的数据…'
                   : error
                     ? '请使用右上角刷新按钮重试。'
-                    : s?.total
+                    : pageData?.summary.total
                       ? '这一页没有记录，请返回上一页。'
                       : hasFilters
                         ? '调整时间范围或清除筛选条件后重试。'
@@ -534,7 +535,7 @@ export function StatisticsPage({
       {selected ? (
         <RequestDetailsDialog
           token={token}
-          record={data?.records.find((record) => record.id === selected.id) ?? selected}
+          record={pageData?.records.find((record) => record.id === selected.id) ?? selected}
           close={closeDetails}
         />
       ) : null}

@@ -2,7 +2,7 @@ import { accountGroupIds, availableAccountGroup, sameGroups } from './accountMem
 import { AccountGroupControl } from './AccountGroups';
 import { useToast } from './Toast';
 import { useEffect, useId, useRef, useState } from 'react';
-import { ArrowRight, LoaderCircle, Search, Settings2, ShieldCheck, Users } from 'lucide-react';
+import { ArrowRight, ChevronDown, LoaderCircle, Search, Settings2, ShieldCheck, Users } from 'lucide-react';
 import { api } from './api';
 import type { Account, AccountPolicy, AccountQuota, Group, Overview } from './api';
 import { nativeAuthLabel } from './nativeAuth';
@@ -217,6 +217,8 @@ export function Accounts({ data, token, disabled, reload, onQuotaChange }: { dat
           const live = hasProcess(account);
           const working = !!policy?.active || !!policy?.queued || account.state === 'starting';
           const ownPending = pending?.id === account.id ? pending.action : null;
+          const isExpanded = expanded === account.id;
+          const detailsLabel = isExpanded ? '收起详情' : '展开详情';
           const canStart = !working && data.operations.storageHealthy;
           const accountEnabled = !!policy?.route && policy.enabled;
           const canEnable = account.source === 'api-key' ? !!account.upstream?.hasApiKey : !!policy?.route || canStart && hasCredentials(account);
@@ -262,11 +264,14 @@ export function Accounts({ data, token, disabled, reload, onQuotaChange }: { dat
             <div className="account-control-cell account-usage-cell"><span className="account-column-label">今日 Token</span><strong><TokenCount value={metric?.totalTokens} /></strong><p title={`保留 ${data.operations.retentionDays} 天内的最后一次推理`}>{timestamp(metric?.lastUsedAt)}</p></div>
             <div className="account-row-actions" aria-label={`${account.name}的操作`}>
               {!desktop && policy ? <AccountTestChatButton iconOnly account={account} policy={policy} proxy={accountProxyLabel(policy, data.automaticProxy)} token={token} disabled={unavailable || !data.operations.storageHealthy} /> : null}
-              <button className="account-icon-button" aria-label={`展开详情：${account.name}`} aria-expanded={expanded === account.id} aria-controls={`insights-${account.id}`} onClick={() => setExpanded(expanded === account.id ? '' : account.id)}>{expanded === account.id ? '−' : '+'}</button>
+              <button type="button" className="account-icon-button" title={detailsLabel} aria-label={`${detailsLabel}：${account.name}`}
+                aria-expanded={isExpanded} aria-controls={`insights-${account.id}`} onClick={() => setExpanded(isExpanded ? '' : account.id)}>
+                <ChevronDown size={18} aria-hidden="true" />
+              </button>
               <a className="account-icon-button account-settings-link" title="账户设置" href={accountSettingsUrl(account)} aria-label={`账户设置：${account.name}`}><Settings2 size={18} aria-hidden="true" /></a>
               {!desktop && policy ? <DeleteAccount iconOnly token={token} account={policy} revision={data.operations.revision} disabled={busy || data.operations.draining} onChange={() => { void reload().catch(() => notify('账户状态刷新失败，请点击“刷新状态”重试。', 'error')); }} /> : null}
             </div>
-          </article>{expanded === account.id ? <div id={`insights-${account.id}`}><AccountInsights account={account} policy={policy} token={token} refresh={metricsVersion} retentionDays={data.operations.retentionDays} onQuotaChange={quota => onQuotaChange(account.id, quota)} /></div> : null}</li>;
+          </article>{isExpanded ? <div id={`insights-${account.id}`}><AccountInsights account={account} policy={policy} token={token} refresh={metricsVersion} retentionDays={data.operations.retentionDays} onQuotaChange={quota => onQuotaChange(account.id, quota)} /></div> : null}</li>;
         })}</ul>
         {!visible.length ? <div className="account-no-results"><Search size={24} aria-hidden="true" /><h3>没有匹配的账户</h3><p>试试其他名称、邮箱或分组。</p><button className="button secondary" onClick={() => { setQuery(''); setFilter('all'); setGroupFilter(''); setPage(1); }}>清除筛选</button></div> : null}
       </> : <div className="empty-state"><div className="empty-icon"><Users size={31} aria-hidden="true" /></div><h3>添加第一个账户</h3><p>点击“添加账户”，使用本机 Codex 一键连接，或登录其他账户、导入凭据。</p></div>}

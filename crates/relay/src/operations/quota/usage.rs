@@ -1,25 +1,45 @@
 //! Token totals are local observations, independent of upstream quota percentages.
-use super::{Inner, QuotaWindow};
+use super::QuotaWindow;
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-pub(super) fn windows(
-    inner: &Inner,
-    account: Uuid,
-    windows: &[QuotaWindow],
-    now: u64,
-) -> Vec<Value> {
-    windows
-        .iter()
-        .map(|window| {
-            let mut value = json!(window);
-            value["usage"] = usage(inner, account, window, now).unwrap_or(Value::Null);
-            value
-        })
-        .collect()
+/// Capture window boundaries alongside the policy under Inner. Attach totals
+/// from one read-only WAL snapshot only after releasing the scheduler.
+#[derive(Default)]
+pub(in crate::operations) struct UsageBatch(Vec<(Uuid, Vec<QuotaWindow>)>);
+
+impl UsageBatch {
+    pub(super) fn capture(&mut self, id: Uuid, windows: &[QuotaWindow]) {
+        self.0.push((id, windows.to_vec()));
+    }
+
+    pub(in crate::operations) fn fill<'a>(
+        self,
+        ops: &super::Operations,
+        views: impl Iterator<Item = &'a mut Value>,
+    ) {
+        if self.0.iter().all(|(_, windows)| windows.is_empty()) {
+            return;
+        }
+        let db = ops.quota_db.lock().unwrap();
+        let tx = db.unchecked_transaction().ok();
+        let now = crate::now_ms();
+        for ((id, windows), view) in self.0.into_iter().zip(views) {
+            for (window, item) in windows
+                .iter()
+                .zip(view["windows"].as_array_mut().into_iter().flatten())
+            {
+                item["usage"] = tx
+                    .as_ref()
+                    .and_then(|db| usage(db, id, window, now))
+                    .unwrap_or(Value::Null);
+            }
+        }
+    }
 }
 
-fn usage(inner: &Inner, account: Uuid, window: &QuotaWindow, now: u64) -> Option<Value> {
+fn usage(db: &Connection, account: Uuid, window: &QuotaWindow, now: u64) -> Option<Value> {
     // Unknown buckets cannot be reliably mapped to the account's inference requests.
     if window.bucket != "codex" {
         return None;
@@ -31,7 +51,7 @@ fn usage(inner: &Inner, account: Uuid, window: &QuotaWindow, now: u64) -> Option
     if duration == 0 || start > now || end <= now || now > i64::MAX as u64 {
         return None;
     }
-    inner.db.query_row(
+    db.query_row(
         "SELECT COUNT(*), COUNT(input_tokens + output_tokens), SUM(input_tokens + output_tokens) FROM requests WHERE account_id=?1 AND kind='inference' AND action NOT IN ('images.generations','images.edits') AND started_at>=?2 AND started_at<=?3",
         rusqlite::params![account.to_string(), start as i64, now as i64],
         |row| {
@@ -111,25 +131,25 @@ mod tests {
             resets_at: Some(120_000),
             ..Default::default()
         };
-        let result = usage(&inner, account, &window, 100_000).unwrap();
+        let result = usage(&inner.db, account, &window, 100_000).unwrap();
         assert_eq!(result["totalTokens"], 350);
         assert_eq!(result["requestCount"], 3);
         assert_eq!(result["usageKnownRequests"], 2);
         assert_eq!(
-            usage(&inner, Uuid::new_v4(), &window, 100_000).unwrap()["totalTokens"],
+            usage(&inner.db, Uuid::new_v4(), &window, 100_000).unwrap()["totalTokens"],
             0
         );
-        assert!(usage(&inner, account, &window, 120_000).is_none());
-        assert!(usage(&inner, account, &window, 59_999).is_none());
+        assert!(usage(&inner.db, account, &window, 120_000).is_none());
+        assert!(usage(&inner.db, account, &window, 59_999).is_none());
         let unknown = QuotaWindow {
             bucket: "other".into(),
             ..window.clone()
         };
-        assert!(usage(&inner, account, &unknown, 100_000).is_none());
+        assert!(usage(&inner.db, account, &unknown, 100_000).is_none());
         let missing_bounds = QuotaWindow {
             resets_at: None,
             ..window
         };
-        assert!(usage(&inner, account, &missing_bounds, 100_000).is_none());
+        assert!(usage(&inner.db, account, &missing_bounds, 100_000).is_none());
     }
 }

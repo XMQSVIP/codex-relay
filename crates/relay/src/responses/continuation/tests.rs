@@ -566,7 +566,7 @@ fn reply_batches_validate_all_calls_and_preserve_error_text() {
         );
     }
     for bad in [
-        json!({"type":"configuration_update","reasoning":{"effort":"invalid"}}),
+        json!({"type":"configuration_update","reasoning":{"effort":"bad value"}}),
         json!({"type":"configuration_update","reasoning":{"effort":"high"},"call_id":"a"}),
     ] {
         assert!(replies(&session, &[a.clone(), b.clone(), bad], 0).is_none());

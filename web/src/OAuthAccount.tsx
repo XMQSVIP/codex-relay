@@ -25,9 +25,9 @@ function AccountGroup({ id, title, description, icon, children }: {
   </section>;
 }
 
-export function OAuthAccount({ id, token, policy, credentialSource, disabled, loginActions, loginResult, onChange }: {
+export function OAuthAccount({ id, token, policy, credentialSource, disabled, showLoginOptions, loginResult, onChange }: {
   id: string; token: string; policy?: AccountPolicy; credentialSource?: Account['credentialSource'];
-  disabled: boolean; loginActions: ReactNode; loginResult: ReactNode; onChange: () => void;
+  disabled: boolean; showLoginOptions: boolean; loginResult: ReactNode; onChange: () => void;
 }) {
   const prefix = useId();
   const notify = useToast();
@@ -57,20 +57,14 @@ export function OAuthAccount({ id, token, policy, credentialSource, disabled, lo
     catch { setFeedback({ group: 'credentials', message: 'JSON 格式无效，请检查导入内容。', error: true }); return; }
     void run('import', 'credentials', { document: parsed }, '凭据已保存。请在“接入与调度”中启用账户。');
   };
-  const loginDescription = credentialSource === 'desktop' ? 'ChatGPT、设备码或本机登录' : 'ChatGPT 或设备码登录';
-
   return <div className="oauth-account account-groups">
-    <AccountGroup {...groupProps('login')} title="登录方式" description={loginDescription} icon={<LogIn size={18} />}>
-      <fieldset className="account-login-options" aria-label="选择登录方式" disabled={busy}>
-        {loginActions}
-        {credentialSource === 'desktop' ? <details className="account-extra"><summary>本机 ChatGPT 绑定详情</summary><p className="helper">此账户沿用原有 ChatGPT 登录绑定。桌面切换账户后可重新绑定。</p><button type="button" className="button secondary full" disabled={busy} onClick={() => void run('desktop', 'credentials/desktop', {}, '已绑定本机登录。请在“接入与调度”中启用接入。')}><Monitor size={16} aria-hidden="true" />{pending === 'desktop' ? '正在读取本机登录…' : '复用本机 ChatGPT 登录'}</button></details> : null}
-      </fieldset>
-      <p className="helper">登录或导入的凭据只保存在此独立账户中。</p>
+    <AccountGroup {...groupProps('login')} title="ChatGPT 登录" description="登录凭据只保存在此独立账户中。" icon={<LogIn size={18} />}>
+      {showLoginOptions && credentialSource === 'desktop' ? <details className="account-extra"><summary>本机 ChatGPT 绑定详情</summary><p className="helper">此账户沿用原有 ChatGPT 登录绑定。桌面切换账户后可重新绑定。</p><button type="button" className="button secondary full" disabled={busy} onClick={() => void run('desktop', 'credentials/desktop', {}, '已绑定本机登录。请在“接入与调度”中启用接入。')}><Monitor size={16} aria-hidden="true" />{pending === 'desktop' ? '正在读取本机登录…' : '复用本机 ChatGPT 登录'}</button></details> : null}
       {loginResult}
       {message('login')}
     </AccountGroup>
 
-    <AccountGroup {...groupProps('credentials')} title="凭据管理" description={credentialSource ? credentialNames[credentialSource] : '尚未配置 · 可导入已有凭据'} icon={<KeyRound size={18} />}>
+    {showLoginOptions ? <AccountGroup {...groupProps('credentials')} title="凭据管理" description={credentialSource ? credentialNames[credentialSource] : '尚未配置 · 可导入已有凭据'} icon={<KeyRound size={18} />}>
       <div className="account-field">
         <label htmlFor={`${prefix}-file`}>选择凭据文件</label>
         <input id={`${prefix}-file`} type="file" accept=".json,application/json" disabled={busy} aria-describedby={`${prefix}-file-help`} onChange={event => {
@@ -100,7 +94,7 @@ export function OAuthAccount({ id, token, policy, credentialSource, disabled, lo
         <p className="helper">仅清除此实例凭据，不会退出本机桌面登录。</p>
       </div>
       {message('credentials')}
-    </AccountGroup>
+    </AccountGroup> : null}
 
   </div>;
 }

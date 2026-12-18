@@ -1,6 +1,21 @@
 import { test, expect } from '@playwright/test';
 import { mockConsole } from './fixtures';
 
+test('installation controls stay fully in view above long saved paths', async ({ page }) => {
+  const state = await mockConsole(page);
+  state.data.installation!.appServerExecutable = `/Applications/${'Resources/'.repeat(24)}codex`;
+  for (const [width, height] of [[1680, 780], [1280, 720], [375, 667]]) {
+    await page.setViewportSize({ width, height });
+    await page.goto('/?view=settings&tab=diagnostics');
+    const runtime = page.getByRole('region', { name: '原生运行环境', exact: true });
+    await expect(runtime.getByRole('button', { name: '重新检测安装' })).toBeInViewport({ ratio: 1 });
+    await runtime.getByLabel('运行模式').selectOption('standalone');
+    await expect(runtime.getByLabel('Codex 路径', { exact: true })).toBeInViewport({ ratio: 1 });
+    await expect(runtime.getByRole('button', { name: '校验并保存路径' })).toBeInViewport({ ratio: 1 });
+    expect(await page.evaluate(() => window.scrollY)).toBe(0);
+  }
+});
+
 test('saved results stay with their checks and failures expose details and ordered history', async ({
   page,
 }) => {

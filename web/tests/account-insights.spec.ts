@@ -12,7 +12,11 @@ test('account filters, cooldown details and expanded navigation preserve state',
   await expect(page.getByRole('region', { name: '本机 Codex的详情' })).toContainText('125');
   await page.getByRole('link', { name: '账户设置：本机 Codex' }).click();
   await page.getByRole('link', { name: '返回账户列表' }).click();
-  await expect(page.getByRole('button', { name: '展开详情：本机 Codex' })).toHaveAttribute('aria-expanded', 'true');
+  const collapse = page.getByRole('button', { name: '收起详情：本机 Codex' });
+  await expect(collapse).toHaveAttribute('aria-expanded', 'true');
+  await collapse.press('Enter');
+  await expect(page.locator('.account-insights')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '展开详情：本机 Codex' })).toHaveAttribute('aria-expanded', 'false');
   await page.getByRole('combobox', { name: '筛选账户状态', exact: true }).selectOption('limited');
   await expect(page.locator('.account-console-row')).toHaveCount(1);
   await page.getByRole('button', { name: '展开详情：独立测试账户' }).click();

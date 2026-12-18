@@ -29,11 +29,11 @@ fn aggregate(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 
 impl Operations {
     pub(crate) fn account_recently_used(&self, id: Uuid, since: u64) -> Result<bool> {
-        let inner = self.inner.lock().unwrap();
+        let db = self.quota_db.lock().unwrap();
         // Maintenance must not keep an idle account active. Use completion time
         // so a long inference still counts as recent after it finishes.
-        inner.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM requests WHERE account_id=?1 AND kind='inference' AND (status IN ('running','queued') OR COALESCE(finished_at,started_at)>?2))",
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM requests WHERE account_id=?1 AND kind='inference' AND CASE WHEN status IN ('running','queued') THEN 9223372036854775807 ELSE COALESCE(finished_at,started_at) END > ?2)",
             params![id.to_string(), since.min(i64::MAX as u64) as i64],
             |row| row.get(0),
         ).map_err(storage)
@@ -47,32 +47,49 @@ impl Operations {
         let db = reader.unchecked_transaction().map_err(storage)?;
         let account = query.account_id.map(|id| id.to_string());
         let fields = "COUNT(*),SUM(status='succeeded'),SUM(status='failed'),SUM(input_tokens),SUM(output_tokens),SUM(cached_input_tokens),SUM(input_tokens+output_tokens),COUNT(input_tokens+output_tokens)";
-        let filter = "kind='inference' AND account_id IS NOT NULL AND started_at>=?1 AND started_at<=?2 AND (?3 IS NULL OR account_id=?3)";
+        let mut filter =
+            "kind='inference' AND account_id IS NOT NULL AND started_at>=?1 AND started_at<=?2"
+                .to_owned();
+        let mut bind: Vec<&dyn rusqlite::ToSql> = vec![&query.from, &query.to];
+        if let Some(id) = &account {
+            filter.push_str(" AND account_id=?3");
+            bind.push(id);
+        }
         let mut stmt = db.prepare(&format!("SELECT account_id,{fields} FROM requests WHERE {filter} GROUP BY account_id ORDER BY account_id")).map_err(storage)?;
         let rows = stmt
-            .query_map(params![query.from, query.to, account], aggregate)
+            .query_map(bind.as_slice(), aggregate)
             .map_err(storage)?;
         let mut accounts = rows
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(storage)?;
         // Last use belongs to retained history, not just today's range.
-        let mut last = db.prepare("SELECT account_id,MAX(started_at) FROM requests WHERE kind='inference' AND account_id IS NOT NULL AND (?1 IS NULL OR account_id=?1) GROUP BY account_id").map_err(storage)?;
+        let last_sql = if account.is_some() {
+            "SELECT account_id,started_at FROM requests WHERE kind='inference' AND account_id=?1 ORDER BY started_at DESC LIMIT 1"
+        } else {
+            "SELECT account_id,MAX(started_at) FROM requests WHERE kind='inference' AND account_id IS NOT NULL GROUP BY account_id"
+        };
+        let mut last = db.prepare(last_sql).map_err(storage)?;
+        let positions: std::collections::HashMap<_, _> = accounts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| Some((row["id"].as_str()?.to_owned(), i)))
+            .collect();
         let last_rows = last
-            .query_map(params![account], |r| {
+            .query_map(rusqlite::params_from_iter(account.iter()), |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
             })
             .map_err(storage)?;
         for row in last_rows {
             let (id, at) = row.map_err(storage)?;
-            if let Some(value) = accounts.iter_mut().find(|a| a["id"] == id) {
-                value["lastUsedAt"] = at.into();
+            if let Some(&index) = positions.get(&id) {
+                accounts[index]["lastUsedAt"] = at.into();
             } else {
                 accounts.push(json!({"id":id,"requestCount":0,"succeeded":0,"failed":0,"successRate":null,"inputTokens":null,"outputTokens":null,"cachedInputTokens":null,"totalTokens":null,"usageKnownRequests":0,"lastUsedAt":at}));
             }
         }
         let models = if account.is_some() {
             let mut stmt = db.prepare(&format!("SELECT model,{fields} FROM requests WHERE {filter} GROUP BY model ORDER BY SUM(input_tokens+output_tokens) DESC,model")).map_err(storage)?;
-            stmt.query_map(params![query.from, query.to, account], aggregate)
+            stmt.query_map(bind.as_slice(), aggregate)
                 .map_err(storage)?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(storage)?

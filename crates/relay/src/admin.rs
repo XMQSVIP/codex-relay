@@ -92,6 +92,7 @@ pub struct AdminState {
     quota_refreshes: quota::Refreshes,
     subscription_refreshes: subscription::Refreshes,
     batch_lock: Mutex<()>,
+    installation_check: std::sync::Mutex<Option<(serde_json::Value, u64)>>,
     busy: AtomicBool,
     pub(crate) tasks: TaskTracker,
     stop_requested: tokio_util::sync::CancellationToken,
@@ -102,6 +103,13 @@ impl AdminState {
         self.local_policy
             .allows_with_public(headers, self.access.public())
     }
+    async fn read_operations_snapshot(self: &Arc<Self>) -> Result<Value> {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || state.operations_snapshot())
+            .await
+            .map_err(|_| crate::error::Error::new("OPERATIONS_STORAGE", "管理快照读取任务失败。"))
+    }
+
     fn operations_snapshot(&self) -> Value {
         let mut snapshot = self.operations.snapshot();
         snapshot["responseBindings"] = self.responses.snapshot();
@@ -158,6 +166,7 @@ impl AdminState {
             quota_refreshes: quota::Refreshes::default(),
             subscription_refreshes: subscription::Refreshes::default(),
             batch_lock: Mutex::new(()),
+            installation_check: Default::default(),
             busy: AtomicBool::new(false),
             tasks: TaskTracker::new(),
             stop_requested: tokio_util::sync::CancellationToken::new(),

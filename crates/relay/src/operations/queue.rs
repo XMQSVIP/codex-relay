@@ -17,6 +17,18 @@ pub struct QueueQuery {
 }
 
 impl Operations {
+    // Keep policy broadcasts separate from ordinary slot turnover. A single
+    // permit survives a wake racing with waiter registration. The recipient
+    // still verifies ordering, authorization and capacity under the same lock.
+    pub(super) fn capacity_changed(&self, inner: &Inner) {
+        self.idle.notify_waiters();
+        if !inner.storage_healthy {
+            inner.changed.notify_waiters();
+        } else if let Some(next) = Self::next_waiter(inner) {
+            next.wake.notify_one();
+        }
+    }
+
     pub fn queue(&self, query: QueueQuery) -> Result<Value> {
         let page = query.page.unwrap_or(1);
         if page == 0 || page > 10000 {
@@ -50,7 +62,7 @@ impl Operations {
     pub fn cancel_queued(&self, id: Uuid) -> Result<Value> {
         let mut inner = self.inner.lock().unwrap();
         if let Some(pending) = inner.pending.iter().find(|p| p.id == id).cloned() {
-            let result = inner.db.execute("UPDATE requests SET status='cancelled',finished_at=?1,wait_ms=?2,error_code='REQUEST_CANCELLED' WHERE id=?3 AND status='queued'", params![crate::now_ms() as i64,pending.started.elapsed().as_millis().min(i64::MAX as u128) as i64,id.to_string()]);
+            let result = inner.write_request("UPDATE requests SET status='cancelled',finished_at=?1,wait_ms=?2,error_code='REQUEST_CANCELLED' WHERE id=?3 AND status='queued'", params![crate::now_ms() as i64,pending.started.elapsed().as_millis().min(i64::MAX as u128) as i64,id.to_string()]);
             if result.is_err() {
                 inner.storage_healthy = false;
                 inner.changed.notify_waiters();
@@ -64,7 +76,8 @@ impl Operations {
                 ))
                 .ok();
             inner.pending.retain(|p| p.id != id);
-            inner.changed.notify_waiters();
+            pending.wake.notify_one();
+            self.capacity_changed(&inner);
             return Ok(json!({"id":id,"status":"cancelled","alreadyCancelled":false}));
         }
         let status: Option<String> = inner
@@ -118,11 +131,11 @@ impl Waiter {
     fn finish_locked(&mut self, inner: &mut Inner, status: &str, error: &str) -> Result<()> {
         inner.pending.retain(|p| p.id != self.id);
         self.finished = true;
-        let result = inner.db.execute("UPDATE requests SET status=?1,finished_at=?2,wait_ms=?3,error_code=?4 WHERE id=?5 AND status='queued'", params![status,crate::now_ms() as i64,self.started.elapsed().as_millis().min(i64::MAX as u128) as i64,error,self.id.to_string()]);
+        let result = inner.write_request("UPDATE requests SET status=?1,finished_at=?2,wait_ms=?3,error_code=?4 WHERE id=?5 AND status='queued'", params![status,crate::now_ms() as i64,self.started.elapsed().as_millis().min(i64::MAX as u128) as i64,error,self.id.to_string()]);
         if result.is_err() {
             inner.storage_healthy = false;
         }
-        inner.changed.notify_waiters();
+        self.owner.capacity_changed(inner);
         result.map_err(storage)?;
         Ok(())
     }
@@ -190,7 +203,7 @@ impl Waiter {
         let provider = selected.account.as_ref().and_then(|a| a.route.clone());
         let account_id = selected.account.as_ref().map(|a| a.id);
         let group_id = selected.group.as_ref().map(|g| g.id);
-        let result = inner.db.execute("UPDATE requests SET status='running',wait_ms=?1,account_id=?2,account_name=?3,scheduling=?5 WHERE id=?4 AND status='queued'", params![self.started.elapsed().as_millis().min(i64::MAX as u128) as i64,account_id.map(|id|id.to_string()),selected.account.map(|a|a.name),self.id.to_string(),selected.scheduling.as_ref().map(|d|serde_json::to_string(d).expect("finite scheduling scores"))]);
+        let result = inner.write_request("UPDATE requests SET status='running',wait_ms=?1,account_id=?2,account_name=?3,scheduling=?5 WHERE id=?4 AND status='queued'", params![self.started.elapsed().as_millis().min(i64::MAX as u128) as i64,account_id.map(|id|id.to_string()),selected.account.map(|a|a.name),self.id.to_string(),selected.scheduling.as_ref().map(|d|serde_json::to_string(d).expect("finite scheduling scores"))]);
         if let Err(e) = result {
             inner.storage_healthy = false;
             return Err(storage(e));
@@ -222,7 +235,7 @@ impl Waiter {
             },
         );
         self.finished = true;
-        inner.changed.notify_waiters();
+        owner.capacity_changed(&inner);
         Ok(Some(Lease {
             provider,
             owner: owner.clone(),
@@ -242,7 +255,7 @@ impl Waiter {
             if let Some(lease) = self.try_claim()? {
                 return Ok(lease);
             }
-            tokio::select! { _ = notified => {}, _ = tokio::time::sleep_until(self.deadline.min(tokio::time::Instant::now()+Duration::from_millis(250))) => {} }
+            tokio::select! { _ = self.wake.notified() => {}, _ = notified => {}, _ = tokio::time::sleep_until(self.deadline.min(tokio::time::Instant::now()+Duration::from_millis(250))) => {} }
         }
     }
 }

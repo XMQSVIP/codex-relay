@@ -40,9 +40,7 @@ pub async fn serve_with_network(
     )
     .await?;
     // Keep administration and direct API Key routes available during repairs.
-    if let Err(error) = crate::installation::check_on_startup(&state.native_runtime).await {
-        eprintln!("native_installation_check_failed: {error}");
-    }
+    super::native_runtime::watch(&state).await;
     super::activation::start_enabled(&state);
     super::activation::maintain_enabled(&state);
     super::quota::start(&state);

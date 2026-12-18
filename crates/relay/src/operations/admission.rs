@@ -15,6 +15,10 @@ use uuid::Uuid;
 #[cfg(test)]
 mod tests;
 
+// Logical bytes retained by requests waiting for capacity, independent of
+// the number of slots. The pending entry owns its charge on all exit paths.
+const QUEUE_BYTE_LIMIT: usize = 256 * 1024 * 1024;
+
 #[derive(Clone, Default)]
 pub struct RoutingRequest {
     pub id: Uuid,
@@ -268,7 +272,7 @@ impl Operations {
         {
             rejection = Some(Error::new("CONCURRENCY_LIMIT", "账户暂时受限，等待恢复。"));
         }
-        if limited
+        let key_full = limited
             && rejection.is_none()
             && key.as_ref().is_some_and(|key| {
                 key.max_concurrency > 0
@@ -278,14 +282,15 @@ impl Operations {
                         .filter(|active| active.key_id == Some(key.id))
                         .count()
                         >= key.max_concurrency as usize
-            })
-        {
+            });
+        if key_full {
             rejection = Some(Error::new(
                 "CONCURRENCY_LIMIT",
                 "已达到此 API Key 的并发上限。",
             ));
         }
         Ok(Selection {
+            key_full,
             account,
             group,
             rejection,
@@ -293,24 +298,43 @@ impl Operations {
         })
     }
     pub(super) fn first_eligible(inner: &Inner) -> Option<Uuid> {
+        Self::next_waiter(inner).map(|p| p.id)
+    }
+    pub(super) fn next_waiter(inner: &Inner) -> Option<&Pending> {
+        if inner.pending.is_empty()
+            || Self::active_count(inner, None, None)
+                >= inner.settings.effective_global_limit().max(1) as usize
+        {
+            return None;
+        }
         let now = tokio::time::Instant::now();
-        inner
-            .pending
-            .iter()
-            .find(|p| {
-                p.deadline > now
-                    && Self::select(
-                        inner,
-                        p.account,
-                        p.group,
-                        true,
-                        p.client.as_ref(),
-                        p.routing.as_ref(),
-                        false,
-                    )
-                    .is_ok_and(|s| s.rejection.is_none())
-            })
-            .map(|p| p.id)
+        // A full key cannot become eligible again within this lock acquisition.
+        let mut full = std::collections::HashSet::new();
+        for p in &inner.pending {
+            if p.deadline <= now || p.client.as_ref().is_some_and(|c| full.contains(&c.key_id)) {
+                continue;
+            }
+            let Ok(selection) = Self::select(
+                inner,
+                p.account,
+                p.group,
+                true,
+                p.client.as_ref(),
+                p.routing.as_ref(),
+                false,
+            ) else {
+                continue;
+            };
+            if selection.rejection.is_none() {
+                return Some(p);
+            }
+            if selection.key_full {
+                if let Some(client) = &p.client {
+                    full.insert(client.key_id);
+                }
+            }
+        }
+        None
     }
     pub(super) fn queued_count(inner: &Inner, account: Option<Uuid>, group: Option<Uuid>) -> usize {
         inner
@@ -416,6 +440,15 @@ impl Operations {
         request: RoutingRequest,
         account: Option<Uuid>,
     ) -> Result<Lease> {
+        self.acquire_sized(access, request, account, 0).await
+    }
+    pub(crate) async fn acquire_sized(
+        self: &Arc<Self>,
+        access: &ClientAccess,
+        request: RoutingRequest,
+        account: Option<Uuid>,
+        bytes: usize,
+    ) -> Result<Lease> {
         if request
             .reasoning_effort
             .as_deref()
@@ -445,7 +478,7 @@ impl Operations {
             action,
             (true, true, false),
             Some(access.clone()),
-            Some(request),
+            Some((request, bytes)),
         )? {
             Entry::Ready(lease) => Ok(lease),
             Entry::Waiting(waiter) => waiter.wait().await,
@@ -460,8 +493,9 @@ impl Operations {
         action: &str,
         mode: (bool, bool, bool),
         client: Option<ClientAccess>,
-        routing: Option<RoutingRequest>,
+        routing: Option<(RoutingRequest, usize)>,
     ) -> Result<Entry> {
+        let (routing, bytes) = routing.map_or((None, 0), |(r, b)| (Some(r), b));
         let (limited, wait, maintenance) = mode;
         let key_id = client.as_ref().map(|access| access.key_id);
         let mut inner = self.inner.lock().unwrap();
@@ -503,7 +537,14 @@ impl Operations {
                 .rejection
                 .as_ref()
                 .is_some_and(|e| e.code == "CONCURRENCY_LIMIT");
-        let queued = should_wait && inner.pending.len() < inner.settings.queue_limit as usize;
+        let queued = should_wait
+            && inner.pending.len() < inner.settings.queue_limit as usize
+            && (bytes == 0
+                || inner
+                    .pending
+                    .iter()
+                    .fold(bytes, |total, p| total.saturating_add(p.bytes))
+                    <= QUEUE_BYTE_LIMIT);
         if should_wait && !queued {
             selected.rejection = Some(Error::new("QUEUE_FULL", "等待队列已满，请稍后重试。"));
         }
@@ -529,27 +570,51 @@ impl Operations {
         // admission. Reserve capacity without journaling routine retries.
         // Waiting callers still need a journal row for queue inspection.
         if wait || kind != "management" || !matches!(action, "quota_refresh" | "auto_start") {
-            inner.db.execute("INSERT INTO requests(id,started_at,finished_at,kind,action,account_id,account_name,group_id,group_name,status,duration_ms,error_code,wait_ms,key_id,key_name) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,(SELECT name FROM api_keys WHERE id=?14))",params![id.to_string(),now,rejection.as_ref().map(|_|now),kind,action,account.as_ref().map(|a|a.id.to_string()),account.as_ref().map(|a|a.name.clone()),group.as_ref().map(|g|g.id.to_string()),group.as_ref().map(|g|g.name.clone()),if queued {"queued"} else if rejection.is_some(){"rejected"}else{"running"},rejection.as_ref().map(|_|0),rejection.as_ref().map(|e|e.code.clone()),if queued {None} else {Some(0)},key_id.map(|id|id.to_string())]).map_err(storage)?;
-        }
-        if let Some(request) = &routing {
-            inner
-                .db
-                .execute(
-                    "UPDATE requests SET model=?1,reasoning_effort=?3,user_agent=?4,streaming=?5,scheduling=?6,subagent_kind=?7,service_tier=?8,endpoint=?9,client_transport=?10 WHERE id=?2",
-                    params![
-                        request.model,
-                        id.to_string(),
-                        request.reasoning_effort.as_deref().unwrap_or("default"),
-                        request.user_agent,
-                        request.streaming,
-                        scheduling.as_ref().map(|d| serde_json::to_string(d).expect("finite scheduling scores")),
-                        request.subagent_kind,
-                        request.service_tier,
-                        request.endpoint,
-                        request.client_transport
-                    ],
-                )
-                .map_err(storage)?;
+            // Include routing metadata in the initial journal write. Readers
+            // must never observe a partially initialized inference record.
+            let request = routing.as_ref();
+            let status = if queued {
+                "queued"
+            } else if rejection.is_some() {
+                "rejected"
+            } else {
+                "running"
+            };
+            inner.write_request(
+                "INSERT INTO requests(
+                    id,started_at,finished_at,kind,action,account_id,account_name,group_id,group_name,
+                    status,duration_ms,error_code,wait_ms,key_id,key_name,model,reasoning_effort,
+                    user_agent,streaming,scheduling,subagent_kind,service_tier,endpoint,client_transport
+                ) VALUES(
+                    ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,
+                    (SELECT name FROM api_keys WHERE id=?14),?15,?16,?17,?18,?19,?20,?21,?22,?23
+                )",
+                params![
+                    id.to_string(),
+                    now,
+                    rejection.as_ref().map(|_|now),
+                    kind,
+                    action,
+                    account.as_ref().map(|a|a.id.to_string()),
+                    account.as_ref().map(|a|a.name.as_str()),
+                    group.as_ref().map(|g|g.id.to_string()),
+                    group.as_ref().map(|g|g.name.as_str()),
+                    status,
+                    rejection.as_ref().map(|_|0),
+                    rejection.as_ref().map(|e|e.code.as_str()),
+                    (!queued).then_some(0),
+                    key_id.map(|id|id.to_string()),
+                    request.map(|r|r.model.as_str()),
+                    request.map(|r|r.reasoning_effort.as_deref().unwrap_or("default")),
+                    request.and_then(|r|r.user_agent.as_deref()),
+                    request.map(|r|r.streaming),
+                    scheduling.as_ref().map(|d|serde_json::to_string(d).expect("finite scheduling scores")),
+                    request.and_then(|r|r.subagent_kind.as_deref()),
+                    request.and_then(|r|r.service_tier.as_deref()),
+                    request.and_then(|r|r.endpoint.as_deref()),
+                    request.and_then(|r|r.client_transport.as_deref()),
+                ],
+            ).map_err(storage)?;
         }
         if let Some(error) = rejection {
             return Err(error);
@@ -560,7 +625,10 @@ impl Operations {
             let cancellation = Arc::new(OnceLock::new());
             let deadline = tokio::time::Instant::now()
                 + Duration::from_secs(u64::from(inner.settings.queue_timeout_seconds));
+            let wake = Arc::new(tokio::sync::Notify::new());
             inner.pending.push_back(Pending {
+                bytes,
+                wake: wake.clone(),
                 routing,
                 id,
                 account: account_id,
@@ -570,8 +638,8 @@ impl Operations {
                 started,
                 cancellation: cancellation.clone(),
             });
-            inner.changed.notify_waiters();
             return Ok(Entry::Waiting(Waiter {
+                wake,
                 owner: self.clone(),
                 id,
                 started,

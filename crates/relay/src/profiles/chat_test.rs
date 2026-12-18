@@ -42,10 +42,10 @@ impl Profiles {
                 .ok_or_else(|| Error::new("INVALID_INPUT", "API Key 账户测试须指定模型。"))?;
             let work = async {
                 let config = self.upstream(id).await?;
-                let client = self.account_proxy(id).resolved().await?.client()?;
+                let proxy = self.account_proxy(id).resolved().await?;
                 crate::upstream::chat_test::run(
                     config,
-                    client,
+                    proxy,
                     id,
                     model,
                     reasoning_effort,

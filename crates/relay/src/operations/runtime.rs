@@ -49,6 +49,13 @@ pub struct NativeCapabilities {
     pub verification_errors: HashMap<String, String>,
 }
 impl NativeCapabilities {
+    fn invalidate(&mut self) {
+        self.stale = true;
+        self.verified_features.clear();
+        self.verified_model = None;
+        self.verification_errors.clear();
+    }
+
     fn is_stale(&self) -> bool {
         self.stale || crate::now_ms().saturating_sub(self.checked_at) > 3_600_000
     }
@@ -258,6 +265,7 @@ impl Operations {
     ) {
         let mut inner = self.inner.lock().unwrap();
         let h = inner.runtime.health.entry(account).or_default();
+        let previous_until = h.until;
         let code = result
             .as_ref()
             .err()
@@ -289,7 +297,10 @@ impl Operations {
             }
             _ => {}
         }
-        inner.changed.notify_waiters();
+        // A healthy completion releases its own slot during settlement.
+        if inner.runtime.health[&account].until != previous_until {
+            inner.changed.notify_waiters();
+        }
     }
     pub fn publish_capabilities(
         &self,
@@ -317,8 +328,10 @@ impl Operations {
                 c.provider == capabilities.provider && c.installation == capabilities.installation
             }) {
                 let error = capabilities.error_code;
+                let attempted_at = capabilities.checked_at;
                 capabilities = old.clone();
                 capabilities.stale = true;
+                capabilities.checked_at = attempted_at;
                 capabilities.error_code = error;
             }
         }
@@ -381,6 +394,24 @@ impl Operations {
         inner.changed.notify_waiters();
         Ok(())
     }
+    pub(crate) fn invalidate_native_catalogs(&self, sha: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        for catalog in inner.runtime.catalogs.values_mut() {
+            if catalog.installation != "api-key" && catalog.installation != sha {
+                catalog.invalidate();
+            }
+        }
+        inner.changed.notify_waiters();
+    }
+
+    pub(crate) fn needs_native_catalog(&self, id: Uuid, sha: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.runtime.catalogs.get(&id).is_none_or(|catalog| {
+            catalog.installation != sha
+                || (catalog.stale && crate::now_ms().saturating_sub(catalog.checked_at) >= 60_000)
+        })
+    }
+
     pub fn check_capability_generation(
         &self,
         account: Uuid,
@@ -398,9 +429,7 @@ impl Operations {
             .is_some_and(|c| c.installation != installation);
         if changed {
             if let Some(c) = inner.runtime.catalogs.get_mut(&account) {
-                c.stale = true;
-                c.verified_features.clear();
-                c.verified_model = None;
+                c.invalidate();
             }
             // Invalidate diagnostic evidence, not permission to use the native API.
         }

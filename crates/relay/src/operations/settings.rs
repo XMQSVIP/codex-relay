@@ -608,9 +608,20 @@ impl Operations {
     }
     pub fn snapshot(&self) -> Value {
         let inner = self.inner.lock().unwrap();
-        json!({"revision":inner.settings.revision,"globalLimit":inner.settings.effective_global_limit(),"globalLimitAuto":inner.settings.global_limit_auto,"manualGlobalLimit":inner.settings.global_limit,"accountCapacity":inner.settings.account_capacity(),"queueLimit":inner.settings.queue_limit,"queueTimeoutSeconds":inner.settings.queue_timeout_seconds,"nativeAffinityTtlHours":inner.settings.native_affinity_ttl_hours,"queued":inner.pending.len(),"active":Self::active_count(&inner,None,None),"storageHealthy":inner.storage_healthy,"draining":inner.draining,"retentionDays":inner.settings.retention_days,
+        let mut batch = super::quota::UsageBatch::default();
+        let mut snapshot = json!({"revision":inner.settings.revision,"globalLimit":inner.settings.effective_global_limit(),"globalLimitAuto":inner.settings.global_limit_auto,"manualGlobalLimit":inner.settings.global_limit,"accountCapacity":inner.settings.account_capacity(),"queueLimit":inner.settings.queue_limit,"queueTimeoutSeconds":inner.settings.queue_timeout_seconds,"nativeAffinityTtlHours":inner.settings.native_affinity_ttl_hours,"queued":inner.pending.len(),"active":Self::active_count(&inner,None,None),"storageHealthy":inner.storage_healthy,"draining":inner.draining,"retentionDays":inner.settings.retention_days,
             "groups":inner.settings.groups.iter().map(|g|{let mut value=serde_json::to_value(g).unwrap();value["active"]=Self::active_count(&inner,None,Some(g.id)).into();value["queued"]=Self::queued_count(&inner,None,Some(g.id)).into();value["memberCount"]=inner.settings.accounts.iter().filter(|a|a.belongs_to(g.id)).count().into();value}).collect::<Vec<_>>(),
-            "accounts":inner.settings.accounts.iter().map(|a|{let mut value=serde_json::to_value(a).unwrap();value["features"]=json!(a.allowed_features());value["locationStatus"]=self.locations.view(a.id,&a.location);value["proxyStatus"]=inner.proxy_changes.get(&a.id).map(|c|c.view()).unwrap_or_else(||json!({"state":"applied"}));value["active"]=Self::active_count(&inner,Some(a.id),None).into();value["queued"]=Self::queued_count(&inner,Some(a.id),None).into();value["health"]=runtime::health_view(&inner,a);value["quota"]=super::quota::view(&inner,a);value["capabilities"]=runtime::catalog_view(&inner,a.id);value}).collect::<Vec<_>>()})
+            "accounts":inner.settings.accounts.iter().map(|a|{let mut value=serde_json::to_value(a).unwrap();value["features"]=json!(a.allowed_features());value["locationStatus"]=self.locations.view(a.id,&a.location);value["proxyStatus"]=inner.proxy_changes.get(&a.id).map(|c|c.view()).unwrap_or_else(||json!({"state":"applied"}));value["active"]=Self::active_count(&inner,Some(a.id),None).into();value["queued"]=Self::queued_count(&inner,Some(a.id),None).into();value["health"]=runtime::health_view(&inner,a);value["quota"]=super::quota::view(&inner,a,&mut batch);value["capabilities"]=runtime::catalog_view(&inner,a.id);value}).collect::<Vec<_>>()});
+        drop(inner);
+        batch.fill(
+            self,
+            snapshot["accounts"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .map(|a| &mut a["quota"]),
+        );
+        snapshot
     }
 }
 

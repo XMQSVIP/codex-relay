@@ -21,11 +21,11 @@ impl Lease {
         super::scheduler::finished(&mut inner, self.id, status == "succeeded", error, None);
         inner.active.remove(&self.id);
         self.finished = true;
-        let result=inner.db.execute("UPDATE requests SET status=?1,finished_at=?2,duration_ms=?3,error_code=?4 WHERE id=?5 AND status='running'",params![status,crate::now_ms() as i64,self.started.elapsed().as_millis().min(i64::MAX as u128) as i64,error,self.id.to_string()]);
+        let result=inner.write_request("UPDATE requests SET status=?1,finished_at=?2,duration_ms=?3,error_code=?4 WHERE id=?5 AND status='running'",params![status,crate::now_ms() as i64,self.started.elapsed().as_millis().min(i64::MAX as u128) as i64,error,self.id.to_string()]);
         if result.is_err() {
             inner.storage_healthy = false;
         }
-        inner.changed.notify_waiters();
+        self.owner.capacity_changed(&inner);
         result.map_err(storage)?;
         Ok(())
     }

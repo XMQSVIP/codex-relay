@@ -74,6 +74,17 @@ pub(super) async fn start(
     Json(input): Json<Input>,
 ) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
     input.validate()?;
+    if input
+        .reasoning_effort
+        .as_deref()
+        .is_some_and(|effort| effort != "persistent" && !crate::responses::standard_effort(effort))
+        && state.profiles.is_api_key(id).await?
+    {
+        return Err(Error::new(
+            "INVALID_INPUT",
+            "该账户没有可用于验证扩展推理强度的原生目录。",
+        ));
+    }
     let cancel = state.shutdown.child_token();
     let guard = crate::inference::CancelOnDrop(cancel.clone());
     let (tx, rx) = mpsc::channel::<Value>(32);

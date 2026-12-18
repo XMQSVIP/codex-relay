@@ -69,13 +69,67 @@ where
 
 pub(super) type Link = Arc<Mutex<Option<Socket>>>;
 type Key = (Uuid, Uuid, Uuid, String, String);
+struct HttpClient {
+    route: String,
+    proxy: String,
+    client: reqwest::Client,
+    last_used: Instant,
+}
+
 #[derive(Default)]
 pub(crate) struct Connections {
+    clients: Mutex<HashMap<Uuid, HttpClient>>,
     links: Mutex<HashMap<Key, (Link, Instant)>>,
     catalogs: Mutex<HashMap<Uuid, Instant>>,
 }
 impl Connections {
+    pub(super) async fn client(
+        &self,
+        account: Uuid,
+        provider: &crate::provider::Provider,
+        proxy: &crate::app_server_proxy::ResolvedProxy,
+    ) -> Result<reqwest::Client> {
+        const MAX_CLIENTS: usize = 128;
+        let route = crate::operations::runtime::fingerprint(provider);
+        let proxy_id = proxy.fingerprint();
+        let mut clients = self.clients.lock().await;
+        if let Some(entry) = clients.get_mut(&account) {
+            if entry.route == route && entry.proxy == proxy_id {
+                entry.last_used = Instant::now();
+                return Ok(entry.client.clone());
+            }
+        }
+        // No credentials or permission decisions are cached. Headers are
+        // attached to individual requests after current route validation.
+        let client = proxy
+            .client_builder()?
+            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(4)
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|_| Error::new("LOCATION_PROXY", "无法创建上游连接。"))?;
+        if clients.len() >= MAX_CLIENTS && !clients.contains_key(&account) {
+            if let Some(old) = clients
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(id, _)| *id)
+            {
+                clients.remove(&old);
+            }
+        }
+        clients.insert(
+            account,
+            HttpClient {
+                route,
+                proxy: proxy_id,
+                client: client.clone(),
+                last_used: Instant::now(),
+            },
+        );
+        Ok(client)
+    }
     pub(crate) async fn invalidate(&self, account: Uuid) {
+        self.clients.lock().await.remove(&account);
         self.links.lock().await.retain(|k, _| k.0 != account);
         self.catalogs.lock().await.remove(&account);
     }
@@ -228,6 +282,7 @@ fn from_http(response: reqwest::Response, model_started_at: Option<u64>) -> Tran
 pub(super) async fn send(
     config: &Config,
     client: &reqwest::Client,
+    handshake_client: impl FnOnce() -> Result<reqwest::Client>,
     method: Method,
     path: &str,
     incoming: &HeaderMap,
@@ -278,7 +333,9 @@ pub(super) async fn send(
         }
         if socket.is_none() {
             let key = tokio_tungstenite::tungstenite::handshake::client::generate_key();
-            let response = client
+            // A rejected Upgrade may race with a peer closing that connection.
+            // Never lend it to the subsequent model POST or other pool users.
+            let response = handshake_client()?
                 .get(config.url("responses")?)
                 .version(reqwest::Version::HTTP_11)
                 .headers(forwarded.clone())
@@ -411,6 +468,110 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
+    async fn http_pool_reuses_only_the_current_account_route_and_proxy() {
+        use crate::app_server_proxy::{ProxyConfig, ProxyMode, ResolvedProxy};
+        use axum::extract::ConnectInfo;
+        use std::net::SocketAddr;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/",
+            get(|ConnectInfo(addr): ConnectInfo<SocketAddr>| async move { addr.to_string() }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let mut provider = super::super::Input {
+            base_url: url.clone(),
+            api_key: Some("fixture".into()),
+            transport: Transport::Http,
+        }
+        .validate(None)
+        .unwrap()
+        .provider();
+        let proxy = ProxyConfig {
+            mode: ProxyMode::Direct,
+            url: String::new(),
+        }
+        .resolved()
+        .await
+        .unwrap();
+        let connections = Connections::default();
+        let account = Uuid::new_v4();
+        async fn peer(client: reqwest::Client, url: &str) -> String {
+            client.get(url).send().await.unwrap().text().await.unwrap()
+        }
+        let first = peer(
+            connections
+                .client(account, &provider, &proxy)
+                .await
+                .unwrap(),
+            &url,
+        )
+        .await;
+        assert_eq!(
+            first,
+            peer(
+                connections
+                    .client(account, &provider, &proxy)
+                    .await
+                    .unwrap(),
+                &url
+            )
+            .await
+        );
+        assert_ne!(
+            first,
+            peer(
+                connections
+                    .client(Uuid::new_v4(), &provider, &proxy)
+                    .await
+                    .unwrap(),
+                &url
+            )
+            .await
+        );
+        provider.id.push_str("-changed");
+        let rotated = peer(
+            connections
+                .client(account, &provider, &proxy)
+                .await
+                .unwrap(),
+            &url,
+        )
+        .await;
+        assert_ne!(first, rotated);
+        let other = ResolvedProxy::default();
+        let switched = peer(
+            connections
+                .client(account, &provider, &other)
+                .await
+                .unwrap(),
+            &url,
+        )
+        .await;
+        assert_ne!(rotated, switched);
+        connections.invalidate(account).await;
+        assert_ne!(
+            switched,
+            peer(
+                connections
+                    .client(account, &provider, &other)
+                    .await
+                    .unwrap(),
+                &url
+            )
+            .await
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn cancelled_websocket_submission_discards_the_connection_with_unknown_outcome() {
         use futures_util::FutureExt;
         let (client, _peer) = tokio::io::duplex(64);
@@ -486,6 +647,7 @@ mod tests {
             let pending = send(
                 &config,
                 &client,
+                || Ok(client.clone()),
                 Method::POST,
                 "responses",
                 &headers,
@@ -627,6 +789,7 @@ mod tests {
             let mut result = send(
                 &config,
                 &client,
+                || Ok(client.clone()),
                 Method::POST,
                 "responses",
                 &headers,

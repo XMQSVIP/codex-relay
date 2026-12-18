@@ -44,7 +44,26 @@ pub fn inline_image(url: &str) -> Result<usize> {
     reader.decode().map_err(|_| invalid())?;
     Ok(bytes.len())
 }
+/// Count encoded bytes without allocating another full request buffer.
+pub(crate) fn json_size(value: &(impl serde::Serialize + ?Sized)) -> Result<usize> {
+    struct Size(usize);
+    impl std::io::Write for Size {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut size = Size(0);
+    serde_json::to_writer(&mut size, value)?;
+    Ok(size.0)
+}
 pub fn budget(value: &Value, text_limit: usize) -> Result<bool> {
+    Ok(budget_with_size(value, text_limit)?.0)
+}
+pub(crate) fn budget_with_size(value: &Value, text_limit: usize) -> Result<(bool, usize)> {
     fn walk(v: &Value, media: &mut usize, count: &mut usize, text: &mut usize) -> Result<()> {
         match v {
             Value::Object(map) => {
@@ -75,11 +94,8 @@ pub fn budget(value: &Value, text_limit: usize) -> Result<bool> {
     }
     let (mut media, mut count, mut text) = (0, 0, 0);
     walk(value, &mut media, &mut count, &mut text)?;
-    if media > MEDIA_LIMIT
-        || count > IMAGE_COUNT
-        || text > text_limit
-        || serde_json::to_vec(value)?.len() > BODY_LIMIT
-    {
+    let bytes = json_size(value)?;
+    if media > MEDIA_LIMIT || count > IMAGE_COUNT || text > text_limit || bytes > BODY_LIMIT {
         return Err(Error::new(
             "PAYLOAD_TOO_LARGE",
             &format!(
@@ -87,7 +103,7 @@ pub fn budget(value: &Value, text_limit: usize) -> Result<bool> {
             ),
         ));
     }
-    Ok(count > 0)
+    Ok((count > 0, bytes))
 }
 
 pub fn generated_image(encoded: &str) -> Result<()> {

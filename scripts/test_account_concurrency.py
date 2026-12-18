@@ -31,6 +31,7 @@ def main():
     parser.add_argument("--check-standby", action="store_true", help="also verify prewarming, 125s idle reuse and disabled-account cleanup")
     parser.add_argument("--capacity", action="store_true", help="also exercise 10 native accounts with 100 simultaneous synthetic requests")
     parser.add_argument("--check-cache-expiry", action="store_true", help="wait the real five-minute tool TTL and verify full-history rebuilding")
+    parser.add_argument("--upgrade-only", action="store_true", help="POSIX same-path replacement with active and parked turns")
     parser.add_argument("--desktop-cache-only", action="store_true", help="check three turns from an installed native client through the relay")
     parser.add_argument("--affinity-only", action="store_true", help="check two native accounts and per-frame thread isolation")
     parser.add_argument("--thread-reclamation-only", action="store_true")
@@ -171,6 +172,9 @@ def main():
     env.update(CODEX_HOME=str(home), SYNTHETIC_RELAY_KEY="SYNTHETIC_CONCURRENCY_ONLY", NO_PROXY="127.0.0.1,localhost")
     if args.thread_reclamation_only:
         env.update(BRIDGE_NATIVE_MAX_THREADS="3", BRIDGE_NATIVE_CONTEXT_BUDGET_MIB="32")
+    if args.upgrade_only:
+        from test_native_upgrade import prepare
+        launcher = prepare(work, installation, executable, env)
     log = (work / "gateway.log").open("wb")
     process = subprocess.Popen([str(executable), "serve", "--port", str(port), "--web-dir", "web"], cwd=work,
                                env=env, stdout=log, stderr=log, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -228,6 +232,11 @@ def main():
                 "groupIds": [GROUP], "maxConcurrency": 2})
         a = request("/api/api-keys", {"name": "user-a", "groupId": GROUP})["secret"]
         b = request("/api/api-keys", {"name": "user-b", "groupId": GROUP})["secret"]
+        if args.upgrade_only:
+            from test_native_upgrade import check
+            report["upgrade"] = check(work, launcher, request, wait, infer, seen, unblock, pool, a, calls, tool_wire)
+            print(json.dumps(report))
+            return
         if args.default_model_change_only:
             def standby_events():
                 return [json.loads(line) for line in (work / "gateway.log").read_text(encoding="utf-8").splitlines()
@@ -330,6 +339,10 @@ def main():
             print(json.dumps(report, ensure_ascii=False))
             return
         if args.group_continuation_only:
+            # Group membership is immutable during account maintenance. Wait
+            # for the asynchronous prewarm started by route activation.
+            wait(lambda: '"event":"native_standby_ready"' in (work / "gateway.log").read_text(encoding="utf-8")
+                 and request("/api/operations")["active"] == 0)
             for marker in ["concurrency-desktop", "concurrency-tool-C", "concurrency-tool-D"]:
                 unblock(marker)
             result = subprocess.run(["node", str(ROOT / "scripts/test_native_cache_websocket.mjs"),

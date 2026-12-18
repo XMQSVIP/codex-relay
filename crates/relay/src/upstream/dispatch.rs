@@ -27,7 +27,8 @@ pub(crate) struct Raw {
     pub path: String,
     query: Option<String>,
     pub headers: HeaderMap,
-    pub body: Bytes,
+    // Only multipart and bodyless methods retain wire bytes while queued.
+    body: Option<Bytes>,
     pub value: Value,
 }
 pub(crate) fn has_routes(state: &AdminState, access: &ClientAccess) -> bool {
@@ -47,9 +48,15 @@ impl Raw {
             path: path.into(),
             query: None,
             headers,
-            body: serde_json::to_vec(&value)?.into(),
+            body: None,
             value,
         })
+    }
+    fn take_body(&mut self) -> Result<Bytes> {
+        match self.body.take() {
+            Some(bytes) => Ok(bytes),
+            None => Ok(serde_json::to_vec(&self.value)?.into()),
+        }
     }
     async fn read(request: Request, path: String) -> Result<Self> {
         let (parts, body) = request.into_parts();
@@ -66,7 +73,8 @@ impl Raw {
         let (body, value) = if crate::http_media::is_json(&ct) {
             let value = crate::responses::decode_body(&body, encoding)?;
             headers.remove(header::CONTENT_ENCODING);
-            (serde_json::to_vec(&value)?.into(), value)
+            headers.remove(header::CONTENT_LENGTH);
+            (None, value)
         } else if path == "images/edits" {
             if !encoding.trim().is_empty() && !encoding.trim().eq_ignore_ascii_case("identity") {
                 return Err(Error::new(
@@ -104,7 +112,7 @@ impl Raw {
                     };
                 }
             }
-            (body, value)
+            (Some(body), value)
         } else {
             return Err(Error::new("UNSUPPORTED_MEDIA_TYPE", "请求须为 JSON。"));
         };
@@ -247,7 +255,12 @@ pub(crate) async fn prepare(
     } else {
         None
     };
-    let admission = state.operations.acquire_inference_on(
+    let bytes = match (&raw.body, &native_request) {
+        (Some(body), _) => body.len(),
+        (_, Some(request)) => request.body_bytes,
+        _ => crate::media::json_size(&raw.value)?,
+    };
+    let admission = state.operations.acquire_sized(
         access,
         RoutingRequest {
             id: context.id,
@@ -283,6 +296,7 @@ pub(crate) async fn prepare(
             },
         },
         pinned,
+        bytes,
     );
     if let Some(request) = native_request {
         state
@@ -343,14 +357,8 @@ pub(crate) async fn middleware(
         Ok(v) => v,
         Err(e) => return crate::client_api::client_error(e),
     };
-    if ["responses", "responses/compact"].contains(&raw.path.as_str())
-        && access.apply_fast_mode(&mut raw.value)
-    {
-        raw.body = match serde_json::to_vec(&raw.value) {
-            Ok(bytes) => bytes.into(),
-            Err(error) => return crate::client_api::client_error(error.into()),
-        };
-        raw.headers.remove(header::CONTENT_LENGTH);
+    if ["responses", "responses/compact"].contains(&raw.path.as_str()) {
+        access.apply_fast_mode(&mut raw.value);
     }
     let lease = match prepare(&state, &access, &context, &raw).await {
         Ok(v) => v,
@@ -363,11 +371,16 @@ pub(crate) async fn middleware(
     {
         return forward(state, access, context, raw, lease).await;
     }
-    let mut forwarded = Request::new(Body::from(raw.body));
+    let body = match raw.take_body() {
+        Ok(body) => body,
+        Err(error) => return crate::client_api::client_error(error),
+    };
+    let mut forwarded = Request::new(Body::from(body));
     *forwarded.method_mut() = raw.method;
     *forwarded.uri_mut() = uri;
     *forwarded.version_mut() = version;
     *forwarded.headers_mut() = raw.headers;
+    drop(raw.value);
     *forwarded.extensions_mut() = extensions;
     let mut context = context;
     context.admit(lease);
@@ -422,7 +435,7 @@ async fn retrieve(
                     path,
                     query: parts.uri.query().map(str::to_owned),
                     headers: parts.headers,
-                    body: Bytes::new(),
+                    body: Some(Bytes::new()),
                     value: json!({"model":binding.model}),
                 },
                 lease,
@@ -467,7 +480,7 @@ pub(crate) async fn forward(
     state: Arc<AdminState>,
     access: ClientAccess,
     context: RequestContext,
-    raw: Raw,
+    mut raw: Raw,
     lease: Lease,
 ) -> Response {
     let account = lease.account_id.unwrap();
@@ -489,12 +502,11 @@ pub(crate) async fn forward(
         if config.provider() != provider {
             return Err(Error::new("ROUTE_CHANGED", "上游配置已改变，请重新请求。"));
         }
+        let proxy = state.operations.account_proxy(account).resolved().await?;
         let client = state
-            .operations
-            .account_proxy(account)
-            .resolved()
-            .await?
-            .client()?;
+            .upstream_connections
+            .client(account, &provider, &proxy)
+            .await?;
         let binding = Binding {
             native_tools: false,
             account,
@@ -511,13 +523,15 @@ pub(crate) async fn forward(
             .query
             .as_ref()
             .map(|query| format!("{}?{query}", raw.path));
+        let body = raw.take_body()?;
         let transfer = transport::send(
             &config,
             &client,
+            || proxy.client(),
             raw.method.clone(),
             path_with_query.as_deref().unwrap_or(&raw.path),
             &raw.headers,
-            raw.body.clone(),
+            body,
             &raw.value,
             &binding,
             previous.as_ref(),

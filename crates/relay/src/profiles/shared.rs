@@ -49,8 +49,9 @@ impl Profiles {
                     .any(|t| t["type"] == "image_generation");
             // These settings affect process startup. Request instructions, tools,
             // keys and histories instead belong exclusively to individual threads.
-            let key = warm::digest(&json!({"installation":installation,"proxy":proxy,
-                        "images":images,"model":(!crate::native_cache::enabled()).then_some(&job.model),"oauth":oauth,"location":location}))?;
+            let key_for = |installation: &crate::installation::Installation| warm::digest(&json!({"installation":installation,"proxy":proxy,
+                        "images":images,"model":(!crate::native_cache::enabled()).then_some(&job.model),"oauth":oauth,"location":location}));
+            let current_key = key_for(&installation)?;
             let bytes = if crate::native_cache::enabled() {
                 responses::reservation_bytes(None, &job.access, request, history, None)?
             } else {
@@ -74,10 +75,20 @@ impl Profiles {
                 let mut matches = std::collections::HashMap::new();
                 let retained = if crate::native_cache::enabled() {
                     self.continuations
-                        .find(job.account, &job.access, request, history, &key)?
+                        .find(job.account, &job.access, request, history, |backend, saved| {
+                            let old = &backend.installation;
+                            // Only a matching, still-owned tool reply may finish on an
+                            // older generation. Recompute every other startup setting.
+                            Ok(*saved == current_key || (
+                                old.manually_configured == installation.manually_configured
+                                && (!old.manually_configured || old.app_server_executable == installation.app_server_executable)
+                                && *saved == key_for(old)?
+                            ))
+                        })?
                 } else {
                     None
                 };
+                let key = retained.as_ref().map_or(current_key, |e| e.key);
                 for backend in backends {
                     let sessions = backend
                         .response_worker
@@ -147,6 +158,12 @@ impl Profiles {
                 } else {
                     false
                 };
+                if key != current_key && (!reused || !retained.as_ref().is_some_and(|entry|
+                    worker.as_ref().is_some_and(|host| host.pid == entry.pid))) {
+                    // The original turn expired during selection. Never start a
+                    // different process under the old identity or replay its turn.
+                    return Err(cancelled());
+                }
                 if !reused {
                     if let Some(backend) = worker.as_ref() {
                         if let Some(state) = backend.response_worker.lock().unwrap().as_ref() {

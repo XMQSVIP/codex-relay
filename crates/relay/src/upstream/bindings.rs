@@ -78,7 +78,7 @@ fn save_scoped(
             }
         }
         tx.execute("INSERT INTO response_affinities(owner,group_id,model,fingerprint,account,binding,expires) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(owner,group_id,model,fingerprint) DO UPDATE SET binding=excluded.binding,account=excluded.account,expires=excluded.expires",params![access.key_id.to_string(),access.group_id.to_string(),binding.model,format!("{scope}:{id}"),binding.account.to_string(),serde_json::to_string(binding)?,(crate::now_ms()+30*86_400_000) as i64]).map_err(storage)?;
-        let bytes: i64=tx.query_row("SELECT COALESCE(SUM(length(binding)+length(fingerprint)+160),0) FROM response_affinities",[],|r|r.get(0)).map_err(storage)?;
+        let bytes: i64=tx.query_row("SELECT bytes FROM response_affinity_usage WHERE id=1",[],|r|r.get(0)).map_err(storage)?;
         let budget=std::env::var("BRIDGE_RESPONSE_BINDING_BYTES").ok().and_then(|v|v.parse::<i64>().ok()).unwrap_or(1024*1024*1024);
         if bytes>budget { return Err(Error::new("RESPONSE_STORAGE_FULL","账户绑定存储容量已满。")); }
         tx.commit().map_err(storage)

@@ -9,14 +9,16 @@ use serde_json::{Value, json};
 // Both checks share the same bounded lookup. Ordinary requests need no RPC.
 pub(super) async fn verify(rpc: &Rpc, request: &Request) -> Result<()> {
     let ultrafast = request.service_tier.as_deref() == Some("ultrafast");
-    let persistent = request.reasoning["effort"] == "persistent";
-    if !ultrafast && !persistent {
+    let extension = request.reasoning["effort"]
+        .as_str()
+        .filter(|value| !super::standard_effort(value));
+    if !ultrafast && extension.is_none() {
         return Ok(());
     }
     let effort_error = || {
         Error::new(
             "REASONING_EFFORT_UNAVAILABLE",
-            "当前原生模型目录未声明支持 persistent，请刷新账户模型目录或选择其他推理强度。",
+            "当前原生模型目录未声明所选推理强度，请刷新账户模型目录或选择其他推理强度。",
         )
     };
     let unavailable = || {
@@ -42,11 +44,11 @@ pub(super) async fn verify(rpc: &Rpc, request: &Request) -> Result<()> {
                 .iter()
                 .find(|model| model["model"] == request.model || model["id"] == request.model)
             {
-                if persistent
+                if let Some(effort) = extension
                     && !model["supportedReasoningEfforts"]
                         .as_array()
                         .is_some_and(|efforts| {
-                            efforts.iter().any(|v| v["reasoningEffort"] == "persistent")
+                            efforts.iter().any(|v| v["reasoningEffort"] == effort)
                         })
                 {
                     return Err(effort_error());
@@ -135,11 +137,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persistent_checks_the_effective_effort_and_both_capabilities_on_the_same_model() {
-        for (effort, tier, expected) in [
-            ("persistent", "ultrafast", None),
-            ("high", "ultrafast", Some("REASONING_EFFORT_UNAVAILABLE")),
-            ("persistent", "priority", Some("SERVICE_TIER_UNAVAILABLE")),
+    async fn extensions_check_the_effective_effort_and_tier_on_the_same_model() {
+        for (requested, effort, tier, expected) in [
+            ("persistent", "persistent", "ultrafast", None),
+            (
+                "persistent",
+                "high",
+                "ultrafast",
+                Some("REASONING_EFFORT_UNAVAILABLE"),
+            ),
+            (
+                "persistent",
+                "persistent",
+                "priority",
+                Some("SERVICE_TIER_UNAVAILABLE"),
+            ),
+            ("deep-v2", "deep-v2", "ultrafast", None),
+            (
+                "invalid",
+                "high",
+                "ultrafast",
+                Some("REASONING_EFFORT_UNAVAILABLE"),
+            ),
         ] {
             let (client, server) = tokio::io::duplex(8192);
             let (r, w) = tokio::io::split(client);
@@ -155,7 +174,7 @@ mod tests {
                 let frame: Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(frame["method"], "model/list");
                 let result = json!({"data":[
-                    {"model":"other","supportedReasoningEfforts":[{"reasoningEffort":"persistent"}]},
+                    {"model":"other","supportedReasoningEfforts":[{"reasoningEffort":requested}]},
                     {"model":"gpt-6.3-astra","supportedReasoningEfforts":[{"reasoningEffort":effort}],"serviceTiers":[{"id":tier}]}
                 ]});
                 w.write_all(format!("{}\n", json!({"id":frame["id"],"result":result})).as_bytes())
@@ -164,11 +183,11 @@ mod tests {
             });
             let request = Request::parse(json!({"model":"gpt-6.3-astra","service_tier":"ultrafast",
                 "reasoning":{"context":"all_turns","effort":"low"},"input":[{"role":"user","content":"hi"},
-                    {"type":"configuration_update","reasoning":{"effort":"persistent"}}]})).unwrap();
+                    {"type":"configuration_update","reasoning":{"effort":requested}}]})).unwrap();
             let effective = request.with_history(&request.input).unwrap();
             let mut turn = json!({});
             effective.apply_turn(&mut turn);
-            assert_eq!(turn["effort"], "persistent");
+            assert_eq!(turn["effort"], requested);
             assert_eq!(
                 verify(&rpc, &effective)
                     .await

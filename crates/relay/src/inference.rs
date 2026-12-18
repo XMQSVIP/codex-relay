@@ -103,7 +103,7 @@ pub async fn start(
     let client_payload = request.client_payload()?;
     let lease = state
         .operations
-        .acquire_inference(
+        .acquire_sized(
             &access,
             crate::operations::RoutingRequest {
                 id: Uuid::new_v4(),
@@ -117,6 +117,8 @@ pub async fn start(
                 },
                 ..Default::default()
             },
+            None,
+            crate::media::json_size(&request)?,
         )
         .await?;
     let account = lease

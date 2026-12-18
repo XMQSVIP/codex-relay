@@ -7,10 +7,12 @@ import type {
   AccountQuota,
   SchedulingDecision,
   RequestRecord,
+  RequestPage,
   UsageRanking,
   Statistics,
   Installation,
   InstallationError,
+  InstallationCheckedAt,
   ManagedCodex,
 } from '../contracts/admin';
 export type { AccountBackup, AccountBatchResult, ModelCatalog } from '../contracts/admin';
@@ -23,6 +25,7 @@ export type {
   AccountQuota,
   SchedulingDecision,
   RequestRecord,
+  RequestPage,
   UsageRanking,
   Statistics,
 };
@@ -64,6 +67,7 @@ export interface Overview {
   busy: boolean;
   installation: Installation | null;
   installationError: InstallationError;
+  installationCheckedAt: InstallationCheckedAt;
   managedCodex: ManagedCodex;
   desktop: {
     inferenceEnabled?: boolean;

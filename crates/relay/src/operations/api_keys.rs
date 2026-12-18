@@ -155,11 +155,8 @@ fn model_name(model: &str) -> bool {
 pub(super) fn validate_access(inner: &super::Inner, access: &ClientAccess) -> Result<ApiKeyView> {
     let key = inner
         .db
-        .query_row(
-            &format!("SELECT {COLUMNS} FROM api_keys WHERE id=?1"),
-            [access.key_id.to_string()],
-            decode,
-        )
+        .prepare_cached(&format!("SELECT {COLUMNS} FROM api_keys WHERE id=?1"))
+        .and_then(|mut stmt| stmt.query_row([access.key_id.to_string()], decode))
         .optional()
         .map_err(storage)?
         .ok_or_else(invalid_key)?;

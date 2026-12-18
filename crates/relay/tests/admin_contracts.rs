@@ -213,6 +213,21 @@ async fn management_responses_cover_console_contract_variants() {
     )
     .unwrap();
     let populated = call(&app, &stats_path, None).await;
+    let page = call(
+        &app,
+        &format!("{stats_path}&recordsOnly=true&page=99"),
+        None,
+    )
+    .await;
+    assert_eq!(page["records"], populated["records"]);
+    assert_eq!(
+        page["summary"],
+        json!({"total":populated["summary"]["total"]})
+    );
+    assert_eq!(page["page"], 1);
+    for field in ["trend", "keyUsage", "accountUsage", "modelUsage"] {
+        assert!(page.get(field).is_none());
+    }
     assert_eq!(empty["records"].as_array().unwrap().len(), 0);
     assert_eq!(populated["records"].as_array().unwrap().len(), 3);
     assert_eq!(populated["summary"]["inputTokens"], 100);
@@ -315,7 +330,17 @@ async fn management_responses_cover_console_contract_variants() {
     let corpus = json!({
         "modelCatalog": model_catalog,
         "overviewInstallation": overview["installation"],
-        "installationError": overview.get("installationError").expect("startup check result"),
+        "installationError": overview.get("installationError").expect("installation check result"),
+        "installationCheckedAt": overview.get("installationCheckedAt").expect("last installation check"),
+        "runtimeClient": codex_relay::profiles::RuntimeClient {
+            pid: 42,
+            app_server_version: Some("codex-cli 0.179.0-alpha.5.1".into()),
+            app_server_sha256: "runtime-fixture".into(),
+            client_info: codex_relay::installation::NativeClientInfo {
+                name: "codex_desktop".into(), title: "Codex Desktop".into(), version: "26.1215.22330".into()
+            },
+            user_agent: None
+        },
         "managedCodex": overview["managedCodex"],
         "installations": installations,
         "debugSettings":[{"name":"off","value":debug_off},{"name":"on","value":debug_on},{"name":"disabled","value":debug_disabled}],
@@ -326,6 +351,7 @@ async fn management_responses_cover_console_contract_variants() {
         "accountImport":imported,
         "accounts": overview["accounts"],
         "quotas": quotas,
+        "requestPage":page,
         "statistics": [{"name":"empty","value":empty},{"name":"populated","value":populated}],
     });
     if let Some(output) = std::env::var_os("BRIDGE_ADMIN_CONTRACT_OUTPUT") {

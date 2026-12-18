@@ -123,19 +123,8 @@ pub(super) async fn activate_locked(
 
 /// Start one worker for each configured account after the service is listening.
 pub(super) fn start_enabled(state: &Arc<AdminState>) {
-    for account in state.operations.snapshot()["accounts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
-        if account["enabled"] == true
-            && account["route"].is_object()
-            && let Some(id) = account["id"]
-                .as_str()
-                .and_then(|id| Uuid::parse_str(id).ok())
-        {
-            schedule_start(state, id);
-        }
+    for id in state.operations.enabled_route_ids() {
+        schedule_start(state, id);
     }
 }
 
@@ -175,7 +164,10 @@ async fn ensure_started(state: &Arc<AdminState>, id: Uuid) -> Result<()> {
         || state.operations.account_scheduling_enabled(id).ok() != Some(true)
         || state.operations.configured_provider(id).is_none()
         || state.profiles.is_api_key(id).await.unwrap_or(true)
-        || state.profiles.has_ready_response(id).await
+        || state
+            .profiles
+            .has_ready_response(id, &state.operations)
+            .await
     {
         return Ok(());
     }
@@ -199,14 +191,7 @@ pub(super) fn maintain_enabled(state: &Arc<AdminState>) {
             let Some(state) = weak.upgrade() else {
                 break;
             };
-            let ids: Vec<_> = state.operations.snapshot()["accounts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|a| a["enabled"] == true)
-                .filter_map(|a| a["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()))
-                .collect();
-            for id in ids {
+            for id in state.operations.enabled_route_ids() {
                 if shutdown.is_cancelled() {
                     break;
                 }

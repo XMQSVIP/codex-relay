@@ -92,6 +92,14 @@ export const accountSubscriptionSchema = z.object({
   errorCode: z.string().nullable().optional(),
 });
 
+export const runtimeClientSchema = z.object({
+  pid: z.number(),
+  clientInfo: z.object({ name: z.string(), title: z.string(), version: z.string() }),
+  userAgent: z.string().nullable(),
+  appServerVersion: z.string().nullable(),
+  appServerSha256: z.string().min(1),
+});
+
 export const accountSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -124,15 +132,7 @@ export const accountSchema = z.object({
     .nullable()
     .optional(),
   planType: z.string().nullable().optional(),
-  clients: z
-    .array(
-      z.object({
-        pid: z.number(),
-        clientInfo: z.object({ name: z.string(), title: z.string(), version: z.string() }),
-        userAgent: z.string().nullable(),
-      }),
-    )
-    .optional(),
+  clients: z.array(runtimeClientSchema).optional(),
 });
 
 export const accountQuotaSchema = z.object({
@@ -334,6 +334,10 @@ export type SchedulingDecision = z.infer<typeof schedulingDecisionSchema>;
 export type RequestRecord = z.infer<typeof requestRecordSchema>;
 export type UsageRanking = z.infer<typeof usageRankingSchema>;
 export type Statistics = z.infer<typeof statisticsSchema>;
+export const requestPageSchema = statisticsSchema
+  .pick({ from: true, to: true, hours: true, page: true, pageSize: true, records: true })
+  .extend({ summary: statisticsSchema.shape.summary.pick({ total: true }) });
+export type RequestPage = z.infer<typeof requestPageSchema>;
 
 export const accountBackupSchema = z.object({
   format: z.literal('codex-relay-accounts'),
@@ -393,6 +397,8 @@ export const installationSchema = installationPathsSchema.extend({
 });
 export type InstallationPaths = z.infer<typeof installationPathsSchema>;
 export type Installation = z.infer<typeof installationSchema>;
+export const installationCheckedAtSchema = z.number().int().nonnegative().nullable();
+export type InstallationCheckedAt = z.infer<typeof installationCheckedAtSchema>;
 export const installationErrorSchema = z
   .object({ code: z.string(), message: z.string() })
   .nullable();

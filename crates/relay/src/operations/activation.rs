@@ -90,6 +90,18 @@ impl Operations {
         Self::save(&mut inner, next, revision)
     }
 
+    pub(crate) fn enabled_route_ids(&self) -> Vec<Uuid> {
+        self.inner
+            .lock()
+            .unwrap()
+            .settings
+            .accounts
+            .iter()
+            .filter(|a| a.enabled && a.route.is_some())
+            .map(|a| a.id)
+            .collect()
+    }
+
     pub(crate) fn account_scheduling_enabled(&self, id: Uuid) -> Result<bool> {
         let inner = self.inner.lock().unwrap();
         inner
@@ -135,6 +147,9 @@ impl Operations {
 
     pub(crate) async fn wait_for_disabled_account_idle(&self, id: Uuid) -> bool {
         loop {
+            let idle = self.idle.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -152,7 +167,7 @@ impl Operations {
                     return true;
                 }
             }
-            notified.await;
+            tokio::select! { _ = notified => {}, _ = idle => {} }
         }
     }
 }

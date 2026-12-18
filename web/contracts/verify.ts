@@ -4,6 +4,8 @@ import { z } from 'zod';
 import {
   installationSchema,
   installationErrorSchema,
+  installationCheckedAtSchema,
+  runtimeClientSchema,
   managedCodexSchema,
   debugSettingsSchema,
   nativeCapabilitiesSchema,
@@ -14,6 +16,7 @@ import {
   accountSchema,
   accountQuotaSchema,
   statisticsSchema,
+  requestPageSchema,
   accountBackupSchema,
   accountBatchResultSchema,
 } from './admin.ts';
@@ -23,6 +26,8 @@ const cases = <T extends z.ZodType>(schema: T) =>
 const corpusSchema = z.object({
   overviewInstallation: installationSchema.nullable(),
   installationError: installationErrorSchema,
+  installationCheckedAt: installationCheckedAtSchema,
+  runtimeClient: runtimeClientSchema,
   managedCodex: managedCodexSchema,
   modelCatalog: modelCatalogSchema,
   installations: cases(installationSchema),
@@ -39,6 +44,7 @@ const corpusSchema = z.object({
   accounts: z.array(accountSchema).min(3),
   quotas: cases(accountQuotaSchema),
   statistics: cases(statisticsSchema),
+  requestPage: requestPageSchema,
 });
 
 const path = process.argv[2];
@@ -52,6 +58,8 @@ if (!result.success) {
 }
 const corpus = result.data;
 assert.equal(corpus.installationError, null);
+assert.equal(corpus.runtimeClient.appServerVersion, 'codex-cli 0.179.0-alpha.5.1');
+assert.equal(corpus.runtimeClient.appServerSha256, 'runtime-fixture');
 const desktop = corpus.installations.find((row) => row.name === 'automatic')?.value;
 assert.equal(desktop?.nativeClientInfo?.version, '26.1209.22210');
 assert.equal(desktop?.appServerVersion, 'codex-cli 0.177.1');

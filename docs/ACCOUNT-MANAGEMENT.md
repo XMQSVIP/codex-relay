@@ -64,7 +64,7 @@ API Key 直连保留 `context_management` 等请求参数，由上游决定支�
 
 账户列表的对话图标和账户详情中的“测试对话”打开临时窗口，默认填入 `ciallo`，推理强度优先选择 `low`，当前模型目录未列出该选项时使用“默认”。选择模型后按账户有效能力目录显示可选强度，目录缺失或过期时显示通用选项，点击发送才发起请求。支持选择或输入模型、选择推理强度、流式文本、多轮续聊、停止生成和清空。“糖果题”和“牛奶题”快捷按钮会立即发送完整预设题目，使用当前模型和推理强度；生成中禁用快捷按钮与强度选择。显示实际模型、首响、总耗时与已知 Token；未返回的统计显示“—”。关闭或按 Esc 取消当前请求并清空窗口内容，不显示用量消耗提示。
 
-`POST /api/accounts/{id}/chat-test` 仅允许管理员调用，输入为可选 `model`、`reasoningEffort` 和交替的 `messages: [{role, content}]`，最后一条必须为 user。`reasoningEffort` 可为 `none/minimal/low/medium/high/xhigh/max/ultra/persistent`（另接受原生协议值 `disabled`），省略或 null 时不向上游指定推理强度；原生与 API Key 账户均传递所选值。固定使用路径指定账户及其代理，不重试其他账户，不启用或修改路由；遵守维护互斥与并发限制。最多 16 轮、单条 32 KiB、总文本 48 KiB，沿用管理 API 的 64 KiB 请求体限制。回复最多 1 MiB，执行超时五分钟。SSE 发送 ready/delta/done/error，成功终态在执行清理和统计结算后发送。失败或停止的轮次仅用于窗口展示，不加入后续历史；切换模型前清空对话。测试模型下拉框展示账户完整目录并保留手动输入模型 ID 的入口；默认发送内容为 `ciallo`，清空对话后恢复这句。
+`POST /api/accounts/{id}/chat-test` 仅允许管理员调用，输入为可选 `model`、`reasoningEffort` 和交替的 `messages: [{role, content}]`，最后一条必须为 user。`reasoningEffort` 可为 `none/minimal/low/medium/high/xhigh/max/ultra/persistent`（另接受原生协议值 `disabled`），省略或 null 时不向上游指定推理强度。原生账户还可使用模型目录中声明的新增等级，界面直接显示未知等级的标识符，发送前由对应进程校验。API Key 账户测试使用上述固定等级。固定使用路径指定账户及其代理，不重试其他账户，不启用或修改路由；遵守维护互斥与并发限制。最多 16 轮、单条 32 KiB、总文本 48 KiB，沿用管理 API 的 64 KiB 请求体限制。回复最多 1 MiB，执行超时五分钟。SSE 发送 ready/delta/done/error，成功终态在执行清理和统计结算后发送。失败或停止的轮次仅用于窗口展示，不加入后续历史；切换模型前清空对话。测试模型下拉框展示账户完整目录并保留手动输入模型 ID 的入口；默认发送内容为 `ciallo`，清空对话后恢复这句。
 
 对话内容仅保留在浏览器及当前请求内存，不写入响应存储、粘性缓存或失败正文。请求记录仅保存 `chat_test` 标记及账户、状态、耗时、用量等元数据。原生账户使用独立临时实例、ephemeral 线程，关闭原生历史和提示词遥测，日志放在清理后删除的临时目录；API Key 账户使用独立上游连接、完整内存历史与 `store:false`，不保存响应绑定。此约定是本程序的存储行为，上游服务的数据处理仍由其自身控制。
 
@@ -141,7 +141,7 @@ node scripts/cargo-with-memory.mjs test --locked --test account_management nativ
 
 ## 实例客户端身份
 
-账户列表展示运行实例实际使用的客户端名称与版本，详情展示每个实例的 PID、`clientInfo.name/title/version` 和原生初始化返回的 User-Agent。数据取自实例初始化时发送的 clientInfo；不会以最新安装版本替代已有实例的身份。多实例分别列出，正在推理时也可读取；未运行时明确显示无运行实例。此信息只读，不改变客户端身份或发送模型请求。
+账户列表展示运行实例实际使用的客户端名称与版本，详情展示每个实例的 PID、启动时的后端版本、`clientInfo.name/title/version` 和原生初始化返回的 User-Agent。数据取自实例初始化时发送的 clientInfo；不会以最新安装版本替代已有实例的身份。多实例分别列出，正在推理时也可读取；未运行时明确显示无运行实例。此信息只读，不改变客户端身份或发送模型请求。
 
 
 ## 账户代理摘要

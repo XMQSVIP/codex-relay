@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
-import type { Statistics } from '../api';
+import type { RequestPage, Statistics } from '../api';
 import { dateBounds } from '../dateRange';
 import { goTo } from '../navigation';
 
@@ -16,6 +16,7 @@ export interface StatisticsExtraFilters {
 }
 
 interface StatisticsQuery {
+  recordsOnly: boolean;
   token: string;
   startDate: string;
   endDate: string;
@@ -32,6 +33,7 @@ interface StatisticsQuery {
 // Each query owns its controller and next poll. Changing filters, clearing
 // records or unmounting must prevent an older response from restoring stale data.
 export function useStatisticsData({
+  recordsOnly,
   token,
   startDate,
   endDate,
@@ -48,7 +50,7 @@ export function useStatisticsData({
   const [manualRefresh, setManualRefresh] = useState(0);
   const [recordsVersion, setRecordsVersion] = useState(0);
   const refreshSeconds = STATISTICS_REFRESH_SECONDS;
-  const [data, setData] = useState<Statistics | null>(null);
+  const [data, setData] = useState<Statistics | RequestPage | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   useEffect(() => {
@@ -69,6 +71,7 @@ export function useStatisticsData({
       page: String(page),
       pageSize: String(pageSize),
     });
+    if (recordsOnly) params.set('recordsOnly', 'true');
     for (const [key, value] of Object.entries({
       groupId,
       accountId,
@@ -84,7 +87,7 @@ export function useStatisticsData({
       if (value) params.set(key, value);
     const load = async () => {
       try {
-        const next = await api<Statistics>(
+        const next = await api<Statistics | RequestPage>(
           token,
           `/statistics?${params}`,
           undefined,
@@ -114,6 +117,7 @@ export function useStatisticsData({
       clearTimeout(timer);
     };
   }, [
+    recordsOnly,
     token,
     startDate,
     endDate,
@@ -140,7 +144,8 @@ export function useStatisticsData({
     setRecordsVersion((value) => value + 1);
   };
   return {
-    data,
+    data: data && 'trend' in data ? data : null,
+    pageData: data,
     error,
     loading,
     invalidateRecords,

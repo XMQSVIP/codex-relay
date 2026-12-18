@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 #[derive(Clone)]
 pub struct Request {
+    pub(crate) body_bytes: usize,
     pub(super) original: std::sync::Arc<Value>,
     pub(super) routing_cache_key: Option<[u8; 32]>,
     pub(crate) client_session: Option<[u8; 32]>,
@@ -186,7 +187,7 @@ impl Request {
             v["tool_choice"].clone()
         };
         let top_level_tools = super::tool_catalog::parse(&v["tools"])?;
-        crate::media::budget(&v, crate::media::BODY_LIMIT)?;
+        let (_, body_bytes) = crate::media::budget_with_size(&v, crate::media::BODY_LIMIT)?;
         let input = normalize_input(&v["input"])?;
         let compact = input
             .iter()
@@ -270,6 +271,7 @@ impl Request {
             ));
         }
         Ok(Self {
+            body_bytes,
             original,
             routing_cache_key,
             client_session: None,
@@ -422,18 +424,22 @@ impl Request {
 /// The official client can expand persistent into developer context and a
 /// disabled wire effort. Preserve that form to avoid injecting the mode twice.
 pub(crate) fn valid_effort(value: &str) -> bool {
+    // Identifiers are also recorded in request metadata. Accept only bounded,
+    // printable tokens here. The live native catalog authorizes extensions.
+    value.len() <= 64
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+
+pub(crate) fn standard_effort(value: &str) -> bool {
     matches!(
         value,
-        "none"
-            | "minimal"
-            | "low"
-            | "medium"
-            | "high"
-            | "xhigh"
-            | "max"
-            | "ultra"
-            | "persistent"
-            | "disabled"
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "disabled"
     )
 }
 

@@ -963,14 +963,18 @@ async fn websocket_preference_reuses_connection_and_only_falls_back_on_unsupport
     assert_eq!(v["vendor"], 7);
     assert_eq!(f.upstream.sockets.load(Ordering::SeqCst), 1);
     f.upstream.ws_status.store(404, Ordering::SeqCst);
-    let (s, v) = f
-        .json(
-            "/v1/responses",
-            json!({"model":"test-model","input":"fallback"}),
-        )
-        .await;
-    assert_eq!(s, StatusCode::OK);
-    assert_eq!(v["upstream_extension"]["kept"], true);
+    let calls = f.upstream.calls.lock().unwrap().len();
+    for turn in 1..=8 {
+        let (s, v) = f
+            .json(
+                "/v1/responses",
+                json!({"model":"test-model","input":"fallback"}),
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "fallback {turn}: {v}");
+        assert_eq!(v["upstream_extension"]["kept"], true);
+        assert_eq!(f.upstream.calls.lock().unwrap().len(), calls + turn);
+    }
     f.upstream.ws_status.store(401, Ordering::SeqCst);
     let count = f.upstream.calls.lock().unwrap().len();
     let r = f

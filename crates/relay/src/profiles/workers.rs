@@ -62,6 +62,8 @@ impl Profiles {
             if backend.alive().await {
                 clients.push(super::RuntimeClient {
                     pid: backend.pid,
+                    app_server_version: backend.installation.app_server_version.clone(),
+                    app_server_sha256: backend.installation.app_server_sha256.clone(),
                     client_info: backend.client_info.clone(),
                     user_agent: backend.user_agent.clone(),
                 });
@@ -70,6 +72,37 @@ impl Profiles {
         clients.sort_by_key(|client| client.pid);
         clients
     }
+    /// Selection owns the slot until its activity lease is registered. Never
+    /// enqueue a writer behind an active turn: a parked callback still needs a
+    /// read lease to finish on the same process.
+    pub(crate) async fn drain_outdated(&self, current: &installation::Installation) {
+        self.continuations.set_runtime(current);
+        let mut pools = self.response_slots.lock().await.clone();
+        for (id, primary) in self.slots.lock().await.iter() {
+            pools.entry(*id).or_insert_with(|| vec![primary.clone()]);
+        }
+        for (id, pool) in pools {
+            for slot in pool {
+                let Ok(mut worker) = slot.try_lock() else {
+                    continue;
+                };
+                let Some(backend) = worker.as_ref() else {
+                    continue;
+                };
+                if backend.installation.same_runtime(current)
+                    || backend.installation.prepared_at.as_u64() > current.prepared_at.as_u64()
+                    || self.require_no_login(id).is_err()
+                    || backend.response_activity.try_write().is_err()
+                {
+                    continue;
+                }
+                if let Err(error) = super::warm::stop_owned(&mut worker).await {
+                    eprintln!("outdated_worker_cleanup_failed: {id} {}", error.code);
+                }
+            }
+        }
+    }
+
     pub(crate) async fn has_worker(&self, id: uuid::Uuid) -> bool {
         let mut slots = self
             .response_slots
@@ -111,7 +144,12 @@ impl Profiles {
         let slot = self.slot(id).await?;
         let mut worker = slot.lock().await;
         if let Some(backend) = worker.as_ref() {
-            if backend.response_worker.lock().unwrap().is_none() && backend.alive().await {
+            if backend.response_worker.lock().unwrap().is_none()
+                && backend.alive().await
+                && backend
+                    .installation
+                    .same_runtime(&installation::read_with_refresh().await?)
+            {
                 return Ok(());
             }
             if backend.response_activity.try_write().is_err() {
@@ -302,6 +340,32 @@ impl Profiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn upgrade_waits_for_activity_and_skips_locked_or_current_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = Profiles::open(dir.path().join("accounts")).await.unwrap();
+        let id = profiles.create("upgrade").await.unwrap().id;
+        let slot = profiles.slot(id).await.unwrap();
+        let backend = Arc::new(Backend::test_backend());
+        *slot.lock().await = Some(backend.clone());
+        let mut replacement = backend.installation.clone();
+        replacement.prepared_at = 2.into();
+        profiles.drain_outdated(&replacement).await;
+        assert!(backend.alive().await);
+        replacement.app_server_sha256 = "changed".into();
+        let locked = slot.lock().await;
+        profiles.drain_outdated(&replacement).await;
+        drop(locked);
+        let active = backend.response_activity.read().await;
+        profiles.drain_outdated(&replacement).await;
+        assert!(backend.alive().await);
+        drop(active);
+        profiles.drain_outdated(&replacement).await;
+        assert!(!backend.alive().await);
+        assert!(slot.lock().await.is_none());
+    }
 
     #[tokio::test]
     async fn runtime_changes_wait_for_active_and_retained_registrations() {

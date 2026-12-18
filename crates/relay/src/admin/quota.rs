@@ -255,11 +255,8 @@ pub(super) fn start(state: &Arc<AdminState>) {
         loop {
             tokio::select! { _=cancel.cancelled()=>break, _=tokio::time::sleep(std::time::Duration::from_secs(30))=>{} }
             let Some(state)=weak.upgrade() else { break; };
-            let snapshot=state.operations.snapshot();
-            for account in snapshot["accounts"].as_array().into_iter().flatten() {
-                if account["enabled"]!=true || !account["route"].is_object() { continue; }
-                let Some(id)=account["id"].as_str().and_then(|v|Uuid::parse_str(v).ok()) else { continue; };
-                let q=state.operations.quota(id).unwrap_or_default();
+            for id in state.operations.enabled_route_ids() {
+                let Some(q)=state.operations.quota_refresh_state(id) else { continue; };
                 let now=crate::now_ms();
                 if state.operations.reset_auto_due(id, now) {
                     // Do not cancel an in-flight redemption; its durable key survives shutdown.

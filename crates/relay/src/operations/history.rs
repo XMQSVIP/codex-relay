@@ -92,6 +92,7 @@ FROM grouped ORDER BY token_total DESC,entity_id ASC"
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StatsQuery {
+    pub records_only: Option<bool>,
     pub key_id: Option<Uuid>,
     pub key_name: Option<String>,
     pub model: Option<String>,
@@ -225,9 +226,20 @@ impl Operations {
         let bind: Vec<&dyn rusqlite::ToSql> =
             values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
         let bind = bind.as_slice();
-        // Counts, usage and latency share one scan and one snapshot. FILTER
-        // preserves NULL for unknown usage and excludes management token data.
-        let summary = db.query_row(&format!("SELECT
+        let records_only = query.records_only.unwrap_or(false);
+        let summary = if records_only {
+            let count: i64 = db
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM requests WHERE {filter}"),
+                    bind,
+                    |r| r.get(0),
+                )
+                .map_err(storage)?;
+            json!({"total":count})
+        } else {
+            // Counts, usage and latency share one scan and one snapshot. FILTER
+            // preserves NULL for unknown usage and excludes management token data.
+            db.query_row(&format!("SELECT
 COUNT(*),COALESCE(SUM(status='succeeded'),0),COALESCE(SUM(status='failed'),0),
 COALESCE(SUM(status='rejected'),0),COALESCE(SUM(status IN ('cancelled','interrupted')),0),
 COALESCE(SUM(status='running'),0),AVG(CASE WHEN status IN ('succeeded','failed') THEN duration_ms END),
@@ -259,10 +271,8 @@ FROM requests WHERE {filter}"), bind, |r| {
                 "averageFirstResponseMs":r.get::<_,Option<f64>>(21)?,"averageTotalMs":r.get::<_,Option<f64>>(22)?,
                 "averageModelFirstResponseMs":r.get::<_,Option<f64>>(23)?,
             }))
-        }).map_err(storage)?;
-        let account_usage = grouped_usage(&db, &filter, bind, UsageGroup::Account)?;
-        let key_usage = grouped_usage(&db, &filter, bind, UsageGroup::Key)?;
-        let model_usage = grouped_usage(&db, &filter, bind, UsageGroup::Model)?;
+        }).map_err(storage)?
+        };
         let total_pages = summary["total"]
             .as_u64()
             .unwrap_or(0)
@@ -271,6 +281,14 @@ FROM requests WHERE {filter}"), bind, |r| {
         let page = u64::from(page).min(total_pages);
         let mut statement=db.prepare(&format!("SELECT id,started_at,kind,action,account_id,account_name,group_id,group_name,status,duration_ms,error_code,wait_ms,key_id,model,input_tokens,output_tokens,native_thread_id,native_turn_id,model_outcome,failure_stage,cleanup_error_code,first_delta_ms,delivery_status,cached_input_tokens,key_name,CASE WHEN finished_at IS NOT NULL THEN MAX(0,finished_at-started_at) END,first_response_ms,reasoning_effort,user_agent,streaming,response_model,parameter_handling,scheduling,subagent_kind,service_tier,response_service_tier,endpoint,client_transport,upstream_transport FROM requests WHERE {filter} ORDER BY started_at DESC,id DESC LIMIT {page_size} OFFSET {}",(page-1)*u64::from(page_size))).map_err(storage)?;
         let records=statement.query_map(bind,|r|Ok(json!({"endpoint":r.get::<_,Option<String>>(36)?,"clientTransport":r.get::<_,Option<String>>(37)?,"upstreamTransport":r.get::<_,Option<String>>(38)?,"id":r.get::<_,String>(0)?,"startedAt":r.get::<_,i64>(1)?,"kind":r.get::<_,String>(2)?,"action":r.get::<_,String>(3)?,"accountId":r.get::<_,Option<String>>(4)?,"accountName":r.get::<_,Option<String>>(5)?,"groupId":r.get::<_,Option<String>>(6)?,"groupName":r.get::<_,Option<String>>(7)?,"status":r.get::<_,String>(8)?,"durationMs":r.get::<_,Option<i64>>(9)?,"errorCode":r.get::<_,Option<String>>(10)?,"waitMs":r.get::<_,Option<i64>>(11)?,"keyId":r.get::<_,Option<String>>(12)?,"model":r.get::<_,Option<String>>(13)?,"inputTokens":r.get::<_,Option<i64>>(14)?,"outputTokens":r.get::<_,Option<i64>>(15)?,"nativeThreadId":r.get::<_,Option<String>>(16)?,"nativeTurnId":r.get::<_,Option<String>>(17)?,"modelOutcome":r.get::<_,Option<String>>(18)?,"failureStage":r.get::<_,Option<String>>(19)?,"cleanupErrorCode":r.get::<_,Option<String>>(20)?,"firstDeltaMs":r.get::<_,Option<i64>>(21)?,"deliveryStatus":r.get::<_,Option<String>>(22)?,"cachedInputTokens":r.get::<_,Option<i64>>(23)?,"keyName":r.get::<_,Option<String>>(24)?,"totalMs":r.get::<_,Option<i64>>(25)?,"firstResponseMs":r.get::<_,Option<i64>>(26)?,"reasoningEffort":r.get::<_,Option<String>>(27)?,"userAgent":r.get::<_,Option<String>>(28)?,"streaming":r.get::<_,Option<bool>>(29)?,"responseModel":r.get::<_,Option<String>>(30)?,"subagentKind":r.get::<_,Option<String>>(33)?,"serviceTier":r.get::<_,Option<String>>(34)?,"responseServiceTier":r.get::<_,Option<String>>(35)?,"scheduling":r.get::<_,Option<String>>(32)?.and_then(|s|serde_json::from_str::<Value>(&s).ok()),"parameterHandling":r.get::<_,Option<String>>(31)?.and_then(|s|serde_json::from_str::<Value>(&s).ok()).unwrap_or_else(||json!([]))}))).map_err(storage)?.collect::<std::result::Result<Vec<_>,_>>().map_err(storage)?;
+        if records_only {
+            return Ok(
+                json!({"from":from,"to":end,"hours":hours,"page":page,"pageSize":page_size,"summary":summary,"records":records}),
+            );
+        }
+        let account_usage = grouped_usage(&db, &filter, bind, UsageGroup::Account)?;
+        let key_usage = grouped_usage(&db, &filter, bind, UsageGroup::Key)?;
+        let model_usage = grouped_usage(&db, &filter, bind, UsageGroup::Model)?;
         let bucket_ms = span_ms / 24 + i64::from(span_ms % 24 != 0);
         let mut trend = vec![
             json!({"count":0,"succeeded":0,"rejected":0,"inferenceRequests":0,"inputTokens":null,"outputTokens":null,"totalTokens":null,"usageKnownRequests":0,"cachedInputTokens":null,"cacheKnownInputTokens":null,"cacheKnownRequests":0,"cacheHitRate":null});

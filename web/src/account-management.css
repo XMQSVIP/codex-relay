@@ -1,7 +1,6 @@
-.account-list-page .account-runtime-cell{display:flex;flex-direction:column;align-items:flex-start}
-.account-list-page .account-column-headings,.account-list-page .account-console-row{grid-template-columns:minmax(190px,1.7fr) minmax(180px,1.2fr) minmax(80px,.55fr) minmax(90px,.75fr) minmax(130px,1fr) minmax(70px,.5fr) minmax(110px,.8fr) 80px;gap:12px;padding:16px}.account-filter-select{margin:0;max-width:180px}.account-list-page .account-row-actions{display:grid;grid-template-columns:repeat(2,36px);gap:4px}.account-insights{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,1.4fr);gap:24px;background:var(--surface-subtle);padding:20px;border-top:1px solid var(--line)}.account-insights h4{margin:0 0 12px}.account-insights p{font-size:12px;overflow-wrap:anywhere}.account-insights table{width:100%;border-collapse:collapse;font-size:12px}.account-insights th,.account-insights td{text-align:left;padding:8px 4px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.account-insights th:first-child{max-width:180px}.account-token-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:0 0 12px}.account-token-grid dt{font-size:12px;color:var(--muted)}.account-token-grid dd{margin:4px 0;font-variant-numeric:tabular-nums}.account-insight-links{display:flex;gap:14px;margin-top:12px;font-size:13px;color:var(--link)}.account-model-metrics{min-width:0}.account-usage-cell strong{font-variant-numeric:tabular-nums}.account-usage-cell p{overflow-wrap:anywhere}
-@media(max-width:1360px){.account-list-page .account-column-headings{display:none}.account-list-page .account-console-row{grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}.account-list-page .account-column-label{display:block;font-size:11px;color:var(--muted);margin-bottom:6px}.account-list-page .account-identity{grid-column:1/3;grid-row:1}.account-list-page .account-group-cell{grid-column:3;grid-row:1}.account-list-page .account-runtime-cell{grid-column:1/3;grid-row:2}.account-list-page .account-concurrency-cell{grid-column:3;grid-row:2}.account-list-page .account-usage-cell{grid-column:1/3;grid-row:3}.account-list-page .account-row-actions{grid-column:3;grid-row:3}.account-insights{grid-template-columns:repeat(2,minmax(0,1fr))}.account-model-metrics{grid-column:1/-1}}
-@media(max-width:760px){.account-list-page .account-console-row{grid-template-columns:repeat(2,minmax(0,1fr))}.account-list-page .account-identity{grid-column:1/-1;grid-row:1}.account-list-page .account-group-cell{grid-column:1;grid-row:2}.account-list-page .account-runtime-cell{grid-column:2;grid-row:2}.account-list-page .account-concurrency-cell{grid-column:1;grid-row:3}.account-list-page .account-usage-cell{grid-column:1;grid-row:4}.account-list-page .account-row-actions{grid-column:2;grid-row:4}.account-insights{grid-template-columns:minmax(0,1fr)}.account-list-page .account-icon-button{width:44px;height:44px}.account-list-page .account-row-actions{grid-template-columns:repeat(2,44px)}.account-console-heading{flex-wrap:wrap}.account-filter-select{max-width:100%;flex:1}}
+.account-filter-select{margin:0;max-width:180px}.account-insights{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,1.4fr);gap:24px;background:var(--surface-subtle);padding:20px;border-top:1px solid var(--line)}.account-insights h4{margin:0 0 12px}.account-insights p{font-size:12px;overflow-wrap:anywhere}.account-insights table{width:100%;border-collapse:collapse;font-size:12px}.account-insights th,.account-insights td{text-align:left;padding:8px 4px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.account-insights th:first-child{max-width:180px}.account-token-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:0 0 12px}.account-token-grid dt{font-size:12px;color:var(--muted)}.account-token-grid dd{margin:4px 0;font-variant-numeric:tabular-nums}.account-insight-links{display:flex;gap:14px;margin-top:12px;font-size:13px;color:var(--link)}.account-model-metrics{min-width:0}.account-usage-cell strong{font-variant-numeric:tabular-nums}.account-usage-cell p{overflow-wrap:anywhere}
+@media(max-width:1360px){.account-insights{grid-template-columns:repeat(2,minmax(0,1fr))}.account-model-metrics{grid-column:1/-1}}
+@media(max-width:760px){.account-insights{grid-template-columns:minmax(0,1fr)}.account-console-heading{flex-wrap:wrap}.account-filter-select{max-width:100%;flex:1}}
 
 .account-quota-panel{min-width:0}.quota-window{display:grid;gap:5px;margin:10px 0;font-size:12px}.quota-window .quota-rate{white-space:normal}.quota-window progress{width:100%;accent-color:var(--quota-color)}.quota-window small{color:var(--muted)}
 
@@ -9,10 +8,8 @@
 
 .account-model-metrics{grid-column:1/-1}.account-list-page .account-name-line h3 a{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere}
 
-.quota-summary{display:grid;gap:6px;min-width:0}.quota-summary-trigger{display:grid;gap:6px;width:100%;padding:4px 0;border:0;border-radius:4px;background:transparent;color:var(--ink);text-align:left;cursor:pointer;font:inherit;min-height:44px}.quota-summary-trigger:focus-visible{outline:2px solid var(--focus);outline-offset:4px}.quota-summary-trigger:hover{background:var(--surface-subtle)}.quota-summary-total{display:flex;flex-wrap:wrap;align-items:baseline;gap:5px}.quota-summary-total strong{font-size:15px;font-weight:700;font-variant-numeric:tabular-nums}.quota-summary-total>span,.quota-summary-meta{font-size:12px;color:var(--muted)}.quota-summary-meta{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 8px;line-height:1.5}.quota-rate{font-variant-numeric:tabular-nums;white-space:nowrap}.quota-rate.success{color:var(--success)}.quota-rate.warning,.quota-stale{color:var(--warning)}.quota-rate.error{color:var(--error)}.quota-rate.neutral{color:var(--muted)}.quota-stale{font-size:12px}.quota-summary-bars{display:flex;gap:5px}.quota-mini-track{height:4px;flex:1;background:var(--line);border-radius:4px;overflow:hidden}.quota-mini-track>span{display:block;height:100%;background:var(--success);border-radius:inherit}.quota-mini-track.warning>span{background:var(--warning)}.quota-mini-track.error>span{background:var(--error)}
+.quota-summary{display:grid;gap:6px;min-width:0}.quota-summary-trigger{display:grid;gap:6px;width:100%;padding:4px 0;border:0;border-radius:4px;background:transparent;color:var(--ink);text-align:left;cursor:pointer;font:inherit;min-height:44px}.quota-summary-trigger:focus-visible{outline:2px solid var(--focus);outline-offset:4px}.quota-summary-trigger:hover{background:var(--surface-subtle)}.quota-summary-total{display:flex;flex-wrap:wrap;align-items:baseline;gap:5px}.quota-summary-total strong{font-size:15px;font-weight:700;font-variant-numeric:tabular-nums}.quota-summary-total>span,.quota-summary-meta{font-size:12px;color:var(--muted)}.quota-summary-meta{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 8px;line-height:1.5}.quota-rate{font-variant-numeric:tabular-nums;white-space:nowrap}.quota-rate.success{color:var(--success)}.quota-rate.warning,.quota-stale{color:var(--warning)}.quota-rate.error{color:var(--error)}.quota-rate.neutral{color:var(--muted)}.quota-stale{font-size:12px}.quota-summary-bars{display:flex;gap:5px}.quota-mini-track{height:6px;flex:1;background:var(--line);border-radius:4px;overflow:hidden}.quota-mini-track>span{display:block;height:100%;background:var(--success);border-radius:inherit}.quota-mini-track.warning>span{background:var(--warning)}.quota-mini-track.error>span{background:var(--error)}
 .quota-tooltip{position:fixed;z-index:1000;width:360px;max-width:calc(100vw - 24px);max-height:calc(100dvh - 24px);overflow:auto;border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--ink);box-shadow:var(--shadow);font-size:13px;line-height:1.5}.quota-tooltip-heading{padding:12px 16px;background:var(--surface-subtle);font-size:14px;font-weight:650}.quota-tooltip-window{padding:14px 16px}.quota-tooltip-window+.quota-tooltip-window{border-top:1px solid var(--line)}.quota-tooltip-window-heading{display:flex;align-items:baseline;justify-content:space-between;gap:12px}.quota-tooltip-window progress{display:block;width:100%;height:5px;margin:10px 0 14px;appearance:none;border:0;border-radius:4px;overflow:hidden;background:var(--line);accent-color:var(--quota-color)}.quota-tooltip-window progress::-webkit-progress-bar{background:var(--line)}.quota-tooltip-window progress::-webkit-progress-value{background:var(--quota-color);border-radius:4px}.quota-tooltip-window progress::-moz-progress-bar{background:var(--quota-color)}.quota-window,.quota-tooltip-window{--quota-color:var(--muted)}.quota-window.success,.quota-tooltip-window.success{--quota-color:var(--success)}.quota-window.warning,.quota-tooltip-window.warning{--quota-color:var(--warning)}.quota-window.error,.quota-tooltip-window.error{--quota-color:var(--error)}.quota-tooltip-window dl{display:grid;gap:8px;margin:0}.quota-tooltip-window dl>div{display:flex;justify-content:space-between;align-items:baseline;gap:12px}.quota-tooltip-window dt{color:var(--muted);flex-shrink:0}.quota-tooltip-window dd{margin:0;text-align:right;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.quota-tooltip-window p{margin:8px 0 0}.quota-tooltip-note{padding:12px 16px;margin:0;border-top:1px solid var(--line);color:var(--muted);font-size:12px}.quota-tooltip-empty{padding:0 16px}
-@media(max-width:1360px){.account-list-page .account-quota-cell{grid-column:1;grid-row:3}.account-list-page .account-usage-cell{grid-column:2;grid-row:3}.account-list-page .account-row-actions{grid-column:3;grid-row:3}}
-@media(max-width:760px){.account-list-page .account-quota-cell{grid-column:1;grid-row:4}.account-list-page .account-usage-cell{grid-column:2;grid-row:3}.account-list-page .account-row-actions{grid-column:1/-1;grid-row:5}}
 
 .batch-result{width:100%;overflow-wrap:anywhere}.batch-result p{margin:0}.batch-result li{margin:5px 0}
 
@@ -91,81 +88,129 @@
   .settings-card-actions .button{white-space:normal}
 }
 
-@media(min-width:1361px){
-  .account-list-page .account-column-headings>span:last-child{text-align:center}
-  .account-list-page .account-row-actions{justify-content:center}
-}
-
 .quota-refresh-failure{display:grid;gap:2px;min-width:0}
 .quota-refresh-failure .quota-failure-trigger{justify-content:flex-start;text-align:left;white-space:normal;color:var(--warning);min-height:44px;padding:0;font-size:12px}
 .quota-refresh-failure .helper{margin:0;font-size:12px}
 
 .account-refresh-button{min-width:164px;min-height:44px}
-.account-list-page .account-column-headings>span:nth-child(3){text-align:center}
 .account-subscription-cell{min-width:0;text-align:center}.account-subscription-cell .subscription-badge{max-width:100%;border-radius:999px;font-size:12px;font-weight:650;white-space:normal;overflow-wrap:anywhere;line-height:1.5}.subscription-badge.subscription-pro{color:var(--subscription-pro);background:var(--subscription-pro-bg)}
-@media(max-width:1360px){.account-list-page .account-subscription-cell{grid-column:3;grid-row:3}.account-list-page .account-row-actions{grid-column:1/-1;grid-row:4}}
-@media(max-width:760px){.account-list-page .account-subscription-cell{grid-column:2;grid-row:4}.account-list-page .account-row-actions{grid-column:1/-1;grid-row:5}}
 
 .subscription-trigger{display:flex;flex-direction:column;align-items:flex-start;gap:5px;min-height:44px;max-width:100%;padding:5px 0;border:0;background:transparent;color:inherit;text-align:left;cursor:pointer}.subscription-trigger:focus-visible{outline:2px solid var(--focus);outline-offset:4px;border-radius:4px}.subscription-date{font-size:12px;line-height:1.5;color:var(--muted);overflow-wrap:anywhere}.subscription-details{display:grid;gap:12px}.subscription-details>div{display:grid;grid-template-columns:6em minmax(0,1fr);gap:12px}.subscription-details dt{color:var(--muted)}.subscription-details dd{margin:0;overflow-wrap:anywhere}
 .account-subscription-cell .subscription-trigger{align-items:center;margin-inline:auto;text-align:center}
 .subscription-date>span{display:block}
 
-/* Compact account rows keep controls usable and let longer content grow. */
+/* Measure the space left for the list after the sidebar and page gutters. */
+.account-console{container:account-list / inline-size}
 .account-list-page .account-column-headings,
 .account-list-page .account-console-row{
-  grid-template-columns:minmax(160px,1.3fr) minmax(188px,1.3fr) minmax(76px,.6fr) minmax(100px,.85fr) minmax(176px,1.2fr) minmax(64px,.5fr) minmax(104px,.85fr) 76px;
-  column-gap:10px;
-  padding:8px 16px;
+  grid-template-columns:minmax(154px,1.35fr) minmax(154px,1.26fr) minmax(76px,.64fr) minmax(108px,.74fr)
+    minmax(166px,1.32fr) minmax(64px,.53fr) minmax(86px,.78fr) 76px;
+  column-gap:clamp(10px,3cqi - 20px,20px);
+  padding:10px 16px;
 }
+.account-list-page .account-column-headings{padding-block:7px;font-size:13px;font-weight:550}
+.account-list-page .account-column-headings>span:is(:nth-child(3),:last-child){text-align:center}
 .account-list-page .account-identity{gap:8px}
-.account-list-page .account-selection{margin-top:8px}
+.account-list-page .account-selection{margin:4px 0 0}
 .account-list-page .account-name-line{gap:4px 6px}
-.account-list-page .account-runtime-cell{flex-flow:row wrap;align-items:center;gap:0 8px}
+.account-list-page .account-name-line h3{font-size:15px}
+.account-list-page .account-identity-meta,
+.account-list-page .account-action-hint,
+.account-list-page .quota-summary-meta,
+.account-list-page .quota-benefits{font-size:13px;line-height:1.5}
+.account-list-page .account-usage-cell strong,
+.account-list-page .quota-summary-total strong{font-size:16px;font-weight:650}
+.account-list-page .account-runtime-cell{display:flex;flex-flow:row wrap;align-items:center;gap:0 8px}
 .account-list-page .account-runtime-cell>.account-column-label,
 .account-list-page .account-runtime-cell>p,
 .account-list-page .account-runtime-cell>.account-action-hint{flex-basis:100%}
-.account-list-page .account-control-cell p{margin-top:3px}
+.account-list-page .account-control-cell p{margin-top:3px;font-size:12px}
 .account-list-page .quota-summary{gap:4px}
 .account-list-page .quota-summary-trigger{gap:3px;padding:0}
 .account-list-page .quota-benefits{grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:8px}
 .account-list-page .quota-summary>.helper{margin:0}
 .account-list-page .subscription-trigger{gap:4px;padding:2px 0}
 .account-list-page .subscription-date{display:flex;flex-wrap:wrap;justify-content:center;gap:0 4px}
-@media(max-width:1360px){
-  .account-list-page .account-console-row{grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 12px}
-  .account-list-page .account-column-label{margin-bottom:3px}
-  .account-list-page .account-runtime-cell{grid-column:1;grid-row:2}
-  .account-list-page .account-concurrency-cell{grid-column:2;grid-row:2}
-  .account-list-page .account-row-actions{grid-column:3;grid-row:2}
+
+:root[data-theme='dark'] .account-console-list{background:color-mix(in srgb,var(--surface),var(--ink) 2%)}
+:root[data-theme='dark'] .account-column-headings{background:color-mix(in srgb,var(--surface-subtle),var(--ink) 3%)}
+.account-list-page .account-row-actions{display:grid;grid-template-columns:repeat(2,36px);justify-content:center;gap:4px}
+.account-row-actions .account-icon-button:is(:hover,:focus-visible,[aria-expanded=true]):not(:disabled){
+  color:var(--link);
+  background:var(--selected);
+  border-color:transparent;
 }
-@media(min-width:1001px) and (max-width:1360px){
-  .account-list-page .account-row-actions{grid-template-columns:repeat(4,36px)}
-}
-@media(max-width:760px){
-  .account-list-page .account-console-row{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px;padding:12px}
-  .account-list-page .account-runtime-cell{grid-column:2;grid-row:2}
-  .account-list-page .account-concurrency-cell{grid-column:1;grid-row:3}
-  .account-list-page .account-row-actions{grid-column:1/-1;grid-row:5;grid-template-columns:repeat(4,44px);gap:8px}
+.account-row-actions .account-icon-button[aria-expanded=true] svg{transform:rotate(180deg)}
+.account-row-actions .account-delete-button:is(:hover,:focus-visible):not(:disabled){
+  color:var(--error);
+  background:var(--error-bg);
 }
 
 /* Keep selection available in the header on both table and card layouts. */
 .account-list-page .account-search{min-width:180px;width:230px}
-.account-select-heading{display:flex;align-items:center;gap:8px;margin:0;min-height:32px;font-size:12px;color:var(--muted)}
+.account-select-heading{display:flex;align-items:center;gap:8px;margin:0;min-height:32px;font-size:inherit;color:var(--muted)}
 .account-select-heading input{width:16px;height:16px;margin:0;flex-shrink:0;accent-color:var(--link)}
 .account-batch-actions{position:relative}
 .account-batch-options{position:absolute;top:calc(100% + 4px);left:0;z-index:10;display:flex;flex-direction:column;min-width:160px;padding:6px;border:1px solid var(--line);border-radius:8px;background:var(--surface);box-shadow:0 8px 24px #0002}
 .account-batch-options .text-button{justify-content:flex-start;min-height:44px;padding:8px 12px;white-space:nowrap}
 .account-batch-options .text-button:hover{background:var(--surface-subtle)}
-@media(max-width:1360px){
-  .account-list-page .account-column-headings{display:flex}
-  .account-list-page .account-column-headings>span{display:none}
-}
-@media(max-width:760px){
-  .account-list-page .account-search{width:100%;min-width:0}
-  .account-list-page .account-column-headings{padding-inline:12px}
-}
-
-.account-list-page .account-console-toolbar{gap:10px;align-items:center}
+.account-list-page .account-console-toolbar{gap:10px;align-items:center;padding:18px 20px}
 .account-console-toolbar .account-batch-toolbar{padding:0;gap:8px;min-width:0}
 .account-console-toolbar .account-batch-toolbar>span{white-space:nowrap}
 .account-console-toolbar .account-refresh-button{min-width:0;padding-inline:8px}
+
+/* Stack the same eight cells in reading groups without dropping any actions. */
+@container account-list (width < 988px){
+  .account-list-page .account-column-headings{display:flex;padding-block:4px}
+  .account-list-page .account-column-headings>span{display:none}
+  .account-list-page .account-console-row{
+    grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) minmax(100px,.65fr) minmax(156px,.85fr);
+    grid-template-areas:"identity quota subscription group" "runtime usage concurrency actions";
+    align-items:start;
+    gap:12px 16px;
+    padding-block:14px;
+  }
+  .account-list-page .account-column-label{display:block;font-size:12px;color:var(--muted);margin-bottom:3px}
+  .account-identity{grid-area:identity}
+  .account-quota-cell{grid-area:quota}
+  .account-subscription-cell{grid-area:subscription}
+  .account-group-cell{grid-area:group}
+  .account-runtime-cell{grid-area:runtime}
+  .account-concurrency-cell{grid-area:concurrency}
+  .account-usage-cell{grid-area:usage}
+  .account-list-page .account-row-actions{grid-area:actions;align-self:center;grid-template-columns:repeat(4,36px)}
+  .account-list-page .account-subscription-cell{text-align:left}
+  .account-list-page .subscription-trigger{align-items:flex-start;margin:0}
+  .account-list-page .subscription-date{justify-content:flex-start}
+}
+@container account-list (width < 740px){
+  .account-list-page .account-console-row{
+    grid-template-columns:minmax(0,1fr) minmax(0,1.08fr) minmax(108px,.72fr);
+    grid-template-areas:"identity identity actions" "quota runtime subscription" "group concurrency usage";
+    gap:10px 12px;
+    padding:12px;
+  }
+  .account-list-page .account-column-headings{padding-inline:12px}
+  .account-list-page .account-console-toolbar{padding:12px;gap:8px}
+  .account-filter-select select{width:100%}
+  .account-list-page .account-row-actions{grid-template-columns:repeat(2,44px);justify-content:end;align-self:start}
+  .account-row-actions .account-icon-button{width:44px;height:44px}
+}
+@container account-list (width < 480px){
+  .account-list-page .account-console-row{
+    grid-template-columns:minmax(0,4fr) minmax(0,1fr) 92px;
+    grid-template-areas:"identity identity actions" "runtime group group" "quota subscription subscription" "concurrency usage usage";
+    gap:8px 10px;
+  }
+  .account-list-page .account-search{width:100%;min-width:0}
+  .account-list-page .account-heading-actions{width:100%;justify-content:space-between;gap:6px}
+  .account-list-page .account-refresh-button{padding-inline:0}
+}
+@container account-list (width < 340px){
+  .account-list-page .account-console-row{grid-template-columns:minmax(0,1fr) 12px 92px}
+  .account-list-page .account-heading-actions>.button{padding-inline:6px}
+  .account-list-page .account-heading-actions>.button svg{display:none}
+  .account-list-page .account-filter-select{min-width:0}
+  .account-list-page .account-filter-select select{padding-inline:4px}
+  .account-list-page .quota-benefits{grid-template-columns:1fr;gap:2px}
+}

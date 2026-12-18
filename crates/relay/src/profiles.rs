@@ -77,6 +77,8 @@ pub struct ProfileView {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeClient {
+    pub app_server_version: Option<String>,
+    pub app_server_sha256: String,
     pub pid: u32,
     pub client_info: crate::installation::NativeClientInfo,
     pub user_agent: Option<String>,

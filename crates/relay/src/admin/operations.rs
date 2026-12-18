@@ -12,8 +12,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-pub(super) async fn operations(State(state): State<Arc<AdminState>>) -> Json<Value> {
-    Json(state.operations_snapshot())
+pub(super) async fn operations(State(state): State<Arc<AdminState>>) -> Result<Json<Value>> {
+    Ok(Json(state.read_operations_snapshot().await?))
 }
 pub(super) async fn statistics(
     State(state): State<Arc<AdminState>>,

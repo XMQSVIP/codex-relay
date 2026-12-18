@@ -26,6 +26,29 @@ impl Operations {
             })
     }
 
+    // Model discovery only needs authorized endpoints and their last catalog check.
+    pub(crate) fn catalog_candidates(&self, group: Uuid) -> Vec<(Uuid, String, u64)> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .settings
+            .accounts
+            .iter()
+            .filter(|a| a.enabled && a.belongs_to(group))
+            .filter_map(|a| {
+                let route = a
+                    .route
+                    .as_ref()
+                    .filter(|p| p.execution == crate::provider::Execution::ApiKey)?;
+                let checked = inner
+                    .runtime
+                    .catalogs
+                    .get(&a.id)
+                    .map_or(0, |c| c.checked_at);
+                Some((a.id, route.base_url.clone(), checked))
+            })
+            .collect()
+    }
+
     pub fn configured_provider(&self, account: Uuid) -> Option<Provider> {
         self.inner
             .lock()

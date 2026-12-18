@@ -40,6 +40,14 @@ export function InstallationSettings({
   const [acceptedId, setAcceptedId] = useState<string | null>(null);
   const installation = data.installation;
   const ready = installation && !data.installationError;
+  const clients = data.accounts.flatMap(account => account.clients ?? []);
+  const pending = ready ? clients.filter(client =>
+    client.appServerSha256 !== installation.appServerSha256 ||
+    client.clientInfo.version !== installation.nativeClientInfo?.version
+  ).length : 0;
+  const running = [...new Set(clients.map(client =>
+    client.appServerVersion?.replace(/^codex-cli /, '') ?? '未知版本'
+  ))].sort();
   const preparation = data.jobs.filter((job) => job.kind === 'prepare').at(-1);
   const accepted = data.jobs.find((job) => job.id === acceptedId);
   const waiting = accepted?.state === 'running' || (!!acceptedId && !accepted && data.busy);
@@ -76,47 +84,26 @@ export function InstallationSettings({
           <h2 id="installation-title">原生运行环境</h2>
           <p>中转站启动原生进程时使用的 Codex 安装。</p>
         </div>
-      </header>
-      <div className={`runtime-current ${ready ? 'ready' : 'unconfigured'}`}>
-        <div className="runtime-current-heading">
-          <span className={`badge ${ready ? 'success' : 'warning'}`}>
-            {ready ? (
-              <Check size={14} aria-hidden="true" />
+        {mode !== 'managed' && (
+          <button
+            className="button primary"
+            type="submit"
+            form="installation-form"
+            disabled={busy || (standalone && !codexPath.trim())}
+          >
+            {validating ? (
+              <LoaderCircle size={16} className="spin" aria-hidden="true" />
+            ) : standalone ? (
+              <Check size={16} aria-hidden="true" />
             ) : (
-              <CircleAlert size={14} aria-hidden="true" />
+              <RefreshCw size={16} aria-hidden="true" />
             )}
-            {data.installationError ? '校验失败' : ready ? '已配置' : '待配置'}
-          </span>
-          <span>
-            {installation
-              ? `${ready ? '当前生效' : '上次保存'} · ${data.managedCodex.activeVersion ? '托管安装' : installation.manuallyConfigured ? '独立模式' : '自动模式'}`
-              : '尚未准备原生环境'}
-          </span>
-        </div>
-        {data.installationError && (
-          <p className="field-error" role="alert">{data.installationError.message}</p>
+            {standalone ? '校验并保存路径' : installation ? '重新检测安装' : '检测安装'}
+          </button>
         )}
-        {installation ? (
-          <dl className="runtime-paths">
-            <InstallationVersions installation={installation} />
-            {pathFields
-              .filter(
-                ([key]) => installation[key] && (!standalone || key === 'appServerExecutable'),
-              )
-              .map(([key, label]) => (
-                <div key={key}>
-                  <dt>{label}</dt>
-                  <dd>
-                    <code>{installation[key]}</code>
-                  </dd>
-                </div>
-              ))}
-          </dl>
-        ) : (
-          <p className="helper">选择下方运行模式并检测安装，完成后即可为账户启动原生进程。</p>
-        )}
-      </div>
+      </header>
       <form
+        id="installation-form"
         className="runtime-form"
         onSubmit={(event) => {
           event.preventDefault();
@@ -149,9 +136,55 @@ export function InstallationSettings({
               ? '自动下载官方 Linux 程序，集中管理、切换和删除版本。'
               : standalone
                 ? '使用指定的 Codex 可执行文件，无需安装桌面应用。'
-                : '自动识别正在运行的官方 Codex 桌面及其 Codex 路径。'}
+                : '请保持官方 Codex 桌面运行。检测通过后自动保存安装路径。'}
           </p>
         </div>
+        {mode === 'managed' ? (
+          <ManagedCodexSettings
+            token={token}
+            runtime={data.managedCodex}
+            disabled={disabled}
+            globalBusy={data.busy}
+            reload={reload}
+          />
+        ) : standalone ? (
+          <div className="account-field runtime-path-field">
+            <label htmlFor="installation-codex">Codex 路径</label>
+            <input
+              id="installation-codex"
+              value={codexPath}
+              onChange={(event) => setCodexPath(event.target.value)}
+              required
+              disabled={busy}
+              spellCheck={false}
+              autoComplete="off"
+              aria-describedby="installation-path-help"
+            />
+            <p id="installation-path-help" className="helper">
+              填写中转站所在机器上的绝对路径，无需引号。Windows 为 codex.exe，macOS/Linux 为
+              codex。校验仅检查版本与协议连接，不发送模型请求。保存后新进程使用该路径，账户需单独登录。
+            </p>
+          </div>
+        ) : null}
+        {mode !== 'managed' ? (
+          <>
+            {validating ? (
+              <p className="runtime-feedback helper" role="status">
+                正在校验原生安装…
+              </p>
+            ) : null}
+            {accepted?.state === 'completed' ? (
+              <p className="runtime-feedback runtime-saved" role="status">
+                安装路径已校验并保存。
+              </p>
+            ) : null}
+            {failure ? (
+              <p className="field-error" role="alert">
+                {failure} 请检查路径或安装状态后重试。
+              </p>
+            ) : null}
+          </>
+        ) : null}
         {data.managedCodex.supported && data.managedCodex.downloadUrl ? (
           <div className="runtime-download-source">
             <span>官方 Linux 下载链接 · {data.managedCodex.latestVersion}</span>
@@ -178,74 +211,61 @@ export function InstallationSettings({
             </p>
           </div>
         ) : null}
-        {mode === 'managed' ? (
-          <ManagedCodexSettings
-            token={token}
-            runtime={data.managedCodex}
-            disabled={disabled}
-            globalBusy={data.busy}
-            reload={reload}
-          />
-        ) : standalone ? (
-          <div className="account-field runtime-path-field">
-            <label htmlFor="installation-codex">Codex 路径</label>
-            <input
-              id="installation-codex"
-              value={codexPath}
-              onChange={(event) => setCodexPath(event.target.value)}
-              required
-              disabled={busy}
-              spellCheck={false}
-              autoComplete="off"
-              aria-describedby="installation-path-help"
-            />
-            <p id="installation-path-help" className="helper">
-              填写中转站所在机器上的绝对路径，无需引号。Windows 为 codex.exe，macOS/Linux 为
-              codex。校验通过后保存，新启动的进程使用新路径。
-            </p>
-          </div>
-        ) : null}
-        {mode !== 'managed' ? (
-          <>
-            <div className="runtime-form-footer">
-              <p className="helper">
-                {standalone
-                  ? '仅校验版本与协议连接，不发送模型请求。账户登录需单独完成。'
-                  : '检测通过后保存安装信息。检测时请保持官方桌面运行。'}
-              </p>
-              <button
-                className="button primary"
-                type="submit"
-                disabled={busy || (standalone && !codexPath.trim())}
-              >
-                {validating ? (
-                  <LoaderCircle size={16} className="spin" aria-hidden="true" />
-                ) : standalone ? (
-                  <Check size={16} aria-hidden="true" />
-                ) : (
-                  <RefreshCw size={16} aria-hidden="true" />
-                )}
-                {standalone ? '校验并保存路径' : installation ? '重新检测安装' : '检测安装'}
-              </button>
-            </div>
-            {validating ? (
-              <p className="runtime-feedback helper" role="status">
-                正在校验原生安装…
-              </p>
-            ) : null}
-            {accepted?.state === 'completed' ? (
-              <p className="runtime-feedback runtime-saved" role="status">
-                安装路径已校验并保存。
-              </p>
-            ) : null}
-            {failure ? (
-              <p className="field-error" role="alert">
-                {failure} 请检查路径或安装状态后重试。
-              </p>
-            ) : null}
-          </>
-        ) : null}
       </form>
+      <div className={`runtime-current ${ready ? 'ready' : 'unconfigured'}`}>
+        <div className="runtime-current-heading">
+          <span className={`badge ${ready ? 'success' : 'warning'}`}>
+            {ready ? (
+              <Check size={14} aria-hidden="true" />
+            ) : (
+              <CircleAlert size={14} aria-hidden="true" />
+            )}
+            {data.installationError ? '校验失败' : ready ? '已配置' : '待配置'}
+          </span>
+          <span>
+            {installation
+              ? `${ready ? '当前生效' : '上次保存'} · ${data.managedCodex.activeVersion ? '托管安装' : installation.manuallyConfigured ? '独立模式' : '自动模式'}`
+              : '尚未准备原生环境'}
+          </span>
+        </div>
+        {data.installationError && (
+          <p className="field-error" role="alert">{data.installationError.message}</p>
+        )}
+        {installation ? (
+          <dl className="runtime-paths">
+            <InstallationVersions installation={installation} />
+            <div>
+              <dt>上次安装校验</dt>
+              <dd>{data.installationCheckedAt ? new Date(data.installationCheckedAt).toLocaleString() : '尚未校验'}</dd>
+            </div>
+            <div>
+              <dt>运行中的后端</dt>
+              <dd>
+                {running.length ? <code>{running.join(' / ')}</code> : '暂无运行实例'}
+                {pending > 0 && (
+                  <p className="runtime-pending" role="status">
+                    {pending} 个旧实例等待退出。现有请求和工具回调结束后会自动回收。
+                  </p>
+                )}
+              </dd>
+            </div>
+            {pathFields
+              .filter(
+                ([key]) => installation[key] && (!standalone || key === 'appServerExecutable'),
+              )
+              .map(([key, label]) => (
+                <div key={key}>
+                  <dt>{label}</dt>
+                  <dd>
+                    <code>{installation[key]}</code>
+                  </dd>
+                </div>
+              ))}
+          </dl>
+        ) : (
+          <p className="helper">完成安装配置后即可为账户启动原生进程。</p>
+        )}
+      </div>
     </section>
   );
 }

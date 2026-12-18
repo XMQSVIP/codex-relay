@@ -5,8 +5,8 @@ test('account management shows actual runtime client identities and multiple ver
   const state = await mockConsole(page);
   state.data.accounts[0].state = 'generating';
   state.data.accounts[0].clients = [
-    { pid: 1234, clientInfo: { name: 'codex_desktop', title: 'Codex Desktop', version: '26.1021.31345' }, userAgent: 'runtime-agent/1.0' },
-    { pid: 5678, clientInfo: { name: 'codex_desktop', title: 'Codex Desktop', version: '26.1025.11240' }, userAgent: null },
+    { pid: 1234, appServerVersion: 'codex-cli 0.175.0', appServerSha256: 'old', clientInfo: { name: 'codex_desktop', title: 'Codex Desktop', version: '26.1021.31345' }, userAgent: 'runtime-agent/1.0' },
+    { pid: 5678, appServerVersion: 'codex-cli 0.177.1', appServerSha256: 'fixture', clientInfo: { name: 'codex_desktop', title: 'Codex Desktop', version: '26.1025.11240' }, userAgent: null },
   ];
   await page.goto('/?view=accounts');
   await expect(page.locator(`#account-${nativeId}`).getByText('codex_desktop 26.1021.31345 / codex_desktop 26.1025.11240', { exact: true })).toBeVisible();
@@ -24,6 +24,8 @@ test('account management shows actual runtime client identities and multiple ver
   await page.reload();
   await expect(runtime.getByText('实例运行', { exact: true })).toBeVisible();
   await expect(runtime.getByRole('button', { name: '测试对话：本机 Codex', exact: true })).toBeVisible();
+  await expect(info).toContainText('后端 0.175.0');
+  await expect(info).toContainText('后端 0.177.1');
   await expect(info.getByText('26.1021.31345', { exact: true })).toBeVisible();
   await expect(info.getByText('26.1025.11240', { exact: true })).toBeVisible();
   await expect(info.getByText('runtime-agent/1.0', { exact: true })).toBeVisible();

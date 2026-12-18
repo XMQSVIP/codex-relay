@@ -121,7 +121,7 @@ impl Profiles {
             drop(pools);
             // Retained callbacks must not occupy every generation until their TTL.
             // Cancel waiting work under resource pressure; active siblings keep their leases.
-            self.continuations.cancel_oldest(account);
+            self.continuations.cancel_oldest(account)?;
             // Shared preparation is serialized per account. Locked slots here
             // belong to exclusive sessions or cleanup, not a duplicate startup.
             if let Some(slot) = preparing {
@@ -206,7 +206,7 @@ impl Profiles {
             drop(pools);
             // Revoke a parked turn under pressure without holding its slot.
             // Cleanup and active siblings must drain before exclusive selection.
-            self.continuations.cancel_oldest(account);
+            self.continuations.cancel_oldest(account)?;
             // Both activity leases and slot locks can become available. Rescan
             // all slots rather than waiting behind one long conversation; the
             // caller's cancellation covers this wait.
@@ -372,6 +372,17 @@ mod tests {
             .unwrap();
         handoff.publish();
         handoff.finish(true);
+
+        // Under upgrade pressure an exclusive request must leave a parked turn
+        // untouched. Restore the original generation to check ordinary pressure.
+        let mut newer = backend.installation.clone();
+        newer.app_server_sha256 = "updated".into();
+        profiles.drain_outdated(&newer).await;
+        assert!(matches!(
+            profiles.response_slot(id, 1, |_| Ok(false)).await,
+            Err(error) if error.code == "CONCURRENCY_LIMIT"
+        ));
+        profiles.drain_outdated(&backend.installation).await;
 
         let (interrupted_tx, interrupted_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();

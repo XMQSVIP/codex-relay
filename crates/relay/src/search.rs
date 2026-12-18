@@ -198,7 +198,7 @@ pub(crate) async fn create(
     };
     let lease = match state
         .operations
-        .acquire_inference_on(
+        .acquire_sized(
             &access,
             RoutingRequest {
                 id: context.id,
@@ -212,6 +212,7 @@ pub(crate) async fn create(
                 ..Default::default()
             },
             pinned,
+            request.body.len(),
         )
         .await
     {

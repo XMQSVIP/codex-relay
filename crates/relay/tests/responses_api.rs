@@ -359,7 +359,9 @@ fn compatibility_does_not_skip_required_fields_or_supported_value_validation() {
         json!({"model":"m","background":true}),
         json!({"model":"m","input":"test","stream":"yes"}),
         json!({"model":"m","input":"test","text":{"verbosity":"invalid"}}),
-        json!({"model":"m","input":"test","reasoning":{"effort":"invalid"}}),
+        json!({"model":"m","input":"test","reasoning":{"effort":"bad value"}}),
+        json!({"model":"m","input":"test","reasoning":{"effort":"a".repeat(65)}}),
+        json!({"model":"m","input":"test","reasoning":{"effort":"bad\nvalue"}}),
         json!({"model":"m","input":"test","tools":[{"type":"function","parameters":{}}]}),
         json!({"model":"m","input":"test","tools":[{"type":"custom","name":"x","format":{"type":"unknown"}}]}),
         json!({"model":"m","input":[{"role":"user","content":[{"type":"input_file","file_id":"file_x"}]}]}),
@@ -370,7 +372,7 @@ fn compatibility_does_not_skip_required_fields_or_supported_value_validation() {
 
 #[test]
 fn persistent_is_preserved_on_an_explicit_turn() {
-    for effort in ["persistent", "disabled"] {
+    for effort in ["persistent", "disabled", "deep-v2"] {
         let request = responses::Request::parse(json!({"model":"gpt-6.3-astra","input":"hi",
         "reasoning":{"effort":effort}}))
         .unwrap();

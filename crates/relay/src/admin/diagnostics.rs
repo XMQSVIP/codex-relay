@@ -28,7 +28,7 @@ pub(super) async fn start_desktop(State(state): State<Arc<AdminState>>) -> Resul
 pub(super) async fn stop_desktop(State(state): State<Arc<AdminState>>) -> Json<Value> {
     Json(state.desktop_control.stop().await)
 }
-pub(super) async fn overview(State(state): State<Arc<AdminState>>) -> Json<Value> {
+pub(super) async fn overview(State(state): State<Arc<AdminState>>) -> Result<Json<Value>> {
     let (accounts, installation, automatic_proxy, desktop) = tokio::join!(
         state.profiles.list(),
         installation::read(),
@@ -51,13 +51,24 @@ pub(super) async fn overview(State(state): State<Arc<AdminState>>) -> Json<Value
             state.profiles.native_path_in_use(directory)
         });
     let installation_error = match &installation {
-        Ok(install) => installation::startup_error(install),
+        Ok(install) => installation::validation_error(install),
         Err(error) if error.code != "LAUNCH_CONFIG" => Some(error.clone()),
         Err(_) => None,
     };
-    Json(
-        json!({"implementation":"rust","version":env!("CARGO_PKG_VERSION"),"inferenceEnabled":state.operations.has_inference_routes(),"installation":installation.ok(),"installationError":installation_error,"managedCodex":managed_codex,"automaticProxy":automatic_proxy,"desktop":desktop,"accounts":accounts,"operations":state.operations_snapshot(),"jobs":state.jobs.lock().await.clone(),"reports":reports,"busy":state.busy.load(Ordering::SeqCst)}),
-    )
+    let checked_at = installation.as_ref().ok().and_then(|install| {
+        state
+            .installation_check
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(generation, _)| *generation == install.prepared_at)
+            .map(|(_, at)| *at)
+            .or_else(|| install.prepared_at.as_u64())
+    });
+    let operations = state.read_operations_snapshot().await?;
+    Ok(Json(
+        json!({"implementation":"rust","version":env!("CARGO_PKG_VERSION"),"inferenceEnabled":state.operations.has_inference_routes(),"installation":installation.ok(),"installationCheckedAt":checked_at,"installationError":installation_error,"managedCodex":managed_codex,"automaticProxy":automatic_proxy,"desktop":desktop,"accounts":accounts,"operations":operations,"jobs":state.jobs.lock().await.clone(),"reports":reports,"busy":state.busy.load(Ordering::SeqCst)}),
+    ))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

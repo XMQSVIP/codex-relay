@@ -149,11 +149,10 @@ impl Profiles {
                     None,
                 )
                 .await?;
-            let installation = installation::read_with_refresh().await?;
             let caps = crate::operations::runtime::discover(
                 &backend.rpc,
                 &provider,
-                &installation.app_server_sha256,
+                &backend.installation.app_server_sha256,
             )
             .await;
             Ok((provider, caps))

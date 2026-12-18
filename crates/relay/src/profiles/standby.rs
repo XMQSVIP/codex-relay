@@ -25,14 +25,17 @@ impl Profiles {
         }
     }
 
-    pub(crate) async fn has_ready_response(&self, id: Uuid) -> bool {
+    pub(crate) async fn has_ready_response(&self, id: Uuid, ops: &Operations) -> bool {
+        // Standby maintenance must never evict a parked tool callback.
+        if self.inference.lock().unwrap().retained.contains_key(&id) {
+            return true;
+        }
         let Ok(installation) = installation::read().await else {
             return false;
         };
-        let executable = installation
-            .app_server_executable
-            .canonicalize()
-            .unwrap_or(installation.app_server_executable);
+        if ops.needs_native_catalog(id, &installation.app_server_sha256) {
+            return false;
+        }
         let clients: Vec<_> = self
             .runtime_clients
             .lock()
@@ -43,7 +46,7 @@ impl Profiles {
             .filter_map(std::sync::Weak::upgrade)
             .collect();
         for backend in clients {
-            if backend.executable != executable {
+            if !backend.installation.same_runtime(&installation) {
                 continue;
             }
             let ready = backend
@@ -103,7 +106,7 @@ impl Profiles {
                 .is_some_and(|state| state.accepts(&key, 0));
             if compatible && backend.alive().await {
                 self.pin_response(id, backend);
-                return Ok(());
+                return refresh_catalog(ops, id, backend, &provider).await;
             }
             backend.stop().await?;
             *worker = None;
@@ -163,10 +166,33 @@ impl Profiles {
         self.pin_response(id, &backend);
         *worker = Some(backend.clone());
         warm::reap_when_idle(&slot, &backend);
+        refresh_catalog(ops, id, &backend, &provider).await?;
         eprintln!(
             "{}",
             json!({"event":"native_standby_ready","accountId":id,"nativeProcessId":backend.pid})
         );
         Ok(())
     }
+}
+
+async fn refresh_catalog(
+    ops: &Operations,
+    id: Uuid,
+    backend: &Backend,
+    provider: &crate::provider::Provider,
+) -> Result<()> {
+    let sha = &backend.installation.app_server_sha256;
+    if ops.needs_native_catalog(id, sha) {
+        // This authenticated standby has the same model catalog as inference.
+        // Discovery reads metadata only; do not probe features with a real turn.
+        let caps = crate::operations::runtime::discover(&backend.rpc, provider, sha).await;
+        if installation::read()
+            .await
+            .is_ok_and(|i| i.same_runtime(&backend.installation))
+            && ops.account_scheduling_enabled(id)?
+        {
+            ops.publish_capabilities(id, caps)?;
+        }
+    }
+    Ok(())
 }

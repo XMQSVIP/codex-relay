@@ -135,3 +135,20 @@ test('long installation paths fit mobile screens and shutdown disables editing',
   await expect(page.getByLabel('运行模式')).toBeDisabled();
   await expect(panel.getByRole('button', { name: '重新检测安装', exact: true })).toBeDisabled();
 });
+
+test('runtime versions distinguish draining instances even when version labels match', async ({ page }) => {
+  const { data } = await mockConsole(page);
+  const install = data.installation!;
+  const client = { pid: 81, appServerVersion: install.appServerVersion, appServerSha256: install.appServerSha256,
+    clientInfo: install.nativeClientInfo!, userAgent: null };
+  data.accounts[0].clients = [client, { ...client, pid: 82, appServerSha256: 'replaced' },
+    { ...client, pid: 83, appServerVersion: 'codex-cli 0.176.0', appServerSha256: 'earlier' }];
+  await page.goto('/?view=settings&tab=diagnostics');
+  const panel = page.getByRole('region', { name: '原生运行环境' });
+  await expect(panel.getByText('上次安装校验')).toBeVisible();
+  await expect(panel.getByText('0.176.0 / 0.177.1')).toBeVisible();
+  await expect(panel.getByText(/2 个旧实例等待退出/)).toBeVisible();
+  data.accounts[0].clients = [client];
+  await page.reload();
+  await expect(panel.getByText(/个旧实例等待退出/)).toHaveCount(0);
+});

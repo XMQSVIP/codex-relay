@@ -9,7 +9,7 @@ const active = (login: Login | null) => login?.status === 'waiting' || login?.st
 const titles: Record<Login['status'], string> = { waiting: '等待浏览器授权', completing: '正在确认登录结果', succeeded: '登录成功，凭据已保存', failed: '登录失败', cancelled: '本次登录已取消', expired: '登录会话已失效，请重新发起' };
 
 export function AccountLogin({ id, token, disabled, onChange, onActiveChange }: {
-  id: string; token: string; disabled: boolean; onChange: () => void; onActiveChange: (active: boolean) => void;
+  id: string; token: string; disabled: boolean; onChange: () => void; onActiveChange: (active: boolean | null) => void;
 }) {
   const [login, setLogin] = useState<Login | null>(null);
   const [pending, setPending] = useState('');
@@ -53,7 +53,7 @@ export function AccountLogin({ id, token, disabled, onChange, onActiveChange }: 
     return () => { controller.abort(); clearTimeout(timer); };
   }, [token, path, cycle]);
 
-  useEffect(() => { onActiveChange(busy); return () => onActiveChange(false); }, [busy, onActiveChange]);
+  useEffect(() => { onActiveChange(loaded ? busy : null); return () => onActiveChange(null); }, [loaded, busy, onActiveChange]);
   useEffect(() => {
     if (!busy) { setCallback(''); return; }
     const timer = setInterval(() => setNow(Date.now()), 1000);
@@ -88,11 +88,13 @@ export function AccountLogin({ id, token, disabled, onChange, onActiveChange }: 
   const access = new URLSearchParams(location.search); access.set('section', 'access');
   const remaining = login ? Math.max(0, Math.ceil((login.expiresAt - now) / 1000)) : 0;
   return <div className="account-login-flow">
-    <p className="helper">开始登录将暂停此账户接入，完成后需重新启用。</p>
-    <div className="form-actions">
-      <button className="button primary" disabled={disabled || !!pending || busy || !loaded} onClick={() => void run('chatgpt', { kind: 'chatgpt' })}><LogIn size={16} aria-hidden="true" />{pending === 'chatgpt' ? '正在发起登录…' : '使用 ChatGPT 登录'}</button>
-      <button className="button secondary" disabled={disabled || !!pending || busy || !loaded} onClick={() => void run('chatgptDeviceCode', { kind: 'chatgptDeviceCode' })}><KeyRound size={16} aria-hidden="true" />{pending === 'chatgptDeviceCode' ? '正在获取设备码…' : '使用设备码登录'}</button>
-    </div>
+    {loaded && !busy ? <>
+      <p className="helper">开始登录将暂停此账户接入，完成后需重新启用。</p>
+      <div className="form-actions">
+        <button className="button primary" disabled={disabled || !!pending} onClick={() => void run('chatgpt', { kind: 'chatgpt' })}><LogIn size={16} aria-hidden="true" />{pending === 'chatgpt' ? '正在发起登录…' : '使用 ChatGPT 登录'}</button>
+        <button className="button secondary" disabled={disabled || !!pending} onClick={() => void run('chatgptDeviceCode', { kind: 'chatgptDeviceCode' })}><KeyRound size={16} aria-hidden="true" />{pending === 'chatgptDeviceCode' ? '正在获取设备码…' : '使用设备码登录'}</button>
+      </div>
+    </> : null}
     {!loaded && !connection ? <p role="status">正在读取登录状态…</p> : null}
     {connection ? <p role="status" className="helper">{connection}</p> : null}
     {error ? <p role="alert" className="field-error">{error}</p> : null}

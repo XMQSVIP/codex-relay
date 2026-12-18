@@ -52,7 +52,7 @@ fn authorized(db: &Connection, access: &ClientAccess, model: &str) -> Result<()>
 }
 fn usage(db: &Connection) -> Result<i64> {
     db.query_row(
-        "SELECT COALESCE(SUM(length(binding)+length(fingerprint)+160),0) FROM response_affinities",
+        "SELECT bytes FROM response_affinity_usage WHERE id=1",
         [],
         |r| r.get(0),
     )
@@ -137,7 +137,7 @@ impl Disk {
     pub fn snapshot(&self) -> Result<Value> {
         self.ops.with_response_db(|db|{
             cleanup(db,crate::now_ms() as i64)?;
-            let count:i64=db.query_row("SELECT COUNT(*) FROM response_affinities",[],|r|r.get(0)).map_err(sql)?;
+            let count:i64=db.query_row("SELECT entries FROM response_affinity_usage WHERE id=1",[],|r|r.get(0)).map_err(sql)?;
             Ok(json!({"count":count,"bytes":usage(db)?,"maxBytes":self.budget,"ttlSeconds":RETENTION_MS/1000,"persistent":true,"bodiesStored":false}))
         })
     }

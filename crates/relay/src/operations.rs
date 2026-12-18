@@ -81,6 +81,8 @@ struct Inner {
 }
 #[derive(Clone)]
 struct Pending {
+    wake: Arc<Notify>,
+    bytes: usize,
     routing: Option<RoutingRequest>,
     id: Uuid,
     account: Option<Uuid>,
@@ -91,6 +93,7 @@ struct Pending {
     cancellation: Arc<OnceLock<Error>>,
 }
 struct Selection {
+    key_full: bool,
     account: Option<AccountPolicy>,
     group: Option<Group>,
     rejection: Option<Error>,
@@ -101,6 +104,7 @@ enum Entry {
     Waiting(Waiter),
 }
 struct Waiter {
+    wake: Arc<Notify>,
     owner: Arc<Operations>,
     id: Uuid,
     started: Instant,
@@ -112,8 +116,10 @@ pub struct Operations {
     pub(crate) locations: Arc<crate::account_location::Manager>,
     inner: Mutex<Inner>,
     history_db: Mutex<Connection>,
+    quota_db: Mutex<Connection>,
     history_queries: Arc<tokio::sync::Semaphore>,
     changed: Arc<Notify>,
+    idle: Notify,
     _lock: storage::DirectoryLock,
 }
 pub struct Lease {

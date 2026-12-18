@@ -266,7 +266,7 @@ async fn handle(
     } else {
         state
             .operations
-            .acquire_inference(
+            .acquire_sized(
                 &access,
                 RoutingRequest {
                     id: context.id,
@@ -283,6 +283,8 @@ async fn handle(
                     },
                     ..Default::default()
                 },
+                None,
+                request.body.len(),
             )
             .await
     } {

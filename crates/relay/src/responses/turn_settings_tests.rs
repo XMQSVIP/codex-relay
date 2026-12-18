@@ -153,7 +153,7 @@ fn all_turns_uses_latest_configuration_for_admission_and_native_turn() {
         super::super::admission_reasoning_effort(&store, &owner, &next).as_deref(),
         Some("medium")
     );
-    next["input"][0]["reasoning"]["effort"] = json!("invalid");
+    next["input"][0]["reasoning"]["effort"] = json!("bad value");
     assert!(Request::parse(next).is_err());
 }
 

@@ -1,3 +1,4 @@
+.account-create-dialog .account-dialog-actions{flex-wrap:wrap}
 .account-login-flow .form-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}
 .account-login-flow .login-result h3{margin-bottom:10px}
 .account-login-flow .login-result>.button,.account-login-flow .login-result>.text-button{margin-top:12px;margin-right:10px}

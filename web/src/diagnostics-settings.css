@@ -82,7 +82,7 @@
 
 .runtime-current {
   min-width: 0;
-  margin: 0 24px;
+  margin: 0 24px 24px;
   padding: 16px;
   border: 1px solid var(--line);
   border-left: 3px solid var(--accent);
@@ -129,6 +129,13 @@
   user-select: text;
 }
 
+.runtime-paths .runtime-pending {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--secondary);
+}
+
 .runtime-paths code {
   font-size: 12px;
   overflow-wrap: anywhere;
@@ -138,7 +145,11 @@
   display: grid;
   gap: 20px;
   min-width: 0;
-  padding: 24px;
+  padding: 0 24px 20px;
+}
+
+.runtime-form .account-field {
+  margin: 0;
 }
 
 .runtime-mode-row {
@@ -164,21 +175,6 @@
 .runtime-path-field input {
   font-family: Consolas, 'Cascadia Code', monospace;
   font-size: 13px;
-}
-
-.runtime-form-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding-top: 20px;
-  border-top: 1px solid var(--line);
-}
-
-.runtime-form-footer .helper {
-  max-width: 34em;
-  margin-top: 0;
-  font-size: 12px;
 }
 
 .environment-page .button,
@@ -675,11 +671,6 @@
     max-width: 220px;
   }
 
-  .runtime-form-footer {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-
   .desktop-debug-actions {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -704,11 +695,6 @@
     grid-template-columns: 180px minmax(0, 1fr);
     gap: 20px;
   }
-
-  .runtime-form-footer {
-    flex-direction: row;
-    align-items: center;
-  }
 }
 
 @media (max-width: 600px) {
@@ -732,12 +718,20 @@
   }
 
   .runtime-current {
-    margin-inline: 20px;
+    margin: 0 20px 20px;
     padding: 12px;
   }
 
+  .runtime-settings .environment-section-heading {
+    flex-wrap: wrap;
+  }
+
+  .runtime-settings .environment-section-heading .button {
+    width: 100%;
+  }
+
   .runtime-form {
-    padding: 20px;
+    padding: 0 20px 16px;
   }
 
   .runtime-mode-row,
@@ -756,11 +750,6 @@
   .runtime-path-field input,
   .runtime-mode-row select {
     font-size: 16px;
-  }
-
-  .runtime-form-footer {
-    flex-direction: column;
-    align-items: stretch;
   }
 
   .diagnostic-on-demand {

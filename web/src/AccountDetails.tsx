@@ -40,7 +40,7 @@ export function AccountDetails({
   const policy = data.operations.accounts.find((item) => item.id === account.id);
   const group = availableAccountGroup(policy, data.operations.groups);
   const status = accountStatus(account, policy, group);
-  const [loginBusy, setLoginBusy] = useState(false);
+  const [loginBusy, setLoginBusy] = useState<boolean | null>(null);
   const [pending, setPending] = useState('');
   const notify = useToast();
 
@@ -60,7 +60,8 @@ export function AccountDetails({
       : section === 'access' || section === 'advanced'
         ? section
         : 'login';
-  const disabled = !!pending || data.operations.draining || loginBusy;
+  const disabled = !!pending || data.operations.draining || loginBusy === true;
+  const showLoginOptions = loginBusy === false;
   const href = (next: string) => {
     const params = new URLSearchParams(location.search);
     params.set('section', next);
@@ -199,21 +200,23 @@ export function AccountDetails({
         </section>
       ) : (
         <>
-          <div hidden={currentSection !== 'login'}>
-            {!direct &&
-            (native || (!account.credentialSource && !account.account && !policy?.route)) ? (
-              <section className="panel detail-form">
-                <NativeAccount
-                  token={token}
-                  account={account}
-                  accounts={data.accounts}
-                  operations={data.operations}
-                  disabled={disabled}
-                  onChange={reload}
-                />
-              </section>
-            ) : null}
-          </div>
+          {!direct &&
+          (native ||
+            (showLoginOptions &&
+              !account.credentialSource &&
+              !account.account &&
+              !policy?.route)) ? (
+            <section className="panel detail-form" hidden={currentSection !== 'login'}>
+              <NativeAccount
+                token={token}
+                account={account}
+                accounts={data.accounts}
+                operations={data.operations}
+                disabled={disabled}
+                onChange={reload}
+              />
+            </section>
+          ) : null}
           {direct ? (
             <section className="panel detail-form" hidden={currentSection !== 'login'}>
               <ApiKeyAccount
@@ -240,7 +243,7 @@ export function AccountDetails({
                 credentialSource={account.credentialSource}
                 disabled={disabled}
                 onChange={reload}
-                loginActions={null}
+                showLoginOptions={showLoginOptions}
                 loginResult={
                   <AccountLogin
                     id={account.id}

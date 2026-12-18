@@ -21,6 +21,7 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(crate) struct Store {
     entries: Mutex<HashMap<Uuid, Arc<Entry>>>,
+    runtime: Mutex<Option<crate::installation::Installation>>,
 }
 #[derive(Default)]
 pub(crate) struct Observation(Mutex<Vec<Arc<Entry>>>);
@@ -49,7 +50,7 @@ pub(crate) struct Entry {
     account: Uuid,
     pub session: Session,
     pub pid: u32,
-    key: [u8; 32],
+    pub(super) key: [u8; 32],
     created: Instant,
     expires: Instant,
     cancel: CancellationToken,
@@ -104,7 +105,14 @@ impl Drop for Claim {
     }
 }
 impl Store {
-    pub(super) fn cancel_oldest(&self, account: Uuid) {
+    pub(super) fn set_runtime(&self, installation: &crate::installation::Installation) {
+        let mut current = self.runtime.lock().unwrap();
+        if current.as_ref() != Some(installation) {
+            *current = Some(installation.clone());
+        }
+    }
+
+    pub(super) fn cancel_oldest(&self, account: Uuid) -> Result<()> {
         let entries = self.entries.lock().unwrap();
         if let Some(old) = entries
             .values()
@@ -115,8 +123,24 @@ impl Store {
             })
             .min_by_key(|e| e.created)
         {
+            // Only a verified runtime switch protects a waiting old generation.
+            // Do not read mutable on-disk configuration during pool selection.
+            if let Some(host) = old.backend.upgrade()
+                && self
+                    .runtime
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|i| !host.installation.same_runtime(i))
+            {
+                return Err(Error::new(
+                    "CONCURRENCY_LIMIT",
+                    "旧版实例仍有工具回调等待完成，当前账户没有空闲进程槽位。",
+                ));
+            }
             old.cancel.cancel();
         }
+        Ok(())
     }
 
     pub fn find(
@@ -125,14 +149,14 @@ impl Store {
         access: &ClientAccess,
         request: &Request,
         history: &[Value],
-        key: &[u8; 32],
+        matches_host: impl Fn(&crate::backend::Backend, &[u8; 32]) -> Result<bool>,
     ) -> Result<Option<Arc<Entry>>> {
         let entries: Vec<_> = self
             .entries
             .lock()
             .unwrap()
             .values()
-            .filter(|e| e.account == account && &e.key == key)
+            .filter(|e| e.account == account)
             .cloned()
             .collect();
         for entry in entries {
@@ -142,6 +166,8 @@ impl Store {
                     .session
                     .continuation(access, request, history)?
                     .is_some()
+                && let Some(backend) = entry.backend.upgrade()
+                && matches_host(&backend, &entry.key)?
             {
                 if entry.claimed.load(Ordering::Acquire) {
                     return Err(busy());

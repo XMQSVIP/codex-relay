@@ -3,12 +3,14 @@ import {
   accountSchema,
   accountQuotaSchema,
   statisticsSchema,
+  requestPageSchema,
   nativeAffinitySettingsSchema,
   accountMembershipSchema,
   accountBackupSchema,
   nativeCapabilitiesSchema,
   installationSchema,
   installationErrorSchema,
+  installationCheckedAtSchema,
 } from '../contracts/admin';
 import { mockConsole, nativeCapabilities, nativeId, overview } from './fixtures';
 
@@ -86,6 +88,7 @@ test('console mocks obey the same account, quota and statistics contracts as Rus
       '/api/overview',
       '/api/accounts/' + id + '/quota',
       '/api/statistics?from=0&to=' + Date.now(),
+      '/api/statistics?recordsOnly=true&from=0&to=' + Date.now(),
     ];
     return Promise.all(
       paths.map(async (path) => {
@@ -100,6 +103,7 @@ test('console mocks obey the same account, quota and statistics contracts as Rus
     '26.1209.22210',
   );
   expect(installationErrorSchema.parse(responses[0].installationError)).toBeNull();
+  expect(installationCheckedAtSchema.parse(responses[0].installationCheckedAt)).toBeGreaterThan(0);
   expect(nativeAffinitySettingsSchema.parse(responses[0].operations).nativeAffinityTtlHours).toBe(
     24,
   );
@@ -108,6 +112,10 @@ test('console mocks obey the same account, quota and statistics contracts as Rus
   for (const policy of responses[0].operations.accounts) accountMembershipSchema.parse(policy);
   expect(accountQuotaSchema.parse(responses[1]).status).toBe('unknown');
   const statistics = statisticsSchema.parse(responses[2]);
+  const recordPage = requestPageSchema.parse(responses[3]);
+  expect(recordPage.records).toEqual(statistics.records);
+  expect(responses[3].summary).toEqual({ total: statistics.summary.total });
+  expect(responses[3]).not.toHaveProperty('trend');
   expect(statistics.records.some((row) => row.inputTokens === null)).toBe(true);
   expect(statistics.records.some((row) => row.inputTokens === 0)).toBe(true);
   expect(

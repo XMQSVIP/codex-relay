@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 pub(crate) async fn run(
     config: Config,
-    client: reqwest::Client,
+    proxy: crate::app_server_proxy::ResolvedProxy,
     id: Uuid,
     model: String,
     reasoning_effort: Option<String>,
@@ -46,7 +46,8 @@ pub(crate) async fn run(
     let connections = Connections::default();
     let mut transfer = transport::send(
         &config,
-        &client,
+        &proxy.client()?,
+        || proxy.client(),
         Method::POST,
         "responses",
         &headers,

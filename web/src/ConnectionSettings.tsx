@@ -97,7 +97,7 @@ function QueueSettings({ operations: ops, disabled, save }: { operations: Operat
   return <section className="connection-setting-card" aria-labelledby="queue-settings-title">
     <div className="connection-setting-description">
       <h3 id="queue-settings-title"><Clock3 size={17} aria-hidden="true" />等待队列</h3>
-      <p className="helper">并发满额时暂存请求，有可用容量后按入队顺序调度。</p>
+      <p className="helper">并发满额时暂存请求。排队请求的正文总量上限为 256 MiB，达到条数或正文上限时会拒绝新的排队请求。</p>
       <div className="connection-setting-status"><span><strong>{ops.queued}</strong> / {ops.queueLimit}</span><span>排队中</span></div>
       <progress className="connection-setting-meter" value={Math.min(ops.queued, ops.queueLimit)} max={Math.max(1, ops.queueLimit)} aria-label={`等待队列：${ops.queued} 个排队中，上限 ${ops.queueLimit}`} />
     </div>

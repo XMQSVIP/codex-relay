@@ -25,6 +25,18 @@ pub(super) fn storage(_: rusqlite::Error) -> Error {
     Error::new("OPERATIONS_STORAGE", "运行数据读写失败。")
 }
 
+impl Inner {
+    // Hot journal writes use fixed statements on the same locked connection.
+    // Only SQLite bytecode is reused. Bindings and execution are per request.
+    pub(super) fn write_request(
+        &self,
+        sql: &'static str,
+        params: impl rusqlite::Params,
+    ) -> rusqlite::Result<usize> {
+        self.db.prepare_cached(sql)?.execute(params)
+    }
+}
+
 impl Operations {
     pub(crate) async fn run_history_query<T: Send + 'static>(
         self: &Arc<Self>,
@@ -82,14 +94,16 @@ impl Operations {
         db.execute("UPDATE requests SET status='interrupted', finished_at=?1,error_code='SERVICE_RESTARTED' WHERE status IN ('running','queued')",[crate::now_ms() as i64]).map_err(storage)?;
         super::retention::prune(&db, settings.retention_days)?;
         // WAL snapshots let history queries run without holding the admission lock.
-        let history_db = Connection::open_with_flags(
-            root.join("operations.sqlite3"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .map_err(storage)?;
-        history_db
-            .busy_timeout(Duration::from_millis(500))
+        let reader = || {
+            let db = Connection::open_with_flags(
+                root.join("operations.sqlite3"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
             .map_err(storage)?;
+            db.busy_timeout(Duration::from_millis(500))
+                .map_err(storage)?;
+            Ok::<_, Error>(Mutex::new(db))
+        };
         let changed = Arc::new(Notify::new());
         Ok(Arc::new(Self {
             locations: crate::account_location::Manager::open(root)?,
@@ -107,9 +121,11 @@ impl Operations {
                 changed: changed.clone(),
                 draining: false,
             }),
-            history_db: Mutex::new(history_db),
+            history_db: reader()?,
+            quota_db: reader()?,
             history_queries: Arc::new(tokio::sync::Semaphore::new(1)),
             changed,
+            idle: Notify::new(),
             _lock: lock,
         }))
     }
