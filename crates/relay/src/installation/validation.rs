@@ -77,7 +77,7 @@ pub(super) fn missing(saved: &Installation) -> bool {
         .is_some_and(|s| s.installation == *saved && s.failure.is_none())
     {
         *status = Some(Status::failed(status.as_ref(), saved, &missing_error()));
-        super::SAVED.notify_one();
+        super::cache::request_check();
     }
     status.as_ref().is_some_and(|s| s.installation == *saved)
 }

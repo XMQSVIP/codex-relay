@@ -1,5 +1,5 @@
 //! Versioned Linux Codex installations. Downloads never overwrite a running binary.
-use super::{Installation, InstallationPaths, inspect_paths, save_installation};
+use super::{Installation, InstallationPaths, cache::save_installation, inspect_paths};
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{

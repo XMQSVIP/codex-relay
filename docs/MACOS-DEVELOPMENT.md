@@ -4,11 +4,13 @@
 
 ## 环境
 
-需要 Xcode Command Line Tools、Rust stable（含 rustfmt / Clippy）、Node.js 24 和 pnpm 10.30.3。原生账户使用官方 Codex：自动模式检测已安装的官方应用包，无需启动桌面，独立模式填写支持 `app-server` 的 Codex 可执行文件路径，无需桌面。仅使用 API Key 直连账户时无需准备原生安装。
+需要 Xcode Command Line Tools、Rust stable（含 rustfmt / Clippy）、Node.js 24 和 pnpm 10.30.3。原生账户使用官方 Codex：自动模式检测已安装的官方应用包，无需启动桌面。独立模式只需指定支持 `app-server` 的 Codex 可执行文件。仅使用 API Key 直连账户时无需准备原生安装。
 
 自动模式优先复用已校验的安装缓存。首次使用或升级后先检查 `/Applications` 和 `~/Applications`，再通过 Spotlight 查找标识为 `com.openai.codex` 的应用包。根据 Info.plist 定位主程序，校验应用包和内置后端的签名。
 
-若常规路径未命中，或显式指定 `--desktop-pid`，则根据运行中桌面的真实可执行路径和进程父子关系定位后端。支持桌面通过应用包内辅助进程启动 app-server；同一路径的多个后端合并识别，排除 app-server 自身任务启动的后端。支持路径包含空格，不硬编码 `/Applications/Codex.app`。原生安装检测、账户接入检查和显式诊断会执行安装校验。客户端 HTTP/原生 WebSocket 推理使用已准备的安装信息，每次请求不再重新计算程序摘要、检查发布者签名或扫描归档。配置读取、原生进程启动、账户路由与会话策略检查仍正常执行。中转站启动时校验已保存的安装，运行期间每 30 分钟检查程序和归档的文件大小、修改时间及 inode，发生变化后重新校验安装。自动模式重新识别桌面，独立模式只验证原指定路径。校验失败后保留安装记录，约 60 秒后自动重试。管理台可立即触发重新检测。旧实例回收独立运行。
+若常规路径未命中，或显式指定 `--desktop-pid`，则根据运行中桌面的真实可执行路径和进程父子关系定位后端。支持桌面通过应用包内辅助进程启动 app-server；同一路径的多个后端合并识别，排除 app-server 自身任务启动的后端。应用包路径可包含空格，应用名称可不同于 `Codex.app`。
+
+macOS 通过文件大小、修改时间和 inode 识别程序或归档被替换的情况。安装更新、重试和实例回收规则见 [Codex 安装与更新](../README.md#codex-安装与更新)。安装校验与推理复用的分工见[原生安装与身份检测](ARCHITECTURE.md#原生安装与身份检测)。
 
 ## 首次启动
 
@@ -17,23 +19,25 @@
 ```sh
 pnpm install --frozen-lockfile
 pnpm build:release
-# 自动模式可提前检测安装，无需启动桌面；独立模式在服务启动后通过管理台设置
-pnpm run prepare:desktop
 pnpm start
 ```
 
+自动模式在首次使用本机配置时检测安装。若要提前检测，可在启动服务前运行 `pnpm run prepare:desktop`。独立模式在服务启动后通过管理台设置。
+
 管理界面为 `http://127.0.0.1:4317/`。已有构建可在 Finder 中双击项目根目录的 `启动中转站.command`：服务在后台启动，就绪后自动打开管理页面，重复双击会复用本项目的现有服务。可以关闭启动器的终端窗口和浏览器；停止服务请在管理页面点击“停止中转站”。日志位于 `.cache/launcher-4317.stdout.log` 和 `.cache/launcher-4317.stderr.log`。若端口被其他服务或另一份项目占用，启动器会提示错误。
 
-启动器优先使用便携包根目录的 `codex-relay`，源码目录中则优先使用已构建的 `target/release/codex-relay`，不存在时尝试 `target/debug/codex-relay`，不需要 Rust、Node 或 pnpm 在 PATH 中。`pnpm build:release` 构建 release，`pnpm start` 使用 release；开发调试可运行 `pnpm start:debug`。切换构建版本前，先在管理页面停止已有服务，再启动。若存在 `data/network.json`，双击启动器会自动加载；源码项目首次仍需完成上述构建和原生安装准备。使用模型前须启用账户接入。
+启动器优先使用便携包根目录的 `codex-relay`，源码目录中则优先使用已构建的 `target/release/codex-relay`，不存在时尝试 `target/debug/codex-relay`，不需要 Rust、Node 或 pnpm 在 PATH 中。`pnpm build:release` 构建 release，`pnpm start` 使用 release；开发调试可运行 `pnpm start:debug`。切换构建版本前，先在管理页面停止已有服务，再启动。若存在 `data/network.json`，双击启动器会自动加载；源码项目首次使用启动器前需完成构建。使用模型前须启用账户接入。
 
 终端中也可执行 `./启动中转站.command --port 4327 --no-browser`，指定端口或跳过打开浏览器。若文件复制后丢失执行权限，在项目目录运行 `chmod +x 启动中转站.command`。
 
-需要前台运行或重新检测原生安装时，使用以下脚本：
+也可通过脚本操作。按需选择一条命令。
 
 ```sh
+# 可选，检测并保存自动模式的安装记录
 ./scripts/Prepare-Relay.sh
+# 前台启动
 ./scripts/Start-Relay.sh
-# 需要管理令牌时：
+# 或在前台启动时要求管理令牌
 ./scripts/Start-Relay.sh --require-admin-token
 ```
 
@@ -69,7 +73,7 @@ python3 scripts/package_macos.py
 
 ## 验证命令
 
-日常按改动选择 `pnpm check:quick:rust` 或 `pnpm check:quick:web`，前后端都改才使用组合入口 `pnpm check:quick`，再运行相关模块回归；管理接口字段变化另须运行 `pnpm test:contracts`，纯文档只检查内容与链接。完整 `pnpm check` 用于发布前、明确要求全量验证或无法隔离影响的全栈基础设施变更，详见 [开发检查](DEVELOPMENT-CHECKS.md)。
+日常回归与完整检查的选择见[开发检查](DEVELOPMENT-CHECKS.md#日常检查与构建复用)。应用包识别、缓存刷新和进程识别见[安装识别与诊断界面](DEVELOPMENT-CHECKS.md#安装识别与诊断界面)。
 
 原生安装、认证或生命周期改动可按影响选择以下 ignored 目标；这些测试需要本机已准备的官方安装，不属于日常默认检查：
 

@@ -16,8 +16,8 @@ class CheckVersionsTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        self.write("package.json", json.dumps({"version": "0.2.2"}))
-        self.write("web/package.json", json.dumps({"version": "0.2.2"}))
+        self.write("package.json", json.dumps({"private": True}))
+        self.write("web/package.json", json.dumps({"private": True}))
         self.write("crates/relay/Cargo.toml", '[package]\nname = "codex-relay"\nversion = "0.2.2"\n')
         self.write("Cargo.lock", 'version = 4\n\n[[package]]\nname = "codex-relay"\nversion = "0.2.2"\n')
 
@@ -33,8 +33,16 @@ class CheckVersionsTests(unittest.TestCase):
                 self.assertEqual(check_versions.check_versions(self.root, ref), "0.2.2")
         self.assertEqual(before, {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()})
 
-    def test_each_manifest_and_lock_mismatch_identifies_all_versions(self):
-        for relative in ("package.json", "web/package.json", "crates/relay/Cargo.toml", "Cargo.lock"):
+    def test_private_node_packages_must_not_declare_a_second_version(self):
+        for relative in ("package.json", "web/package.json"):
+            with self.subTest(relative=relative):
+                self.write(relative, json.dumps({"private": True, "version": "0.2.2"}))
+                with self.assertRaisesRegex(ValueError, "duplicate version"):
+                    check_versions.check_versions(self.root)
+                self.write(relative, json.dumps({"private": True}))
+
+    def test_manifest_and_lock_mismatch_identifies_both_versions(self):
+        for relative in ("crates/relay/Cargo.toml", "Cargo.lock"):
             with self.subTest(relative=relative):
                 path = self.root / relative
                 original = path.read_text(encoding="utf-8")
@@ -62,6 +70,7 @@ class CheckVersionsTests(unittest.TestCase):
     def test_missing_invalid_or_empty_manifests_report_the_file(self):
         for relative, content in (("package.json", "[]"), ("web/package.json", '{"version":""}'),
                                   ("crates/relay/Cargo.toml", "not valid TOML"),
+                                  ("crates/relay/Cargo.toml", '[package]\nname="codex-relay"\nversion=""'),
                                   ("Cargo.lock", None)):
             with self.subTest(relative=relative):
                 path = self.root / relative

@@ -41,13 +41,18 @@ export function InstallationSettings({
   const installation = data.installation;
   const ready = installation && !data.installationError;
   const clients = data.clients;
-  const pending = ready ? clients.filter(client =>
-    client.appServerSha256 !== installation.appServerSha256 ||
-    client.clientInfo.version !== installation.nativeClientInfo?.version
-  ).length : 0;
-  const running = [...new Set(clients.map(client =>
-    client.appServerVersion?.replace(/^codex-cli /, '') ?? '未知版本'
-  ))].sort();
+  const pending = ready
+    ? clients.filter(
+        (client) =>
+          client.appServerSha256 !== installation.appServerSha256 ||
+          client.clientInfo.version !== installation.nativeClientInfo?.version,
+      ).length
+    : 0;
+  const running = [
+    ...new Set(
+      clients.map((client) => client.appServerVersion?.replace(/^codex-cli /, '') ?? '未知版本'),
+    ),
+  ].sort();
   const agents = new Map<string, number[]>();
   for (const client of clients) {
     const agent = client.userAgent?.trim() || '实例未上报 UA';
@@ -95,7 +100,11 @@ export function InstallationSettings({
           {installation && (
             <small className="runtime-check-time">
               <span>上次安装校验</span>
-              <span>{data.installationCheckedAt ? new Date(data.installationCheckedAt).toLocaleString() : '尚未校验'}</span>
+              <span>
+                {data.installationCheckedAt
+                  ? new Date(data.installationCheckedAt).toLocaleString()
+                  : '尚未校验'}
+              </span>
             </small>
           )}
           {mode !== 'managed' && (
@@ -244,7 +253,9 @@ export function InstallationSettings({
           </span>
         </div>
         {data.installationError && (
-          <p className="field-error" role="alert">{data.installationError.message}</p>
+          <p className="field-error" role="alert">
+            {data.installationError.message}
+          </p>
         )}
         {installation ? (
           <dl className="runtime-paths">

@@ -1,7 +1,8 @@
-"""Check project versions and require release tags to match the packaged version."""
+"""Check the Relay package version against Cargo.lock and the release tag."""
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import tomllib
@@ -27,17 +28,20 @@ def version_value(value, source):
 
 
 def check_versions(root, ref=""):
-    versions = {}
     for relative in ("package.json", "web/package.json"):
         document = load_document(root, relative, json.loads)
-        versions[relative] = version_value(document.get("version"), relative)
+        if "version" in document:
+            raise ValueError(f"{relative}: remove the duplicate version; use crates/relay/Cargo.toml")
 
     relative = "crates/relay/Cargo.toml"
     manifest = load_document(root, relative, tomllib.loads)
     package = manifest.get("package")
     if not isinstance(package, dict) or package.get("name") != "codex-relay":
         raise ValueError(f"{relative}: expected a [package] named codex-relay")
-    versions[relative] = version_value(package.get("version"), relative)
+    version = version_value(package.get("version"), relative)
+
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", version):
+        raise ValueError("Release version must use semantic version syntax")
 
     lock = load_document(root, "Cargo.lock", tomllib.loads)
     packages = lock.get("package", [])
@@ -47,12 +51,9 @@ def check_versions(root, ref=""):
              if isinstance(package, dict) and package.get("name") == "codex-relay"]
     if len(relay) != 1:
         raise ValueError(f"Cargo.lock: expected exactly one codex-relay package, found {len(relay)}")
-    versions["Cargo.lock"] = version_value(relay[0].get("version"), "Cargo.lock / codex-relay")
-
-    if len(set(versions.values())) != 1:
-        details = "\n".join(f"  {source}: {version}" for source, version in versions.items())
-        raise ValueError(f"Project versions do not match:\n{details}")
-    version = versions["package.json"]
+    locked = version_value(relay[0].get("version"), "Cargo.lock / codex-relay")
+    if locked != version:
+        raise ValueError(f"Project versions do not match:\n  {relative}: {version}\n  Cargo.lock: {locked}")
     if ref.startswith("refs/tags/") and ref != f"refs/tags/v{version}":
         raise ValueError(f"Release tag {ref!r} does not match project version; expected 'refs/tags/v{version}'")
     return version

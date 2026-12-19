@@ -152,11 +152,17 @@ class PackageLayoutTests(unittest.TestCase):
             path = root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('fixture', encoding='utf-8')
-        (root / 'package.json').write_text('{"version":"test"}')
+        for path in ('package.json', 'web/package.json'):
+            (root / path).write_text('{"private":true}', encoding='utf-8')
+        (root / 'crates/relay').mkdir(parents=True)
+        package = 'name = "codex-relay"\nversion = "1.2.3"\n'
+        (root / 'crates/relay/Cargo.toml').write_text('[package]\n' + package, encoding='utf-8')
+        (root / 'Cargo.lock').write_text('version = 4\n[[package]]\n' + package, encoding='utf-8')
 
-    def run_package(self, root):
+    def run_package(self, root, reported='codex-relay 1.2.3'):
         with patch.object(package_portable, 'ROOT', root), \
              patch.object(package_portable, 'imports', return_value=[]), \
+             patch.object(subprocess, 'check_output', return_value=reported), \
              contextlib.redirect_stdout(io.StringIO()):
             package_portable.main()
 
@@ -164,7 +170,7 @@ class PackageLayoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.make_root(root)
-            metadata = {'version': 'test', 'description': '打包便携版'}
+            metadata = {'private': True, 'description': '打包便携版'}
             (root / 'package.json').write_text(
                 json.dumps(metadata, ensure_ascii=False), encoding='utf-8')
             original_read_text = Path.read_text
@@ -178,8 +184,16 @@ class PackageLayoutTests(unittest.TestCase):
                 self.run_package(root)
             archive, = (root / 'dist').glob('*.zip')
             with zipfile.ZipFile(archive) as bundle:
-                self.assertIn(f"CodexRelay-{metadata['version']}-windows-", archive.name)
+                self.assertIn("CodexRelay-1.2.3-windows-", archive.name)
                 self.assertNotIn(f'{archive.stem}/manifest.json', bundle.namelist())
+
+    def test_wrong_binary_version_is_rejected_before_writing_the_zip(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.make_root(root)
+            with self.assertRaisesRegex(RuntimeError, '程序版本与源码不一致'):
+                self.run_package(root, reported='codex-relay 1.2.2')
+            self.assertFalse((root / 'dist').exists())
 
     def test_payload_allowlist_and_no_unpacked_copy(self):
         with tempfile.TemporaryDirectory() as temporary:

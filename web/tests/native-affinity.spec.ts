@@ -42,14 +42,24 @@ test('invalid values cannot save and conflicts preserve the draft across refresh
   await expect.poll(() => state.data.operations.nativeAffinityTtlHours).toBe(90);
 });
 
-for (const width of [390, 1440]) test(`affinity settings remain usable at ${width}px`, async ({ page }, testInfo) => {
+for (const width of [390, 1024, 1440]) test(`duration labels align with their inputs at ${width}px`, async ({ page }, testInfo) => {
   await page.setViewportSize({ width, height: 1000 });
   await mockConsole(page);
   await page.goto('/?view=settings');
   const section = page.getByRole('region', { name: '账户亲和', exact: true });
   await section.scrollIntoViewIfNeeded();
-  await expect(section.getByLabel('账户亲和时间', { exact: true })).toBeVisible();
-  await expect(section.getByText('小时', { exact: true })).toBeVisible();
+  for (const [name, unit] of [['账户亲和时间', '小时'], ['请求记录保存时长', '天']]) {
+    const input = page.getByLabel(name, { exact: true });
+    await expect(input).toBeVisible();
+    const label = await page.getByText(name, { exact: true }).boundingBox();
+    const field = await input.boundingBox();
+    const suffix = await page.getByText(unit, { exact: true }).boundingBox();
+    expect(label!.x + label!.width).toBeLessThan(field!.x);
+    expect(field!.x + field!.width).toBeLessThan(suffix!.x);
+    for (const box of [label!, suffix!]) {
+      expect(Math.abs(box.y + box.height / 2 - (field!.y + field!.height / 2))).toBeLessThan(2);
+    }
+  }
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await section.screenshot({ path: testInfo.outputPath('native-affinity.png') });
 });

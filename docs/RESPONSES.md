@@ -142,7 +142,7 @@ Responses HTTP 和 WebSocket 共用 custom 适配：裸工具及 namespace 内�
 
 `scripts/test_account_concurrency.py` 使用已安装 app-server、隔离账户与本地模拟上游，覆盖同 PID 的并发对话、跨 Key 历史隔离、多线程续聊、单请求取消、并发工具回调、轮换时保留在途请求及账户停止。`--thread-reclamation-only` 使用低容量配置验证同一对话较早历史状态的空闲线程优先回收、热点线程保留、连续创建超过 32 个线程时仍复用进程、增量预算和 256 个待清理目录轮换，并扫描隔离数据目录确认正文不落盘。关闭优化时单独验证原累计限制。以上验证不消耗真实模型额度。
 
-HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重复执行程序哈希、发布者签名和应用归档的完整安装校验。服务启动时会在账户预热前校验已保存的安装。安装检测、账户接入检查和显式诊断也会执行完整校验。运行中检测到安装变化后，自动模式会重新识别桌面并校验安装。已启用原生账户的旧能力记录会标为过期，预热时按新后端重新读取模型、推理等级、服务等级和工具能力。此过程不发起模型推理。
+HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重复执行程序哈希、发布者签名和应用归档的完整安装校验。服务启动、账户接入及后台校验的触发条件见 [Codex 安装与更新](../README.md#codex-安装与更新)。切换版本后，已启用原生账户的旧能力记录会标为过期，预热时按新后端重新读取模型、推理等级、服务等级和工具能力。此过程不发起模型推理。
 
 切换后，新请求按新安装选择进程。原有请求继续持有自己的活动租约。仍在等待工具结果的原生轮次可在原进程完成，仍须匹配原 Key、账户、路由、启动参数与会话历史，并复核当前权限。旧进程占满槽位且仍在等待回调时，新请求可能返回 `CONCURRENCY_LIMIT`。旧进程空闲后自动回收。
 
@@ -228,7 +228,7 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 
 例如 `input[0].tools[0].tools[0]` 和 `input[16].tools[0].tools[0]` 表示请求历史中两个位置上的工具声明（索引从 0 开始），可来自 `additional_tools` 或 `tool_search_output`。相同工具在历史中多次声明时可以出现多项说明；路径本身不表示消息被丢弃或工具执行失败。
 
-实现依据：[参数诊断与过滤](../crates/relay/src/responses/compatibility.rs)、[custom 工具转换](../crates/relay/src/responses/tool_catalog.rs)、[响应字段与事件](../crates/relay/src/responses/events.rs)。
+实现依据：[参数诊断与过滤](../crates/relay/src/responses/compatibility.rs)、[custom 工具转换](../crates/relay/src/responses/tool_catalog/registration.rs)、[客户端调用事件](../crates/relay/src/responses/events/calls.rs)和[响应字段与事件](../crates/relay/src/responses/events.rs)。
 
 ### context_management 与直接转发
 

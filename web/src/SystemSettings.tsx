@@ -46,7 +46,10 @@ export function SystemSettings({
       setPending(false);
     }
   };
-  const preparation = data.view === 'diagnostics' ? data.jobs.filter((job) => job.kind === 'prepare').at(-1) : undefined;
+  const preparation =
+    data.view === 'diagnostics'
+      ? data.jobs.filter((job) => job.kind === 'prepare').at(-1)
+      : undefined;
   return (
     <>
       <div

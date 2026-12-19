@@ -135,12 +135,16 @@ function DesktopCheckResult({ report }: { report: Report }) {
             <InstallationVersions installation={installation} />
             <div className="diagnostic-desktop-path">
               <dt>Codex 路径</dt>
-              <dd><code>{installation.appServerExecutable}</code></dd>
+              <dd>
+                <code>{installation.appServerExecutable}</code>
+              </dd>
             </div>
             {installation.desktopExecutable ? (
               <div className="diagnostic-desktop-path">
                 <dt>桌面程序路径</dt>
-                <dd><code>{installation.desktopExecutable}</code></dd>
+                <dd>
+                  <code>{installation.desktopExecutable}</code>
+                </dd>
               </div>
             ) : null}
           </>
@@ -148,12 +152,18 @@ function DesktopCheckResult({ report }: { report: Report }) {
       </dl>
       <div className="diagnostic-desktop-processes">
         <h4>桌面进程</h4>
-        <p>{desktops.length ? `检测到 ${desktops.length} 个桌面进程` : '未检测到运行中的官方桌面进程。'}</p>
+        <p>
+          {desktops.length
+            ? `检测到 ${desktops.length} 个桌面进程`
+            : '未检测到运行中的官方桌面进程。'}
+        </p>
         {desktops.length ? (
           <ul>
             {desktops.map((desktop) => (
               <li key={desktop.pid}>
-                <strong>{desktop.name} · PID {desktop.pid}</strong>
+                <strong>
+                  {desktop.name} · PID {desktop.pid}
+                </strong>
                 <code>{desktop.executable ?? '无法读取进程路径'}</code>
               </li>
             ))}

@@ -8,7 +8,7 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from portable_contents import SHARED_FILES, prune_previous_packages, verify_payload
+from portable_contents import SHARED_FILES, portable_version, prune_previous_packages, verify_payload
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -51,7 +51,7 @@ def main():
     binary = ROOT/'target/release/codex-relay.exe'
     assert binary.is_file() and (ROOT/'web/dist/index.html').is_file(), 'Build first'
     imports(binary)
-    version = json.loads((ROOT/'package.json').read_text(encoding='utf-8'))['version']
+    version = portable_version(ROOT, binary)
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
     name = f'CodexRelay-{version}-windows-x64-{stamp}'
     destination = ROOT/'dist'

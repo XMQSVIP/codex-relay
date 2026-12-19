@@ -1,6 +1,5 @@
 {
   "name": "codex-relay",
-  "version": "0.2.13",
   "private": true,
   "type": "module",
   "description": "Rust native Codex relay with a React account console",
@@ -36,8 +35,8 @@
     "check:rust": "pnpm test:build-memory && cargo fmt --check && node scripts/cargo-with-memory.mjs clippy --locked --all-targets -- -D warnings && node scripts/cargo-with-memory.mjs test --locked --no-fail-fast",
     "check:web": "pnpm test:web-workers && pnpm check:format:web && pnpm typecheck && pnpm build:web && pnpm test:web",
     "test:contracts": "node scripts/test-admin-contracts.mjs",
-    "format:web": "prettier --write \"web/src/{api,AccountDetails,AccountScheduling,Statistics,UsageRankings,AccountImport,AccountCredentialExport,accountBackup}.{ts,tsx}\" web/src/statistics web/tests/statistics-loading.spec.ts web/contracts web/tests/api-contract.spec.ts web/tests/account-transfer.spec.ts web/src/account-transfer.css scripts/test-admin-contracts.mjs",
-    "check:format:web": "prettier --check \"web/src/{api,AccountDetails,AccountScheduling,Statistics,UsageRankings,AccountImport,AccountCredentialExport,accountBackup}.{ts,tsx}\" web/src/statistics web/tests/statistics-loading.spec.ts web/contracts web/tests/api-contract.spec.ts web/tests/account-transfer.spec.ts web/src/account-transfer.css scripts/test-admin-contracts.mjs",
+    "format:web": "prettier --write web/src web/contracts \"web/tests/{api-contract,account-transfer,statistics-loading}.spec.ts\" scripts/test-admin-contracts.mjs",
+    "check:format:web": "prettier --check web/src web/contracts \"web/tests/{api-contract,account-transfer,statistics-loading}.spec.ts\" scripts/test-admin-contracts.mjs",
     "legacy:cli": "tsx legacy/src/cli.ts",
     "legacy:test": "tsx --test legacy/test/*.test.ts",
     "legacy:check": "tsc -p legacy/tsconfig.json --noEmit && pnpm legacy:test",

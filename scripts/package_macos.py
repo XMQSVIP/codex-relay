@@ -15,7 +15,7 @@ import tempfile
 from datetime import datetime, timezone
 import zipfile
 
-from portable_contents import SHARED_FILES, prune_previous_packages, verify_payload
+from portable_contents import SHARED_FILES, portable_version, prune_previous_packages, verify_payload
 
 ROOT = Path(__file__).resolve().parent.parent
 PLATFORM_FILES = ("启动中转站.command",)
@@ -97,7 +97,7 @@ def main():
     if not binary.is_file() or not (ROOT / "web/dist/index.html").is_file():
         raise RuntimeError("缺少 release 程序或前端构建，请重新运行打包器，不加 --skip-build。")
     architecture, _, minimum, _ = binary_details(binary)
-    version = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
+    version = portable_version(ROOT, binary)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     name = f"CodexRelay-{version}-macos-{architecture}-{stamp}"
     destination = ROOT / "dist"

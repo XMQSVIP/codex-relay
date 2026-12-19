@@ -1,5 +1,8 @@
 const fullNumber = new Intl.NumberFormat('zh-CN');
-const shortNumber = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2, useGrouping: false });
+const shortNumber = new Intl.NumberFormat('en-US', {
+  maximumFractionDigits: 2,
+  useGrouping: false,
+});
 
 export function exactTokens(value: number | null | undefined, unknown = '未知') {
   return value == null || !Number.isFinite(value) ? unknown : fullNumber.format(value);

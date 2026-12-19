@@ -188,16 +188,23 @@
 
 .connection-settings-form {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto 1fr;
   align-items: start;
-  gap: 12px 16px;
+  gap: 12px;
   min-width: 0;
   flex: 1;
 }
 
-.connection-settings-form > div {
-  min-width: 0;
+.connection-duration-field {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 380px);
+  align-items: center;
+  gap: 10px;
+}
+
+.connection-duration-field label {
+  margin: 0;
 }
 
 .connection-settings-form input,
@@ -309,10 +316,6 @@
 }
 
 @media (max-width: 480px) {
-  .connection-settings-form {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   .connection-settings-footer {
     flex-direction: column;
     align-items: stretch;

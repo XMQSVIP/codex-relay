@@ -1,15 +1,37 @@
 """Shared portable payload verification and cleanup."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import stat
+import subprocess
+import sys
 import zipfile
 
 
 # Portable runtime only; full documentation and examples stay in the source tree.
 SHARED_FILES = ("relay.config.json",)
+
+
+def portable_version(root, binary):
+    """Reject a stale --skip-build executable before creating or pruning archives."""
+    if sys.version_info >= (3, 11):
+        from check_versions import check_versions
+        version = check_versions(root)
+    else:
+        # Python 3.9/3.10 packaging hosts have Cargo but no standard TOML reader.
+        metadata = subprocess.check_output(
+            ["cargo", "metadata", "--format-version", "1", "--locked", "--no-deps"],
+            cwd=root, encoding="utf-8")
+        packages = json.loads(metadata)["packages"]
+        version, = (p["version"] for p in packages if p["name"] == "codex-relay")
+    reported = subprocess.check_output([str(binary), "--version"], cwd=root,
+                                       encoding="utf-8", timeout=10).strip()
+    if reported != f"codex-relay {version}":
+        raise RuntimeError(f"程序版本与源码不一致（{reported}，预期 codex-relay {version}），请重新构建。")
+    return version
 
 
 def prune_previous_packages(destination, archive, platform):

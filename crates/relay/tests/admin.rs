@@ -511,9 +511,34 @@ async fn profiles_persist_metadata_with_isolated_directories() {
 #[tokio::test]
 #[ignore = "Requires the locally pinned Codex installation; creates two unsigned-in native instances, never dispatches inference."]
 async fn native_accounts_start_and_stop_independently() {
-    std::env::set_current_dir(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
-        .unwrap();
+    use codex_relay::installation;
+    use std::{env, fs, path::PathBuf};
+
+    // Profiles reads the installation relative to the process directory.
+    // Prepare a fresh record here without changing the service's saved choice.
+    struct RestoreDirectory(PathBuf);
+    impl Drop for RestoreDirectory {
+        fn drop(&mut self) {
+            env::set_current_dir(&self.0).unwrap();
+        }
+    }
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.cache/launch-config.json");
     let temp = tempfile::tempdir().unwrap();
+    let _restore = RestoreDirectory(env::current_dir().unwrap());
+    env::set_current_dir(temp.path()).unwrap();
+    if source.try_exists().unwrap() {
+        fs::create_dir(".cache").unwrap();
+        fs::copy(source, ".cache/launch-config.json").unwrap();
+    }
+    if let Ok(saved) = installation::read().await
+        && saved.manually_configured
+    {
+        installation::prepare_standalone(saved.app_server_executable)
+            .await
+            .unwrap();
+    } else {
+        installation::prepare(None).await.unwrap();
+    }
     let profiles = Profiles::open(temp.path().join("accounts")).await.unwrap();
     let a = profiles.create("Native test A").await.unwrap();
     let b = profiles.create("Native test B").await.unwrap();

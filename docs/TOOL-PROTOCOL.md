@@ -53,4 +53,4 @@ Responses 原生工作进程使用派生的模型目录，将模型自带的 `to
 
 通过 `thread/inject_items.additional_tools` 注入原始声明可以让模型看到工具，但不会自动把执行权交回桌面或 SDK。原生后端可能执行工具、写入结果并继续生成；观测 raw 事件或挂接 hook 不等于暂停派发。当前适配采用 `dynamicTools` 和实际注册的 `item/tool/call` 回调，并以别名避开保留名称，再映射回调用方的声明身份。
 
-当前映射见[工具目录](../crates/relay/src/responses/tool_catalog.rs)、[调用身份匹配](../crates/relay/src/rpc/matching.rs)及[回调注册与回复](../crates/relay/src/rpc/tool_callbacks.rs)。`thread/sample` 返回的文本与用量不能代替完整 Responses 工具条目；复制 thread/turn RPC 也不能恢复逐字节相同的桌面 GUI 会话。复验入口见 [协议探测](DEVELOPMENT-CHECKS.md#协议探测与实验)。
+工具声明、名称映射、历史和事件的分工见 [Responses 事件与工具](ARCHITECTURE.md#responses-事件与工具)。回调逻辑见[调用身份匹配](../crates/relay/src/rpc/matching.rs)及[回调注册与回复](../crates/relay/src/rpc/tool_callbacks.rs)。`thread/sample` 返回的文本与用量不能代替完整 Responses 工具条目；复制 thread/turn RPC 也不能恢复逐字节相同的桌面 GUI 会话。复验入口见 [协议探测](DEVELOPMENT-CHECKS.md#协议探测与实验)。

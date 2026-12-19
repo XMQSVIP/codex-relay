@@ -40,9 +40,11 @@ for (const width of [375, 1440]) {
       const before = await close.boundingBox();
       const body = dialog.locator(':scope > .dialog-body');
       await expect.poll(() => body.evaluate(element => element.scrollHeight - element.clientHeight)).toBeGreaterThan(0);
-      await body.hover();
-      await page.mouse.wheel(0, 10_000);
-      await expect.poll(() => body.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
+      await expect.poll(async () => {
+        await body.hover();
+        await page.mouse.wheel(0, 10_000);
+        return body.evaluate(element => element.scrollTop);
+      }).toBeGreaterThan(0);
       await expect(close).toBeInViewport({ ratio: 1 });
       const after = await close.boundingBox();
       expect(Math.abs(after!.y - before!.y)).toBeLessThanOrEqual(1);

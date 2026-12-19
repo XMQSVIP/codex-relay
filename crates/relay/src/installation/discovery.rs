@@ -212,6 +212,61 @@ mod tests {
         assert_eq!(windows_paths(&app).unwrap().app_server_executable, nested);
     }
 
+    #[test]
+    fn windows_requires_a_desktop_and_archive_alongside_the_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Codex Package/app");
+        fixture(&app, "resources/codex.exe");
+        let archive = fixture(&app, "resources/app.asar");
+        assert!(windows_paths(&app).is_none());
+        let desktop = fixture(&app, "Codex.exe");
+        assert_eq!(
+            windows_paths(&app).unwrap().desktop_executable,
+            Some(desktop)
+        );
+        std::fs::remove_file(archive).unwrap();
+        assert!(windows_paths(&app).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn renamed_bundles_require_codex_identity_and_a_local_executable_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = |name: &str, id: &str, executable: &str| {
+            let root = dir.path().join(name);
+            fixture(&root, "Contents/Resources/app.asar");
+            fixture(&root, "Contents/Resources/codex");
+            fixture(&root, "Contents/MacOS/ChatGPT");
+            std::fs::write(
+                root.join("Contents/Info.plist"),
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+                <plist version="1.0"><dict>
+                    <key>CFBundleIdentifier</key><string>{id}</string>
+                    <key>CFBundleExecutable</key><string>{executable}</string>
+                </dict></plist>"#
+                ),
+            )
+            .unwrap();
+            root
+        };
+        let unrelated = bundle("Codex.app", "example.unrelated", "ChatGPT");
+        let invalid = bundle("Invalid.app", "com.openai.codex", "../MacOS/ChatGPT");
+        let valid = bundle("Renamed Desktop.app", "com.openai.codex", "ChatGPT");
+        let paths = find_bundle(vec![unrelated, invalid, valid.clone()])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            paths.desktop_executable,
+            Some(valid.join("Contents/MacOS/ChatGPT"))
+        );
+        assert_eq!(
+            paths.app_server_executable,
+            valid.join("Contents/Resources/codex")
+        );
+    }
+
     #[cfg(any(windows, target_os = "macos"))]
     #[tokio::test]
     #[ignore = "Requires an installed official desktop, no process discovery or configuration writes"]

@@ -43,6 +43,18 @@ def check(work, launcher, request, wait, infer, seen, unblock, pool, key, calls,
     wait(lambda: seen("concurrency-A"))
     original = {c["pid"] for c in clients()}
     _, new = replace(work, target, 2)
+    # A normal file scan is 30 minutes apart. Use the console's standalone
+    # path check while the old host still owns both turns.
+    job_id = request("/api/jobs", {
+        "kind": "prepare", "paths": {"appServerExecutable": str(work / "codex")},
+    })["id"]
+
+    def prepared():
+        job = next(j for j in overview()["jobs"] if j["id"] == job_id)
+        assert job["state"] != "failed", job.get("error")
+        return job["state"] == "completed"
+
+    wait(prepared)
     wait(lambda: overview()["installation"]["appServerSha256"] == new)
     updated = overview()
     assert updated["installationCheckedAt"] > initial["installationCheckedAt"]
@@ -76,15 +88,27 @@ def check(work, launcher, request, wait, infer, seen, unblock, pool, key, calls,
     # the same path comes back. No request is sent while the file is absent.
     launcher_path = work / "codex"
     backup = work / "codex.saved"
+    last_check = overview()["installationCheckedAt"]
     launcher_path.replace(backup)
     try:
-        wait(lambda: overview()["installationError"] is not None)
+        # Local inspection detects a missing executable and wakes the monitor.
+        try:
+            request("/api/local-connection/inspect", {})
+        except urllib.error.HTTPError as error:
+            assert json.load(error)["error"]["code"] in {
+                "DESKTOP_INSTALLATION_STALE", "INSTALLATION_MISSING",
+            }
+        else:
+            raise AssertionError("Inspection accepted a missing executable")
+        wait(lambda: overview()["installationCheckedAt"] > last_check)
         rejected = overview()
+        assert rejected["installationError"]["code"] == "INSTALLATION_MISSING"
         assert rejected["installation"]["appServerSha256"] == new
         assert rejected["installation"]["manuallyConfigured"]
     finally:
         backup.replace(launcher_path)
-    wait(lambda: overview()["installationError"] is None)
+    # Allow one automatic retry (60 seconds) plus local startup time.
+    wait(lambda: overview()["installationError"] is None, timeout=90)
     assert overview()["installation"]["appServerSha256"] == new
     assert len(calls) == 4
     return "passed"

@@ -1,0 +1,189 @@
+import { Copy, Pencil, Pause, Play, Trash2, Terminal, Zap } from 'lucide-react';
+import type { ClientKey, KeyOperations } from './api';
+import { keyUsageBlock } from './codexConfig';
+
+export const keyStateLabels = {
+  active: '已启用',
+  paused: '已暂停',
+  expired: '已过期',
+  revoked: '已撤销',
+};
+const time = (value: number | null) =>
+  value === null ? '尚未验证' : new Date(value).toLocaleString();
+
+function KeyValue({ value }: { value: string }) {
+  const suffixLength = Math.min(8, Math.floor(value.length / 2));
+  return (
+    <code title={value}>
+      <span className="key-value-start">{value.slice(0, value.length - suffixLength)}</span>
+      <span className="key-value-end">{value.slice(value.length - suffixLength)}</span>
+    </code>
+  );
+}
+
+export function ApiKeyRow({
+  value: key,
+  group,
+  busy,
+  confirming,
+  onUse,
+  onEdit,
+  onConfirm,
+  change,
+  remove,
+  copy,
+}: {
+  value: ClientKey;
+  group?: KeyOperations['groups'][number];
+  busy: boolean;
+  confirming: boolean;
+  onUse: (button: HTMLButtonElement) => void;
+  onEdit: (button: HTMLButtonElement) => void;
+  onConfirm: (open: boolean) => void;
+  change: (key: ClientKey, state: 'active' | 'paused') => Promise<void>;
+  remove: (key: ClientKey) => Promise<void>;
+  copy: (text: string, label: string) => Promise<void>;
+}) {
+  const block = keyUsageBlock(key);
+  const usageUnavailable = block?.message;
+  return (
+    <>
+      <tr>
+        <td data-label="名称" className="key-name-cell">
+          <strong className="key-table-name">
+            {key.name}
+            {key.fastMode ? (
+              <span
+                className="key-fast-mode-icon"
+                role="img"
+                aria-label="已开启强制快速模式"
+                title="已开启强制快速模式"
+              >
+                <Zap size={14} aria-hidden="true" />
+              </span>
+            ) : null}
+          </strong>
+          <small title={key.models.join('、')}>
+            {key.models.length ? key.models.join('、') : '不限制模型 ID'}
+          </small>
+          {key.expiresAt !== null ? <small>到期：{time(key.expiresAt)}</small> : null}
+        </td>
+        <td data-label="API Key" className="key-secret-cell">
+          <div className="key-table-secret">
+            <KeyValue value={key.secret ?? key.prefix} />
+            <button
+              className="icon-action"
+              aria-label={`复制${key.name}完整密钥`}
+              title={key.secret ? '复制完整密钥' : '密钥内容不可用'}
+              disabled={!key.secret}
+              onClick={() => key.secret && void copy(key.secret, '密钥')}
+            >
+              <Copy size={16} aria-hidden="true" />
+            </button>
+          </div>
+          {!key.secret ? <small>密钥内容不可用</small> : null}
+        </td>
+        <td data-label="状态" className="key-state-cell">
+          <span className={`key-state ${key.state}`}>{keyStateLabels[key.state]}</span>
+        </td>
+        <td data-label="分组">
+          <span className="key-group-badge">{group?.name ?? '分组已删除'}</span>
+          {group && !group.enabled ? <small>分组已暂停</small> : null}
+        </td>
+        <td data-label="调用方并发">
+          <span className="key-limit-value">{key.maxConcurrency || '∞'}</span>
+          <small>{key.maxConcurrency ? '个执行请求' : '不单独限制'}</small>
+        </td>
+        <td data-label="创建时间" className="key-table-date">
+          {time(key.createdAt)}
+        </td>
+        <td data-label="最近鉴权" className="key-table-date">
+          {time(key.lastAuthenticatedAt)}
+        </td>
+        <td data-label="操作" className="key-actions-cell">
+          <div className="key-table-actions">
+            <button
+              type="button"
+              className="icon-action key-use-button"
+              aria-label={`使用密钥：${key.name}`}
+              aria-haspopup="dialog"
+              aria-describedby={usageUnavailable ? `key-usage-reason-${key.id}` : undefined}
+              title={usageUnavailable || '使用密钥'}
+              disabled={busy || !!block}
+              onClick={(event) => {
+                onUse(event.currentTarget);
+              }}
+            >
+              <Terminal size={16} aria-hidden="true" />
+            </button>
+            {['active', 'paused'].includes(key.state) ? (
+              <>
+                <button
+                  className="icon-action"
+                  title="编辑密钥"
+                  aria-label={`编辑${key.name}`}
+                  aria-haspopup="dialog"
+                  disabled={busy}
+                  onClick={(event) => {
+                    onEdit(event.currentTarget);
+                  }}
+                >
+                  <Pencil size={16} aria-hidden="true" />
+                </button>
+                <button
+                  className="icon-action"
+                  title={key.state === 'active' ? '暂停密钥' : '启用密钥'}
+                  aria-label={`${key.state === 'active' ? '暂停' : '启用'}${key.name}`}
+                  disabled={busy}
+                  onClick={() => void change(key, key.state === 'active' ? 'paused' : 'active')}
+                >
+                  {key.state === 'active' ? <Pause size={16} /> : <Play size={16} />}
+                </button>
+              </>
+            ) : null}
+            <button
+              className="icon-action destructive"
+              title="删除密钥"
+              aria-label={`删除${key.name}`}
+              disabled={busy}
+              onClick={() => {
+                onConfirm(true);
+              }}
+            >
+              <Trash2 size={16} aria-hidden="true" />
+            </button>
+          </div>
+          {usageUnavailable ? (
+            <small id={`key-usage-reason-${key.id}`} className="key-usage-unavailable">
+              {usageUnavailable}
+            </small>
+          ) : null}
+        </td>
+      </tr>
+      {confirming ? (
+        <tr className="key-expanded-row">
+          <td colSpan={8}>
+            <div className="key-delete-confirm" role="alert">
+              <p>
+                删除“{key.name}
+                ”后无法恢复，使用它的客户端需要换用新密钥。历史请求统计保留。
+              </p>
+              <div className="key-actions">
+                <button
+                  className="button secondary"
+                  disabled={busy}
+                  onClick={() => onConfirm(false)}
+                >
+                  保留密钥
+                </button>
+                <button className="button danger" disabled={busy} onClick={() => void remove(key)}>
+                  确认删除
+                </button>
+              </div>
+            </div>
+          </td>
+        </tr>
+      ) : null}
+    </>
+  );
+}

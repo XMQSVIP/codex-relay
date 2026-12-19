@@ -12,7 +12,20 @@ Codex Relay（Codex 中转站）的 Rust 源码位于 `crates/relay/`，crate �
 
 ## 原生安装与身份检测
 
-`installation.rs` 负责校验和复用安装缓存、校验独立 Codex 路径及保存安装配置。`installation/discovery.rs` 在自动模式首次使用或安装变化时定位 macOS 应用包及 Windows Appx 包内的后端，无需桌面运行。常规布局未命中时可从运行进程定位。桌面归档从 `package.json.main` 定位启动目录，按内容寻找唯一的客户端初始化声明，排除 `node_modules`，最多扫描 256 个脚本、总计 128 MiB；不执行归档脚本。目录或分块文件改名不要求固定文件名适配，声明结构未知或有歧义时明确报错。独立模式只校验 Codex 版本与初始化协议，不要求桌面或 ASAR。Linux 提供托管安装和独立模式：`installation/managed/` 下载、校验和管理官方二进制，启用时复用独立安装校验；手动路径也可通过 `prepare --codex-path` 配置。Linux 不自动发现桌面，诊断不调用 Windows 工具。安装检测及诊断入口见 [开发检查](DEVELOPMENT-CHECKS.md#安装识别与诊断界面)。
+公共入口仍在 [installation.rs](../crates/relay/src/installation.rs)。它组织安装准备、独立程序校验、桌面签名与后端版本核对。运行模式、更新周期和故障处理见 [Codex 安装与更新](../README.md#codex-安装与更新)。
+
+| 修改内容 | 主要入口 | 维护约束 |
+| --- | --- | --- |
+| 应用包布局 | [discovery.rs](../crates/relay/src/installation/discovery.rs) | 从 macOS 应用包或 Windows Appx 包定位候选文件。常规安装无需运行桌面。 |
+| 进程识别 | [process.rs](../crates/relay/src/installation/process.rs) | 常规路径未命中时可按进程树定位。显式传入 `prepare --desktop-pid` 时只检查指定进程。 |
+| 桌面客户端身份 | [archive.rs](../crates/relay/src/installation/archive.rs) | 从 `package.json.main` 定位入口目录，按内容识别唯一初始化声明，跳过 `node_modules`。最多扫描 256 个脚本、合计 128 MiB，不执行归档代码。声明未知或有歧义时返回错误。 |
+| 安装记录 | [cache.rs](../crates/relay/src/installation/cache.rs) | 区分首次发现、账户接入校验和推理复用。新安装校验通过后才原子替换 `.cache/launch-config.json` 并通知后台。 |
+| 临时故障 | [validation.rs](../crates/relay/src/installation/validation.rs) | 只允许复用当前服务已校验的匹配实例。重试不延长宽限期，身份、签名或完整性校验失败时禁止复用。 |
+| 后台检查与旧实例回收 | [watch.rs](../crates/relay/src/admin/native_runtime/watch.rs) | 启动和定时检查调用 `check_saved`。回收任务独立运行，安装变化后使旧能力记录过期。 |
+
+账户接入使用 `read_for_inspection`，可在定时检查前发现自动模式的版本变化。推理沿用已准备的安装信息，避免每次请求都计算文件摘要或扫描应用归档。
+
+独立模式在保存指定路径时读取 Codex 版本、计算程序摘要并验证初始化协议，无需桌面或 ASAR。Linux 提供托管安装和独立模式：`installation/managed/` 下载、校验和管理官方二进制，启用时复用独立安装校验；手动路径也可通过 `prepare --codex-path` 配置。Linux 不自动发现桌面，诊断不调用 Windows 工具。安装检测及诊断入口见 [开发检查](DEVELOPMENT-CHECKS.md#安装识别与诊断界面)。
 
 ## Operations：调度与运行记录
 
@@ -25,7 +38,11 @@ Codex Relay（Codex 中转站）的 Rust 源码位于 `crates/relay/`，crate �
 | 文件 | 修改什么功能时查看 |
 | --- | --- |
 | `operations/storage.rs`、`schema.rs`、`schema.sql` | 数据目录独占锁、SQLite 打开、当前结构初始化与校验、重启后的中断恢复 |
-| `operations/settings.rs` | 账户与分组策略、代理/并发/队列配置、revision 校验、管理状态快照 |
+| `operations/settings.rs` | 配置类型、全局并发与队列、模型映射、revision 校验和统一保存 |
+| `operations/settings/accounts.rs` | 本机连接、账户注册、并发策略、账户所属分组及删除 |
+| `operations/proxy.rs` | 账户代理读取与更新 |
+| `operations/settings/groups.rs` | 分组创建、修改、删除与批量调整成员 |
+| `operations/settings/snapshot.rs` | 在同一把锁内按管理页面生成只读快照，按需读取账户健康与额度 |
 | `operations/activation.rs` | 账户启用状态、保留路由配置、停用后的空闲等待与维护容量验证 |
 | `operations/admission.rs` | 路由选择、权限与容量判断、公平入队、请求记录创建、即时占额 |
 | `operations/scheduler.rs`、`scheduler/` | 综合评分、探索、原生账户亲和绑定、准入续期与失效、父线程继承及对应测试 |
@@ -135,6 +152,12 @@ RPC 通知和工具回调按 threadId 隔离。`TurnGuard` 从执行、工具等
 | 旧 Token 不能释放新预留，超额线程关闭后才返还容量 | [profiles/resources.rs](../crates/relay/src/profiles/resources.rs)：`counts_live_contexts_and_fences_late_cleanup`、`oversized_input_runs_alone_then_releases_only_after_close` |
 | 单请求取消与账户停止的范围不同 | [profiles/pool.rs](../crates/relay/src/profiles/pool.rs)：`cancellation_and_registration_are_per_request_but_stop_covers_account` |
 | 取消订阅回执不代表关闭，分页确认不影响兄弟线程 | [rpc/reclamation.rs](../crates/relay/src/rpc/reclamation.rs)：`acknowledgement_without_shutdown_times_out_and_keeps_channel`、`confirmation_uses_all_pages_and_cleans_only_its_own_channel` |
+
+## Responses 事件与工具
+
+- [events.rs](../crates/relay/src/responses/events.rs) 持有同一响应的输出位置、事件序号和大小计数。修改文本、推理摘要或客户端工具事件时，分别查看 `events/message.rs`、`events/reasoning.rs`、`events/calls.rs`。原生托管搜索和生图分别由 `events/search.rs`、`events/images.rs` 跟踪，不能当成客户端回调。
+- [tool_catalog.rs](../crates/relay/src/responses/tool_catalog.rs) 负责原生名称映射和调用身份匹配。[registration.rs](../crates/relay/src/responses/tool_catalog/registration.rs) 负责校验声明、转换工具和合并后续声明。[history.rs](../crates/relay/src/responses/tool_catalog/history.rs) 负责转换原生输入和历史，保持调用与结果的关联及顺序。
+- 调整工具转换时一起核对注册、输出事件和历史回放。单元测试见 `events/tests.rs` 和 `tool_catalog/tests.rs`，HTTP 与 WebSocket 集成回归见[开发检查](DEVELOPMENT-CHECKS.md#按模块选择回归)。
 
 ## Responses：逻辑身份与线程复用
 

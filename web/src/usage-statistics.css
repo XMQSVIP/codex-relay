@@ -716,10 +716,24 @@
   overflow-wrap: anywhere;
   padding-inline: 8px;
 }
-.usage-ranking-table thead th:nth-child(5) { width: 6%; }
-.usage-ranking-table thead th:nth-child(6) { width: 16%; }
-.usage-ranking-table thead th:nth-child(7) { width: 14%; }
-.usage-ranking-table thead th:last-child { width: 16%; }
-.usage-sort-button { white-space: normal; }
-.usage-sort-button svg { flex-shrink: 0; }
-.usage-ranking-scroll { scrollbar-color: var(--muted) var(--surface-subtle); }
+.usage-ranking-table thead th:nth-child(5) {
+  width: 6%;
+}
+.usage-ranking-table thead th:nth-child(6) {
+  width: 16%;
+}
+.usage-ranking-table thead th:nth-child(7) {
+  width: 14%;
+}
+.usage-ranking-table thead th:last-child {
+  width: 16%;
+}
+.usage-sort-button {
+  white-space: normal;
+}
+.usage-sort-button svg {
+  flex-shrink: 0;
+}
+.usage-ranking-scroll {
+  scrollbar-color: var(--muted) var(--surface-subtle);
+}

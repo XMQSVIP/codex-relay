@@ -1,6 +1,5 @@
 {
   "name": "@codex-relay/console",
-  "version": "0.2.13",
   "private": true,
   "type": "module",
   "scripts": {

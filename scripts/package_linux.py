@@ -13,7 +13,7 @@ import sys
 import tempfile
 import zipfile
 
-from portable_contents import prune_previous_packages, verify_payload
+from portable_contents import portable_version, prune_previous_packages, verify_payload
 
 ROOT = Path(__file__).resolve().parent.parent
 TARGETS = {"x64": ("x86_64-unknown-linux-musl", 62),
@@ -124,7 +124,7 @@ def main():
         subprocess.run(["node", "scripts/cargo-with-memory.mjs", "build", "--release", "--locked",
                         "--target", target], cwd=ROOT, check=True)
     binary = ROOT / "target" / target / "release/codex-relay"
-    version = json.loads((ROOT / "package.json").read_text())["version"]
+    version = portable_version(ROOT, binary)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     name = f"CodexRelay-{version}-linux-{architecture}-{stamp}"
     destination = ROOT / "dist"

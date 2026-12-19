@@ -1,6 +1,12 @@
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import type { Page } from '@playwright/test';
 import type { AccessConfig, Account, AccountPolicy, ClientKey, ConsoleView, KeyOperations, ModelCatalog, NativeCapabilities, Overview, RequestRecord, Statistics, UsageRanking } from '../src/api';
+
+// Browser-only CI does not build or start the Rust service.
+const manifest = readFileSync(new URL('../../crates/relay/Cargo.toml', import.meta.url), 'utf8');
+const relayVersion = /^version\s*=\s*"([^"]+)"/m.exec(manifest)?.[1] ?? '';
+if (!relayVersion) throw new Error('Missing Codex Relay package version');
 
 export const modelCatalog = (): ModelCatalog => ({
   models: ['test-model', 'second-model'].map(slug => ({
@@ -28,7 +34,7 @@ export function overview(count = 3): Overview {
   }));
   const policies: AccountPolicy[] = accounts.map(a => ({ id: a.id, name: a.name, groupIds: [groupId], enabled: true, maxConcurrency: 5, active: 0, queued: 0, route: { id: 'openai', model: 'test-model', baseUrl: 'https://model.example.test', auth: 'chatgpt' } }));
   return {
-    implementation: 'rust', version: '0.2.3', inferenceEnabled: !!count, busy: false,
+    implementation: 'rust', version: relayVersion, inferenceEnabled: !!count, busy: false,
     managedCodex: { supported: false, architecture: null, activeVersion: null, latestVersion: null, downloadUrl: null, checkedAt: null, lastAttemptAt: null, versions: [], operation: null, error: null },
     automaticProxy: { state: 'direct', http: null, https: null },
     installationError: null,

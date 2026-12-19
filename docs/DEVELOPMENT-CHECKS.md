@@ -15,11 +15,13 @@
 | `pnpm check:rust` | 内存检查入口的 Node 测试、`cargo fmt --check`、所有 target 的严格 Clippy、默认 Rust 单元/集成/文档测试 |
 | `pnpm test:contracts` | 在隔离数据目录中通过真实 Rust 管理路由生成响应，按前端契约校验 |
 | `pnpm check:web` | 已纳入文件的格式、前端源码和测试的 TypeScript 检查、Vite 生产构建、完整 Playwright 测试 |
-| `pnpm format:web` / `pnpm check:format:web` | 格式化 / 只检查当前纳入的页面与契约文件 |
+| `pnpm format:web` / `pnpm check:format:web` | 格式化或只检查[前端源码、样式、契约和指定测试](#前端格式与接口契约) |
 | `pnpm typecheck` | 仅检查前端源码和测试类型 |
 | `pnpm test:web account-login.spec.ts` | 仅运行指定浏览器测试文件 |
 
-所有编译型 Rust 检查均经过 `scripts/cargo-with-memory.mjs`，按当前可用内存限制构建并发；Clippy 和 Rust 测试使用 `--locked`。该入口不限制测试二进制内部的测试线程数。
+Rust 构建、Clippy 和测试通过 `node scripts/cargo-with-memory.mjs <cargo 参数>` 运行。Clippy 和 Rust 测试使用 `--locked`。`pnpm check:memory` 可单独查看可用内存和并发决策。
+
+默认可用内存低于 3 GiB 或检测失败时使用一个构建任务，3–6 GiB 最多两个，高于 6 GiB 沿用原并发设置。限制生效时还会取 CPU 数和用户指定的更低并发值，命令行优先于 `CARGO_BUILD_JOBS`。Windows 同时检查物理内存和虚拟内存余量。`BRIDGE_BUILD_MIN_FREE_GIB` 可调整双任务起点，超过该值的两倍后不再限制。构建并发限制不改变测试二进制内部的线程数。
 
 ## 日常检查与构建复用
 
@@ -60,17 +62,32 @@ node scripts/cargo-with-memory.mjs run --locked --profile debugging -- serve
 
 完整 Rust 回归使用 `--no-fail-fast`，一个集成测试目标失败后仍检查其余目标，最终统一以非零状态退出，便于一次查看全部失败。测试依赖特定设置时要显式配置，不依赖可变的产品默认值。
 
-开发过程中按修改范围选择现有回归，例如：
+## 按模块选择回归
+
+`crates/relay/tests/` 下的集成测试按 Cargo 目标运行。`api_key_upstreams.rs` 和 `admin_access.rs` 保留共享测试环境，同名子目录按场景组织用例。修改公共辅助方法时运行整个目标。仅改一个场景时，可用模块名或函数名筛选，使用 `--exact` 时需带上模块名。
+
+| 修改范围 | 建议筛选 |
+| --- | --- |
+| API Key 直连 | `--test api_key_upstreams`，场景包括 `accounts`、`history`、`http`、`model_mapping`、`search`、`service_tier`、`streaming`、`websocket` |
+| 管理入口与访问控制 | `--test admin_access`，场景包括 `network_access`、`sessions`、`user_agent` |
+| 账户与分组配置 | `--lib operations::settings::`，按需加跑 `--test account_groups --test account_management --test operations` |
+| Responses 事件与工具 | `--lib -- responses::events:: responses::tool_catalog::`，按传输选择 `--test responses_api --test responses_tools --test responses_websocket --test streaming` |
+
+以下命令按需选用。
 
 ```sh
+node scripts/cargo-with-memory.mjs test --locked --test api_key_upstreams websocket::
+node scripts/cargo-with-memory.mjs test --locked --test admin_access user_agent::
 node scripts/cargo-with-memory.mjs test --locked --test queue --test queue_control
 node scripts/cargo-with-memory.mjs test --locked --lib profiles::
 pnpm test:web account-activation.spec.ts account-login.spec.ts
 ```
 
-在 macOS 或 Linux 上准备好安装记录后，运行 `python3 scripts/test_account_concurrency.py --binary target/debug/codex-relay --upgrade-only`。测试使用隔离目录中的临时启动器模拟同路径、同版本号的后端替换，检查新旧进程并存、在途请求、工具回调、模型目录更新和未声明推理等级的拒绝。保持默认原生缓存开启，仅访问本地模拟模型。
-
 安装了原生 app-server 时，可运行 `python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --default-model-change-only`。它使用隔离的本机配置与本地模拟上游，验证默认模型变化后的预热、显式模型及推理强度、刷新路由默认模型后的加密历史续聊、待答工具线程在启动实例及账户、接入检查时立即返回 `BUSY` 且仍能续接，以及上游地址变化时在派发前拒绝请求；不使用真实凭据或发送真实模型请求。
+
+## 前端格式与接口契约
+
+格式规则见 [Prettier 配置](../.prettierrc.json)。`pnpm format:web` 写入格式，`pnpm check:format:web` 只检查。两条命令都递归覆盖 `web/src/` 和 `web/contracts/`，新增页面、组件、样式和契约无需逐个登记。测试侧包含 `web/tests/` 下的 `api-contract.spec.ts`、`account-transfer.spec.ts`、`statistics-loading.spec.ts` 和 `scripts/test-admin-contracts.mjs`。扩展测试范围时同步修改 [package.json](../package.json) 中的两条命令。纯格式整理与行为变更分开进行。
 
 前端测试启动独立 Vite 服务，默认端口为 5174，通过模拟 `/api` 响应验证界面交互，不连接现有中转站。端口占用时会直接失败，可设置 `BRIDGE_TEST_WEB_PORT` 为其他有效端口；不会自动接管或复用已有服务。失败截图和 trace 保存在 `.cache/ui-tests/`。
 
@@ -78,14 +95,12 @@ pnpm test:web account-activation.spec.ts account-login.spec.ts
 
 `pnpm test:contracts` 通过 `admin_contracts` Rust 集成测试调用真实管理路由，覆盖独立/本机/API Key 账户、未知/不支持/正常/阻断/读取失败额度，以及仅含分页和计数的请求记录响应、空统计、未知/零/已知用量、模型排行与趋势缓存字段、账户亲和时间设置、账户备份导出与重复账户导入结果。临时响应仅包含隔离测试数据，检查后清理。浏览器的 `api-contract.spec.ts` 用相同契约检查 `mockConsole` 的响应，并验证字段缺失、无效状态和数字字符串会被拒绝。允许额外响应字段，已声明字段仍按必填、可空和类型要求检查。
 
-格式约定在 `.prettierrc.json`。当前逐步纳入 `api.ts`、账户详情、账户调度、统计页及 `web/src/statistics/`、用量排行、账户备份导入/凭据导出组件与辅助方法、`account-transfer.css`、`web/contracts/`、契约与账户迁移及统计加载浏览器测试和契约检查脚本；命令中的文件列表是检查范围。整理其他页面时同步扩展两个格式命令，先完成纯格式整理，再单独修改行为，避免一次改动混入大量无关差异。
-
 ## 持续集成
 
 `.github/workflows/checks.yml` 在 PR、推送到 `main` 和手动触发时执行：
 
 - Windows、macOS 和 Linux x64 / ARM64 分别运行 `pnpm check:rust` 和 `pnpm test:contracts`，覆盖平台分支及真实管理响应。
-- 同一四平台矩阵先运行 `python scripts/check_versions.py`，核对前后端声明与 Cargo 锁文件版本，并运行版本检查器和通用打包回归；源码归档、便携包内容及平台清理规则在 PR 中即可检查。
+- 同一四平台矩阵先运行 `python scripts/check_versions.py`，核对 Rust 清单、锁文件和发布标签，防止两份 `package.json` 重复声明项目版本。版本变更步骤见[版本管理](AUTOMATED-PACKAGES.md#版本管理)。CI 同时检查源码归档、便携包内容及平台清理规则。
 - Linux 同时运行 `python3 scripts/test_linux_package.py`，检查静态 ELF、发行文件范围和校验清单。
 - Ubuntu 安装与锁定 Playwright 版本配套的 Chromium 及系统依赖，再运行 `pnpm check:web`。`CI` 环境下禁止提交 `test.only`。
 - 浏览器检查失败时上传 `.cache/ui-tests/`，保留截图、trace 等证据 7 天。
@@ -160,7 +175,13 @@ python scripts/test_responses_sdk.py --model-host 127.0.0.1 --relay-binary targe
 
 Windows/macOS 已安装官方应用时，可运行 `node scripts/cargo-with-memory.mjs test --locked --lib installation::discovery::tests::installed_desktop_without_process_discovery -- --ignored --nocapture`，跳过进程查询并只读校验实际安装。运行 `node scripts/cargo-with-memory.mjs test --locked --test installation -- --ignored` 可在临时目录验证首次检测、缓存复用、路径失效和版本变化后的刷新，不改写当前服务配置。
 
-macOS 进程识别改动同时运行 `node scripts/cargo-with-memory.mjs test --locked --lib platform::macos::`，覆盖应用包辅助进程保留及连接归属校验。保持官方桌面运行时，可执行 `node scripts/cargo-with-memory.mjs test --locked --lib installation::tests::running_desktop_installation_is_recognized -- --ignored --nocapture`，验证真实进程树、签名、归档及后端版本；不保存安装配置、不登录或发送模型请求。
+已保存安装记录时，可运行 `node scripts/cargo-with-memory.mjs test --locked --test admin native_accounts_start_and_stop_independently -- --ignored --exact --test-threads=1`。该测试在临时目录重新校验所选安装，检查两个未登录账户能否独立启停，不覆盖服务缓存。
+
+在 macOS 或 Linux 上准备好安装记录后，运行 `python3 scripts/test_account_concurrency.py --binary target/debug/codex-relay --upgrade-only`。测试在隔离目录模拟同路径、同版本号的程序替换，通过管理台的独立路径校验触发刷新，检查新旧实例并存、在途请求、工具回调、模型目录更新和未声明推理等级的拒绝。随后暂时移走启动器，通过本机连接检测触发故障，恢复文件后等待后台自动重试。测试只访问本地模拟模型。定时检查与回收间隔由 `node scripts/cargo-with-memory.mjs test --locked --lib admin::native_runtime::watch::` 使用模拟时钟验证。
+
+macOS 进程识别改动同时运行 `node scripts/cargo-with-memory.mjs test --locked --lib platform::macos::`，覆盖应用包辅助进程保留及连接归属校验。
+
+如需单独验证 macOS 的进程识别回退路径，请先启动官方桌面，再运行 `node scripts/cargo-with-memory.mjs test --locked --lib installation::tests::running_desktop_installation_is_recognized -- --ignored --nocapture`。该用例要读取真实进程树，还会校验签名、归档和后端版本。它不会保存安装配置、登录或发送模型请求。日常自动检测安装无需启动桌面。
 
 诊断界面改动选择前端快速检查和 `pnpm test:web diagnostics-layout.spec.ts installation-settings.spec.ts request-debug.spec.ts`，核对宽窄屏、深浅主题、保存结果、失败及运行状态、键盘操作与焦点。模拟 API 不替代真实安装包识别；纯文档不执行这些业务检查。
 

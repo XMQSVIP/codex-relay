@@ -1,7 +1,6 @@
 """Release gates use isolated manifests and a fake GitHub API; never publish."""
 import contextlib
 import io
-import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -15,8 +14,8 @@ class PrepareReleaseTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         for relative, content in {
-            "package.json": '{"version":"1.2.3"}',
-            "web/package.json": '{"version":"1.2.3"}',
+            "package.json": '{"private":true}',
+            "web/package.json": '{"private":true}',
             "crates/relay/Cargo.toml": '[package]\nname="codex-relay"\nversion="1.2.3"\n',
             "Cargo.lock": 'version=4\n[[package]]\nname="codex-relay"\nversion="1.2.3"\n',
         }.items():
@@ -114,11 +113,12 @@ class PrepareReleaseTests(unittest.TestCase):
             prepare(self.root, "refs/tags/v1.2.4", self.sha, self.api)
 
     def test_version_mismatch_and_output_injection_are_rejected(self):
-        (self.root / "package.json").write_text('{"version":"1.2.4"}', encoding="utf-8")
+        lock = self.root / "Cargo.lock"
+        original = lock.read_text(encoding="utf-8")
+        lock.write_text(original.replace("1.2.3", "1.2.4"), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "do not match"):
             self.prepare()
-        for path in ("package.json", "web/package.json"):
-            (self.root / path).write_text(json.dumps({"version": "1.2.3\npublish=true"}), encoding="utf-8")
+        lock.write_text(original, encoding="utf-8")
         for path in ("crates/relay/Cargo.toml", "Cargo.lock"):
             text = (self.root / path).read_text(encoding="utf-8")
             (self.root / path).write_text(text.replace('"1.2.3"', '"1.2.3\\npublish=true"'), encoding="utf-8")

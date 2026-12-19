@@ -6,7 +6,11 @@ export async function copyText(value: string): Promise<void> {
   try {
     await Promise.race([
       navigator.clipboard.writeText(value),
-      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('复制未获浏览器授权，请手动选择文本。')), 2500); }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('复制未获浏览器授权，请手动选择文本。')), 2500);
+      }),
     ]);
-  } finally { clearTimeout(timer); }
+  } finally {
+    clearTimeout(timer);
+  }
 }

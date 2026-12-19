@@ -1,6 +1,22 @@
 import { expect, test } from '@playwright/test';
 import { mockConsole } from './fixtures';
 
+test('the sidebar waits for the running service version', async ({ page }) => {
+  const state = await mockConsole(page);
+  state.data.version += '-fixture';
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/api/overview**', async route => {
+    await ready;
+    await route.fallback();
+  });
+  await page.goto('/?view=groups');
+  const sidebar = page.locator('.sidebar-version');
+  await expect(sidebar).toHaveText('本机中转站');
+  release();
+  await expect(sidebar.locator('small')).toHaveText('v' + state.data.version);
+});
+
 for (const width of [390, 1440]) test(`sidebar shutdown confirms and preserves keyboard focus at ${width}px`, async ({ page }, testInfo) => {
   await page.setViewportSize({ width, height: 1000 });
   await page.emulateMedia({ reducedMotion: 'reduce' });

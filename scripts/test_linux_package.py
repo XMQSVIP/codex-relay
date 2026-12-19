@@ -45,7 +45,6 @@ class LinuxPackageTests(unittest.TestCase):
 
     def make_package(self, root):
         for relative, content in {
-            "package.json": '{"version":"test"}',
             "relay.config.json": '{"port":9999,"private":"DO_NOT_SHIP"}',
             "scripts/start-linux.sh": "#!/bin/sh\nexec ./codex-relay serve\n",
             "examples/codex-relay.service": "[Service]\n",

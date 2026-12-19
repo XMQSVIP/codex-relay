@@ -3,7 +3,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import re
 import time
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
@@ -53,8 +52,6 @@ def tagged_commit(call, tag):
 
 def prepare(root, ref, sha, call=api, sleep=time.sleep, clock=time.monotonic, timeout=1800):
     version = check_versions(root, ref)
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", version):
-        raise ValueError("Release version must use semantic version syntax")
     tag = f"v{version}"
     if ref == f"refs/tags/{tag}":
         return tag

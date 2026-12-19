@@ -16,6 +16,8 @@
 
 | 修改内容 | 主要入口 | 优先回归 |
 | --- | --- | --- |
+| 原生安装、版本识别与缓存刷新 | `installation.rs`、`installation/`、`admin/native_runtime/watch.rs` | 库测试 `installation::`、`admin::native_runtime::watch::`，实机检查见[安装识别与诊断界面](docs/DEVELOPMENT-CHECKS.md#安装识别与诊断界面) |
+| 账户策略、分组成员与管理状态快照 | `operations/settings.rs`、`operations/settings/` | `account_groups`、`account_management`、`operations` 及 `operations::settings::` 库测试 |
 | 准入、分组、并发、排队、结算 | `operations.rs`、`operations/` | `operations`、`queue`、`queue_control`、`key_concurrency` |
 | 账户启停、登录、删除、进程池 | `profiles.rs`、`profiles/`、`admin/` | `account_activation`、`account_deletion`、`oauth_accounts`、`account_concurrency` 及相关库测试 |
 | Responses、工具与流式协议 | `responses.rs`、`responses/`、`rpc.rs`、`rpc/`、`streaming.rs` | `responses_api`、`responses_tools`、`responses_websocket`、`streaming` 及相关库测试 |
@@ -23,7 +25,7 @@
 | 管理 API、权限与网络边界 | `admin.rs`、`admin/`、`network.rs` | `admin`、`admin_access`、`network` |
 | 管理台与接口类型 | `web/src/`、`web/src/api.ts` | `pnpm typecheck`、相关 `web/tests/*.spec.ts` |
 
-表中的 Rust 名称对应 `crates/relay/tests/` 的集成测试目标。例如：`node scripts/cargo-with-memory.mjs test --locked --test queue --test queue_control`；内嵌单元测试用 `node scripts/cargo-with-memory.mjs test --locked --lib <模块筛选>`。
+表中 Rust 集成测试目标对应 `crates/relay/tests/` 下的入口文件。多个目标可合并运行，如 `node scripts/cargo-with-memory.mjs test --locked --test queue --test queue_control`。库测试用 `node scripts/cargo-with-memory.mjs test --locked --lib <模块筛选>`。分场景筛选见[按模块选择回归](docs/DEVELOPMENT-CHECKS.md#按模块选择回归)。
 
 ## 必须保持的行为约束
 
@@ -42,6 +44,6 @@
 - 完整 `pnpm check` 用于发布前、用户明确要求全量验证，或确实无法隔离影响的全栈基础设施变更。影响仅限后端或前端时，最多升级为 `pnpm check:rust` 或 `pnpm check:web`；先说明扩大检查范围的具体原因，不以“更保险”为由追加无关全量检查。CI 在 PR 和 main 推送时继续执行全量后端、契约和前端检查。管理接口字段变化仍必须执行 `pnpm test:contracts`。
 - 同一轮修改收敛后再运行相关回归；已通过的检查只在代码再次影响该范围、出现失败或有未解决疑点时重跑。检查通过即交付，不在结尾自动补跑全量。报告实际执行范围及未覆盖的必要环境测试，不把快速或定向检查描述为全量通过。
 - 默认 dev/test 构建仅保留本项目错误行号，依赖不生成完整调试信息。需要断点和变量调试时使用 `node scripts/cargo-with-memory.mjs test --locked --profile debugging`（或 build/run）；不要为普通测试频繁切换 RUSTFLAGS、target 目录或清空缓存。
-- `pnpm check:rust` 覆盖内存入口测试、Rust 格式、严格 Clippy 和默认 Rust 测试；`pnpm check:web` 覆盖已纳入文件的格式、源码与测试类型、生产构建和完整 Playwright 测试。`pnpm format:web` 格式化当前纳入的页面与契约文件，范围见 [开发检查](docs/DEVELOPMENT-CHECKS.md)。
+- `pnpm check:rust` 覆盖内存入口测试、Rust 格式、严格 Clippy 和默认 Rust 测试。`pnpm check:web` 覆盖已纳入文件的格式、源码与测试类型、生产构建和完整 Playwright 测试。`pnpm format:web` 覆盖 `web/src/`、`web/contracts/` 和指定测试及脚本，详见[前端格式与接口契约](docs/DEVELOPMENT-CHECKS.md#前端格式与接口契约)。
 - Playwright 使用独立端口和模拟 API，不复用用户正在运行的服务。本地默认使用已安装的 Chrome；CI 使用配套 Chromium。单个前端回归可运行 `pnpm test:web account-login.spec.ts`。
 - 原生安装、真实登录或容量测试中标为 ignored 的用例按任务需要单独执行；不得把默认测试通过描述为这些场景已验证。交付时说明检查结果和未执行的必要环境测试。
