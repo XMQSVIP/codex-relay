@@ -341,7 +341,7 @@ fn argument_digest(item: &Value) -> Option<[u8; 32]> {
 }
 
 pub(crate) fn eligible(output: &[Value]) -> bool {
-    output.iter().any(|v| is_call(v))
+    output.iter().any(is_call)
         && output.iter().all(|v| {
             !matches!(
                 v["type"].as_str(),
