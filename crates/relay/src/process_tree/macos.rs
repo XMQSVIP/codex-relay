@@ -3,6 +3,7 @@
 use crate::error::{Error, Result};
 use std::{
     collections::HashMap,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -60,19 +61,72 @@ impl Identity {
     }
 }
 
+// With a lone root, a fork/exit event is enough to invalidate the last
+// empty child list. This is a hint only: the event never establishes PID
+// ownership. Platforms denying registration keep full 10 ms discovery.
+struct RootWatch(OwnedFd);
+impl RootWatch {
+    fn new(pid: i32) -> Option<Self> {
+        // SAFETY: kqueue returns a newly owned descriptor. kevent copies
+        // the change synchronously and udata carries no pointer.
+        unsafe {
+            let raw = libc::kqueue();
+            if raw < 0 {
+                return None;
+            }
+            let fd = OwnedFd::from_raw_fd(raw);
+            if libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+                return None;
+            }
+            let change = libc::kevent {
+                ident: pid as _,
+                filter: libc::EVFILT_PROC,
+                flags: libc::EV_ADD | libc::EV_CLEAR,
+                fflags: libc::NOTE_FORK | libc::NOTE_EXIT,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            (libc::kevent(raw, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) == 0)
+                .then_some(Self(fd))
+        }
+    }
+    fn unchanged(&self) -> bool {
+        let timeout = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let mut event = std::mem::MaybeUninit::<libc::kevent>::uninit();
+        // SAFETY: the descriptor is live, at most one result is written,
+        // and neither the result nor its udata is dereferenced.
+        unsafe {
+            libc::kevent(
+                self.0.as_raw_fd(),
+                std::ptr::null(),
+                0,
+                event.as_mut_ptr(),
+                1,
+                &timeout,
+            ) == 0
+        }
+    }
+}
+
 struct Tracked {
     owned: HashMap<i32, Identity>,
+    queue: Vec<Identity>,
+    children: Vec<i32>,
 }
 impl Tracked {
     fn refresh(&mut self) -> Result<()> {
         self.owned.retain(|_, identity| identity.alive());
-        let mut queue: Vec<_> = self.owned.values().copied().collect();
-        while let Some(parent) = queue.pop() {
+        self.queue.clear();
+        self.queue.extend(self.owned.values().copied());
+        while let Some(parent) = self.queue.pop() {
             if !parent.alive() {
                 continue;
             }
             // Large enough for the native worker; fail rather than silently truncate a tree.
-            let mut children = vec![0i32; 4096];
+            let children = &mut self.children;
             let count = unsafe {
                 libc::proc_listchildpids(
                     parent.pid,
@@ -91,7 +145,7 @@ impl Tracked {
                     // Verify parent identity again before accepting its child snapshot.
                     if identity.parent == parent.pid && parent.alive() {
                         self.owned.insert(pid, identity);
-                        queue.push(identity);
+                        self.queue.push(identity);
                     }
                 }
             }
@@ -109,16 +163,33 @@ impl Tracker {
     pub fn attach(pid: i32) -> Result<Self> {
         let identity = Identity::read(pid)
             .ok_or_else(|| Error::new("BACKEND_GROUP", "无法确认原生进程身份。"))?;
+        // Register before enumerating so a fork cannot land between them.
+        let watch = RootWatch::new(pid);
         let state = Arc::new(Mutex::new(Tracked {
             owned: HashMap::from([(pid, identity)]),
+            queue: Vec::new(),
+            children: vec![0; 4096],
         }));
         state.lock().unwrap().refresh()?;
         let tracked = state.clone();
         let task = tokio::spawn(async move {
             let mut ticks = tokio::time::interval(Duration::from_millis(10));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut idle = false;
+            let mut last = tokio::time::Instant::now();
             loop {
                 ticks.tick().await;
-                let _ = tracked.lock().unwrap().refresh();
+                if idle
+                    && last.elapsed() < Duration::from_millis(250)
+                    && watch.as_ref().is_some_and(RootWatch::unchanged)
+                {
+                    continue;
+                }
+                let mut state = tracked.lock().unwrap();
+                idle = state.refresh().is_ok()
+                    && state.owned.len() == 1
+                    && state.owned.contains_key(&pid);
+                last = tokio::time::Instant::now();
             }
         });
         Ok(Self {
@@ -196,6 +267,31 @@ impl Drop for Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fork_invalidates_an_idle_root_before_the_fallback_scan() {
+        use std::io::Write;
+        let mut child = std::process::Command::new("/bin/sh")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let watch = RootWatch::new(child.id() as i32);
+        if let Some(watch) = watch {
+            assert!(watch.unchanged());
+            writeln!(
+                child.stdin.as_mut().unwrap(),
+                "/bin/sleep 0.1; echo done >/dev/null"
+            )
+            .unwrap();
+            let until = std::time::Instant::now() + Duration::from_millis(200);
+            while watch.unchanged() {
+                assert!(std::time::Instant::now() < until, "fork event was missed");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        drop(child.stdin.take());
+        child.wait().unwrap();
+    }
+
     #[test]
     fn stale_pid_identity_cannot_signal_a_different_process_birth() {
         let mut child = std::process::Command::new("/bin/sleep")

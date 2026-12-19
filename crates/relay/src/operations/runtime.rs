@@ -169,6 +169,12 @@ pub(super) fn catalog_view(inner: &Inner, account: Uuid) -> Value {
             value
         })
 }
+// When recovery depends on wall time, retain the original short fallback.
+pub(super) fn recovering(inner: &Inner) -> bool {
+    inner.runtime.health.values().any(|h| h.until.is_some())
+        || !inner.runtime.rate_limits.is_empty()
+        || inner.runtime.quotas.values().any(|q| q.blocked)
+}
 pub(super) fn available(inner: &Inner, account: &AccountPolicy) -> bool {
     let now = tokio::time::Instant::now();
     let healthy = inner

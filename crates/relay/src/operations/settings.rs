@@ -741,9 +741,9 @@ impl Operations {
     }
     // Project under the same consistency lock as the full snapshot. Avoid
     // computing per-account health, capabilities and quota for unrelated menus.
-    pub(crate) fn console_snapshot(&self, view: ConsoleView) -> Value {
+    pub(crate) fn console_snapshot(&self, view: ConsoleView, selected: Option<Uuid>) -> Value {
         if view == ConsoleView::Accounts {
-            return self.snapshot();
+            return self.account_snapshot(selected);
         }
         let inner = self.inner.lock().unwrap();
         let mut snapshot = Self::status_snapshot(&inner);
@@ -859,6 +859,10 @@ impl Operations {
     }
 
     pub fn snapshot(&self) -> Value {
+        self.account_snapshot(None)
+    }
+
+    fn account_snapshot(&self, selected: Option<Uuid>) -> Value {
         let inner = self.inner.lock().unwrap();
         let mut batch = super::quota::UsageBatch::default();
         let mut snapshot = Self::status_snapshot(&inner);
@@ -870,6 +874,7 @@ impl Operations {
                 .settings
                 .accounts
                 .iter()
+                .filter(|a| selected.is_none_or(|id| id == a.id))
                 .map(|a| {
                     let mut value = serde_json::to_value(a).unwrap();
                     value["features"] = json!(a.allowed_features());

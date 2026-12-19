@@ -2,12 +2,13 @@
 // supersedes the pending schedule. Its caller controls cancellation of the I/O.
 export function pollWhileVisible<T>(
   load: (manual: boolean) => Promise<T>,
-  interval: number,
+  interval: number | (() => number),
   signal: AbortSignal,
   options: { delayed?: boolean; repeat?: (result: T) => boolean } = {},
 ) {
+  const delayMs = typeof interval === 'number' ? () => interval : interval;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let due: number | undefined = Date.now() + (options.delayed ? interval : 0);
+  let due: number | undefined = Date.now() + (options.delayed ? delayMs() : 0);
   let generation = 0;
 
   const run = async (manual: boolean) => {
@@ -16,7 +17,7 @@ export function pollWhileVisible<T>(
     const current = ++generation;
     const result = await load(manual);
     if (!signal.aborted && generation === current && (options.repeat?.(result) ?? true)) {
-      due = Date.now() + interval;
+      due = Date.now() + delayMs();
       schedule();
     }
     return result;

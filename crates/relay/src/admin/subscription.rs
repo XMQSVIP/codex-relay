@@ -76,7 +76,7 @@ pub(super) async fn refresh_one(state: &Arc<AdminState>, id: Uuid, manual: bool)
         .acquire()
         .await
         .map_err(|_| Error::new("SERVICE_SHUTDOWN", "服务正在退出。"))?;
-    let _setup = state.account_setup.lock().await;
+    let _setup = state.inspection_guard(id).await?;
     if !state
         .operations
         .subscription_due(id, crate::now_ms(), manual)
@@ -91,7 +91,7 @@ pub(super) async fn refresh_one(state: &Arc<AdminState>, id: Uuid, manual: bool)
         .operations
         .configured_provider(id)
         .ok_or_else(|| Error::new("INFERENCE_DISABLED", "请先检测账户接入。"))?;
-    // The separate backend only reads subscription metadata. Keep account_setup
+    // The separate backend only reads subscription metadata. Keep the home guard
     // through cleanup to serialize credential changes without blocking inference.
     let lease =
         state

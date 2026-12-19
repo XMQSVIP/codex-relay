@@ -22,7 +22,7 @@ pub(super) async fn set_proxy(
     Path(id): Path<Uuid>,
     Json(input): Json<ProxyInput>,
 ) -> Result<Json<Value>> {
-    let _setup = state.account_setup.lock().await;
+    let _setup = state.account_setup.edit(id).await;
     state.profiles.require_no_login(id)?;
     if let Some(generation) =
         state
@@ -40,7 +40,7 @@ pub(super) async fn set_proxy(
 pub(super) async fn apply(state: Arc<AdminState>, id: Uuid, generation: u64) {
     let _setup = tokio::select! {
         _ = state.shutdown.cancelled() => return,
-        setup = state.account_setup.lock() => setup,
+        setup = state.account_setup.edit(id) => setup,
     };
     if !state.operations.proxy_current(id, generation) {
         return;

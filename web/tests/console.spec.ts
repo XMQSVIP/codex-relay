@@ -23,23 +23,22 @@ test('navigation, diagnostics links and shared session', async ({ page }) => {
   await expect(page.getByRole('button', { name: '启动桌面调试', exact: true })).toBeVisible();
 });
 
-test('account filters, pagination, deep links and return location survive reload', async ({ page }) => {
+test('account filters, deep links and return location survive reload', async ({ page }) => {
   await mockConsole(page, { count: 35 });
   await page.goto('/');
   await page.getByRole('searchbox', { name: '搜索账户', exact: true }).fill('生产');
-  await page.getByRole('button', { name: '下一页', exact: true }).click();
-  await expect(page).toHaveURL(/page=2/);
-  const link = page.locator('.account-name-line a').first();
+  await expect(page.locator('.account-console-row')).toHaveCount(33);
+  const link = page.locator('.account-name-line a').last();
   const name = await link.innerText();
   await link.click();
   await expect(page.getByRole('navigation', { name: '账户配置分类' })).toBeVisible();
   await page.getByRole('link', { name: '返回账户列表', exact: true }).click();
   await expect(page.getByRole('searchbox', { name: '搜索账户', exact: true })).toHaveValue('生产');
-  await expect(page.locator('.account-name-line a').first()).toHaveText(name);
+  await expect(page.locator('.account-name-line a').last()).toHaveText(name);
   await expect(page.locator('.account-console-row:focus')).toHaveCount(1);
   await page.reload();
   await expect(page.getByRole('searchbox', { name: '搜索账户', exact: true })).toHaveValue('生产');
-  await expect(page.locator('.pagination')).toContainText('第 2');
+  await expect(page.locator('.pagination')).toHaveCount(0);
 });
 
 test('one account switch preserves configuration and replaces scheduling enablement', async ({ page }) => {
@@ -122,7 +121,7 @@ test('account scheduling has one settings entry and retries preserve drafts', as
   await expect(page.getByRole('heading', { name: '账户调度', exact: true })).toHaveCount(1);
   await page.getByRole('checkbox', { name: '开发测试', exact: true }).check();
   await page.getByRole('checkbox', { name: '默认分组', exact: true }).uncheck();
-  await page.waitForResponse(response => response.url().endsWith('/api/overview?view=accounts'));
+  await page.waitForResponse(response => response.url().endsWith(`/api/overview?view=accounts&accountId=${nativeId}`));
   await expect(page.getByRole('checkbox', { name: '开发测试', exact: true })).toBeChecked();
   await expect(page.getByRole('checkbox', { name: '默认分组', exact: true })).not.toBeChecked();
   await page.getByRole('button', { name: '保存调度', exact: true }).click();

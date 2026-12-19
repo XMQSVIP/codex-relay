@@ -50,12 +50,18 @@ export function AccountInsights({ account, policy, token, refresh, retentionDays
   const metric = data?.accounts.find(row => row.id === account.id);
   const [now, setNow] = useState(Date.now);
   const notify = useToast();
-  useEffect(() => {
-    const controller = new AbortController();
-    pollWhileVisible(async () => setNow(Date.now()), 1000, controller.signal);
-    return () => controller.abort();
-  }, []);
   const health = policy?.health;
+  const retryAt = health?.state === 'cooling' ? health.retryAt : null;
+  useEffect(() => {
+    if (!retryAt) return;
+    const controller = new AbortController();
+    pollWhileVisible(async () => {
+      const time = Date.now();
+      setNow(time);
+      return time < retryAt;
+    }, 1000, controller.signal, { repeat: active => active });
+    return () => controller.abort();
+  }, [retryAt]);
   const remaining = Math.max(0, Math.ceil(((health?.retryAt ?? 0) - now) / 1000));
   const code = safeErrorCode(health?.reason);
   const link = `accountId=${account.id}&kind=inference&startDate=${day}&endDate=${day}`;

@@ -20,11 +20,115 @@ pub async fn apply_system_proxy(command: &mut Command) -> Result<()> {
     if explicit {
         return Ok(());
     }
-    let settings = output("/usr/sbin/scutil", &["--proxy"]).await?;
-    for (key, value) in manual_proxies(&settings) {
+    // Read the dynamic store on every resolution so a network change takes
+    // effect immediately, without starting scutil in the request path.
+    let proxies = match tokio::task::spawn_blocking(system_proxies).await {
+        Ok(Some(settings)) => settings,
+        _ => manual_proxies(&output("/usr/sbin/scutil", &["--proxy"]).await?),
+    };
+    for (key, value) in proxies {
         command.env(key, value);
     }
     Ok(())
+}
+
+fn system_proxies() -> Option<Vec<(&'static str, String)>> {
+    use core_foundation_sys::{
+        base::{CFGetTypeID, CFRelease},
+        dictionary::{CFDictionaryGetValue, CFDictionaryRef},
+        number::{CFNumberGetTypeID, CFNumberGetValue, kCFNumberSInt32Type},
+        string::{CFStringGetCString, CFStringGetTypeID, CFStringRef, kCFStringEncodingUTF8},
+    };
+    use std::ptr::null;
+    #[link(name = "SystemConfiguration", kind = "framework")]
+    unsafe extern "C" {
+        fn SCDynamicStoreCopyProxies(store: *const libc::c_void) -> CFDictionaryRef;
+        static kSCPropNetProxiesHTTPEnable: CFStringRef;
+        static kSCPropNetProxiesHTTPProxy: CFStringRef;
+        static kSCPropNetProxiesHTTPPort: CFStringRef;
+        static kSCPropNetProxiesHTTPSEnable: CFStringRef;
+        static kSCPropNetProxiesHTTPSProxy: CFStringRef;
+        static kSCPropNetProxiesHTTPSPort: CFStringRef;
+    }
+    // SAFETY: null selects the default store. Values are borrowed until the
+    // matching release, type checked before conversion, and never escape.
+    unsafe {
+        let settings = SCDynamicStoreCopyProxies(null());
+        if settings.is_null() {
+            return None;
+        }
+        let get = |key: CFStringRef| CFDictionaryGetValue(settings, key.cast());
+        let number = |key| {
+            let value = get(key);
+            let mut n = 0i32;
+            (!value.is_null()
+                && CFGetTypeID(value) == CFNumberGetTypeID()
+                && CFNumberGetValue(
+                    value.cast(),
+                    kCFNumberSInt32Type,
+                    (&mut n as *mut i32).cast(),
+                ))
+            .then_some(n)
+        };
+        let result = (|| {
+            let mut proxies = Vec::new();
+            for (variable, enabled, host, port) in [
+                (
+                    "HTTP_PROXY",
+                    kSCPropNetProxiesHTTPEnable,
+                    kSCPropNetProxiesHTTPProxy,
+                    kSCPropNetProxiesHTTPPort,
+                ),
+                (
+                    "HTTPS_PROXY",
+                    kSCPropNetProxiesHTTPSEnable,
+                    kSCPropNetProxiesHTTPSProxy,
+                    kSCPropNetProxiesHTTPSPort,
+                ),
+            ] {
+                if number(enabled) != Some(1) {
+                    continue;
+                }
+                let value = get(host);
+                let mut buf = [0i8; 1024];
+                if value.is_null()
+                    || CFGetTypeID(value) != CFStringGetTypeID()
+                    || CFStringGetCString(
+                        value.cast(),
+                        buf.as_mut_ptr(),
+                        buf.len() as _,
+                        kCFStringEncodingUTF8,
+                    ) == 0
+                {
+                    return None;
+                }
+                let host = std::ffi::CStr::from_ptr(buf.as_ptr()).to_str().ok()?;
+                if let Some(url) = proxy_address(host, u16::try_from(number(port)?).ok()?) {
+                    proxies.push((variable, url));
+                }
+            }
+            Some(proxies)
+        })();
+        CFRelease(settings.cast());
+        result
+    }
+}
+
+fn proxy_address(host: &str, port: u16) -> Option<String> {
+    if port == 0
+        || host.is_empty()
+        || host
+            .bytes()
+            .any(|b| !b.is_ascii_alphanumeric() && !b".-:[]".contains(&b))
+    {
+        return None;
+    }
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    Some(format!("http://{host}:{port}"))
 }
 
 fn manual_proxies(settings: &str) -> Vec<(&'static str, String)> {
@@ -60,20 +164,8 @@ fn manual_proxies(settings: &str) -> Vec<(&'static str, String)> {
             .get(format!("{kind}Port").as_str())
             .and_then(|v| v.parse::<u16>().ok())
             .filter(|p| *p > 0);
-        if host.is_empty()
-            || host
-                .bytes()
-                .any(|b| !b.is_ascii_alphanumeric() && !b".-:[]".contains(&b))
-        {
-            continue;
-        }
-        if let Some(port) = port {
-            let host = if host.contains(':') && !host.starts_with('[') {
-                format!("[{host}]")
-            } else {
-                host.to_owned()
-            };
-            result.push((variable, format!("http://{host}:{port}")));
+        if let Some(url) = port.and_then(|p| proxy_address(host, p)) {
+            result.push((variable, url));
         }
     }
     result

@@ -238,6 +238,11 @@ async fn management_responses_cover_console_contract_variants() {
     )
     .unwrap();
     let populated = call(&app, &stats_path, None).await;
+    let summary_only = call(&app, &format!("{stats_path}&summaryOnly=true"), None).await;
+    assert_eq!(summary_only["records"], json!([]));
+    for field in ["summary", "trend", "keyUsage", "accountUsage", "modelUsage"] {
+        assert_eq!(summary_only[field], populated[field]);
+    }
     let page = call(
         &app,
         &format!("{stats_path}&recordsOnly=true&page=99"),
@@ -327,6 +332,20 @@ async fn management_responses_cover_console_contract_variants() {
         }
         if view == "accounts" {
             assert_eq!(data["accounts"], overview["accounts"]);
+            let selected = call(
+                &app,
+                &format!("/api/overview?view=accounts&accountId={id}"),
+                None,
+            )
+            .await;
+            assert_eq!(selected["accountCount"], 3);
+            assert_eq!(selected["accounts"].as_array().unwrap().len(), 1);
+            assert_eq!(selected["accounts"][0]["id"], id.to_string());
+            assert_eq!(
+                selected["operations"]["accounts"].as_array().unwrap().len(),
+                1
+            );
+            assert_eq!(selected["operations"]["accounts"][0]["id"], id.to_string());
             // Window usage ends at each read's timestamp.
             let policies = |snapshot: &Value| {
                 let mut policies = snapshot["operations"]["accounts"]

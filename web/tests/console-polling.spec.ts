@@ -54,7 +54,7 @@ for (const [query, view, resource, expected] of [
     await expect(page.getByText(/服务正在退出/)).toBeVisible();
     await expect(page.getByText(/统计存储异常/)).toBeVisible();
     expect(reads.slice(total).filter((path) => path.startsWith('/api/overview'))).toEqual([
-      '/api/overview?view=' + view,
+      '/api/overview?view=' + view + (query.includes('account=') ? '&accountId=' + oauthId : ''),
     ]);
   });
 }
@@ -178,4 +178,62 @@ test('hidden quota dialog defers automation reads without triggering another quo
   await visibility(page, false);
   await expect.poll(() => reads).toBe(n + 1);
   expect(refreshes).toBe(1);
+});
+
+test('empty queue shares the two-second overview, then resumes detail polling', async ({
+  page,
+}) => {
+  await page.clock.install();
+  const state = await mockConsole(page);
+  state.queue = false;
+  state.data.operations.queued = 0;
+  const reads: number[] = [];
+  let details = 0;
+  page.on('response', (r) => {
+    const path = new URL(r.url()).pathname;
+    if (path === '/api/overview') reads.push(r.status());
+    if (path === '/api/queue') details++;
+  });
+  await page.goto('/?view=requests&tab=queue');
+  await expect(page.getByText('当前筛选范围没有排队请求。')).toBeVisible();
+  await page.clock.fastForward(2100);
+  await expect.poll(() => reads).toEqual([200, 304]);
+  expect(details).toBe(0);
+  state.queue = true;
+  state.data.operations.queued = 1;
+  await page.clock.fastForward(2100);
+  await expect(page.getByRole('button', { name: '取消排队请求 queue-fi' })).toBeVisible();
+  expect(details).toBe(1);
+  await page.getByRole('button', { name: '取消排队请求 queue-fi' }).click();
+  await expect(page.getByText('当前筛选范围没有排队请求。')).toBeVisible();
+});
+
+test('detail reads one account and defers custom time zones until access is opened', async ({
+  page,
+}) => {
+  const state = await mockConsole(page, { count: 32 });
+  state.data.operations.accounts[1].location = {
+    enabled: true,
+    source: 'custom',
+    custom: { timezone: 'Asia/Shanghai', country: 'CN', region: '', city: '' },
+  };
+  let reads = 0;
+  await page.route('**/api/location/options', (route) => {
+    reads++;
+    return route.fulfill({ json: { timezones: ['Asia/Shanghai'], countries: ['CN'] } });
+  });
+  const response = page.waitForResponse((r) =>
+    r.url().endsWith('/overview?view=accounts&accountId=' + oauthId),
+  );
+  await page.goto('/?view=accounts&account=' + oauthId + '&section=runtime');
+  const snapshot = await (await response).json();
+  expect(snapshot.accountCount).toBe(32);
+  expect(snapshot.accounts).toHaveLength(1);
+  expect(snapshot.operations.accounts).toHaveLength(1);
+  await expect(page.locator('.nav-count')).toHaveText('32');
+  expect(reads).toBe(0);
+  await page.getByRole('link', { name: '接入与调度' }).click();
+  await expect.poll(() => reads).toBe(1);
+  await page.getByRole('link', { name: '返回账户列表' }).click();
+  await expect(page.locator('.account-console-row')).toHaveCount(32);
 });

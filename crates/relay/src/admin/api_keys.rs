@@ -20,18 +20,58 @@ pub(super) struct KeyListQuery {
     connection_only: bool,
 }
 
+// Never retain the secret-bearing list. Reuse its validator only while
+// the database, advertised addresses and time-dependent key states agree.
+pub(super) struct Validator {
+    version: i64,
+    connections: Value,
+    checked: u64,
+    expiry: u64,
+    tag: String,
+}
 pub(super) async fn api_keys(
     State(state): State<Arc<AdminState>>,
     Query(query): Query<KeyListQuery>,
-) -> Result<Json<Value>> {
-    let keys = if query.connection_only {
-        Vec::new()
-    } else {
-        state.operations.list_api_keys()?
-    };
-    Ok(Json(
-        json!({"keys":keys,"baseUrl":state.network_endpoints.first().map(|e|e.base_url.clone()).unwrap_or_else(||format!("{}/v1",state.origin)),"localBaseUrl":format!("{}/v1",state.origin),"lanBaseUrls":crate::network::lan_base_urls(&state.origin),"networkEndpoints":state.network_endpoints,"inferenceEnabled":state.operations.has_inference_routes()}),
-    ))
+    headers: axum::http::HeaderMap,
+) -> Result<axum::response::Response> {
+    let mut result = json!({"keys":[],"baseUrl":state.network_endpoints.first().map(|e|e.base_url.clone()).unwrap_or_else(||format!("{}/v1",state.origin)),"localBaseUrl":format!("{}/v1",state.origin),"lanBaseUrls":crate::network::lan_base_urls(&state.origin),"networkEndpoints":state.network_endpoints,"inferenceEnabled":state.operations.has_inference_routes()});
+    if query.connection_only {
+        return super::conditional(&headers, result);
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut validator = state.key_validator.lock().unwrap();
+        let version = state.operations.key_data_version()?;
+        let checked = crate::now_ms();
+        if let Some(v) = validator.as_ref()
+            && v.version == version
+            && v.connections == result
+            && (v.checked..v.expiry).contains(&checked)
+            && super::unchanged(&headers, &v.tag)
+        {
+            return Ok(super::not_modified(v.tag.clone()));
+        }
+        let keys = state.operations.list_api_keys()?;
+        let expiry = keys
+            .iter()
+            .filter_map(|k| k.expires_at)
+            .filter(|&at| at > checked)
+            .min()
+            .unwrap_or(u64::MAX);
+        let connections = result.clone();
+        result["keys"] = serde_json::to_value(keys)?;
+        let bytes = serde_json::to_vec(&result)?;
+        let tag = super::tag(&bytes);
+        *validator = Some(Validator {
+            version,
+            connections,
+            checked,
+            expiry,
+            tag: tag.clone(),
+        });
+        super::tagged(&headers, tag, || Ok(bytes))
+    })
+    .await
+    .map_err(|_| crate::error::Error::new("OPERATIONS_STORAGE", "密钥列表读取任务失败。"))?
 }
 pub(super) async fn copy_group_key(
     State(state): State<Arc<AdminState>>,

@@ -1,16 +1,19 @@
 import { test, expect } from '@playwright/test';
 import { mockConsole, nativeId } from './fixtures';
 
-test('selection persists across pages and clears when filters change', async ({ page }) => {
+test('select all covers the entire filtered list and clears when filters change', async ({ page }) => {
   await mockConsole(page, { count: 25 });
   await page.goto('/?view=accounts');
   await expect(page.getByRole('link', { name: '管理分组', exact: true })).toHaveCount(0);
-  await page.locator('.account-column-headings').getByRole('checkbox', { name: '选择当前页全部账号' }).check();
-  await expect(page.getByText('已选 20 个', { exact: true })).toBeVisible();
-  await page.getByRole('button', { name: '下一页' }).click();
-  await expect(page.getByText('已选 20 个', { exact: true })).toBeVisible();
-  await page.locator('.account-column-headings').getByRole('checkbox', { name: '选择当前页全部账号' }).check();
+  await expect(page.locator('.account-console-row')).toHaveCount(25);
+  await expect(page.locator('.pagination')).toHaveCount(0);
+  const selectAll = page.getByRole('checkbox', { name: '选择所有匹配账户' });
+  await selectAll.check();
   await expect(page.getByText('已选 25 个', { exact: true })).toBeVisible();
+  await page.getByRole('searchbox', { name: '搜索账户' }).fill('生产');
+  await expect(selectAll).not.toBeChecked();
+  await selectAll.check();
+  await expect(page.getByText('已选 23 个', { exact: true })).toBeVisible();
   await page.getByRole('combobox', { name: '筛选账户状态', exact: true }).selectOption('available');
   await expect(page.getByRole('button', { name: '更多', exact: true })).toHaveCount(0);
 });
@@ -24,7 +27,7 @@ test('batch configuration submits only modified fields and renders direct result
   });
   await page.goto('/?view=accounts');
   await page.getByRole('checkbox', { name: '选择账号：本机 Codex', exact: true }).check();
-  await expect(page.getByRole('checkbox', { name: '选择当前页全部账号' })).toBeChecked({ indeterminate: true });
+  await expect(page.getByRole('checkbox', { name: '选择所有匹配账户' })).toBeChecked({ indeterminate: true });
   const more = page.getByRole('button', { name: '更多', exact: true });
   await expect(page.getByRole('button', { name: '批量配置', exact: true })).toHaveCount(0);
   await more.focus();

@@ -171,8 +171,63 @@ struct Bucket {
     tokens: Tokens,
 }
 
+// Fold the summary into the existing ranking/trend scan. Management
+// durations count, but only inference rows contribute token/first-output data.
+#[derive(Default)]
+struct Summary {
+    total: u64,
+    succeeded: u64,
+    failed: u64,
+    rejected: u64,
+    cancelled: u64,
+    running: u64,
+    queued: u64,
+    timed_out: u64,
+    full: u64,
+    inference: u64,
+    inference_ok: u64,
+    inference_failed: u64,
+    tokens: Tokens,
+    duration: Average,
+    wait: Average,
+    first: Average,
+    delta: Average,
+    elapsed: Average,
+}
+impl Summary {
+    fn observe(&mut self, row: &Row<'_>, status: &str, sample: &Sample) -> Result<()> {
+        self.total += 1;
+        match status {
+            "succeeded" => self.succeeded += 1,
+            "failed" => self.failed += 1,
+            "rejected" => self.rejected += 1,
+            "cancelled" | "interrupted" => self.cancelled += 1,
+            "running" => self.running += 1,
+            "queued" => self.queued += 1,
+            "timed_out" => self.timed_out += 1,
+            _ => {}
+        }
+        if matches!(status, "succeeded" | "failed") {
+            self.duration.add(row.get(16)?);
+        }
+        self.wait.add(row.get(17)?);
+        self.full += u64::from(row.get_ref(18)?.as_str_or_null()? == Some("QUEUE_FULL"));
+        if sample.inference {
+            self.inference += 1;
+            self.inference_ok += u64::from(status == "succeeded");
+            self.inference_failed += u64::from(sample.failed);
+            self.first.add(sample.first);
+            self.delta.add(sample.delta);
+            self.elapsed.add(sample.elapsed);
+            self.tokens.observe(sample)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Usage {
+    summary: Summary,
     accounts: Rankings,
     keys: Rankings,
     models: Rankings,
@@ -180,6 +235,20 @@ pub(super) struct Usage {
 }
 
 impl Usage {
+    pub(super) fn summary(&self) -> Value {
+        let s = &self.summary;
+        let mut value = json!({
+            "total":s.total, "succeeded":s.succeeded,"failed":s.failed,"rejected":s.rejected,
+            "cancelled":s.cancelled,"running":s.running,"queued":s.queued,"timedOut":s.timed_out,
+            "queueFull":s.full,"averageMs":s.duration.value(),"averageWaitMs":s.wait.value(),
+            "inferenceRequests":s.inference,"inferenceSucceeded":s.inference_ok,"inferenceFailed":s.inference_failed,
+            "averageFirstResponseMs":s.first.value(),"averageTotalMs":s.elapsed.value(),"averageModelFirstResponseMs":s.delta.value()
+        });
+        if let (Value::Object(fields), Value::Object(tokens)) = (&mut value, s.tokens.fields()) {
+            fields.extend(tokens);
+        }
+        value
+    }
     fn observe(&mut self, row: &Row<'_>, from: i64, bucket_ms: i64) -> Result<()> {
         let at: i64 = row.get(0)?;
         let request = row.get_ref(1)?.as_str_or_null()?.unwrap_or_default();
@@ -195,6 +264,7 @@ impl Usage {
             delta: row.get(9)?,
             elapsed: row.get(10)?,
         };
+        self.summary.observe(row, status, &sample)?;
         for (ranks, index) in [(&mut self.accounts, 11), (&mut self.keys, 13)] {
             if let Some(id) = row.get_ref(index)?.as_str_or_null()? {
                 ranks.observe(
@@ -229,7 +299,7 @@ impl Usage {
         let mut statement = db.prepare(&format!(
             "SELECT started_at,id,status,kind,input_tokens,output_tokens,input_tokens+output_tokens,
              cached_input_tokens,first_response_ms,first_delta_ms,MAX(0,finished_at-started_at),
-             account_id,account_name,key_id,key_name,model FROM requests WHERE {filter}"
+             account_id,account_name,key_id,key_name,model,duration_ms,wait_ms,error_code FROM requests WHERE {filter}"
         ))?;
         let mut rows = statement.query(bind)?;
         let mut usage = Self::default();

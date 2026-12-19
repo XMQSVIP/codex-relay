@@ -165,16 +165,23 @@ fn normalize_models(mut models: Vec<String>) -> Result<Vec<String>> {
     Ok(models)
 }
 pub(super) fn validate_access(inner: &super::Inner, access: &ClientAccess) -> Result<ApiKeyView> {
+    active_key(inner, access.key_id, Some(access))
+}
+
+fn active_key(
+    inner: &super::Inner,
+    id: Uuid,
+    expected: Option<&ClientAccess>,
+) -> Result<ApiKeyView> {
     let key = inner
         .db
         .prepare_cached(&format!("SELECT {COLUMNS} FROM api_keys WHERE id=?1"))
-        .and_then(|mut stmt| stmt.query_row([access.key_id.to_string()], decode))
+        .and_then(|mut stmt| stmt.query_row([id.to_string()], decode))
         .optional()
         .map_err(storage)?
         .ok_or_else(invalid_key)?;
     if key.state != "active"
-        || key.group_id != access.group_id
-        || key.models != access.models
+        || expected.is_some_and(|a| key.group_id != a.group_id || key.models != a.models)
         || key.expires_at.is_some_and(|at| at <= crate::now_ms())
     {
         return Err(invalid_key());
@@ -195,23 +202,13 @@ pub(super) fn validate_access(inner: &super::Inner, access: &ClientAccess) -> Re
 // Only parked turns use a fresh authorization snapshot. Queued and running
 // requests must still reject changes to the access under which they were admitted.
 pub(super) fn current_access(inner: &super::Inner, id: Uuid) -> Result<ClientAccess> {
-    let key = inner
-        .db
-        .query_row(
-            &format!("SELECT {COLUMNS} FROM api_keys WHERE id=?1"),
-            [id.to_string()],
-            decode,
-        )
-        .optional()
-        .map_err(storage)?
-        .ok_or_else(invalid_key)?;
+    let key = active_key(inner, id, None)?;
     let access = ClientAccess {
         key_id: key.id,
         group_id: key.group_id,
         models: key.models,
         fast_mode: key.fast_mode,
     };
-    validate_access(inner, &access)?;
     Ok(access)
 }
 impl Operations {
@@ -300,11 +297,17 @@ impl Operations {
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(storage)
     }
+    pub(crate) fn key_data_version(&self) -> Result<i64> {
+        self.key_db
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .map_err(storage)
+    }
     pub fn list_api_keys(&self) -> Result<Vec<ApiKeyView>> {
-        let inner = self.inner.lock().unwrap();
-        let mut statement = inner
-            .db
-            .prepare(&format!(
+        let db = self.key_db.lock().unwrap();
+        let mut statement = db
+            .prepare_cached(&format!(
                 "SELECT {COLUMNS},secret FROM api_keys WHERE state!='revoked' ORDER BY created_at DESC,id DESC"
             ))
             .map_err(storage)?;

@@ -122,9 +122,6 @@ export function AccountDetails({
   return (
     <div className="account-detail-layout">
       <div className="detail-heading">
-        <a className="text-button" href={accountListUrl(account.id)}>
-          返回账户列表
-        </a>
         <div className="detail-title-row">
           <h2>{account.name}</h2>
           <span
@@ -144,6 +141,9 @@ export function AccountDetails({
               reload={reload}
             />
           ) : null}
+          <a className="text-button account-list-return" href={accountListUrl(account.id)}>
+            返回账户列表
+          </a>
         </div>
         <p className="helper">
           {account.email ??
@@ -271,6 +271,7 @@ export function AccountDetails({
                 </section>
                 {!direct ? (
                   <LocationSettings
+                    visible={currentSection === 'access'}
                     key={account.id}
                     id={account.id}
                     token={token}

@@ -9,7 +9,8 @@ import { nativeAuthLabel } from './nativeAuth';
 import { CreateAccount } from './CreateAccount';
 import { DeleteAccount } from './DeleteAccount';
 import { AccountActivationHelp, AccountActivationSwitch } from './AccountActivationSwitch';
-import { useQueryState, useQueryNumber } from './navigation';
+import { AccountGrip, useAccountOrder } from './AccountOrder';
+import { useQueryState } from './navigation';
 import { accountStatus } from './accountStatus';
 import { AccountInsights, useAccountMetrics, timestamp } from './AccountInsights';
 import { TokenCount } from './TokenCount';
@@ -111,7 +112,6 @@ export function Accounts({ data, token, disabled, reload, onQuotaChange }: { dat
   const prefix = useId();
   const [query, setQuery] = useQueryState('q', '');
   const [filter, setFilter] = useQueryState('state', 'all');
-  const [page, setPage] = useQueryNumber('page', 1);
   const [groupFilter, setGroupFilter] = useQueryState('groupId', '');
   const [expanded, setExpanded] = useQueryState('expanded', '');
   const [metricsVersion, setMetricsVersion] = useState(0);
@@ -126,26 +126,26 @@ export function Accounts({ data, token, disabled, reload, onQuotaChange }: { dat
   const policies = new Map(data.operations.accounts.map(policy => [policy.id, policy]));
   const groups = new Map(data.operations.groups.map(group => [group.id, group]));
   const pool = data.accounts.filter(account => account.source !== 'shared-desktop');
+  const { sortedAccounts, move } = useAccountOrder(pool);
   const term = query.trim().toLocaleLowerCase();
   const matchesFilter = (account: Account, value: string) => {
     const policy = policies.get(account.id);
     const category = accountStatus(account, policy, availableAccountGroup(policy, data.operations.groups)).category;
     return value === 'all' || category === value || value === 'enabled' && category === 'available' || value === 'running' && hasProcess(account) || value === 'unconfigured' && !policy?.route;
   };
-  const visible = data.accounts.filter(account => {
+  const visible = sortedAccounts.filter(account => {
     const policy = policies.get(account.id);
     const text = [account.name, account.note, account.email, account.id, account.account?.email, ...accountGroupIds(policy).map(id => groups.get(id)?.name)].filter(Boolean).join(' ').toLocaleLowerCase();
-    return account.source !== 'shared-desktop' && (!term || text.includes(term)) && (!groupFilter || accountGroupIds(policy).includes(groupFilter)) && matchesFilter(account, filter);
+    return (!term || text.includes(term)) && (!groupFilter || accountGroupIds(policy).includes(groupFilter)) && matchesFilter(account, filter);
   });
-  const pages = Math.max(1, Math.ceil(visible.length / 20));
-  const currentPage = Math.min(page, pages);
-  const pageAccounts = visible.slice((currentPage - 1) * 20, currentPage * 20);
-  const quotaNow = useQuotaClock(pageAccounts.map(account => policies.get(account.id)?.quota));
-  const selectedOnPage = pageAccounts.filter(account => selected.includes(account.id)).length;
-  const selectPage = useRef<HTMLInputElement>(null);
+  const metricsById = new Map(metrics.data?.accounts.map(row => [row.id, row]));
+  const quotaNow = useQuotaClock(visible.map(account => policies.get(account.id)?.quota));
+  const selectedIds = new Set(selected);
+  const selectedVisible = visible.filter(account => selectedIds.has(account.id)).length;
+  const selectAll = useRef<HTMLInputElement>(null);
   useEffect(() => {
-    if (selectPage.current) selectPage.current.indeterminate = selectedOnPage > 0 && selectedOnPage < pageAccounts.length;
-  }, [selectedOnPage, pageAccounts.length]);
+    if (selectAll.current) selectAll.current.indeterminate = selectedVisible > 0 && selectedVisible < visible.length;
+  }, [selectedVisible, visible.length]);
   const busy = disabled || !!pending;
   useEffect(() => {
     if (location.hash.startsWith('#account-')) document.getElementById(location.hash.slice(1))?.focus();
@@ -198,22 +198,22 @@ export function Accounts({ data, token, disabled, reload, onQuotaChange }: { dat
     <section className="panel account-console" aria-labelledby={`${prefix}-title`}>
       <h2 id={`${prefix}-title`} className="visually-hidden">账户列表</h2>
       <div className="account-console-toolbar">
-        <label className="account-search"><Search size={17} aria-hidden="true" /><span className="sr-only">搜索账户</span><input type="search" placeholder="搜索名称、备注、邮箱或分组" value={query} onChange={event => { setQuery(event.target.value); setPage(1); }} disabled={!!pending} /></label>
-        <label className="account-filter-select"><span className="visually-hidden">筛选账户状态</span><select aria-label="筛选账户状态" value={filter} onChange={event => { setFilter(event.target.value); setPage(1); }}>{[['all', '全部状态'], ['available', '可调度'], ['limited', '暂时受限'], ['pending', '待处理'], ['disabled', '已停用'], ['paused', '分组已暂停'], ['unconfigured', '待配置'], ['running', '运行中']].map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
-        <label className="account-filter-select"><span className="visually-hidden">筛选所属分组</span><select aria-label="筛选所属分组" value={groupFilter} onChange={event => { setGroupFilter(event.target.value); setPage(1); }}><option value="">全部分组</option>{data.operations.groups.map(group => <option key={group.id} value={group.id}>{group.name}</option>)}</select></label>
+        <label className="account-search"><Search size={17} aria-hidden="true" /><span className="sr-only">搜索账户</span><input type="search" placeholder="搜索名称、备注、邮箱或分组" value={query} onChange={event => { setQuery(event.target.value); }} disabled={!!pending} /></label>
+        <label className="account-filter-select"><span className="visually-hidden">筛选账户状态</span><select aria-label="筛选账户状态" value={filter} onChange={event => { setFilter(event.target.value); }}>{[['all', '全部状态'], ['available', '可调度'], ['limited', '暂时受限'], ['pending', '待处理'], ['disabled', '已停用'], ['paused', '分组已暂停'], ['unconfigured', '待配置'], ['running', '运行中']].map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+        <label className="account-filter-select"><span className="visually-hidden">筛选所属分组</span><select aria-label="筛选所属分组" value={groupFilter} onChange={event => { setGroupFilter(event.target.value); }}><option value="">全部分组</option>{data.operations.groups.map(group => <option key={group.id} value={group.id}>{group.name}</option>)}</select></label>
         {!selected.length ? <div className="account-list-count" role="status" aria-atomic="true"><span>显示 {visible.length} 个账户</span></div> : null}
         <AccountBatch token={token} accounts={pool} operations={data.operations} selected={selected} clear={() => setSelected([])} reload={reload} disabled={busy || data.operations.draining} />
         <div className="account-heading-actions"><button type="button" className="text-button account-refresh-button" disabled={busy || refreshing} aria-busy={refreshing} onClick={() => void refreshAccounts()}>{refreshing ? <LoaderCircle size={15} className="spin" aria-hidden="true" /> : null}{refreshing ? '正在刷新账号数据…' : '刷新账号数据'}</button><AccountImport token={token} operations={data.operations} disabled={busy || data.operations.draining || !data.operations.storageHealthy} reload={reload} /><CreateAccount token={token} disabled={busy || data.operations.draining} operations={data.operations} accounts={data.accounts} onChange={reload} /></div>
-        {query || filter !== 'all' || groupFilter ? <button className="text-button" onClick={() => { setQuery(''); setFilter('all'); setGroupFilter(''); setPage(1); }}>清除筛选</button> : null}
+        {query || filter !== 'all' || groupFilter ? <button className="text-button" onClick={() => { setQuery(''); setFilter('all'); setGroupFilter(''); }}>清除筛选</button> : null}
       </div>
       {data.accounts.length ? <>
         {metrics.error ? <p className="message error" role="alert">{metrics.error}</p> : null}
-        <div className="account-column-headings"><label className="account-select-heading"><input ref={selectPage} type="checkbox" aria-label="选择当前页全部账号" disabled={!pageAccounts.length} checked={pageAccounts.length > 0 && selectedOnPage === pageAccounts.length} onChange={event => { const ids = pageAccounts.map(account => account.id); setSelected(old => event.target.checked ? [...new Set([...old, ...ids])] : old.filter(id => !ids.includes(id))); }} /><span>账户</span></label><span>周期用量</span><span>订阅</span><span>所属分组</span><span>接入状态</span><span>账户并发</span><span>今日 Token</span><span>操作</span></div>
-        <ul className="account-console-list">{pageAccounts.map(account => {
+        <div className="account-column-headings"><label className="account-select-heading"><input ref={selectAll} type="checkbox" aria-label="选择所有匹配账户" disabled={!visible.length} checked={visible.length > 0 && selectedVisible === visible.length} onChange={event => { setSelected(event.target.checked ? visible.map(account => account.id) : []); }} /><span>账户</span></label><span>周期用量</span><span>订阅</span><span>所属分组</span><span>接入状态</span><span>账户并发</span><span>今日 Token</span><span>操作</span></div>
+        <ul className="account-console-list">{visible.map((account, index) => {
           const policy = policies.get(account.id);
           const group = availableAccountGroup(policy, data.operations.groups);
           const login = loginStatus(account, policy);
-          const metric = metrics.data?.accounts.find(row => row.id === account.id);
+          const metric = metricsById.get(account.id);
           const desktop = account.source === 'shared-desktop';
           const live = hasProcess(account);
           const working = !!policy?.active || !!policy?.queued || account.state === 'starting';
@@ -230,9 +230,13 @@ export function Accounts({ data, token, disabled, reload, onQuotaChange }: { dat
             : accessPending === 'disable'
               ? { label: '停用中', detail: '正在停用账户，请稍候', tone: 'blue' }
               : accessStatus(account, policy, group);
-          return <li key={account.id}><article className="account-console-row" id={`account-${account.id}`} tabIndex={-1} aria-labelledby={`${prefix}-${account.id}`} aria-busy={!!ownPending}>
+          const hintId = access.label === '可调度' || access.label === '已停用' ? undefined : `${prefix}-${account.id}-activation-hint`;
+          return <li key={account.id} data-account-id={account.id}><article className="account-console-row" id={`account-${account.id}`} tabIndex={-1} aria-labelledby={`${prefix}-${account.id}`} aria-busy={!!ownPending}>
             <div className="account-identity">
-              <input className="account-selection" type="checkbox" aria-label={`选择账号：${account.name}`} checked={selected.includes(account.id)} onChange={event => setSelected(old => event.target.checked ? [...old, account.id] : old.filter(id => id !== account.id))} />
+              <div className="account-row-controls">
+                <input className="account-selection" type="checkbox" aria-label={`选择账号：${account.name}`} checked={selectedIds.has(account.id)} onChange={event => setSelected(old => event.target.checked ? [...old, account.id] : old.filter(id => id !== account.id))} />
+                <AccountGrip account={account} index={index} visible={visible} move={move} />
+              </div>
               <div className="account-identity-body">
                 <div className="account-name-line"><h3 id={`${prefix}-${account.id}`}><a href={accountSettingsUrl(account)} title={account.name}>{account.name}</a></h3><StatusBadge status={login} /></div>
                 <div className="account-identity-meta">{account.email || hasCredentials(account) ? <span className="account-email" title={account.email ?? login.detail}>{account.email ?? login.detail}</span> : <code title={account.id}>{account.id.slice(0, 8)}</code>}</div>
@@ -253,9 +257,9 @@ export function Accounts({ data, token, disabled, reload, onQuotaChange }: { dat
             <div className="account-control-cell account-runtime-cell">
               <span className="account-column-label">接入状态</span>
               <StatusBadge status={access} />
-              {!desktop ? <AccountActivationSwitch name={account.name} enabled={accountEnabled} pending={accessPending} disabled={unavailable || !policy || !data.operations.storageHealthy || !accountEnabled && !canEnable} describedBy={access.label !== '可调度' ? `${prefix}-${account.id}-activation-hint` : undefined} onChange={value => void run(account, value ? 'enable' : 'disable')} /> : null}
+              {!desktop ? <AccountActivationSwitch name={account.name} enabled={accountEnabled} pending={accessPending} disabled={unavailable || !policy || !data.operations.storageHealthy || !accountEnabled && !canEnable} describedBy={hintId} onChange={value => void run(account, value ? 'enable' : 'disable')} /> : null}
               <AccountActivationHelp account={account} configured={!!policy?.route} installationReady={data.installationReady} />
-              {access.label !== '可调度' ? <p id={`${prefix}-${account.id}-activation-hint`}>{access.detail}</p> : null}{!desktop && policy ? <a className="account-action-hint account-proxy-summary" href={`${accountSettingsUrl(account, 'access')}#account-proxy`} aria-label={`${account.name}的代理设置`} title={accountProxyLabel(policy, data.automaticProxy)}>代理：{accountProxyLabel(policy, data.automaticProxy)}{policy.proxyStatus && policy.proxyStatus.state !== 'applied' ? ` · ${proxyStatusLabel[policy.proxyStatus.state]}` : ''}</a> : null}
+              {hintId ? <p id={hintId}>{access.detail}</p> : null}{!desktop && policy ? <a className="account-action-hint account-proxy-summary" href={`${accountSettingsUrl(account, 'access')}#account-proxy`} aria-label={`${account.name}的代理设置`} title={accountProxyLabel(policy, data.automaticProxy)}>代理：{accountProxyLabel(policy, data.automaticProxy)}{policy.proxyStatus && policy.proxyStatus.state !== 'applied' ? ` · ${proxyStatusLabel[policy.proxyStatus.state]}` : ''}</a> : null}
               {!desktop && account.source !== 'api-key' && !!policy?.route && !live && !data.installationReady ? <a href="?view=settings&tab=diagnostics" className="account-action-hint">先检测原生安装</a> : null}
             </div>
             <div className="account-control-cell account-concurrency-cell">
@@ -274,10 +278,9 @@ export function Accounts({ data, token, disabled, reload, onQuotaChange }: { dat
             </div>
           </article>{isExpanded ? <div id={`insights-${account.id}`}><AccountInsights account={account} policy={policy} token={token} refresh={metricsVersion} retentionDays={data.operations.retentionDays} onQuotaChange={quota => onQuotaChange(account.id, quota)} /></div> : null}</li>;
         })}</ul>
-        {!visible.length ? <div className="account-no-results"><Search size={24} aria-hidden="true" /><h3>没有匹配的账户</h3><p>试试其他名称、邮箱或分组。</p><button className="button secondary" onClick={() => { setQuery(''); setFilter('all'); setGroupFilter(''); setPage(1); }}>清除筛选</button></div> : null}
+        {!visible.length ? <div className="account-no-results"><Search size={24} aria-hidden="true" /><h3>没有匹配的账户</h3><p>试试其他名称、邮箱或分组。</p><button className="button secondary" onClick={() => { setQuery(''); setFilter('all'); setGroupFilter(''); }}>清除筛选</button></div> : null}
       </> : <div className="empty-state"><div className="empty-icon"><Users size={31} aria-hidden="true" /></div><h3>添加第一个账户</h3><p>点击“添加账户”，使用本机 Codex 一键连接，或登录其他账户、导入凭据。</p></div>}
       <div className="account-console-foot"><ShieldCheck size={15} aria-hidden="true" /><p>启用账户即可接收请求，后台自动启动一个实例；关闭后不再接收新请求，当前任务完成后自动停止。</p></div>
     </section>
-    {visible.length > 20 ? <div className="pagination"><span>第 {currentPage} / {pages} 页</span><button className="button secondary" disabled={currentPage <= 1} onClick={() => setPage(currentPage - 1)}>上一页</button><button className="button secondary" disabled={currentPage >= pages} onClick={() => setPage(currentPage + 1)}>下一页</button></div> : null}
   </div>;
 }

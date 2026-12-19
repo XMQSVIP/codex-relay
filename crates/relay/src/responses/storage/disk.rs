@@ -22,11 +22,6 @@ fn mismatch() -> Error {
         "历史混合了不同账户或路由的响应；请重新开始会话。",
     )
 }
-fn cleanup(db: &Connection, now: i64) -> Result<()> {
-    db.execute("DELETE FROM response_affinities WHERE expires<=?1", [now])
-        .map_err(sql)?;
-    Ok(())
-}
 fn authorized(db: &Connection, access: &ClientAccess, model: &str) -> Result<()> {
     let row: Option<(String, String, String, i64)> = db
         .query_row(
@@ -47,23 +42,6 @@ fn authorized(db: &Connection, access: &ClientAccess, model: &str) -> Result<()>
         || (!models.is_empty() && !models.iter().any(|m| m == model))
     {
         return Err(missing());
-    }
-    Ok(())
-}
-fn usage(db: &Connection) -> Result<i64> {
-    db.query_row(
-        "SELECT bytes FROM response_affinity_usage WHERE id=1",
-        [],
-        |r| r.get(0),
-    )
-    .map_err(sql)
-}
-fn check_budget(db: &Connection, budget: usize) -> Result<()> {
-    if usage(db)? > budget as i64 {
-        return Err(Error::new(
-            "RESPONSE_STORAGE_FULL",
-            &format!("账户绑定超过逻辑预算 {budget} 字节；请调整 BRIDGE_RESPONSE_BINDING_BYTES。"),
-        ));
     }
     Ok(())
 }
@@ -131,7 +109,6 @@ impl Disk {
                     return Err(mismatch());
                 }
             }
-            cleanup(&tx, now)?;
             tx.commit().map_err(sql)?;
             Ok(found)
         })
@@ -152,7 +129,6 @@ impl Disk {
             let now = crate::now_ms() as i64;
             let tx = db.transaction().map_err(sql)?;
             authorized(&tx, access, &binding.model)?;
-            cleanup(&tx, now)?;
             if !keys.is_empty() {
                 let mut read = tx.prepare_cached(LOOKUP).map_err(sql)?;
                 let mut write = tx.prepare_cached(
@@ -170,17 +146,19 @@ impl Disk {
                     write.execute(params![owner, group, binding.model, key, account, serialized, now + RETENTION_MS]).map_err(sql)?;
                 }
             }
-            check_budget(&tx, self.budget)?;
+            if Operations::binding_budget_exceeded(&tx,self.budget as i64,now).map_err(sql)? {
+                return Err(Error::new("RESPONSE_STORAGE_FULL",
+                    &format!("账户绑定超过逻辑预算 {} 字节；请调整 BRIDGE_RESPONSE_BINDING_BYTES。",self.budget)));
+            }
             tx.commit().map_err(sql)?;
             Ok(())
         })
     }
     pub fn snapshot(&self) -> Result<Value> {
-        self.ops.with_response_db(|db|{
-            cleanup(db,crate::now_ms() as i64)?;
-            let count:i64=db.query_row("SELECT entries FROM response_affinity_usage WHERE id=1",[],|r|r.get(0)).map_err(sql)?;
-            Ok(json!({"count":count,"bytes":usage(db)?,"maxBytes":self.budget,"ttlSeconds":RETENTION_MS/1000,"persistent":true,"bodiesStored":false}))
-        })
+        let (count, bytes) = self.ops.binding_totals(crate::now_ms() as i64)?;
+        Ok(
+            json!({"count":count,"bytes":bytes,"maxBytes":self.budget,"ttlSeconds":RETENTION_MS/1000,"persistent":true,"bodiesStored":false}),
+        )
     }
 }
 

@@ -36,7 +36,7 @@ pub(super) async fn save(
     Path(id): Path<Uuid>,
     Json(input): Json<Input>,
 ) -> Result<Json<Value>> {
-    let _setup = state.account_setup.lock().await;
+    let _setup = state.account_setup.edit(id).await;
     state.profiles.require_no_login(id)?;
     let (before_config, proxy, _) = state.operations.location_config(id)?;
     if input.retry
@@ -100,7 +100,7 @@ pub(super) async fn detect(
     Json(input): Json<super::RevisionInput>,
 ) -> Result<Json<Value>> {
     let (proxy, token) = {
-        let _setup = state.account_setup.lock().await;
+        let _setup = state.account_setup.edit(id).await;
         if input.revision != state.operations.snapshot()["revision"].as_u64().unwrap() {
             return Err(Error::new("CONFIG_CONFLICT", "配置已更新，请刷新后重试。"));
         }
@@ -120,7 +120,7 @@ pub(super) async fn detect(
         _ = state.shutdown.cancelled() => return Err(Error::new("SERVICE_DRAINING", "服务正在停止。")),
         result = state.operations.locations.preview(id, token, proxy.clone()) => result?,
     };
-    let _setup = state.account_setup.lock().await;
+    let _setup = state.account_setup.edit(id).await;
     let (_, current_proxy, current_token) = state.operations.location_config(id)?;
     if current_proxy != proxy
         || current_token != token

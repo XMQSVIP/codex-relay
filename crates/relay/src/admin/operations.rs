@@ -18,13 +18,13 @@ pub(super) async fn operations(State(state): State<Arc<AdminState>>) -> Result<J
 pub(super) async fn statistics(
     State(state): State<Arc<AdminState>>,
     Query(query): Query<StatsQuery>,
-) -> Result<Json<Value>> {
-    Ok(Json(
-        state
-            .operations
-            .run_history_query(move |ops| ops.statistics(query))
-            .await?,
-    ))
+    headers: axum::http::HeaderMap,
+) -> Result<axum::response::Response> {
+    let value = state
+        .operations
+        .run_history_query(move |ops| ops.statistics(query))
+        .await?;
+    super::conditional(&headers, value)
 }
 pub(super) async fn account_metrics(
     State(state): State<Arc<AdminState>>,
@@ -142,10 +142,14 @@ pub(super) async fn set_retention(
     State(state): State<Arc<AdminState>>,
     Json(input): Json<RetentionInput>,
 ) -> Result<Json<Value>> {
-    state
-        .operations
-        .set_retention(input.revision, input.retention_days)?;
-    Ok(Json(state.operations_snapshot()))
+    tokio::task::spawn_blocking(move || {
+        state
+            .operations
+            .set_retention(input.revision, input.retention_days)?;
+        Ok(Json(state.operations_snapshot()))
+    })
+    .await
+    .map_err(|_| Error::new("OPERATIONS_STORAGE", "保存记录期限任务失败。"))?
 }
 pub(super) async fn set_queue(
     State(state): State<Arc<AdminState>>,
@@ -234,7 +238,7 @@ pub(super) async fn account_policy(
     Path(id): Path<uuid::Uuid>,
     Json(input): Json<AccountPolicyInput>,
 ) -> Result<Json<Value>> {
-    let _setup = state.account_setup.lock().await;
+    let _setup = state.account_setup.edit(id).await;
     let groups = input.group_ids;
     state.operations.set_account_groups(
         id,

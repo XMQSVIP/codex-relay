@@ -9,8 +9,8 @@ type Options = { timezones: string[]; countries: string[] };
 type DetectionPreview = { revision: number; preview: { id: string; location: AccountLocation['custom']; detectedAt: number } };
 const labels = { disabled: '已关闭', pending: '等待检测', detecting: '正在检测出口位置…', applied: '已生效', cached: '使用上次检测结果', failed: '检测失败，保留原请求行为' };
 
-export function LocationSettings({ id: accountId, token, value, status, restart, revision, disabled, reload }: {
-  id: string; token: string; value: AccountLocation; status?: LocationStatus; restart?: ProxyStatus;
+export function LocationSettings({ visible, id: accountId, token, value, status, restart, revision, disabled, reload }: {
+  visible: boolean; id: string; token: string; value: AccountLocation; status?: LocationStatus; restart?: ProxyStatus;
   revision: number; disabled: boolean; reload: () => void;
 }) {
   const id = useId();
@@ -23,11 +23,11 @@ export function LocationSettings({ id: accountId, token, value, status, restart,
   const [options, setOptions] = useState<Options>({ timezones: [], countries: [] });
   useEffect(() => { if (!editing) setDraft({ config: value, revision }); }, [value, revision, editing]);
   useEffect(() => {
-    if (!draft.config.enabled || draft.config.source !== 'custom') return;
+    if (!visible || !draft.config.enabled || draft.config.source !== 'custom' || options.timezones.length) return;
     let active = true;
     api<Options>(token, '/location/options').then(result => { if (active) setOptions(result); }, () => { if (active) setError('无法加载时区和国家列表，请刷新后重试。'); });
     return () => { active = false; };
-  }, [draft.config.enabled, draft.config.source, token]);
+  }, [visible, draft.config.enabled, draft.config.source, token, options.timezones.length]);
   const config = draft.config;
   const locked = disabled || !!pending || restart?.state === 'switching';
   const dirty = JSON.stringify(config) !== JSON.stringify(value);

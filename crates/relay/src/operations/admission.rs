@@ -361,6 +361,7 @@ impl Operations {
             ));
         }
         Ok(Selection {
+            key_expiry: key.and_then(|k| k.expires_at),
             capacity_blocked,
             key_full,
             account,
@@ -704,7 +705,7 @@ impl Operations {
         if let Some(error) = rejection {
             return Err(error);
         }
-        let group_id = group.map(|g| g.id);
+        let group_id = group.as_ref().map(|g| g.id);
         if queued {
             let started = Instant::now();
             let cancellation = Arc::new(OnceLock::new());
@@ -712,6 +713,13 @@ impl Operations {
                 + Duration::from_secs(u64::from(inner.settings.queue_timeout_seconds));
             let wake = Arc::new(tokio::sync::Notify::new());
             inner.pending.push_back(Pending {
+                display: Arc::new(super::QueueLabels {
+                    started_at: now,
+                    kind: kind.into(),
+                    action: action.into(),
+                    account: account.as_ref().map(|a| a.name.clone()),
+                    group: group.as_ref().map(|g| g.name.clone()),
+                }),
                 bytes,
                 wake: wake.clone(),
                 routing,
@@ -724,6 +732,7 @@ impl Operations {
                 cancellation: cancellation.clone(),
             });
             return Ok(Entry::Waiting(Waiter {
+                check_at: deadline,
                 wake,
                 owner: self.clone(),
                 id,

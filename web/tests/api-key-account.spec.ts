@@ -10,6 +10,12 @@ test('restored API account can be activated without entering the key again', asy
   await expect(page.getByRole('switch', { name: /恢复的上游/ })).toBeEnabled();
   await page.getByRole('link', { name: '上游配置', exact: true }).click();
   await expect(page.getByLabel('基础 URL')).toHaveValue('https://restored.example/v1');
+  const heading = (await page.getByRole('heading', { name: 'API Key 上游配置' }).boundingBox())!;
+  const card = (await page.locator('.detail-form:visible').first().boundingBox())!;
+  const field = (await page.getByLabel('基础 URL').boundingBox())!;
+  expect(heading.x).toBeCloseTo(field.x, 0);
+  expect(heading.y - card.y).toBeLessThanOrEqual(26);
+  expect(field.y - heading.y - heading.height).toBeLessThanOrEqual(50);
   await expect(page.getByRole('radio', { name: 'WS 优先' })).toBeChecked();
   await expect(page.getByLabel('API 密钥（留空保留）')).toHaveValue('');
   await page.getByRole('link', { name: '接入与调度', exact: true }).click();

@@ -6,7 +6,7 @@
 
 | 页面 | URL | 功能 |
 | --- | --- | --- |
-| 账户管理 | `?view=accounts`，或直接打开根路径 | 搜索、状态筛选、分页、所属分组、接入开关、实例操作 |
+| 账户管理 | `?view=accounts`，或直接打开根路径 | 搜索、状态筛选、自定义排序、所属分组、接入开关、实例操作 |
 | 账户详情 | `?view=accounts&account=<id>&section=login` | 登录与凭据；`section=access` 为接入与调度；`section=advanced` 为高级能力 |
 | 分组管理 | `?view=groups&group=<id>` | 左侧菜单切换分组，默认展示关联密钥，每个密钥一行。`panel=members` 查看组内账户并批量调整成员 |
 | 客户端接入 | `?view=keys` | API 密钥；`tab=guide` 为接入地址、cURL/Python 示例和 WebSocket 说明 |

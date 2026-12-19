@@ -37,6 +37,7 @@ mod quota;
 mod route_loop;
 mod routing;
 mod server;
+mod setup;
 mod subscription;
 
 pub use access::authorize;
@@ -72,6 +73,50 @@ struct RevisionInput {
     revision: u64,
 }
 
+// The management router still authenticates every read and sets no-store.
+// Validators are kept by mounted views only, never by shared HTTP caches.
+fn tag(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("W/\"{}\"", hex::encode(Sha256::digest(bytes)))
+}
+fn unchanged(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .is_some_and(|value| value == etag)
+}
+fn not_modified(etag: String) -> axum::response::Response {
+    use axum::{
+        http::{StatusCode, header},
+        response::IntoResponse,
+    };
+    (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response()
+}
+
+fn tagged(
+    headers: &HeaderMap,
+    etag: String,
+    body: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<axum::response::Response> {
+    use axum::{http::header, response::IntoResponse};
+    if unchanged(headers, &etag) {
+        Ok(not_modified(etag))
+    } else {
+        Ok((
+            [
+                (header::ETAG, etag),
+                (header::CONTENT_TYPE, "application/json".into()),
+            ],
+            body()?,
+        )
+            .into_response())
+    }
+}
+
+fn conditional(headers: &HeaderMap, value: Value) -> Result<axum::response::Response> {
+    let bytes = serde_json::to_vec(&value)?;
+    tagged(headers, tag(&bytes), || Ok(bytes))
+}
+
 pub struct AdminState {
     pub responses: crate::responses::Store,
     pub(crate) upstream_connections: crate::upstream::Connections,
@@ -85,7 +130,9 @@ pub struct AdminState {
     network_endpoints: Vec<crate::network::Endpoint>,
     local_policy: crate::network::AccessPolicy,
     pub jobs: Mutex<Vec<Job>>,
-    pub(crate) account_setup: Mutex<()>,
+    reports: Mutex<diagnostics::Reports>,
+    key_validator: std::sync::Mutex<Option<api_keys::Validator>>,
+    account_setup: setup::Setup,
     account_stops: std::sync::Mutex<activation::PendingStops>,
     local_inspections: Mutex<local_connection::Inspections>,
     local_detection: Mutex<()>,
@@ -159,7 +206,9 @@ impl AdminState {
             local_policy: crate::network::AccessPolicy::local(port),
             network_endpoints,
             jobs: Mutex::new(Vec::new()),
-            account_setup: Mutex::new(()),
+            reports: Default::default(),
+            key_validator: Default::default(),
+            account_setup: Default::default(),
             account_stops: std::sync::Mutex::new(Default::default()),
             local_inspections: Mutex::new(Default::default()),
             local_detection: Mutex::new(()),

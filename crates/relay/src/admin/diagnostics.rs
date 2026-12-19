@@ -37,24 +37,30 @@ pub(super) async fn stop_desktop(State(state): State<Arc<AdminState>>) -> Json<V
 #[derive(Deserialize)]
 pub(super) struct OverviewQuery {
     view: Option<ConsoleView>,
+    #[serde(rename = "accountId")]
+    account_id: Option<uuid::Uuid>,
 }
 
 pub(super) async fn overview(
     State(state): State<Arc<AdminState>>,
     Query(query): Query<OverviewQuery>,
-) -> Result<Json<Value>> {
+    headers: axum::http::HeaderMap,
+) -> Result<axum::response::Response> {
     let view = query.view;
+    let selected = query
+        .account_id
+        .filter(|_| view == Some(ConsoleView::Accounts));
     let mut result = json!({"version":env!("CARGO_PKG_VERSION")});
     if let Some(view) = view {
         result["view"] = json!(view);
     }
     if view.is_none() || view == Some(ConsoleView::Accounts) {
-        let (accounts, automatic_proxy) = tokio::join!(
-            state.profiles.list(),
+        let ((count, accounts), automatic_proxy) = tokio::join!(
+            state.profiles.list_selected(selected),
             crate::app_server_proxy::ProxyConfig::automatic_view()
         );
         if view.is_some() {
-            result["accountCount"] = accounts.len().into();
+            result["accountCount"] = count.into();
         }
         result["accounts"] = json!(accounts);
         result["automaticProxy"] = json!(automatic_proxy);
@@ -67,12 +73,14 @@ pub(super) async fn overview(
     if view == Some(ConsoleView::Diagnostics) {
         result["clients"] = json!(state.profiles.diagnostic_clients().await);
     }
-    if view.is_none() || view == Some(ConsoleView::Diagnostics) {
-        add_diagnostics(&state, &mut result).await;
-    }
+    let reports = if view.is_none() || view == Some(ConsoleView::Diagnostics) {
+        Some(add_diagnostics(&state, &mut result).await)
+    } else {
+        None
+    };
     if let Some(view) = view {
         result["operations"] = tokio::task::spawn_blocking(move || {
-            let mut snapshot = state.operations.console_snapshot(view);
+            let mut snapshot = state.operations.console_snapshot(view, selected);
             if view == ConsoleView::History {
                 snapshot["responseBindings"] = state.responses.snapshot();
             }
@@ -86,19 +94,105 @@ pub(super) async fn overview(
         result["inferenceEnabled"] = state.operations.has_inference_routes().into();
         result["operations"] = state.read_operations_snapshot().await?;
     }
-    Ok(Json(result))
+    if let Some(reports) = reports {
+        // Fingerprint small report identities before cloning large documents.
+        let etag = super::tag(&serde_json::to_vec(&result)?);
+        return super::tagged(&headers, etag, || {
+            result["reports"] = Value::Object(
+                reports
+                    .into_iter()
+                    .map(|(k, v)| (k, v.value.clone()))
+                    .collect(),
+            );
+            Ok(serde_json::to_vec(&result)?)
+        });
+    }
+    if view == Some(ConsoleView::Accounts) {
+        // Window "to" is the sampling instant. It changes even if the
+        // rendered usage, boundaries and every policy field are identical.
+        let times: Vec<_> = sample_times(&mut result).map(Value::take).collect();
+        if !times.is_empty() {
+            let etag = super::tag(&serde_json::to_vec(&result)?);
+            return super::tagged(&headers, etag, || {
+                for (field, time) in sample_times(&mut result).zip(times) {
+                    *field = time;
+                }
+                Ok(serde_json::to_vec(&result)?)
+            });
+        }
+    }
+    super::conditional(&headers, result)
 }
 
-async fn add_diagnostics(state: &AdminState, result: &mut Value) {
+fn sample_times(result: &mut Value) -> impl Iterator<Item = &mut Value> {
+    result["operations"]["accounts"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .flat_map(|account| {
+            account
+                .pointer_mut("/quota/windows")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+        })
+        .filter_map(|window| window.pointer_mut("/usage/to"))
+}
+
+struct Report {
+    tag: String,
+    value: Value,
+}
+
+#[derive(Default)]
+pub(super) struct Reports(
+    std::collections::HashMap<&'static str, (std::time::SystemTime, u64, Arc<Report>)>,
+);
+
+impl Reports {
+    async fn get(&mut self, kind: &'static str) -> Option<Arc<Report>> {
+        use tokio::io::AsyncReadExt;
+        const MAX: u64 = 1024 * 1024;
+        let path = format!(".cache/rust-{kind}-probe.json");
+        let meta = tokio::fs::metadata(&path).await.ok()?;
+        if !meta.is_file() || meta.len() > MAX {
+            self.0.remove(kind);
+            return None;
+        }
+        let modified = meta.modified().ok();
+        if let Some((time, size, value)) = self.0.get(kind)
+            && Some(*time) == modified
+            && *size == meta.len()
+        {
+            return Some(value.clone());
+        }
+        self.0.remove(kind);
+        let file = tokio::fs::File::open(path).await.ok()?;
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(MAX + 1).read_to_end(&mut bytes).await.ok()?;
+        if bytes.len() as u64 > MAX {
+            return None;
+        }
+        let value = Arc::new(Report {
+            tag: super::tag(&bytes),
+            value: serde_json::from_slice(&bytes).ok()?,
+        });
+        if let Some(time) = modified {
+            self.0.insert(kind, (time, meta.len(), value.clone()));
+        }
+        Some(value)
+    }
+}
+
+async fn add_diagnostics(state: &AdminState, result: &mut Value) -> Vec<(String, Arc<Report>)> {
     let installation = installation::read().await;
     let desktop = state.desktop_control.status();
-    let mut reports = serde_json::Map::new();
-    for kind in ["shared", "inspect-provider", "doctor"] {
-        if let Ok(bytes) = tokio::fs::read(format!(".cache/rust-{kind}-probe.json")).await {
-            if bytes.len() <= 1024 * 1024 {
-                if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
-                    reports.insert(kind.into(), value);
-                }
+    let mut reports = Vec::new();
+    {
+        let mut cache = state.reports.lock().await;
+        for kind in ["shared", "inspect-provider", "doctor"] {
+            if let Some(value) = cache.get(kind).await {
+                reports.push((kind.to_string(), value));
             }
         }
     }
@@ -135,8 +229,14 @@ async fn add_diagnostics(state: &AdminState, result: &mut Value) {
     result["managedCodex"] = json!(managed_codex);
     result["desktop"] = desktop;
     result["jobs"] = json!(*state.jobs.lock().await);
-    result["reports"] = Value::Object(reports);
+    result["reports"] = Value::Object(
+        reports
+            .iter()
+            .map(|(k, v)| (k.clone(), json!(v.tag)))
+            .collect(),
+    );
     result["busy"] = state.busy.load(Ordering::SeqCst).into();
+    reports
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

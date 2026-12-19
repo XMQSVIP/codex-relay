@@ -27,7 +27,16 @@ export function QueuePanel({ token, operations, refreshVersion, onChange }: {
   const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState<string | null>(null);
 
+  const empty = operations.queued === 0;
   useEffect(() => {
+    // While empty the overview checks every two seconds. Resume the detail
+    // poll immediately when the first request enters the queue.
+    if (empty) {
+      if (page > 1) setPage(1);
+      setData({page: 1, pageSize: 50, total: 0, totalQueued: 0, records: []});
+      setLoading(false); setLoadError('');
+      return;
+    }
     const controller = new AbortController();
     setData(null); setLoading(true);
     const query = new URLSearchParams({ page: String(page) });
@@ -48,7 +57,7 @@ export function QueuePanel({ token, operations, refreshVersion, onChange }: {
     };
     pollWhileVisible(load, 2000, controller.signal);
     return () => controller.abort();
-  }, [token, group, page, refresh, refreshVersion]);
+  }, [token, group, page, refresh, refreshVersion, empty]);
 
   const cancel = async (id: string) => {
     setPending(id);
@@ -67,7 +76,7 @@ export function QueuePanel({ token, operations, refreshVersion, onChange }: {
       <div><h2 id="queue-panel-title">排队请求 <span className="count">{data?.total ?? '—'}</span></h2><p>每 2 秒更新 · 仅可取消尚未执行的请求。</p></div>
       <div className="queue-toolbar">
         <div className="queue-filter"><label className="visually-hidden" htmlFor="queue-group-filter">筛选分组</label><select id="queue-group-filter" value={group} onChange={event => { setGroup(event.target.value); setPage(1); }}><option value="">全部分组</option>{operations.groups.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></div>
-        <button className="button secondary" disabled={loading} onClick={() => setRefresh(value => value + 1)}><RefreshCw size={15} aria-hidden="true" />刷新队列</button>
+        <button className="button secondary" disabled={loading} onClick={() => empty ? onChange() : setRefresh(value => value + 1)}><RefreshCw size={15} aria-hidden="true" />刷新队列</button>
       </div>
     </div>
     {loadError ? <div className="message error" role="alert">{loadError}</div> : null}

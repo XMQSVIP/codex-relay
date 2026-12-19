@@ -102,7 +102,7 @@ pub(super) async fn update_metadata(
     Path(id): Path<uuid::Uuid>,
     Json(input): Json<MetadataInput>,
 ) -> Result<Json<Value>> {
-    let _setup = state.account_setup.lock().await;
+    let _setup = state.account_setup.edit(id).await;
     let profile = state
         .profiles
         .update_metadata(id, input.metadata_revision, &input.note)
@@ -122,7 +122,7 @@ pub(super) async fn update_upstream(
     Path(id): Path<uuid::Uuid>,
     Json(input): Json<UpstreamUpdate>,
 ) -> Result<Json<Value>> {
-    let _setup = state.account_setup.lock().await;
+    let _setup = state.account_setup.edit(id).await;
     let old_route = state.operations.activation_provider(id, input.revision)?;
     let config = state.profiles.validate_upstream(id, input.upstream).await?;
     let previous = state.profiles.upstream(id).await?;
@@ -154,7 +154,7 @@ pub(super) async fn delete_account(
     Path(id): Path<uuid::Uuid>,
     Json(input): Json<RevisionInput>,
 ) -> Result<Json<Value>> {
-    let _setup = state.account_setup.lock().await;
+    let _setup = state.account_setup.edit(id).await;
     state.operations.begin_account_delete(id, input.revision)?;
     state.profiles.delete(id).await?;
     state.upstream_connections.invalidate(id).await;
@@ -166,7 +166,7 @@ pub(super) async fn start_account(
     State(state): State<Arc<AdminState>>,
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>> {
-    let _setup = state.account_setup.lock().await;
+    let _setup = state.account_setup.edit(id).await;
     let lease = state.account_lease_now(id, "management", "start")?;
     lease.complete(state.profiles.start(id).await)?;
     Ok(Json(json!({"ok":true})))
@@ -175,7 +175,7 @@ pub(super) async fn stop_account(
     State(state): State<Arc<AdminState>>,
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>> {
-    let _setup = state.account_setup.lock().await;
+    let _setup = state.account_setup.edit(id).await;
     state.operations.cancel_proxy_restart(id);
     // Cleanup remains available even when a group is paused or its quota is full.
     let lease = maintenance_lease(&state, id, "stop")?;
@@ -186,7 +186,7 @@ pub(super) async fn restart_account(
     State(state): State<Arc<AdminState>>,
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>> {
-    let _setup = state.account_setup.lock().await;
+    let _setup = state.account_setup.edit(id).await;
     state.profiles.require_no_login(id)?;
     if state.operations.proxy_blocked(id) {
         return Err(Error::new("BUSY", "请在账户代理设置中重试切换。"));
@@ -239,7 +239,7 @@ pub(super) async fn login_account(
     let (tx, rx) = tokio::sync::oneshot::channel();
     state.tasks.clone().spawn(async move {
         let result = async {
-            let _setup = state.account_setup.lock().await;
+            let _setup = state.account_setup.edit(id).await;
             require_oauth_profile(&state, id).await?;
             state.profiles.check_login_start(id, &input.kind).await?;
             state.operations.require_account_idle(id)?;
@@ -311,7 +311,7 @@ pub(super) async fn cancel_login(
     Path(id): Path<uuid::Uuid>,
     Json(input): Json<CancelLogin>,
 ) -> Result<Json<Value>> {
-    let _setup = state.account_setup.lock().await;
+    let _setup = state.account_setup.edit(id).await;
     let lease = maintenance_lease(&state, id, "cancel_login")?;
     let result = state.profiles.cancel_login(id, &input.login_id).await;
     maintenance_result(lease, result)
@@ -329,7 +329,7 @@ pub(super) async fn import_token(
     Path(id): Path<uuid::Uuid>,
     Json(input): Json<Credential>,
 ) -> Result<Json<Value>> {
-    let _setup = state.account_setup.lock().await;
+    let _setup = state.account_setup.edit(id).await;
     require_oauth_profile(&state, id).await?;
     state.profiles.require_no_login(id)?;
     let document = match (
@@ -368,7 +368,7 @@ pub(super) async fn link_desktop_credentials(
     State(state): State<Arc<AdminState>>,
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>> {
-    let _setup = state.account_setup.lock().await;
+    let _setup = state.account_setup.edit(id).await;
     require_oauth_profile(&state, id).await?;
     state.profiles.require_no_login(id)?;
     let lease = state.account_lease_now(id, "management", "link_desktop_credentials")?;
@@ -383,7 +383,7 @@ pub(super) async fn logout_credentials(
     State(state): State<Arc<AdminState>>,
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>> {
-    let _setup = state.account_setup.lock().await;
+    let _setup = state.account_setup.edit(id).await;
     require_oauth_profile(&state, id).await?;
     state.operations.invalidate_credentials(id)?;
     let lease = maintenance_lease(&state, id, "logout_credentials")?;

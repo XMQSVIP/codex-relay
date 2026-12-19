@@ -221,7 +221,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     #[cfg(any(unix, windows))]
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn missing_binary_only_allows_the_matching_live_worker_until_recovery_or_expiry() {
         use crate::installation::{self, managed::Manager};
         let directory = tempfile::tempdir().unwrap();
@@ -271,7 +271,11 @@ mod tests {
         installation::check_worker(install, Some(&reused.installation)).unwrap();
         drop(selected);
 
+        // External process queries need wall-clock time (notably PowerShell on
+        // Windows). Pause only while advancing the installation grace period.
+        tokio::time::pause();
         tokio::time::advance(std::time::Duration::from_secs(1800)).await;
+        tokio::time::resume();
         assert!(!installation::reuse_only(install));
         assert!(installation::check_worker(install, Some(install)).is_err());
         profiles.drain_rejected(install).await;

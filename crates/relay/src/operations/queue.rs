@@ -34,30 +34,39 @@ impl Operations {
         if page == 0 || page > 10000 {
             return Err(Error::new("INVALID_INPUT", "队列页码无效。"));
         }
-        let inner = self.inner.lock().unwrap();
-        let matching: Vec<_> = inner
-            .pending
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| {
-                query.group_id.is_none_or(|id| p.group == Some(id))
-                    && query.account_id.is_none_or(|id| p.account == Some(id))
-            })
-            .collect();
-        let mut records = Vec::new();
-        let mut statement = inner
-            .db
-            .prepare(
-                "SELECT started_at,kind,action,account_name,group_name FROM requests WHERE id=?1",
-            )
-            .map_err(storage)?;
-        for (position, pending) in matching.iter().skip((page as usize - 1) * 50).take(50) {
-            let record = statement.query_row([pending.id.to_string()], |r| Ok(json!({"id":pending.id,"position":position+1,"startedAt":r.get::<_,i64>(0)?,"kind":r.get::<_,String>(1)?,"action":r.get::<_,String>(2)?,"accountId":pending.account,"accountName":r.get::<_,Option<String>>(3)?,"groupId":pending.group,"groupName":r.get::<_,Option<String>>(4)?,"waitMs":pending.started.elapsed().as_millis().min(i64::MAX as u128) as i64,"remainingMs":pending.deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis().min(i64::MAX as u128) as i64}))).map_err(storage)?;
-            records.push(record);
-        }
-        Ok(
-            json!({"total":matching.len(),"totalQueued":inner.pending.len(),"page":page,"pageSize":50,"records":records}),
-        )
+        let offset = (page as usize - 1) * 50;
+        let (total, queued, items) = {
+            let inner = self.inner.lock().unwrap();
+            let mut items = Vec::new();
+            let mut total = 0;
+            for (index, p) in inner.pending.iter().enumerate() {
+                if query.group_id.is_some_and(|id| p.group != Some(id))
+                    || query.account_id.is_some_and(|id| p.account != Some(id))
+                {
+                    continue;
+                }
+                if total >= offset && items.len() < 50 {
+                    items.push((
+                        index + 1,
+                        p.id,
+                        p.account,
+                        p.group,
+                        p.started,
+                        p.deadline,
+                        p.display.clone(),
+                    ));
+                }
+                total += 1;
+            }
+            (total, inner.pending.len(), items)
+        };
+        let records:Vec<_> = items.into_iter().map(|(position,id,account,group,started,deadline,labels)| {
+            json!({"id":id,"position":position,"startedAt":labels.started_at,"kind":labels.kind,"action":labels.action,
+              "accountId":account,"accountName":labels.account,"groupId":group,"groupName":labels.group,
+              "waitMs":started.elapsed().as_millis().min(i64::MAX as u128) as i64,
+              "remainingMs":deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis().min(i64::MAX as u128) as i64})
+        }).collect();
+        Ok(json!({"total":total,"totalQueued":queued,"page":page,"pageSize":50,"records":records}))
     }
     pub fn cancel_queued(&self, id: Uuid) -> Result<Value> {
         let mut inner = self.inner.lock().unwrap();
@@ -198,6 +207,20 @@ impl Waiter {
         // order. Avoid revalidating/routing the entire queue on every wakeup.
         // Errors and deadlines above must still be processed while saturated.
         if selected.rejection.is_some() || Operations::first_eligible(&inner) != Some(self.id) {
+            // Capacity release, cancellation and policy changes wake waiters.
+            // Keep a safety check for time-dependent changes, never sleeping
+            // past the key expiry or the original queue deadline.
+            let fallback = if super::runtime::recovering(&inner) {
+                250
+            } else {
+                2000
+            };
+            let delay = selected.key_expiry.map_or(fallback, |at| {
+                at.saturating_sub(crate::now_ms()).min(fallback)
+            });
+            self.check_at = self
+                .deadline
+                .min(tokio::time::Instant::now() + Duration::from_millis(delay));
             return Ok(None);
         }
         let provider = selected.account.as_ref().and_then(|a| a.route.clone());
@@ -255,7 +278,7 @@ impl Waiter {
             if let Some(lease) = self.try_claim()? {
                 return Ok(lease);
             }
-            tokio::select! { _ = self.wake.notified() => {}, _ = notified => {}, _ = tokio::time::sleep_until(self.deadline.min(tokio::time::Instant::now()+Duration::from_millis(250))) => {} }
+            tokio::select! { _ = self.wake.notified() => {}, _ = notified => {}, _ = tokio::time::sleep_until(self.check_at) => {} }
         }
     }
 }

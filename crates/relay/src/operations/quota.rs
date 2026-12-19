@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use uuid::Uuid;
 mod benefits;
-mod usage;
+pub(super) mod usage;
 pub use benefits::{
     Credits, QuotaReading, ResetCredits, ResetRequest, normalize_reading, reset_context,
 };

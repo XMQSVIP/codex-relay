@@ -2,7 +2,7 @@ import { pollWhileVisible } from './pollWhileVisible';
 import { useToast } from './Toast';
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { Copy, KeyRound, LoaderCircle, Plus, Search, Pencil, Pause, Play, ChevronLeft, ChevronRight, ArrowUpDown, Trash2, X, Terminal, Zap } from 'lucide-react';
-import { api } from './api';
+import { api, watchResource } from './api';
 import { copyText } from './clipboard';
 import type { ClientKey, ClientKeys, CreatedClientKey, KeyOperations } from './api';
 import { KeyEditor, validKeyConcurrency } from './KeyEditor';
@@ -73,8 +73,9 @@ export function ApiKeys({ token, operations, refreshVersion, onChange, allowPubl
   }, []);
   useEffect(() => {
     const controller = new AbortController();
+    const read = watchResource<ClientKeys>(token, connectionOnly ? '/api-keys?connectionOnly=true' : '/api-keys');
     const load = async () => {
-      try { const next = await api<ClientKeys>(token, connectionOnly ? '/api-keys?connectionOnly=true' : '/api-keys', undefined, controller.signal); if (!controller.signal.aborted) { setData(next); setLoadError(''); } }
+      try { const next = await read(controller.signal); if (!controller.signal.aborted) { if (next) setData(next); setLoadError(''); } }
       catch (cause) { if (!controller.signal.aborted) setLoadError(cause instanceof Error ? cause.message : '密钥列表加载失败'); }
     };
     pollWhileVisible(load, 15000, controller.signal);

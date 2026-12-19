@@ -26,7 +26,7 @@ pub(super) async fn set_activation(
     Path(id): Path<Uuid>,
     Json(input): Json<ActivationInput>,
 ) -> Result<Json<Value>> {
-    let _setup = state.account_setup.lock().await;
+    let _setup = state.account_setup.edit(id).await;
     activate_locked(&state, id, input).await
 }
 pub(super) async fn activate_locked(
@@ -92,7 +92,7 @@ pub(super) async fn activate_locked(
                     }
                     let _setup = tokio::select! {
                         _ = cancel.cancelled() => break,
-                        setup = task_state.account_setup.lock() => setup,
+                        setup = task_state.account_setup.edit(id) => setup,
                     };
                     // An enable or a maintenance operation may have won the setup lock.
                     if cancel.is_cancelled() {
@@ -158,7 +158,7 @@ pub(super) fn schedule_start(state: &Arc<AdminState>, id: Uuid) {
 async fn ensure_started(state: &Arc<AdminState>, id: Uuid) -> Result<()> {
     let setup = tokio::select! {
         _ = state.shutdown.cancelled() => return Ok(()),
-        setup = state.account_setup.lock() => setup,
+        setup = state.account_setup.edit(id) => setup,
     };
     if state.shutdown.is_cancelled()
         || state.operations.account_scheduling_enabled(id).ok() != Some(true)

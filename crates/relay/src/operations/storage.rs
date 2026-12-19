@@ -11,6 +11,8 @@ use std::{
 };
 use tokio::sync::Notify;
 
+pub(super) const BUSY_TIMEOUT: Duration = Duration::from_millis(500);
+
 pub(super) struct DirectoryLock(pub(super) std::fs::File);
 
 impl Drop for DirectoryLock {
@@ -34,6 +36,42 @@ impl Inner {
         params: impl rusqlite::Params,
     ) -> rusqlite::Result<usize> {
         self.db.prepare_cached(sql)?.execute(params)
+    }
+}
+
+// Each cache belongs to one read-only connection. SQLite changes data_version
+// when another connection commits, including deletes and out-of-process writes.
+// Read the version while holding the reader, before executing the query.
+#[derive(Default)]
+pub(super) struct QueryCache {
+    version: i64,
+    entries: VecDeque<(String, serde_json::Value)>,
+}
+impl QueryCache {
+    pub(super) fn get(&mut self, db: &Connection, key: &str) -> Result<Option<serde_json::Value>> {
+        let version = db
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .map_err(storage)?;
+        if self.version != version {
+            self.entries.clear();
+            self.version = version;
+        }
+        Ok(self
+            .entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, value)| value.clone()))
+    }
+    pub(super) fn put(&mut self, key: String, value: &serde_json::Value) {
+        if key.len() > 4096
+            || serde_json::to_vec(value).map_or(true, |bytes| bytes.len() > 512 * 1024)
+        {
+            return;
+        }
+        if self.entries.len() == 8 {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, value.clone()));
     }
 }
 
@@ -70,8 +108,7 @@ impl Operations {
             .map_err(|_| Error::new("OPERATIONS_LOCKED", "已有管理服务使用这份运行数据。"))?;
         let lock = DirectoryLock(lock);
         let db = Connection::open(root.join("operations.sqlite3")).map_err(storage)?;
-        db.busy_timeout(Duration::from_millis(500))
-            .map_err(storage)?;
+        db.busy_timeout(BUSY_TIMEOUT).map_err(storage)?;
         schema::initialize(&db)?;
         db.execute("UPDATE requests SET request_content=NULL,response_content=NULL WHERE json_extract(request_content,'$.debug')=1 OR json_extract(response_content,'$.debug')=1", []).map_err(storage)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
@@ -100,8 +137,7 @@ impl Operations {
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
             )
             .map_err(storage)?;
-            db.busy_timeout(Duration::from_millis(500))
-                .map_err(storage)?;
+            db.busy_timeout(BUSY_TIMEOUT).map_err(storage)?;
             Ok::<_, Error>(Mutex::new(db))
         };
         let changed = Arc::new(Notify::new());
@@ -122,7 +158,10 @@ impl Operations {
                 draining: false,
             }),
             history_db: reader()?,
+            history_cache: Default::default(),
+            usage_cache: Default::default(),
             quota_db: reader()?,
+            key_db: reader()?,
             history_queries: Arc::new(tokio::sync::Semaphore::new(1)),
             changed,
             idle: Notify::new(),

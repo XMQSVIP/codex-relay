@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { pollWhileVisible } from './pollWhileVisible';
-import { api, ApiError, initialToken } from './api';
+import { api, ApiError, initialToken, watchResource } from './api';
 import type { AccountQuota, AdminSession, ConsoleOverview, ConsoleView } from './api';
 
-export function useConsoleSession(stopAccepted: boolean, view: ConsoleView) {
+export function useConsoleSession(stopAccepted: boolean, view: ConsoleView, accountId: string | null) {
   const [token, setToken] = useState(initialToken);
   const [requiresToken, setRequiresToken] = useState<boolean | null>(null);
   const [session, setSession] = useState<AdminSession | null>(null);
@@ -14,7 +14,9 @@ export function useConsoleSession(stopAccepted: boolean, view: ConsoleView) {
   // across tab changes, but never reuse a menu payload on an unrelated page.
   const switchingKeyTabs = (view === 'keys' || view === 'guide') &&
     (snapshot?.view === 'keys' || snapshot?.view === 'guide');
-  const data = snapshot?.view === view || switchingKeyTabs ? snapshot : null;
+  const [loadedAccount, setLoadedAccount] = useState<string | null>(null);
+  const data = (snapshot?.view === view && (view !== 'accounts' || loadedAccount === accountId)) || switchingKeyTabs ? snapshot : null;
+  const quotaChanged = useRef(false);
   const manualRead = useRef<() => Promise<void>>(async () => {});
   const [connectionError, setConnectionError] = useState('');
   const [pending, setPending] = useState('');
@@ -23,6 +25,7 @@ export function useConsoleSession(stopAccepted: boolean, view: ConsoleView) {
   const reload = useCallback(() => { setRefreshing(true); setRefresh(value => value + 1); }, []);
   const refreshAccounts = useCallback(() => manualRead.current(), []);
   const updateAccountQuota = useCallback((id: string, quota: AccountQuota) => {
+    quotaChanged.current = true;
     setData(previous => previous?.view === 'accounts' ? { ...previous, operations: { ...previous.operations, accounts: previous.operations.accounts.map(account => account.id === id ? { ...account, quota } : account) } } : previous);
   }, []);
   useEffect(() => {
@@ -53,14 +56,25 @@ export function useConsoleSession(stopAccepted: boolean, view: ConsoleView) {
     if (stopAccepted || requiresToken === null || requiresToken && !token || !session?.authenticated) return;
     const controller = new AbortController();
     let request: AbortController | undefined;
+    const filter = accountId && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(accountId)
+      ? '&accountId=' + accountId : '';
+    const readOverview = watchResource<ConsoleOverview>(token, '/overview?view=' + view + filter);
+    let delay = 4000;
     const load = async (manual: boolean) => {
       request?.abort();
       request = new AbortController();
       const { signal } = request;
       try {
-        const next = await api<ConsoleOverview>(token, '/overview?view=' + view, undefined, signal);
-        if (next.view !== view) throw new Error('管理台数据与当前页面不匹配，请刷新页面。');
-        if (!signal.aborted) { setData(next); setConnectionError(''); }
+        const next = await readOverview(signal, manual || quotaChanged.current);
+        if (signal.aborted) return;
+        if (next !== undefined) {
+          if (next.view !== view) throw new Error('管理台数据与当前页面不匹配，请刷新页面。');
+          delay = next.view === 'queue' && next.operations.queued === 0 ? 2000 : 4000;
+          quotaChanged.current = false;
+          setLoadedAccount(accountId);
+          setData(next);
+        }
+        setConnectionError('');
       }
       catch (error) {
         if (!signal.aborted) {
@@ -75,7 +89,7 @@ export function useConsoleSession(stopAccepted: boolean, view: ConsoleView) {
       }
       finally { if (!signal.aborted) setRefreshing(false); }
     };
-    const read = pollWhileVisible(load, 4000, controller.signal);
+    const read = pollWhileVisible(load, () => delay, controller.signal);
     manualRead.current = async () => {
       const error = await read();
       if (error) throw error;
@@ -85,7 +99,7 @@ export function useConsoleSession(stopAccepted: boolean, view: ConsoleView) {
       request?.abort();
       manualRead.current = async () => {};
     };
-  }, [token, requiresToken, session?.authenticated, refresh, stopAccepted, view]);
+  }, [token, requiresToken, session?.authenticated, refresh, stopAccepted, view, accountId]);
 
   return { token, setToken, requiresToken, session, setSession, sessionError, setSessionAttempt, snapshot, data, connectionError, setConnectionError, pending, setPending, refresh, refreshing, reload, refreshAccounts, updateAccountQuota, recheckSession };
 }

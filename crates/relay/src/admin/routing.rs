@@ -22,7 +22,7 @@ pub(super) async fn set_route(
     Path(id): Path<uuid::Uuid>,
     Json(input): Json<RouteInput>,
 ) -> Result<Json<Value>> {
-    let _setup = state.account_setup.lock().await;
+    let _setup = state.account_setup.edit(id).await;
     let inspected = if input.enabled {
         Some(inspect_access(&state, id).await?)
     } else {
@@ -90,7 +90,7 @@ pub(super) async fn test_connection(
     }) {
         return Err(Error::new("INVALID_INPUT", "测试模型 ID 格式无效。"));
     }
-    let setup = state.account_setup.lock().await;
+    let setup = state.account_setup.edit(id).await;
     let lease = state.account_lease_now(id, "diagnostic", "connection_test")?;
     drop(setup);
     let cancel = state.shutdown.child_token();
@@ -232,7 +232,7 @@ pub(super) async fn verify_feature(
     Path(id): Path<uuid::Uuid>,
     Json(input): Json<VerifyFeatureInput>,
 ) -> Result<Json<Value>> {
-    let setup = state.account_setup.lock().await;
+    let setup = state.account_setup.edit(id).await;
     let lease = state.account_lease_now(id, "diagnostic", "verify_feature")?;
     drop(setup);
     let cancel = state.shutdown.child_token();

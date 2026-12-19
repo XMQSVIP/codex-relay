@@ -228,7 +228,7 @@ pub(super) async fn refresh_one(state: &Arc<AdminState>, id: Uuid) -> Result<()>
         .acquire()
         .await
         .map_err(|_| Error::new("SERVICE_DRAINING", "服务正在退出。"))?;
-    let _setup = state.account_setup.lock().await;
+    let _setup = state.inspection_guard(id).await?;
     let provider = state
         .operations
         .configured_provider(id)
@@ -255,6 +255,7 @@ pub(super) fn start(state: &Arc<AdminState>) {
         loop {
             tokio::select! { _=cancel.cancelled()=>break, _=tokio::time::sleep(std::time::Duration::from_secs(30))=>{} }
             let Some(state)=weak.upgrade() else { break; };
+            let mut due=Vec::new();
             for id in state.operations.enabled_route_ids() {
                 let Some(q)=state.operations.quota_refresh_state(id) else { continue; };
                 let now=crate::now_ms();
@@ -272,7 +273,16 @@ pub(super) fn start(state: &Arc<AdminState>) {
                 // Quota reads use a separate backend and do not reserve inference
                 // capacity. A continuously busy account must still be refreshed.
                 if !refresh_due(&q, now, || state.operations.account_recently_used(id, now.saturating_sub(IDLE_AFTER_MS)).unwrap_or(true)) { continue; }
-                tokio::select! { _=cancel.cancelled()=>return, _=refresh_one(&state,id)=>{} }
+                due.push(id);
+            }
+            use futures_util::StreamExt;
+            let state=&state;
+            let refreshes=futures_util::stream::iter(due).for_each_concurrent(2,|id| async move {
+                let _=refresh_one(state,id).await;
+            });
+            tokio::select! {
+                _=cancel.cancelled()=>return,
+                _=refreshes=>{},
             }
         }
     });

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { pollWhileVisible } from '../pollWhileVisible';
-import { api } from '../api';
+import { watchResource } from '../api';
 import type { RequestPage, Statistics } from '../api';
 import { dateBounds } from '../dateRange';
 import { goTo } from '../navigation';
@@ -72,6 +72,7 @@ export function useStatisticsData({
       pageSize: String(pageSize),
     });
     if (recordsOnly) params.set('recordsOnly', 'true');
+    else params.set('summaryOnly', 'true');
     for (const [key, value] of Object.entries({
       groupId,
       accountId,
@@ -85,17 +86,14 @@ export function useStatisticsData({
       groupName,
     }))
       if (value) params.set(key, value);
+    const read = watchResource<Statistics | RequestPage>(token, `/statistics?${params}`);
     const load = async () => {
       try {
-        const next = await api<Statistics | RequestPage>(
-          token,
-          `/statistics?${params}`,
-          undefined,
-          controller.signal,
-        );
+        const next = await read(controller.signal);
         if (!controller.signal.aborted) {
-          setData(next);
           setError('');
+          if (!next) return;
+          setData(next);
           if (next.page !== page) {
             const url = new URLSearchParams(location.search);
             url.set('page', String(next.page));

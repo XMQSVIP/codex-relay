@@ -202,6 +202,7 @@ for (const width of [375, 1440]) for (const theme of ['light', 'dark'] as const)
     await page.getByRole('button', { name: '展开详情：本机 Codex' }).click();
     const panel = page.locator('.account-insights .account-quota-panel');
     await expect(panel.locator('> p.quota-rate')).toHaveText('剩余 5.0%');
+    await expect(panel.locator('> .section-heading')).toHaveCSS('padding', '0px');
     await expect(panel.locator('> p.quota-rate')).toHaveCSS('color', warning);
     await expect(panel.locator('.quota-window .quota-rate').first()).toHaveText('已用 95.0%');
     await expect(panel.locator('.quota-window .quota-rate').first()).toHaveCSS('color', warning);

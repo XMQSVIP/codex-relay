@@ -82,6 +82,8 @@ struct Inner {
 }
 #[derive(Clone)]
 struct Pending {
+    // The same immutable labels as the initial journal row.
+    display: Arc<QueueLabels>,
     wake: Arc<Notify>,
     bytes: usize,
     routing: Option<RoutingRequest>,
@@ -93,7 +95,15 @@ struct Pending {
     started: Instant,
     cancellation: Arc<OnceLock<Error>>,
 }
+struct QueueLabels {
+    started_at: i64,
+    kind: String,
+    action: String,
+    account: Option<String>,
+    group: Option<String>,
+}
 struct Selection {
+    key_expiry: Option<u64>,
     capacity_blocked: bool,
     key_full: bool,
     account: Option<AccountPolicy>,
@@ -106,6 +116,7 @@ enum Entry {
     Waiting(Waiter),
 }
 struct Waiter {
+    check_at: tokio::time::Instant,
     wake: Arc<Notify>,
     owner: Arc<Operations>,
     id: Uuid,
@@ -118,7 +129,10 @@ pub struct Operations {
     pub(crate) locations: Arc<crate::account_location::Manager>,
     inner: Mutex<Inner>,
     history_db: Mutex<Connection>,
+    history_cache: Mutex<storage::QueryCache>,
+    usage_cache: Mutex<quota::usage::WindowCache>,
     quota_db: Mutex<Connection>,
+    key_db: Mutex<Connection>,
     history_queries: Arc<tokio::sync::Semaphore>,
     changed: Arc<Notify>,
     idle: Notify,

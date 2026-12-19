@@ -67,20 +67,33 @@ fn save_scoped(
             "上游响应标识无效。",
         ));
     }
+    let owner = access.key_id.to_string();
+    let group = access.group_id.to_string();
+    let fingerprint = format!("{scope}:{id}");
+    let serialized = serde_json::to_string(binding)?;
+    let budget = std::env::var("BRIDGE_RESPONSE_BINDING_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(1024 * 1024 * 1024);
     ops.with_response_db(|db| {
         let tx=db.transaction().map_err(storage)?;
-        tx.execute("DELETE FROM response_affinities WHERE expires<=?1",[crate::now_ms() as i64]).map_err(storage)?;
-        let existing:Option<String>=tx.query_row("SELECT binding FROM response_affinities WHERE owner=?1 AND group_id=?2 AND fingerprint=?3",params![access.key_id.to_string(),access.group_id.to_string(),format!("{scope}:{id}")],|r|r.get(0)).optional().map_err(storage)?;
+        let now=crate::now_ms() as i64;
+        let existing:Option<String>=tx.query_row(
+            "SELECT binding FROM response_affinities WHERE owner=?1 AND group_id=?2 AND fingerprint=?3 AND expires>?4",
+            params![owner,group,fingerprint,now],|r|r.get(0)).optional().map_err(storage)?;
         if let Some(existing)=existing {
             let old:Binding=serde_json::from_str(&existing)?;
             if old.account!=binding.account || old.model!=binding.model || !old.provider.same_route(&binding.provider) || (scope=="search" && old.native_tools!=binding.native_tools) {
                 return Err(Error::new("RESPONSE_CHAIN_MISMATCH","上游返回了已属于其他账户或配置的响应标识。"));
             }
         }
-        tx.execute("INSERT INTO response_affinities(owner,group_id,model,fingerprint,account,binding,expires) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(owner,group_id,model,fingerprint) DO UPDATE SET binding=excluded.binding,account=excluded.account,expires=excluded.expires",params![access.key_id.to_string(),access.group_id.to_string(),binding.model,format!("{scope}:{id}"),binding.account.to_string(),serde_json::to_string(binding)?,(crate::now_ms()+30*86_400_000) as i64]).map_err(storage)?;
-        let bytes: i64=tx.query_row("SELECT bytes FROM response_affinity_usage WHERE id=1",[],|r|r.get(0)).map_err(storage)?;
-        let budget=std::env::var("BRIDGE_RESPONSE_BINDING_BYTES").ok().and_then(|v|v.parse::<i64>().ok()).unwrap_or(1024*1024*1024);
-        if bytes>budget { return Err(Error::new("RESPONSE_STORAGE_FULL","账户绑定存储容量已满。")); }
+        tx.execute("INSERT INTO response_affinities(owner,group_id,model,fingerprint,account,binding,expires)
+            VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(owner,group_id,model,fingerprint)
+            DO UPDATE SET binding=excluded.binding,account=excluded.account,expires=excluded.expires",
+            params![owner,group,binding.model,fingerprint,binding.account.to_string(),serialized,now+30*86_400_000]).map_err(storage)?;
+        if Operations::binding_budget_exceeded(&tx,budget,now).map_err(storage)? {
+            return Err(Error::new("RESPONSE_STORAGE_FULL","账户绑定存储容量已满。"));
+        }
         tx.commit().map_err(storage)
     })
 }
@@ -203,6 +216,24 @@ mod tests {
                     "RESPONSE_CHAIN_MISMATCH"
                 );
             }
+            ops.with_response_db(|db| {
+                db.execute(
+                    "UPDATE response_affinities SET expires=0 WHERE fingerprint=?1",
+                    [format!("{scope}:same-response")],
+                )
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
+            binding.model = "replacement-model".into();
+            save_scoped(&ops, &access, "same-response", &binding, scope).unwrap();
+            assert_eq!(
+                lookup_scoped(&ops, &access, "same-response", scope)
+                    .unwrap()
+                    .unwrap()
+                    .model,
+                binding.model
+            );
             if scope == "search" {
                 binding.native_tools = true;
                 assert_eq!(

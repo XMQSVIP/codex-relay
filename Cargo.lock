@@ -427,6 +427,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "clap",
+ "core-foundation-sys",
  "flate2",
  "fs2",
  "futures-util",

@@ -9,6 +9,36 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(in crate::operations) struct UsageBatch(Vec<(Uuid, Vec<QuotaWindow>)>);
 
+#[derive(Default)]
+pub(in crate::operations) struct WindowCache {
+    version: i64,
+    at: u64,
+    next_start: Option<u64>,
+    values: std::collections::HashMap<(Uuid, u64, u64), Value>,
+}
+
+impl WindowCache {
+    fn refresh(&mut self, db: &Connection, now: u64) -> rusqlite::Result<()> {
+        let version = db.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?;
+        if self.at == 0
+            || self.version != version
+            || self.at > now
+            || self.next_start.is_some_and(|at| at <= now)
+        {
+            // An existing future row may enter a window without another write.
+            self.next_start = db.query_row(
+                "SELECT MIN(started_at) FROM requests WHERE started_at>?1",
+                [now as i64],
+                |r| Ok(r.get::<_, Option<i64>>(0)?.map(|at| at as u64)),
+            )?;
+            self.values.clear();
+            self.version = version;
+        }
+        self.at = now;
+        Ok(())
+    }
+}
+
 impl UsageBatch {
     pub(super) fn capture(&mut self, id: Uuid, windows: &[QuotaWindow]) {
         self.0.push((id, windows.to_vec()));
@@ -25,6 +55,8 @@ impl UsageBatch {
         let db = ops.quota_db.lock().unwrap();
         let tx = db.unchecked_transaction().ok();
         let now = crate::now_ms();
+        let mut cache = ops.usage_cache.lock().unwrap();
+        let reusable = tx.as_ref().is_some_and(|tx| cache.refresh(tx, now).is_ok());
         for ((id, windows), view) in self.0.into_iter().zip(views) {
             for (window, item) in windows
                 .iter()
@@ -32,7 +64,26 @@ impl UsageBatch {
             {
                 item["usage"] = tx
                     .as_ref()
-                    .and_then(|db| usage(db, id, window, now))
+                    .and_then(|db| {
+                        if !reusable || window.bucket != "codex" {
+                            return usage(db, id, window, now);
+                        }
+                        let end = window.resets_at?;
+                        if now >= end {
+                            return None;
+                        }
+                        let key = (id, window.duration_mins?, end);
+                        if let Some(value) = cache.values.get(&key) {
+                            let mut value = value.clone();
+                            value["to"] = now.into();
+                            return Some(value);
+                        }
+                        let value = usage(db, id, window, now)?;
+                        if cache.values.len() < 4096 {
+                            cache.values.insert(key, value.clone());
+                        }
+                        Some(value)
+                    })
                     .unwrap_or(Value::Null);
             }
         }
@@ -152,4 +203,44 @@ mod tests {
         };
         assert!(usage(&inner.db, account, &missing_bounds, 100_000).is_none());
     }
+}
+
+#[test]
+fn cache_respects_settlement_window_changes_and_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let ops = crate::operations::Operations::open(dir.path()).unwrap();
+    let id = Uuid::new_v4();
+    let db = Connection::open(dir.path().join("operations.sqlite3")).unwrap();
+    let now = crate::now_ms();
+    let read = |end| {
+        let mut batch = UsageBatch::default();
+        batch.capture(
+            id,
+            &[QuotaWindow {
+                bucket: "codex".into(),
+                duration_mins: Some(1),
+                resets_at: Some(end),
+                ..Default::default()
+            }],
+        );
+        let mut quota = json!({"windows":[{}]});
+        batch.fill(&ops, std::iter::once(&mut quota));
+        quota["windows"][0]["usage"].clone()
+    };
+    let end = now + 30_000;
+    assert_eq!(read(end)["requestCount"], 0);
+    db.execute("INSERT INTO requests(id,account_id,kind,action,status,started_at) VALUES('a',?1,'inference','responses','running',?2)",
+        rusqlite::params![id.to_string(),now as i64-15_000]).unwrap();
+    assert_eq!(read(end)["requestCount"], 1);
+    assert!(read(end)["totalTokens"].is_null());
+    db.execute(
+        "UPDATE requests SET status='succeeded',input_tokens=10,output_tokens=3",
+        [],
+    )
+    .unwrap();
+    assert_eq!(read(end)["totalTokens"], 13);
+    assert_eq!(read(now + 55_000)["requestCount"], 0);
+    assert!(read(now).is_null());
+    ops.clear_request_history().unwrap();
+    assert_eq!(read(end)["requestCount"], 0);
 }

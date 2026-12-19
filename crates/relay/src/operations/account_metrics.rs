@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountMetricsQuery {
     pub from: i64,
@@ -44,6 +44,11 @@ impl Operations {
             return Err(Error::new("INVALID_INPUT", "统计日期范围无效。"));
         }
         let reader = self.history_db.lock().unwrap();
+        let key = serde_json::to_string(&query)?;
+        if let Some(mut result) = self.history_cache.lock().unwrap().get(&reader, &key)? {
+            result["updatedAt"] = crate::now_ms().into();
+            return Ok(result);
+        }
         let db = reader.unchecked_transaction().map_err(storage)?;
         let account = query.account_id.map(|id| id.to_string());
         let fields = "COUNT(*),SUM(status='succeeded'),SUM(status='failed'),SUM(input_tokens),SUM(output_tokens),SUM(cached_input_tokens),SUM(input_tokens+output_tokens),COUNT(input_tokens+output_tokens)";
@@ -66,7 +71,15 @@ impl Operations {
         let last_sql = if account.is_some() {
             "SELECT account_id,started_at FROM requests WHERE kind='inference' AND account_id=?1 ORDER BY started_at DESC LIMIT 1"
         } else {
-            "SELECT account_id,MAX(started_at) FROM requests WHERE kind='inference' AND account_id IS NOT NULL GROUP BY account_id"
+            // Walk distinct ids using the leading index column, then seek
+            // each last timestamp. Do not scan the entire retained journal.
+            "WITH RECURSIVE ids(id) AS (
+               SELECT MIN(account_id) FROM requests WHERE kind='inference' AND account_id IS NOT NULL
+               UNION ALL SELECT (SELECT MIN(account_id) FROM requests WHERE kind='inference'
+                    AND account_id IS NOT NULL AND account_id>ids.id) FROM ids WHERE id IS NOT NULL
+             )
+             SELECT id,(SELECT MAX(started_at) FROM requests WHERE account_id=ids.id AND kind='inference')
+             FROM ids WHERE id IS NOT NULL ORDER BY id"
         };
         let mut last = db.prepare(last_sql).map_err(storage)?;
         let positions: std::collections::HashMap<_, _> = accounts
@@ -96,9 +109,9 @@ impl Operations {
         } else {
             vec![]
         };
-        Ok(
-            json!({"from":query.from,"to":query.to,"updatedAt":crate::now_ms(),"accounts":accounts,"models":models}),
-        )
+        let result = json!({"from":query.from,"to":query.to,"updatedAt":crate::now_ms(),"accounts":accounts,"models":models});
+        self.history_cache.lock().unwrap().put(key, &result);
+        Ok(result)
     }
 }
 

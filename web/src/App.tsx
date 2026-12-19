@@ -33,7 +33,7 @@ export function App() {
     : view === 'requests' || view === 'statistics' ? 'history'
     : view === 'keys' && tab === 'guide' ? 'guide'
     : view === 'groups' || view === 'keys' ? view : 'accounts';
-  const state = useConsoleSession(stopAccepted, scope);
+  const state = useConsoleSession(stopAccepted, scope, scope === 'accounts' ? selected : null);
   const { token, session, requiresToken, data, snapshot, connectionError, reload, refresh } = state;
   const account = data?.view === 'accounts' ? data.accounts.find(item => item.id === selected) : undefined;
   const logout = async () => {

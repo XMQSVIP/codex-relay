@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Page } from '@playwright/test';
 import type { AccessConfig, Account, AccountPolicy, ClientKey, ConsoleView, KeyOperations, ModelCatalog, NativeCapabilities, Overview, RequestRecord, Statistics, UsageRanking } from '../src/api';
 
@@ -109,14 +110,14 @@ export function keyOperations(ops: Overview['operations']): KeyOperations {
     accounts: ops.accounts.map(({groupIds,enabled,deleting,route})=>({groupIds,enabled,deleting:!!deleting,model:route?.model ?? null}))};
 }
 
-function menuSnapshot(data: Overview, view: ConsoleView) {
+function menuSnapshot(data: Overview, view: ConsoleView, selected: string | null) {
   const base = {view, version:data.version, accountCount:data.accounts.length};
   const {groups,accounts,responseBindings,modelMappings,...capacity} = data.operations;
   const {revision, queued, storageHealthy, draining} = capacity;
   const status = {revision, queued, storageHealthy, draining};
   const labels = groups.map(({id,name})=>({id,name}));
   switch (view) {
-    case 'accounts': return {...base,accounts:data.accounts,automaticProxy:data.automaticProxy,installationReady:!!data.installation,operations:{...capacity,groups,accounts,modelMappings}};
+    case 'accounts': return {...base,accounts:data.accounts.filter(a => !selected || selected===a.id),automaticProxy:data.automaticProxy,installationReady:!!data.installation,operations:{...capacity,groups,accounts:accounts.filter(a=> !selected || selected===a.id),modelMappings}};
     case 'groups': return {...base,operations:{...status, groups, accounts:accounts.map(({id,name,groupIds,enabled,route,maxConcurrency,active,queued,deleting})=>({id,name,groupIds,enabled,configured:!!route,maxConcurrency,active,queued,deleting:!!deleting}))}};
     case 'keys': return {...base,operations:keyOperations(data.operations)};
     case 'history': return {...base,operations:{...capacity,groups:labels,accounts:accounts.map(({id,name,groupIds})=>({id,name,groupIds})),responseBindings}};
@@ -148,7 +149,13 @@ export async function mockConsole(page: Page, options: { count?: number; emptyRe
       data.operations.accountCapacity = data.operations.accounts.reduce((sum, account) => sum + account.maxConcurrency, 0);
       data.operations.globalLimit = data.operations.globalLimitAuto ? data.operations.accountCapacity : data.operations.manualGlobalLimit;
       if (json === data && path === '/overview' && url.searchParams.has('view')) {
-        json = menuSnapshot(data, url.searchParams.get('view') as ConsoleView);
+        json = menuSnapshot(data, url.searchParams.get('view') as ConsoleView, url.searchParams.get('accountId'));
+      }
+      if (method === 'GET' && status === 200 && ['/overview','/api-keys','/statistics'].includes(path)) {
+        const etag = 'W/"' + createHash('sha256').update(JSON.stringify(json)).digest('hex') + '"';
+        return request.headers()['if-none-match'] === etag
+          ? route.fulfill({ status: 304, headers: {etag} })
+          : route.fulfill({ json, status, headers: {etag} });
       }
       return route.fulfill({ json, status });
     };
@@ -211,7 +218,7 @@ export async function mockConsole(page: Page, options: { count?: number; emptyRe
           cachedInputTokens: bucket.cachedInputTokens, cacheKnownInputTokens: bucket.cacheKnownInputTokens,
           cacheKnownRequests: bucket.cacheKnownRequests, cacheHitRate: bucket.cacheHitRate };
       });
-      return reply({ from, to, hours: (to - from + 1) / 3600000, page: pageNumber, pageSize, summary, trend, records: list.slice((pageNumber - 1) * pageSize, pageNumber * pageSize), accountUsage: usageRankings(list, 'account'), keyUsage: usageRankings(list, 'key'), modelUsage: usageRankings(list, 'model') });
+      return reply({ from, to, hours: (to - from + 1) / 3600000, page: pageNumber, pageSize, summary, trend, records: url.searchParams.get('summaryOnly') === 'true' ? [] : list.slice((pageNumber - 1) * pageSize, pageNumber * pageSize), accountUsage: usageRankings(list, 'account'), keyUsage: usageRankings(list, 'key'), modelUsage: usageRankings(list, 'model') });
     }
     if (path === '/queue') return reply({ page: 1, pageSize: 50, total: state.queue ? 1 : 0, totalQueued: state.queue ? 1 : 0, records: state.queue ? [{ id: 'queue-fixture', position: 1, startedAt: Date.now(), kind: 'inference', action: 'responses', accountId: null, accountName: null, groupId, groupName: '默认分组', waitMs: 1000, remainingMs: 29000 }] : [] });
     if (path.endsWith('/cancel')) { state.queue = false; data.operations.queued = 0; return reply({ ok: true }); }

@@ -256,9 +256,37 @@ impl Profiles {
     }
 
     pub async fn list(&self) -> Vec<ProfileView> {
-        let records = self.records.lock().await.clone();
-        let mut slots = self.slots.lock().await.clone();
+        self.list_selected(None).await.1
+    }
+
+    pub(crate) async fn list_selected(
+        &self,
+        selected: Option<uuid::Uuid>,
+    ) -> (usize, Vec<ProfileView>) {
+        let include = |id| selected.is_none_or(|target| target == id);
+        let (total, records) = {
+            let records = self.records.lock().await;
+            (
+                records.len(),
+                records
+                    .iter()
+                    .filter(|p| include(p.id))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut slots: std::collections::HashMap<_, _> = self
+            .slots
+            .lock()
+            .await
+            .iter()
+            .filter(|(id, _)| include(**id))
+            .map(|(id, slot)| (*id, slot.clone()))
+            .collect();
         for (id, pool) in self.response_slots.lock().await.iter() {
+            if !include(*id) {
+                continue;
+            }
             if let Some(slot) = pool
                 .iter()
                 .find(|slot| slot.try_lock().is_ok_and(|worker| worker.is_some()))
@@ -274,7 +302,7 @@ impl Profiles {
             .keys()
             .copied()
             .collect();
-        futures_util::future::join_all(records.into_iter().map(|profile|{
+        let views=futures_util::future::join_all(records.into_iter().map(|profile|{
             let slot=slots.get(&profile.id).cloned();let active=generating.contains(&profile.id);async move{
                 let clients = self.current_clients(profile.id).await;
                 let mut view=ProfileView{profile,state:"stopped".into(),pid:None,account:None,credential_source:None,plan_type:None,subscription:None,clients,upstream:None};
@@ -303,7 +331,8 @@ impl Profiles {
                     }
                 }view
             }
-        })).await
+        })).await;
+        (total, views)
     }
     pub async fn shutdown(&self) {
         self.cancel_inference();

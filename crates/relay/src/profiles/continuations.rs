@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 #[derive(Default)]
 pub(crate) struct Store {
+    claims: tokio::sync::Notify,
     entries: Mutex<HashMap<Uuid, Arc<Entry>>>,
     runtime: Mutex<Option<crate::installation::Installation>>,
 }
@@ -208,6 +209,7 @@ impl Store {
             return Ok(None);
         }
         entry.claimed.store(true, Ordering::Release);
+        self.claims.notify_waiters();
         let waiting = state.take();
         drop(state);
         if let Some(backend) = entry.backend.upgrade()
@@ -309,11 +311,15 @@ impl Profiles {
             }
         };
         tokio::pin!(admission);
-        let mut checks = tokio::time::interval(Duration::from_millis(50));
         loop {
+            // Subscribe before inspecting the book. A claimed observation
+            // remains busy even after the competitor removes it.
+            let claimed = self.continuations.claims.notified();
+            check()?;
+            self.check_continuation_busy(access, request, history)?;
             tokio::select! {
                 biased;
-                _=checks.tick()=>{check()?;self.check_continuation_busy(access,request,history)?;},
+                _=claimed=>{},
                 result=&mut admission=>{check()?;return result;},
             }
         }

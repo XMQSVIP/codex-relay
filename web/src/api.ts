@@ -296,15 +296,38 @@ export async function api<T>(
   signal?: AbortSignal,
   method?: string,
 ): Promise<T> {
+  return request<T>(token, path, body, signal, method);
+}
+
+// One validator per mounted resource. A 304 keeps current state, including
+// drafts. No response or key material is written to browser storage.
+export function watchResource<T>(token: string, path: string) {
+  const validator = { tag: '' };
+  return (signal: AbortSignal, force = false) => {
+    if (force) validator.tag = '';
+    return request<T | undefined>(token, path, undefined, signal, 'GET', validator);
+  };
+}
+
+async function request<T>(
+  token: string,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+  method?: string,
+  validator?: { tag: string },
+): Promise<T> {
   const response = await fetch(`/api${path}`, {
     method: method ?? (body === undefined ? 'GET' : 'POST'),
     headers: {
+      ...(validator?.tag ? { 'If-None-Match': validator.tag } : {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     signal,
   });
+  if (validator?.tag && response.status === 304) return undefined as T;
   const data = await response.json().catch(() => null);
   if (!response.ok) {
     if (data?.error?.code === 'ADMIN_LOGIN_REQUIRED')
@@ -315,5 +338,6 @@ export async function api<T>(
       response.status,
     );
   }
+  if (validator && data && !signal?.aborted) validator.tag = response.headers.get('etag') ?? '';
   return data as T;
 }

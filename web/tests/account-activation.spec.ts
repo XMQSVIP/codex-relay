@@ -193,3 +193,15 @@ test('restarting a busy instance in advanced settings requires confirmation', as
   expect(state.data.operations.accounts[0].enabled).toBe(true);
   expect(state.writes.filter(item => item.path.endsWith('/restart'))).toHaveLength(1);
 });
+
+test('disabled rows keep the badge and switch without a redundant hint', async ({ page }) => {
+  const state = await mockConsole(page);
+  state.data.operations.accounts[0].enabled = false;
+  await page.goto('/');
+  const row = page.locator(`#account-${nativeId}`);
+  await expect(row.getByText('已停用', { exact: true })).toBeVisible();
+  await expect(row).not.toContainText('不接收新请求，配置与凭据已保留');
+  const toggle = row.getByRole('switch', { name: '启用账户：本机 Codex' });
+  await expect(toggle).toBeEnabled();
+  await expect(toggle).not.toHaveAttribute('aria-describedby');
+});
