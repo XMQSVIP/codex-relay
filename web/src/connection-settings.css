@@ -4,7 +4,7 @@
 
 .connection-settings-content {
   display: grid;
-  gap: 20px;
+  gap: 16px;
   min-width: 0;
 }
 
@@ -14,7 +14,7 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 0 12px;
-  padding: 6px 24px;
+  padding: 4px 24px;
 }
 
 .settings-panel-header .text-button {
@@ -29,9 +29,9 @@
 .connection-setting-card {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 12px;
   min-width: 0;
-  padding: 24px;
+  padding: 18px 24px;
   border-top: 1px solid var(--line);
 }
 
@@ -55,20 +55,20 @@
 }
 
 .connection-setting-description > .helper {
-  margin-top: 8px;
+  margin-top: 6px;
   max-width: 32em;
 }
 
 .connection-setting-card.capacity-card {
   container-type: inline-size;
-  gap: 16px;
+  gap: 12px;
 }
 
 .capacity-card .connection-setting-description {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
   align-items: center;
-  gap: 8px 16px;
+  gap: 6px 16px;
 }
 
 .capacity-card .connection-setting-description > .helper {
@@ -81,7 +81,7 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
   align-items: end;
-  gap: 10px 16px;
+  gap: 8px 16px;
   min-width: 0;
 }
 
@@ -191,7 +191,7 @@
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto 1fr;
   align-items: start;
-  gap: 12px;
+  gap: 8px;
   min-width: 0;
   flex: 1;
 }
@@ -268,7 +268,7 @@
   .connection-setting-card {
     display: grid;
     grid-template-columns: minmax(180px, 0.85fr) minmax(0, 1.4fr);
-    gap: 24px;
+    gap: 12px 24px;
   }
 
   .connection-setting-card.capacity-card {
@@ -293,7 +293,7 @@
 @media (max-width: 900px) {
   .connection-setting-card {
     grid-template-columns: minmax(0, 1fr);
-    gap: 20px;
+    gap: 12px;
   }
 
   .connection-setting-description > .helper {
@@ -303,7 +303,7 @@
 
 @media (max-width: 760px) {
   .connection-setting-card {
-    padding: 20px;
+    padding: 16px 20px;
   }
 
   .settings-panel-header {
@@ -319,7 +319,7 @@
   .connection-settings-footer {
     flex-direction: column;
     align-items: stretch;
-    gap: 16px;
+    gap: 12px;
   }
 
   .connection-settings-footer > .button {
@@ -338,7 +338,7 @@
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) 44px;
   align-items: end;
   gap: 12px;
-  margin-bottom: 12px;
+  margin-bottom: 8px;
 }
 .mapping-row label {
   min-width: 0;
@@ -370,7 +370,7 @@
   align-items: center;
   gap: 8px 16px;
   flex-wrap: wrap;
-  margin-top: 12px;
+  margin-top: 8px;
 }
 .mapping-actions button:first-child {
   margin-right: auto;
@@ -379,7 +379,7 @@
   .model-mappings {
     display: grid;
     grid-template-columns: minmax(240px, 1fr) minmax(0, 2fr);
-    gap: 36px;
+    gap: 12px 36px;
   }
 }
 @media (max-width: 560px) {
