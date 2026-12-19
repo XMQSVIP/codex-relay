@@ -12,7 +12,7 @@ Codex Relay（Codex 中转站）的 Rust 源码位于 `crates/relay/`，crate �
 
 ## 原生安装与身份检测
 
-`installation.rs` 负责自动检测桌面、校验独立 Codex 路径及保存安装配置。桌面归档从 `package.json.main` 定位启动目录，按内容寻找唯一的客户端初始化声明，排除 `node_modules`，最多扫描 256 个脚本、总计 128 MiB；不执行归档脚本。目录或分块文件改名不要求固定文件名适配，声明结构未知或有歧义时明确报错。独立模式只校验 Codex 版本与初始化协议，不要求桌面或 ASAR。Linux 提供托管安装和独立模式：`installation/managed/` 下载、校验和管理官方二进制，启用时复用独立安装校验；手动路径也可通过 `prepare --codex-path` 配置。Linux 不自动发现桌面，诊断不调用 Windows 工具。安装检测及诊断入口见 [开发检查](DEVELOPMENT-CHECKS.md#安装识别与诊断界面)。
+`installation.rs` 负责校验和复用安装缓存、校验独立 Codex 路径及保存安装配置。`installation/discovery.rs` 在自动模式首次使用或安装变化时定位 macOS 应用包及 Windows Appx 包内的后端，无需桌面运行。常规布局未命中时可从运行进程定位。桌面归档从 `package.json.main` 定位启动目录，按内容寻找唯一的客户端初始化声明，排除 `node_modules`，最多扫描 256 个脚本、总计 128 MiB；不执行归档脚本。目录或分块文件改名不要求固定文件名适配，声明结构未知或有歧义时明确报错。独立模式只校验 Codex 版本与初始化协议，不要求桌面或 ASAR。Linux 提供托管安装和独立模式：`installation/managed/` 下载、校验和管理官方二进制，启用时复用独立安装校验；手动路径也可通过 `prepare --codex-path` 配置。Linux 不自动发现桌面，诊断不调用 Windows 工具。安装检测及诊断入口见 [开发检查](DEVELOPMENT-CHECKS.md#安装识别与诊断界面)。
 
 ## Operations：调度与运行记录
 

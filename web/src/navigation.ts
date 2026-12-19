@@ -38,12 +38,6 @@ export function useQueryNumber(key: string, fallback: number): [number, (value: 
   return [value, next => setRaw(String(typeof next === 'function' ? next(value) : next))];
 }
 
-export function accountListUrl(id?: string) {
-  const params = new URLSearchParams(location.search);
-  params.set('view', 'accounts'); params.delete('account'); params.delete('section');
-  return `?${params}${id ? `#account-${id}` : ''}`;
-}
-
 export function useConsoleNavigation() {
   const search = useSyncExternalStore(subscribe, snapshot);
   const params = new URLSearchParams(search);

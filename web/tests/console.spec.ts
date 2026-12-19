@@ -32,10 +32,9 @@ test('account filters, deep links and return location survive reload', async ({ 
   const name = await link.innerText();
   await link.click();
   await expect(page.getByRole('navigation', { name: '账户配置分类' })).toBeVisible();
-  await page.getByRole('link', { name: '返回账户列表', exact: true }).click();
+  await page.goBack();
   await expect(page.getByRole('searchbox', { name: '搜索账户', exact: true })).toHaveValue('生产');
   await expect(page.locator('.account-name-line a').last()).toHaveText(name);
-  await expect(page.locator('.account-console-row:focus')).toHaveCount(1);
   await page.reload();
   await expect(page.getByRole('searchbox', { name: '搜索账户', exact: true })).toHaveValue('生产');
   await expect(page.locator('.pagination')).toHaveCount(0);
@@ -60,6 +59,19 @@ test('one account switch preserves configuration and replaces scheduling enablem
   await expect.poll(() => state.data.operations.accounts[1].enabled).toBe(false);
   expect(state.writes.filter(item => item.path === `/accounts/${oauthId}/activation`)).toHaveLength(3);
   expect(state.writes.some(item => item.path.endsWith('/route') || item.path.endsWith('/policy'))).toBe(false);
+});
+
+test('local connection keeps installation recovery guidance and can retry', async ({ page }) => {
+  await mockConsole(page);
+  await page.route('**/api/local-connection/inspect', route => route.fulfill({
+    status: 502, json: { error: { code: 'DESKTOP_SELECTION', message: '未找到官方 Codex 安装。可选择独立模式指定 Codex 路径。' } },
+  }));
+  await page.goto(`/?view=accounts&account=${nativeId}&section=login`);
+  await page.getByRole('button', { name: '重新检测并更新', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('可选择独立模式指定 Codex 路径');
+  await page.unroute('**/api/local-connection/inspect');
+  await page.getByRole('button', { name: '重新检测', exact: true }).click();
+  await expect(page.getByText('已识别本机配置', { exact: true })).toBeVisible();
 });
 
 test('native credentials and access have separate controls and one detection session', async ({ page }) => {
@@ -131,7 +143,7 @@ test('account scheduling has one settings entry and retries preserve drafts', as
   await page.getByRole('button', { name: '保存调度', exact: true }).click();
   await expect.poll(() => state.data.operations.accounts[0].groupIds[0]).toBe('20000000-0000-0000-0000-000000000001');
   expect(state.data.operations.accounts[0].enabled).toBe(true);
-  await page.getByRole('link', { name: '返回账户列表', exact: true }).click();
+  await page.getByRole('navigation', { name: '工作台导航' }).locator('a[href="?view=accounts"]').click();
   const remove = page.getByRole('button', { name: /^删除账户 本机 Codex/ });
   await remove.click();
   await expect(page.getByRole('dialog', { name: '删除“本机 Codex”？', exact: true })).toBeVisible();

@@ -43,7 +43,7 @@ test('imports a masked API key without native installation and waits for manual 
   await expect(page.locator('.detail-heading h2')).toHaveText('上游测试');
   expect(state.data.operations.accounts[0].enabled).toBe(false);
   expect(state.writes.find(w => w.path === '/accounts')?.body).toMatchObject({ source: 'api-key', upstream: { apiKey: 'sk-private-test', transport: 'ws-first' } });
-  await expect(page.getByText('先检测原生安装', { exact: true })).toHaveCount(0);
+  await expect(page.getByText('查看原生运行环境', { exact: true })).toHaveCount(0);
   const activation = page.getByRole('switch', { name: /上游测试/ });
   await expect(activation).toBeEnabled();
   await page.getByRole('link', { name: '上游配置', exact: true }).click();
@@ -57,7 +57,7 @@ test('imports a masked API key without native installation and waits for manual 
   await expect(page.getByRole('region', { name: '账户运行状态', exact: true })).toContainText('上游连接');
   await expect(page.getByRole('button', { name: '测试对话：上游测试', exact: true })).toBeVisible();
   await expect(page.getByRole('region', { name: '当前 clientInfo', exact: true })).toHaveCount(0);
-  await page.getByRole('link', { name: '返回账户列表', exact: true }).click();
+  await page.getByRole('navigation', { name: '工作台导航' }).locator('a[href="?view=accounts"]').click();
   await page.getByRole('button', { name: '展开详情：上游测试', exact: true }).click();
   await expect(page.getByRole('button', { name: '刷新额度', exact: true })).toHaveCount(0);
 });

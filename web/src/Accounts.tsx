@@ -260,7 +260,7 @@ export function Accounts({ data, token, disabled, reload, onQuotaChange }: { dat
               {!desktop ? <AccountActivationSwitch name={account.name} enabled={accountEnabled} pending={accessPending} disabled={unavailable || !policy || !data.operations.storageHealthy || !accountEnabled && !canEnable} describedBy={hintId} onChange={value => void run(account, value ? 'enable' : 'disable')} /> : null}
               <AccountActivationHelp account={account} configured={!!policy?.route} installationReady={data.installationReady} />
               {hintId ? <p id={hintId}>{access.detail}</p> : null}{!desktop && policy ? <a className="account-action-hint account-proxy-summary" href={`${accountSettingsUrl(account, 'access')}#account-proxy`} aria-label={`${account.name}的代理设置`} title={accountProxyLabel(policy, data.automaticProxy)}>代理：{accountProxyLabel(policy, data.automaticProxy)}{policy.proxyStatus && policy.proxyStatus.state !== 'applied' ? ` · ${proxyStatusLabel[policy.proxyStatus.state]}` : ''}</a> : null}
-              {!desktop && account.source !== 'api-key' && !!policy?.route && !live && !data.installationReady ? <a href="?view=settings&tab=diagnostics" className="account-action-hint">先检测原生安装</a> : null}
+              {!desktop && account.source !== 'api-key' && !!policy?.route && !live && !data.installationReady ? <a href="?view=settings&tab=diagnostics" className="account-action-hint">查看原生运行环境</a> : null}
             </div>
             <div className="account-control-cell account-concurrency-cell">
               <span className="account-column-label">账户并发</span>
@@ -269,12 +269,12 @@ export function Accounts({ data, token, disabled, reload, onQuotaChange }: { dat
             <div className="account-control-cell account-usage-cell"><span className="account-column-label">今日 Token</span><strong><TokenCount value={metric?.totalTokens} /></strong><p title={`保留 ${data.operations.retentionDays} 天内的最后一次推理`}>{timestamp(metric?.lastUsedAt)}</p></div>
             <div className="account-row-actions" aria-label={`${account.name}的操作`}>
               {!desktop && policy ? <AccountTestChatButton iconOnly account={account} policy={policy} proxy={accountProxyLabel(policy, data.automaticProxy)} token={token} disabled={unavailable || !data.operations.storageHealthy} /> : null}
+              {!desktop && policy ? <DeleteAccount iconOnly token={token} account={policy} revision={data.operations.revision} disabled={busy || data.operations.draining} onChange={() => { void reload().catch(() => notify('账户状态刷新失败，请点击“刷新状态”重试。', 'error')); }} /> : null}
+              <a className="account-icon-button account-settings-link" title="账户设置" href={accountSettingsUrl(account)} aria-label={`账户设置：${account.name}`}><Settings2 size={18} aria-hidden="true" /></a>
               <button type="button" className="account-icon-button" title={detailsLabel} aria-label={`${detailsLabel}：${account.name}`}
                 aria-expanded={isExpanded} aria-controls={`insights-${account.id}`} onClick={() => setExpanded(isExpanded ? '' : account.id)}>
                 <ChevronDown size={18} aria-hidden="true" />
               </button>
-              <a className="account-icon-button account-settings-link" title="账户设置" href={accountSettingsUrl(account)} aria-label={`账户设置：${account.name}`}><Settings2 size={18} aria-hidden="true" /></a>
-              {!desktop && policy ? <DeleteAccount iconOnly token={token} account={policy} revision={data.operations.revision} disabled={busy || data.operations.draining} onChange={() => { void reload().catch(() => notify('账户状态刷新失败，请点击“刷新状态”重试。', 'error')); }} /> : null}
             </div>
           </article>{isExpanded ? <div id={`insights-${account.id}`}><AccountInsights account={account} policy={policy} token={token} refresh={metricsVersion} retentionDays={data.operations.retentionDays} onQuotaChange={quota => onQuotaChange(account.id, quota)} /></div> : null}</li>;
         })}</ul>

@@ -98,7 +98,7 @@ export function DesktopDebug({
             <ChevronDown size={15} aria-hidden="true" />
             启动前与停止后须知
           </summary>
-          <p>先保持官方桌面运行并检测安装，再保存工作、退出普通桌面，最后启动调试连接。</p>
+          <p>检测安装无需启动官方桌面。若桌面正在运行，请保存工作并退出后再启动调试连接。</p>
           <button className="text-button" disabled={busy || running} onClick={prepare}>
             检测原生安装
           </button>

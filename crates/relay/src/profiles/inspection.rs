@@ -51,8 +51,7 @@ impl Profiles {
             crate::installation::check_worker(&backend.installation, None)?;
         }
         super::warm::stop_owned(&mut worker).await?;
-        let installation = installation::read_with_refresh().await?;
-        installation::validate(&installation).await?;
+        let installation = installation::read_for_inspection().await?;
         let workspace = self.root.join(id.to_string()).join("workspace");
         let directory = tempfile::Builder::new()
             .prefix("capability-check-")
@@ -184,8 +183,7 @@ impl Profiles {
             crate::installation::check_worker(&backend.installation, None)?;
         }
         super::warm::stop_owned(&mut worker).await?;
-        let installation = installation::read_with_refresh().await?;
-        installation::validate(&installation).await?;
+        let installation = installation::read_for_inspection().await?;
         let directory = tempfile::Builder::new()
             .prefix("native-check-")
             .tempdir_in(self.root.join(id.to_string()).join("workspace"))?;

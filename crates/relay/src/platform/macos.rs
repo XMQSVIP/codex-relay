@@ -326,18 +326,7 @@ pub fn desktop_owners(snapshot: &Snapshot) -> Vec<Process> {
         .collect()
 }
 
-pub async fn validate_bundle(desktop: &Path, backend: &Path, archive: &Path) -> Result<()> {
-    let root = bundle(desktop)?.canonicalize()?;
-    let resources = root.join("Contents/Resources");
-    if archive.canonicalize()? != resources.join("app.asar").canonicalize()?
-        || !backend.canonicalize()?.starts_with(&resources)
-        || backend.file_name().is_none_or(|n| n != "codex")
-    {
-        return Err(Error::new(
-            "DESKTOP_PATH",
-            "原生后端和归档必须属于同一个 Codex 应用包。",
-        ));
-    }
+pub(crate) async fn bundle_executable(root: &Path) -> Result<PathBuf> {
     let plist = root.join("Contents/Info.plist");
     let identifier = output(
         "/usr/libexec/PlistBuddy",
@@ -350,12 +339,33 @@ pub async fn validate_bundle(desktop: &Path, backend: &Path, archive: &Path) -> 
     )
     .await?;
     if identifier != "com.openai.codex"
-        || desktop.canonicalize()? != root.join("Contents/MacOS").join(main).canonicalize()?
+        || main.is_empty()
+        || Path::new(&main)
+            .file_name()
+            .is_none_or(|name| name != main.as_str())
     {
         return Err(Error::new(
             "DESKTOP_IDENTITY",
             "应用包不是已知的官方 Codex 桌面。",
         ));
+    }
+    Ok(root.join("Contents/MacOS").join(main))
+}
+
+pub async fn validate_bundle(desktop: &Path, backend: &Path, archive: &Path) -> Result<()> {
+    let root = bundle(desktop)?.canonicalize()?;
+    let resources = root.join("Contents/Resources");
+    if archive.canonicalize()? != resources.join("app.asar").canonicalize()?
+        || !backend.canonicalize()?.starts_with(&resources)
+        || backend.file_name().is_none_or(|n| n != "codex")
+    {
+        return Err(Error::new(
+            "DESKTOP_PATH",
+            "原生后端和归档必须属于同一个 Codex 应用包。",
+        ));
+    }
+    if desktop.canonicalize()? != bundle_executable(&root).await?.canonicalize()? {
+        return Err(Error::new("DESKTOP_IDENTITY", "桌面程序与应用包声明不符。"));
     }
     // Validate the signed bundle seal and the bundled native executable, including publisher.
     let requirement = "=anchor apple generic and certificate leaf[subject.OU] = \"2DC432GLL2\"";

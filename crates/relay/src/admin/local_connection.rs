@@ -84,17 +84,7 @@ async fn detect(
         .await
         .map_err(|_| Error::new("BUSY", "已有本机检测正在进行，请稍后重试。"))?;
     tokio::time::timeout(Duration::from_secs(45), async {
-        let mut install = installation::read_with_refresh().await?;
-        if let Err(error) = installation::validate(&install).await {
-            if install.manually_configured
-                || !["CLI_VERSION", "DESKTOP_VERSION", "NATIVE_CLIENT_INFO"]
-                    .contains(&error.code.as_str())
-            {
-                return Err(error);
-            }
-            install = installation::prepare(None).await?;
-            installation::validate(&install).await?;
-        }
+        let install = installation::read_for_inspection().await?;
         let cwd = state.profiles.inspection_directory()?;
         let backend =
             Backend::start_direct_with_proxy(&install, cwd.path(), None, false, proxy).await?;

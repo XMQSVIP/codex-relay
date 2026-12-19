@@ -32,7 +32,7 @@ test('editing the note changes the name, preserves the email and clearing restor
   await page.getByLabel('账户备注（可选）').fill('生产备用');
   await page.getByRole('button', { name: '保存备注', exact: true }).click();
   await expect(page.getByRole('heading', { name: '生产备用', exact: true })).toBeVisible();
-  await page.getByRole('link', { name: '返回账户列表' }).click();
+  await page.getByRole('navigation', { name: '工作台导航' }).locator('a[href="?view=accounts"]').click();
   await expect(page.locator(`#account-${oauthId}`)).toContainText('123@xx.com');
   await page.getByRole('searchbox').fill('生产备用');
   await expect(page.locator('.account-console-row')).toHaveCount(1);
@@ -79,10 +79,7 @@ for (const [width, theme] of [[375, 'dark'], [1200, 'light']] as const) {
     await page.goto(`/?view=accounts&account=${nativeId}`);
     const trigger = page.getByRole('button', { name: '编辑账户备注', exact: true });
     await expect(page.locator('.detail-title-row').getByRole('button', { name: '编辑账户备注' })).toBeVisible();
-    const back = page.getByRole('link', { name: '返回账户列表' });
-    const title = (await page.locator('.detail-title-row h2').boundingBox())!;
-    const link = (await back.boundingBox())!;
-    expect(Math.abs(title.y + title.height / 2 - link.y - link.height / 2)).toBeLessThan(2);
+    await expect(page.getByRole('link', { name: '返回账户列表' })).toHaveCount(0);
     await expect(page.locator('details.account-metadata')).toHaveCount(0);
     await page.screenshot({ path: info.outputPath('account-heading.png'), fullPage: true });
     await trigger.click();

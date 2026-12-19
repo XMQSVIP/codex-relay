@@ -32,7 +32,7 @@ if (Test-Path -LiteralPath '.\codex-relay.exe') {
 
 启动器依次选择根目录便携程序、`target\release`、`target\debug`。管理后台默认为 `http://127.0.0.1:4317/`。启动时初始化空数据库或校验当前结构，校验失败会报错并保留数据；存储格式调整遵循[开发阶段约定](ARCHITECTURE.md#开发阶段约定)。若使用自定义端口或网络启动参数，沿用原参数。
 
-源码更新后按 [开发检查](DEVELOPMENT-CHECKS.md) 选择对应侧的快速检查及相关回归。完整 `pnpm check` 用于发布前、明确要求全量验证或无法隔离影响的全栈基础设施变更；跨模块修改本身不触发全量。构建和常规检查不需要切换代理节点或发送真实模型请求。启动时自动校验原生安装缓存。桌面升级后保持官方应用运行。服务每 30 分钟检查文件信息，自动模式同时重新验证应用包位置，以便识别商店更新后保留旧目录的情况。校验失败约 60 秒后自动重试。管理台可立即触发重新检测。旧实例回收独立运行。独立模式只校验指定程序，路径失效后在管理台修正。安装与模型目录缓存应在目标机器生成。
+源码更新后按 [开发检查](DEVELOPMENT-CHECKS.md) 选择对应侧的快速检查及相关回归。完整 `pnpm check` 用于发布前、明确要求全量验证或无法隔离影响的全栈基础设施变更；跨模块修改本身不触发全量。构建和常规检查不需要切换代理节点或发送真实模型请求。启动时自动校验原生安装缓存。服务每 30 分钟检查文件信息，自动模式同时重新验证应用包位置，以便识别商店更新后保留旧目录的情况。校验失败约 60 秒后自动重试。管理台可立即触发重新检测。旧实例回收独立运行。独立模式只校验指定程序，路径失效后在管理台修正。安装与模型目录缓存应在目标机器生成。
 
 ## 准备 Windows 开发环境
 
@@ -41,7 +41,7 @@ if (Test-Path -LiteralPath '.\codex-relay.exe') {
 1. 安装 [Visual Studio C++ Build Tools](https://rust-lang.github.io/rustup/devel/installation/windows-msvc.html)，选择“使用 C++ 的桌面开发”，包含 x64/x86 MSVC 编译工具和 Windows SDK。
 2. 按 [Rust 官方安装说明](https://rust-lang.org/learn/get-started/)安装 rustup，选择默认 MSVC 工具链及当前 stable，并安装 rustfmt 和 Clippy。
 3. 安装 [Node.js 24](https://nodejs.org/en/download)，保持项目要求的主版本 24；然后运行 `npm.cmd install --global pnpm@10.30.3`，与 package.json 固定版本一致。
-4. 使用本机配置或 ChatGPT 账户时，在这台 Windows 电脑准备官方 Codex。自动模式需要桌面客户端运行；独立模式只需支持 `app-server` 的 `codex.exe`，在管理台校验并保存绝对路径。仅使用 API Key 直连账户时可跳过。源码包不携带官方程序或登录状态。
+4. 使用本机配置或 ChatGPT 账户时，在这台 Windows 电脑准备官方 Codex。自动模式优先复用已校验的安装缓存，首次使用或升级后通过 `Get-AppxPackage` 查找当前用户安装的最新 `OpenAI.Codex` 包及其内置后端，无需启动桌面；独立模式只需支持 `app-server` 的 `codex.exe`，在管理台校验并保存绝对路径。仅使用 API Key 直连账户时可跳过。源码包不携带官方程序或登录状态。
 5. 仅运行 Python 辅助脚本或制作 Windows 便携包时才需要 Python；现有 Windows 打包脚本使用 `hashlib.file_digest`，请安装 Python 3.11 或以上。继续用 ZIP 交接和保留 Git 版本记录时，也可安装 Git。
 
 安装后重新打开 PowerShell；编译时若找不到 MSVC/link.exe，使用 Visual Studio 的“Developer PowerShell”。环境可按 [Microsoft 的 Rust/Windows 说明](https://learn.microsoft.com/en-us/windows/dev-environment/rust/setup)检查。pnpm 的安装方式参考 [pnpm 10 文档](https://pnpm.io/10.x/installation)。
@@ -72,7 +72,7 @@ pnpm.cmd start
 
 打开 `http://127.0.0.1:4317/`。默认本机免登录；如需后台运行和自动打开页面，可在构建后双击根目录的 `启动中转站.cmd`。关闭浏览器不会停止后台服务；通过管理页面的“停止中转站”正常退出。
 
-使用自动模式接入原生账户时，保持官方桌面运行，在另一个 PowerShell 中进入同一项目目录并运行：
+自动模式可在 PowerShell 中进入项目目录运行以下命令，提前检测本机安装：
 
 ```powershell
 pnpm.cmd run prepare:desktop

@@ -9,7 +9,7 @@ export function AccountActivationHelp({ account, configured, installationReady }
   if (configured || account.source === 'api-key' || account.source === 'shared-desktop') return null;
   return <>
     {!hasCredentials(account) ? <p className="helper">尚未配置登录凭据。<a className="account-action-hint" href={`?view=accounts&account=${encodeURIComponent(account.id)}&section=login`}>登录或导入凭据</a></p> : null}
-    {!installationReady ? <p className="helper">启用时将自动检测原生安装，请保持官方 Codex 桌面运行。<a className="account-action-hint" href="?view=settings&tab=diagnostics">查看运行环境</a></p> : null}
+    {!installationReady ? <p className="helper">启用时将自动检测原生安装，无需启动官方桌面。<a className="account-action-hint" href="?view=settings&tab=diagnostics">查看运行环境</a></p> : null}
   </>;
 }
 

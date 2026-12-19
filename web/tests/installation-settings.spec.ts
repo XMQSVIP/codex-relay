@@ -109,14 +109,15 @@ test('automatic detection omits overrides and reports asynchronous validation fa
   });
   await page.goto('/?view=settings&tab=diagnostics');
   const panel = page.getByRole('region', { name: '原生运行环境' });
+  await expect(page.getByLabel('运行模式')).toHaveAccessibleDescription(/优先使用已校验的安装路径.*自动查找 Codex，无需启动官方桌面/);
   await panel.getByRole('button', { name: '检测安装', exact: true }).click();
   await expect(panel.getByRole('status')).toHaveText('正在校验原生安装…');
   await expect(page.getByLabel('运行模式')).toBeDisabled();
   expect(submitted).toEqual({ kind: 'prepare' });
   state.data.jobs[0].state = 'failed';
-  state.data.jobs[0].error = { code: 'DESKTOP_SELECTION', message: '无法确定唯一桌面。' };
+  state.data.jobs[0].error = { code: 'DESKTOP_SELECTION', message: '未找到官方 Codex 安装。' };
   state.data.busy = false;
-  await expect(panel.getByRole('alert')).toContainText('无法确定唯一桌面');
+  await expect(panel.getByRole('alert')).toContainText('未找到官方 Codex 安装');
   await expect(page.getByLabel('运行模式')).toBeEnabled();
 });
 

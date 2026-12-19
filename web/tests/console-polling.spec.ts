@@ -234,6 +234,6 @@ test('detail reads one account and defers custom time zones until access is open
   expect(reads).toBe(0);
   await page.getByRole('link', { name: '接入与调度' }).click();
   await expect.poll(() => reads).toBe(1);
-  await page.getByRole('link', { name: '返回账户列表' }).click();
+  await page.getByRole('navigation', { name: '工作台导航' }).locator('a[href="?view=accounts"]').click();
   await expect(page.locator('.account-console-row')).toHaveCount(32);
 });

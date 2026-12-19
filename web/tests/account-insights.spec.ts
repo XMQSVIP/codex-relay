@@ -11,7 +11,7 @@ test('account filters, cooldown details and expanded navigation preserve state',
   await page.getByRole('button', { name: '展开详情：本机 Codex' }).click();
   await expect(page.getByRole('region', { name: '本机 Codex的详情' })).toContainText('125');
   await page.getByRole('link', { name: '账户设置：本机 Codex' }).click();
-  await page.getByRole('link', { name: '返回账户列表' }).click();
+  await page.goBack();
   const collapse = page.getByRole('button', { name: '收起详情：本机 Codex' });
   await expect(collapse).toHaveAttribute('aria-expanded', 'true');
   await collapse.press('Enter');

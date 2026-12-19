@@ -10,6 +10,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(any(windows, target_os = "macos", test))]
+mod discovery;
 pub(crate) mod managed;
 mod validation;
 pub(crate) use validation::{check_worker, reuse_only, validation_error};
@@ -371,7 +373,7 @@ async fn check_cached(cached: &Installation, managed: bool) -> Result<Installati
     if cached.manually_configured {
         prepare_standalone(cached.app_server_executable.clone()).await
     } else {
-        prepare(None).await
+        discover_installation().await
     }
 }
 
@@ -379,11 +381,23 @@ async fn check_cached(cached: &Installation, managed: bool) -> Result<Installati
 /// installs use versioned paths for both the desktop package and app-server,
 /// so an old launch-config can otherwise produce a generic process I/O error.
 pub async fn read_with_refresh() -> Result<Installation> {
-    refresh_installation(false, read().await, prepare(None)).await
+    refresh_installation(false, read().await, discover_installation()).await
+}
+
+/// Account setup already performs a full check. Recover an automatic install
+/// updated in place since the last monitor poll, without changing manual paths.
+pub(crate) async fn read_for_inspection() -> Result<Installation> {
+    let saved = read_with_refresh().await?;
+    if saved.manually_configured {
+        validate(&saved).await?;
+        Ok(saved)
+    } else {
+        check_cached(&saved, false).await
+    }
 }
 
 pub(crate) async fn read_for_reuse() -> Result<Installation> {
-    refresh_installation(true, read().await, prepare(None)).await
+    refresh_installation(true, read().await, discover_installation()).await
 }
 
 /// Slot selection can wait across an installation change. Only re-read the
@@ -438,7 +452,7 @@ async fn refresh_installation(
         ) {
             Error::new(
                 "DESKTOP_INSTALLATION_STALE",
-                "检测到 Codex 桌面已升级。请先启动并保持官方 Codex 桌面运行，然后重试；系统会自动刷新原生安装配置。",
+                "原有 Codex 安装路径已失效。请检查安装后重新检测，或在“原生运行环境”选择独立模式指定 Codex 路径。",
             )
         } else {
             error
@@ -463,6 +477,36 @@ pub async fn version(executable: &Path) -> Result<String> {
 }
 
 pub async fn prepare(pid: Option<u32>) -> Result<Installation> {
+    if let Some(pid) = pid {
+        return prepare_paths(running_desktop(Some(pid)).await?, false).await;
+    }
+    // Explicit automatic setup can switch away from standalone mode, but must
+    // never treat a manually selected executable as a verified desktop.
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Ok(saved) = read().await
+        && !saved.manually_configured
+        && saved.desktop_paths().is_ok()
+        && saved.format == 1
+    {
+        let result = check_cached(&saved, false).await;
+        validation::record(&saved, &result);
+        if result.is_err() {
+            SAVED.notify_one();
+        }
+        return result;
+    }
+    discover_installation().await
+}
+
+async fn discover_installation() -> Result<Installation> {
+    #[cfg(any(windows, target_os = "macos"))]
+    let paths = discovery::automatic_paths().await?;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let paths = running_desktop(None).await?;
+    prepare_paths(paths, false).await
+}
+
+async fn running_desktop(pid: Option<u32>) -> Result<InstallationPaths> {
     let snapshot = platform::discover().await?;
     let pid = match pid {
         Some(pid) => Some(pid),
@@ -497,15 +541,11 @@ pub async fn prepare(pid: Option<u32>) -> Result<Installation> {
     {
         return Err(validation::missing_error());
     }
-    prepare_paths(
-        InstallationPaths {
-            desktop_executable: Some(desktop_executable),
-            app_server_executable,
-            archive: Some(archive),
-        },
-        false,
-    )
-    .await
+    Ok(InstallationPaths {
+        desktop_executable: Some(desktop_executable),
+        app_server_executable,
+        archive: Some(archive),
+    })
 }
 
 fn desktop_backend(snapshot: &platform::Snapshot, desktop_pid: u32) -> Result<PathBuf> {
@@ -543,9 +583,9 @@ fn desktop_backend(snapshot: &platform::Snapshot, desktop_pid: u32) -> Result<Pa
         return Err(Error::new(
             "DESKTOP_BACKEND",
             if backends.is_empty() {
-                "未找到桌面正在使用的 app-server 后端。请先打开并保持官方 Codex 桌面运行，等待后端启动后重试；也可选择独立模式指定 Codex 路径。"
+                "未找到指定桌面进程使用的 app-server 后端。可省略 --desktop-pid 自动检测安装。"
             } else {
-                "检测到桌面使用多个不同路径的 app-server 后端，无法唯一确定安装。请重启官方 Codex 桌面后重试，或选择独立模式指定 Codex 路径。"
+                "检测到桌面使用多个不同路径的 app-server 后端，无法唯一确定安装。请省略 --desktop-pid 自动检测安装，或选择独立模式指定 Codex 路径。"
             },
         ));
     }
@@ -741,7 +781,7 @@ pub async fn validate(installation: &Installation) -> Result<()> {
     {
         return Err(Error::new(
             "CLI_VERSION",
-            "原生后端已变化，请重新 prepare。",
+            "原生后端已变化，请重新检测安装。",
         ));
     }
     if installation.desktop_executable.is_none() && installation.archive.is_none() {
@@ -764,8 +804,7 @@ async fn validate_desktop(installation: &Installation) -> Result<()> {
     let (desktop_executable, archive) = installation.desktop_paths()?;
     #[cfg(windows)]
     if !installation.manually_configured {
-        let installed = platform::powershell("$p = Get-AppxPackage -Name 'OpenAI.Codex' | Sort-Object Version -Descending | Select-Object -First 1; if ($p) { $p.InstallLocation }",&[]).await?;
-        let expected = PathBuf::from(installed).join("app").join(
+        let expected = discovery::windows_app().await?.join(
             desktop_executable
                 .file_name()
                 .ok_or_else(|| Error::new("DESKTOP_VERSION", "桌面路径无效。"))?,
@@ -793,7 +832,7 @@ async fn validate_desktop(installation: &Installation) -> Result<()> {
     {
         return Err(Error::new(
             "DESKTOP_VERSION",
-            "桌面协议或客户端信息已变化，请重新 prepare。",
+            "桌面协议或客户端信息已变化，请重新检测安装。",
         ));
     }
     Ok(())
@@ -953,12 +992,12 @@ mod tests {
         let error = refresh_installation(
             false,
             Err(Error::new("LAUNCH_CONFIG", "not prepared")),
-            async { Err(Error::new("DESKTOP_SELECTION", "keep the desktop running")) },
+            async { Err(Error::new("DESKTOP_SELECTION", "installation not found")) },
         )
         .await
         .unwrap_err();
         assert_eq!(error.code, "DESKTOP_SELECTION");
-        assert_eq!(error.message, "keep the desktop running");
+        assert_eq!(error.message, "installation not found");
     }
 
     #[tokio::test]
@@ -1146,7 +1185,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let cached = cached_installation(&directory.path().join("removed-native"));
         let error = refresh_installation(false, Ok(cached), async {
-            Err(Error::new("DESKTOP_SELECTION", "desktop not running"))
+            Err(Error::new("DESKTOP_SELECTION", "installation not found"))
         })
         .await
         .unwrap_err();

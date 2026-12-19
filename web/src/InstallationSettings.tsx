@@ -151,7 +151,7 @@ export function InstallationSettings({
               ? '自动下载官方 Linux 程序，集中管理、切换和删除版本。'
               : standalone
                 ? '使用指定的 Codex 可执行文件，无需安装桌面应用。'
-                : '请保持官方 Codex 桌面运行。检测通过后自动保存安装路径。'}
+                : '优先使用已校验的安装路径。首次使用或升级后会自动查找 Codex，无需启动官方桌面。'}
           </p>
         </div>
         {mode === 'managed' ? (
@@ -270,7 +270,6 @@ export function InstallationSettings({
                     {clients.length > 1 && <small> · PID {pids.join('、')}</small>}
                   </div>
                 ))}
-                <p className="runtime-pending">由运行实例初始化时上报，不含 API Key 直连请求。</p>
               </dd>
             </div>
             {pathFields

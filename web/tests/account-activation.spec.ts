@@ -117,7 +117,7 @@ for (const view of ['list', 'details'] as const) {
     await expect(toggle).not.toBeChecked();
     const help = view === 'list' ? page.locator(`#account-${oauthId}`) : page.locator('.account-group').filter({ has: toggle });
     const status = help.locator(view === 'list' ? '.account-runtime-cell .badge' : '.settings-state');
-    await expect(help).toContainText('启用时将自动检测原生安装');
+    await expect(help).toContainText('启用时将自动检测原生安装，无需启动官方桌面');
     await toggle.click();
     try {
       await expect(toggle).toHaveText('启用中…');
@@ -156,7 +156,7 @@ for (const view of ['list', 'details'] as const) test(`automatic installation de
   await page.route(`**/api/accounts/${oauthId}/activation`, async route => {
     if (!failed) return route.fallback();
     await gate;
-    return route.fulfill({ status: 422, json: { error: { code: 'DESKTOP_SELECTION', message: '请保持官方 Codex 桌面运行后重试。' } } });
+    return route.fulfill({ status: 422, json: { error: { code: 'DESKTOP_SELECTION', message: '未找到官方 Codex 安装，请检查安装或指定 Codex 路径。' } } });
   });
   await page.goto(view === 'list' ? '/?view=accounts' : `/?view=accounts&account=${oauthId}&section=access`);
   const toggle = page.getByRole('switch', { name: '启用账户：独立测试账户', exact: true });
@@ -165,7 +165,7 @@ for (const view of ['list', 'details'] as const) test(`automatic installation de
     await expect(toggle).toHaveText('启用中…');
     await expect(toggle).toBeDisabled();
   } finally { release(); }
-  await expect(page.getByRole('alert')).toContainText('请保持官方 Codex 桌面运行后重试');
+  await expect(page.getByRole('alert')).toContainText('未找到官方 Codex 安装，请检查安装或指定 Codex 路径');
   await expect(toggle).not.toBeChecked();
   await expect(toggle).toBeEnabled();
   await expect(toggle).toHaveText('启用账户');

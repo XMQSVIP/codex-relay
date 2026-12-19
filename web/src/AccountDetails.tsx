@@ -16,7 +16,6 @@ import { AccountActivationHelp } from './AccountActivationSwitch';
 import { CapabilityStatus } from './RuntimeDetails';
 import { AccountScheduling } from './AccountScheduling';
 import { AccountRuntimeControls } from './AccountRuntimeControls';
-import { accountListUrl } from './navigation';
 import { Tabs } from './ui';
 import { ProxySettings } from './ProxySettings';
 import { LocationSettings, defaultLocation } from './LocationSettings';
@@ -141,9 +140,6 @@ export function AccountDetails({
               reload={reload}
             />
           ) : null}
-          <a className="text-button account-list-return" href={accountListUrl(account.id)}>
-            返回账户列表
-          </a>
         </div>
         <p className="helper">
           {account.email ??

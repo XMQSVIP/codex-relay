@@ -11,7 +11,7 @@ interface Connected { status: 'enabled' | 'pending' | 'changed'; account?: Accou
 const defaultGroup = '00000000-0000-0000-0000-000000000000';
 function recovery(error: unknown): string {
   if (error instanceof ApiError) {
-    if (['LAUNCH_CONFIG', 'DESKTOP_SELECTION', 'DESKTOP_BACKEND', 'WINDOWS_DISCOVERY', 'DESKTOP_INSTALLATION_STALE'].includes(error.code)) return '请启动官方 Codex 桌面并保持运行，然后点击“重新检测”。';
+    if (error.code === 'WINDOWS_DISCOVERY') return '无法查询 Windows 安装信息。请重新检测，或在“原生运行环境”选择独立模式指定 Codex 路径。';
     if (['PROVIDER_AUTH_MISSING', 'OAUTH_NOT_SIGNED_IN'].includes(error.code)) return '请在本机 Codex 完成登录或配置提供方凭据，再重新检测；也可以选择登录其他 ChatGPT 账户。';
     if (error.code === 'CONFIG_CONFLICT') return '账户或分组设置已更新，请检查当前分组后重试。';
   }

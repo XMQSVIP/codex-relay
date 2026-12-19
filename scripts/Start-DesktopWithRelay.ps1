@@ -12,7 +12,7 @@ foreach ($candidate in @('codex-relay.exe', 'target\release\codex-relay.exe', 't
     if (Test-Path -LiteralPath $candidatePath -PathType Leaf) { $entry = $candidatePath; break }
 }
 if (-not $entry) { throw 'Build Codex Relay first: pnpm.cmd run build:release' }
-if (-not (Test-Path -LiteralPath (Join-Path $projectRoot '.cache\launch-config.json') -PathType Leaf)) { throw 'Run pnpm run prepare:desktop while the normal desktop is still running.' }
+if (-not (Test-Path -LiteralPath (Join-Path $projectRoot '.cache\launch-config.json') -PathType Leaf)) { throw 'Run pnpm run prepare:desktop to detect the installed Codex backend.' }
 if ($BackendPort -eq $DesktopPort) { throw 'BackendPort and DesktopPort must be different.' }
 
 # This is an interactive supervisor. It never terminates an existing desktop.

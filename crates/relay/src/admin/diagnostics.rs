@@ -382,6 +382,13 @@ pub(super) async fn start_job(
     state.tasks.clone().spawn(async move {
         let _busy = busy;
         let raw = run_job_with_paths(&input.kind, input.paths).await;
+        // Rechecking a valid automatic cache leaves preparedAt and the file unchanged.
+        if input.kind == "prepare"
+            && let Ok(install) = &raw
+        {
+            *state.installation_check.lock().unwrap() =
+                Some((install["preparedAt"].clone(), crate::now_ms()));
+        }
         let passed = raw.as_ref().is_ok_and(|value| {
             !value["checks"]
                 .as_array()
