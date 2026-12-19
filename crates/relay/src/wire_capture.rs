@@ -29,7 +29,11 @@ fn record(value: Value) {
     }
 }
 
-pub(crate) fn record_rpc(value: &Value) {
+pub(crate) fn record_rpc(frame: &str) {
+    if ACTIVE.get().is_none() {
+        return;
+    }
+    let value: Value = serde_json::from_str(frame).expect("outbound RPC is JSON");
     if matches!(
         value["method"].as_str(),
         Some("initialize" | "initialized" | "thread/start" | "turn/start")
@@ -428,7 +432,7 @@ fn check_case(case: &Value, configured: &crate::installation::NativeClientInfo) 
     let mut checks = vec![];
     let mut check = |name: &str, passed: bool| checks.push(json!({"check":name,"passed":passed}));
     check(
-        "initialize preserves the existing configured clientInfo",
+        "initialize uses the desktop runtime clientInfo",
         !initializers.is_empty()
             && initializers
                 .iter()
@@ -449,13 +453,18 @@ fn check_case(case: &Value, configured: &crate::installation::NativeClientInfo) 
         }),
     );
     check(
-        "upstream originator follows existing configuration and User-Agent is native",
-        http.iter().all(|e| {
-            e["headers"]["originator"][0] == configured.name
-                && e["headers"]["user-agent"][0]
-                    .as_str()
-                    .is_some_and(|s| !s.is_empty() && s != "codex-relay-wire-client/1")
-        }),
+        "upstream identity matches desktop with no inherited terminal",
+        !http.is_empty()
+            && http.iter().all(|e| {
+                e["headers"]["originator"] == json!(["Codex Desktop"])
+                    && e["headers"]["user-agent"][0].as_str().is_some_and(|ua| {
+                        ua.starts_with("Codex Desktop/")
+                            && ua.ends_with(&format!(
+                                " unknown (Codex Desktop; {})",
+                                configured.version
+                            ))
+                    })
+            }),
     );
     check(
         "no upstream device proof injected",
@@ -903,6 +912,9 @@ async fn captures_real_http_ws_and_native_initialization() {
         }
         command
             .env("CODEX_HOME", temporary.path().join("home"))
+            .env("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "foreign-client")
+            .env("TERM", "dumb")
+            .env("TERM_PROGRAM", "test-terminal")
             .env("NO_PROXY", "127.0.0.1,localhost,::1");
         let status = command.status().await.unwrap();
         assert!(
@@ -920,10 +932,10 @@ async fn captures_real_http_ws_and_native_initialization() {
         eprintln!("real network capture: running upstream {mode}");
         cases.push(run_case(mode).await);
     }
-    let configured = installation.client_info().unwrap();
+    let configured = installation.runtime_client_info().unwrap();
     let comparisons: Vec<_> = cases
         .iter()
-        .map(|case| check_case(case, configured))
+        .map(|case| check_case(case, &configured))
         .collect();
     for case in &mut cases {
         redact_context(case);
@@ -931,7 +943,7 @@ async fn captures_real_http_ws_and_native_initialization() {
     let report = json!({"capturedAtMs":crate::now_ms(),"network":"real loopback TCP sockets",
         "nativeExecutable":installation.app_server_executable,"nativeSha256":installation.app_server_sha256,
         "nativeVersion":installation.app_server_version,"cases":cases,"comparisons":comparisons,
-        "configuredClientInfo":configured,"clientInfoPolicy":"Preserved without modification; no identity authorization or upstream acceptance claim.",
+        "configuredClientInfo":configured,"clientInfoPolicy":"Desktop runtime identity with the installed version and native User-Agent.",
         "redaction":"Credential header values and long native-added context texts redacted. Original body byte lengths and SHA-256 are retained.",
         "captureLevel":"HTTP semantic headers and JSON bodies, decoded WebSocket messages, successful stdio writes. Header case/order, masking and TLS bytes are not captured.",
         "realModelRequests":0,"validDeviceAttestationGenerated":false,

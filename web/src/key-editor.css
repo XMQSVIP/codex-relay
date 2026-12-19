@@ -7,9 +7,6 @@
 .key-edit-field > input, .key-edit-field > select { width: 100%; min-height: 44px; }
 .key-edit-field > .helper { margin: 8px 0 0; font-size: 12px; }
 .key-edit-routing { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
-.key-edit-models { display: flex; align-items: baseline; gap: 16px; font-size: 13px; }
-.key-edit-models dt { flex-shrink: 0; }
-.key-edit-models dd { margin: 0; min-width: 0; color: var(--secondary); overflow-wrap: anywhere; }
 .key-edit-dialog .key-fast-setting { border-top: 1px solid var(--line); padding-top: 12px; }
 .key-edit-dialog .key-fast-setting .checkbox-label { display: flex; flex-direction: row-reverse; justify-content: space-between; gap: 16px; min-height: 44px; margin: 0; }
 .key-edit-dialog .key-fast-setting .helper { margin: 0; padding-right: 58px; font-size: 12px; }

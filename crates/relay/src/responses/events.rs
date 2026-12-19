@@ -23,6 +23,8 @@ pub(super) struct Output {
     usage: Option<Usage>,
     calls: bool,
     bytes: usize,
+    // Compact JSON size of items, including structural bytes and escaping.
+    encoded_bytes: usize,
     deltas: u32,
     first: Option<u64>,
     json_object: bool,
@@ -36,7 +38,7 @@ fn part(text: &str) -> Value {
 fn protocol() -> Error {
     Error::new("UPSTREAM_INVALID_RESPONSE", "原生输出条目无效或不完整。")
 }
-fn opaque_fields(raw: &Value, item: &mut Value) {
+pub(super) fn opaque_fields(raw: &Value, item: &mut Value) {
     for key in [
         "encrypted_content",
         "encrypted_function_args",
@@ -53,7 +55,7 @@ impl Output {
         Self {
             model_started_at: None,
             response_model: None,
-            response: json!({"id":format!("resp_{}",uuid::Uuid::new_v4().simple()),"object":"response","created_at":crate::now_ms()/1000,"completed_at":null,"status":"in_progress","error":null,"incomplete_details":null,"model":r.model,"output":[],"instructions":r.instructions,"tools":r.tools,"tool_choice":r.tool_choice,"parallel_tool_calls":true,"previous_response_id":r.previous,"store":r.store,"reasoning":r.reasoning,"text":r.text,"metadata":r.metadata,"usage":null,"background":false,"max_output_tokens":null,"temperature":null,"top_p":null,"truncation":"disabled"}),
+            response: json!({"id":format!("resp_{}",uuid::Uuid::new_v4().simple()),"object":"response","created_at":crate::now_ms()/1000,"completed_at":null,"status":"in_progress","error":null,"incomplete_details":null,"model":r.model,"output":[],"instructions":r.instructions,"tools":r.declared_tools(),"tool_choice":r.tool_choice,"parallel_tool_calls":r.parallel_tool_calls.unwrap_or(true),"previous_response_id":r.previous,"store":r.store,"reasoning":r.reasoning,"text":r.text,"metadata":r.metadata,"usage":null,"background":false,"max_output_tokens":null,"temperature":null,"top_p":null,"truncation":"disabled"}),
             sequence: 0,
             items: vec![],
             positions: HashMap::new(),
@@ -64,6 +66,7 @@ impl Output {
             usage: None,
             calls: false,
             bytes: 0,
+            encoded_bytes: 2, // []
             deltas: 0,
             first: None,
             json_object: r.json_object(),
@@ -81,6 +84,12 @@ impl Output {
             .as_str()
             .filter(|id| !id.is_empty() && id.len() <= 256)
             .ok_or_else(protocol)?;
+        if self.response["parallel_tool_calls"] == false && !self.call_ids.is_empty() {
+            return Err(Error::new(
+                "UPSTREAM_INVALID_RESPONSE",
+                "parallel_tool_calls=false 时模型返回多个客户端调用，已阻止额外调用。",
+            ));
+        }
         if !self.call_ids.insert(id.to_owned()) {
             return Err(Error::new(
                 "UPSTREAM_INVALID_RESPONSE",
@@ -95,10 +104,16 @@ impl Output {
             self.event(json!({"type":"response.in_progress","response":self.response})),
         ]
     }
-    fn check_budget(&self) -> Result<()> {
+    fn check_budget(&mut self) -> Result<()> {
+        // Structural changes (including opaque fields and native tool results)
+        // reset the baseline. Streaming deltas only extend existing strings.
+        self.encoded_bytes = crate::media::json_size(&self.items)?;
+        self.check_limits()
+    }
+    fn check_limits(&self) -> Result<()> {
         if self.items.len() > crate::media::HISTORY_COUNT
             || self.bytes > crate::media::BODY_LIMIT
-            || serde_json::to_vec(&self.items)?.len() > crate::media::BODY_LIMIT
+            || self.encoded_bytes > crate::media::BODY_LIMIT
         {
             return Err(protocol());
         }
@@ -120,6 +135,7 @@ impl Output {
         out.push(self.event(json!({"type":"response.content_part.added","item_id":id,"output_index":i,"content_index":0,"part":part("")})));
         let mut item = item;
         item["content"] = json!([part("")]);
+        self.encoded_bytes += crate::media::json_size(&item)? + usize::from(i != 0);
         self.items.push(item);
         Ok(i)
     }
@@ -134,12 +150,15 @@ impl Output {
                 "响应输出超过 32 MiB。",
             ));
         }
-        let text = self.items[index]["content"][0]["text"]
-            .as_str()
-            .ok_or_else(protocol)?
-            .to_owned()
-            + delta;
-        self.items[index]["content"][0]["text"] = text.into();
+        let Some(Value::String(text)) = self.items[index]
+            .get_mut("content")
+            .and_then(|content| content.get_mut(0))
+            .and_then(|part| part.get_mut("text"))
+        else {
+            return Err(protocol());
+        };
+        text.push_str(delta);
+        self.encoded_bytes += crate::media::json_size(delta)? - 2; // existing quotes
         self.deltas += 1;
         self.first.get_or_insert(crate::now_ms());
         out.push(self.event(json!({"type":"response.output_text.delta","item_id":self.items[index]["id"],"output_index":index,"content_index":0,"delta":delta,"logprobs":[]})));
@@ -177,20 +196,23 @@ impl Output {
             return Err(protocol());
         }
         if n == summary.len() {
-            summary.push(json!({"type":"summary_text","text":""}));
+            let part = json!({"type":"summary_text","text":""});
+            self.encoded_bytes += crate::media::json_size(&part)? + usize::from(n != 0);
+            summary.push(part);
             out.push(self.event(json!({"type":"response.reasoning_summary_part.added","item_id":id,"output_index":i,"summary_index":n,"part":{"type":"summary_text","text":""}})));
         }
         if !delta.is_empty() {
-            let prior = self.items[i]["summary"][n]["text"]
-                .as_str()
-                .ok_or_else(protocol)?;
-            self.items[i]["summary"][n]["text"] = json!(format!("{prior}{delta}"));
+            let Some(Value::String(text)) = self.items[i]["summary"][n].get_mut("text") else {
+                return Err(protocol());
+            };
+            text.push_str(delta);
+            self.encoded_bytes += crate::media::json_size(delta)? - 2;
             self.bytes += delta.len();
             self.deltas += 1;
             self.first.get_or_insert(crate::now_ms());
             out.push(self.event(json!({"type":"response.reasoning_summary_text.delta","item_id":id,"output_index":i,"summary_index":n,"delta":delta})));
         }
-        self.check_budget()
+        self.check_limits()
     }
     pub fn consume(&mut self, e: &Value, r: &Request) -> Result<Vec<Value>> {
         let p = &e["params"];
@@ -388,6 +410,31 @@ impl Output {
                             .as_str()
                             .ok_or_else(protocol)?;
                         let call = self.call_id(raw)?;
+                        super::tool_policy::check_arguments(r, namespace, name, args)?;
+                        if namespace.is_none()
+                            && let Some(action) = r
+                                .tools
+                                .iter()
+                                .filter_map(super::client_actions::definition)
+                                .find(|a| a.name == name)
+                        {
+                            let mut item = action.output(call, args)?;
+                            if raw["status"] == "incomplete" {
+                                return Err(protocol());
+                            }
+                            opaque_fields(raw, &mut item);
+                            let i = self.items.len();
+                            self.bytes += args.len();
+                            self.calls = true;
+                            let mut started = item.clone();
+                            started["status"] = json!("in_progress");
+                            out.push(self.event(json!({"type":"response.output_item.added","output_index":i,"item":started})));
+                            out.push(self.event(json!({"type":"response.output_item.done","output_index":i,"item":item})));
+                            self.items.push(item);
+                            self.check_budget()?;
+                            self.first.get_or_insert(crate::now_ms());
+                            return Ok(out);
+                        }
                         if namespace.is_none()
                             && name == super::tool_catalog::SEARCH_NAME
                             && r.tools.iter().any(|t| t["type"] == "tool_search")
@@ -652,6 +699,23 @@ impl Output {
         {
             return Err(protocol());
         }
+        if !self.interrupted
+            && !self.incomplete
+            && (self.response["tool_choice"] == "required"
+                || self.response["tool_choice"].is_object())
+            && !self.calls
+            && !self.items.iter().any(|v| {
+                matches!(
+                    v["type"].as_str(),
+                    Some("web_search_call" | "image_generation_call" | "tool_search_call")
+                )
+            })
+        {
+            return Err(Error::new(
+                "UPSTREAM_INVALID_RESPONSE",
+                "模型未返回 tool_choice 要求的工具调用，未自动重试。",
+            ));
+        }
         if self.json_object && !self.interrupted {
             let messages = self.items.iter().filter(|v| v["type"] == "message").count();
             if messages > 1 || (!self.calls && messages != 1) {
@@ -856,6 +920,44 @@ mod tests {
         );
         assert_eq!(event["response"]["output"], json!([]));
         assert!(event["response"]["usage"].is_null());
+    }
+    #[test]
+    fn incremental_size_matches_json_across_interleaved_items_and_escapes() {
+        let request = Request::parse(json!({"model":"m","input":"hi"})).unwrap();
+        let mut output = Output::new(&request);
+        let delta = |id: &str, n: usize, text: &str| {
+            json!({
+                "method":"item/reasoning/summaryTextDelta",
+                "params":{"itemId":id,"summaryIndex":n,"delta":text}
+            })
+        };
+        for event in [
+            delta("r", 0, "中文🚀"),
+            json!({"method":"item/agentMessage/delta","params":{"itemId":"msg","delta":"a\n\t"}}),
+            delta("r", 1, ""),
+            delta("r", 1, "\0\"\\\n"),
+            delta("r", 0, "tail"),
+            json!({"method":"rawResponseItem/completed","params":{"item":{
+                "type":"message","role":"assistant","id":"msg","encrypted_content":"hidden",
+                "content":[{"type":"output_text","text":"a\n\tb"}]}}}),
+            delta("r", 1, "\r"),
+        ] {
+            output.consume(&event, &request).unwrap();
+            assert_eq!(
+                output.encoded_bytes,
+                serde_json::to_vec(output.items()).unwrap().len()
+            );
+        }
+        // A newline adds two encoded bytes, even if only one raw byte remains.
+        output.encoded_bytes = crate::media::BODY_LIMIT - 2;
+        output.consume(&delta("r", 1, "\n"), &request).unwrap();
+        assert_eq!(
+            output
+                .consume(&delta("r", 1, "a"), &request)
+                .unwrap_err()
+                .code,
+            "UPSTREAM_INVALID_RESPONSE"
+        );
     }
     #[test]
     fn reasoning_deltas_are_not_repeated_and_native_fields_survive() {

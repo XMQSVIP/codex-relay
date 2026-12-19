@@ -65,6 +65,7 @@ pub(super) fn diagnose(v: &Value) -> Vec<Value> {
             "instructions",
             "tools",
             "tool_choice",
+            "parallel_tool_calls",
             "reasoning",
             "text",
             "metadata",
@@ -85,7 +86,14 @@ pub(super) fn diagnose(v: &Value) -> Vec<Value> {
         note(
             "tool_choice".into(),
             "adapted",
-            "使用 auto；不能保证强制工具选择",
+            "required 和指定工具通过注册范围、模型指令及输出校验约束，其他未知选项回退 auto",
+        );
+    }
+    if v["parallel_tool_calls"].is_boolean() {
+        note(
+            "parallel_tool_calls".into(),
+            "adapted",
+            "false 限制每次响应最多一个客户端调用，true 允许多次调用；原生程序决定底层并行调度",
         );
     }
     if v["text"]["format"]["type"] == "json_object" {
@@ -143,7 +151,10 @@ pub(super) fn diagnose(v: &Value) -> Vec<Value> {
                 )
             };
             if tool["type"] == "function" && tool["strict"] == true {
-                note(".strict", "原生动态函数使用非严格模式");
+                note(
+                    ".strict",
+                    "按声明的 JSON Schema 校验返回的函数参数，原生生成阶段不做约束解码",
+                );
             }
             if tool["type"] == "custom" {
                 note("", "字符串参数函数适配；grammar 不提供约束解码");
@@ -212,7 +223,14 @@ pub(super) fn tools(value: &mut Value) -> Result<()> {
                 // the caller's JSON Schema verbatim, but use native non-strict mode.
                 retain(
                     tool,
-                    &["type", "name", "description", "parameters", "defer_loading"],
+                    &[
+                        "type",
+                        "name",
+                        "description",
+                        "parameters",
+                        "defer_loading",
+                        "strict",
+                    ],
                 )?;
             }
             Some("namespace") => {
@@ -270,13 +288,14 @@ pub(super) fn normalize(mut value: Value) -> Result<Value> {
             "instructions",
             "tools",
             "tool_choice",
+            "parallel_tool_calls",
             "reasoning",
             "text",
             "metadata",
             "service_tier",
         ],
     )?;
-    if value["tool_choice"] != "auto" && value["tool_choice"] != "none" {
+    if !super::tool_policy::supported(&value["tool_choice"]) {
         value["tool_choice"] = json!("auto");
     }
     if !value["reasoning"].is_null() {

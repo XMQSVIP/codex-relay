@@ -1,5 +1,5 @@
 """Verify and smoke-test the actual macOS ZIP without desktop login or inference."""
-import hashlib
+import platform
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -26,8 +26,8 @@ def verify_archive(archive):
         names = bundle.namelist()
         require(len(names) == len(set(names)), "ZIP 存在重复文件。")
         roots = set()
-        allowed_directories = {"web", "third-party"}
-        allowed_root_files = {"codex-relay", "启动中转站.command", "relay.config.json", "使用说明.md", "manifest.json"}
+        allowed_directories = {"web"}
+        allowed_root_files = {"codex-relay", "启动中转站.command", "relay.config.json", "使用说明.md"}
         for info in bundle.infolist():
             path = PurePosixPath(info.filename)
             require(not path.is_absolute() and ".." not in path.parts and len(path.parts) >= 2,
@@ -46,31 +46,10 @@ def verify_archive(archive):
             roots.add(path.parts[0])
         require(len(roots) == 1, "ZIP 必须只有一个顶层文件夹。")
         root_name = roots.pop()
-        manifest = json.loads(bundle.read(f"{root_name}/manifest.json"))
-        expected_names = {f"{root_name}/manifest.json"}
-        for entry in manifest["files"]:
-            name = f"{root_name}/{entry['path']}"
-            require(name not in expected_names, "清单存在重复文件。")
-            expected_names.add(name)
-            data = bundle.read(name)
-            require(len(data) == entry["size"] and hashlib.sha256(data).hexdigest() == entry["sha256"],
-                    f"ZIP 文件校验失败：{entry['path']}")
-            mode = stat.S_IMODE(bundle.getinfo(name).external_attr >> 16)
-            require(mode == int(entry["mode"], 8), f"ZIP 文件权限不匹配：{entry['path']}")
-        require(set(names) == expected_names, "ZIP 文件与清单不一致。")
-        notice_names = {name for name in names if name.startswith(f"{root_name}/third-party/")}
-        require(notice_names == {f"{root_name}/third-party/{name}"
-                                 for name in ("dependencies.json", "LICENSES.txt")},
-                "第三方许可应合并为两个文件。")
-        packages = json.loads(bundle.read(f"{root_name}/third-party/dependencies.json"))
-        require(bool(packages), "缺少第三方依赖清单。")
-        notices = bundle.read(f"{root_name}/third-party/LICENSES.txt")
-        for package in packages:
-            for original in package["licenseFiles"]:
-                data = notices[original["offset"]:original["offset"] + original["size"]]
-                require(len(data) == original["size"]
-                        and hashlib.sha256(data).hexdigest() == original["sha256"],
-                        "第三方许可原文校验失败。")
+        required = allowed_root_files | {"web/dist/index.html"}
+        require({f"{root_name}/{name}" for name in required} <= set(names), "缺少必要的发行文件。")
+        require(all("/".join(PurePosixPath(name).parts[1:3]) == "web/dist"
+                    for name in names if len(PurePosixPath(name).parts) > 2), "管理界面目录无效。")
         for relative in ("codex-relay", "启动中转站.command"):
             require(bundle.getinfo(f"{root_name}/{relative}").external_attr >> 16 & stat.S_IXUSR,
                     f"ZIP 缺少执行权限：{relative}")
@@ -149,7 +128,8 @@ def verify_archive(archive):
                         if not port_open():
                             break
                         time.sleep(.1)
-    return {"passed": True, "verifiedFiles": len(manifest["files"]), "target": manifest["target"],
+    return {"passed": True, "verifiedFiles": len(names),
+            "target": ("aarch64" if platform.machine() == "arm64" else "x86_64") + "-apple-darwin",
             "archiveChecksums": True, "executablePermissions": True, "noRuntimeData": True,
             "emptyAccountsAndKeys": True, "minimalPath": True, "unicodeAndSpaces": True,
             "repeatLaunchReusedPid": True, "managementPage": True, "clientAuthRequired": True,

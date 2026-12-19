@@ -1,6 +1,7 @@
 //! HTTP Responses adapter. Explicit compaction uses account-authenticated HTTP.
 pub(crate) mod affinity;
 mod body;
+mod client_actions;
 mod compaction;
 mod compatibility;
 pub(crate) mod continuation;
@@ -8,6 +9,7 @@ mod control;
 pub(crate) mod diagnostics;
 mod events;
 mod execute;
+mod tool_policy;
 pub use execute::run;
 pub(crate) use execute::run_profiled;
 mod request;
@@ -137,51 +139,111 @@ pub(crate) fn native_compaction_requires_transport() -> Error {
     )
 }
 
-pub(crate) fn reservation_bytes(
-    rpc: Option<&Rpc>,
+/// Request-local sizes only. Slot offers and the final reservation use the same
+/// immutable input, but the selected backend and its location may change.
+pub(crate) struct ReservationPlan<'a> {
+    access: &'a ClientAccess,
+    request: &'a Request,
+    history: &'a [Value],
+    initial: Option<usize>,
+    sessions: std::collections::HashMap<reuse::Session, usize>,
+}
+
+impl<'a> ReservationPlan<'a> {
+    pub(crate) fn new(
+        access: &'a ClientAccess,
+        request: &'a Request,
+        history: &'a [Value],
+    ) -> Self {
+        Self {
+            access,
+            request,
+            history,
+            initial: None,
+            sessions: Default::default(),
+        }
+    }
+
+    pub(crate) fn bytes(
+        &mut self,
+        rpc: Option<&Rpc>,
+        session: Option<&reuse::Session>,
+    ) -> Result<usize> {
+        let cached = match session {
+            Some(session) => self.sessions.get(session).copied(),
+            None => self.initial,
+        };
+        let mut bytes = if let Some(size) = cached {
+            size
+        } else {
+            let size = self.base_bytes(session)?;
+            if let Some(session) = session {
+                self.sessions.insert(session.clone(), size);
+            } else {
+                self.initial = Some(size);
+            }
+            size
+        };
+        // Pending tool results never inject history or search declarations.
+        if session.is_none_or(|s| s.calls.is_empty())
+            && let Some(item) = rpc.and_then(|r| {
+                r.location_search_item(&self.request.tools, self.request.tool_choice == "none")
+            })
+        {
+            bytes = bytes.saturating_add(crate::media::json_size(&item)?);
+        }
+        Ok(bytes)
+    }
+
+    fn base_bytes(&self, session: Option<&reuse::Session>) -> Result<usize> {
+        let request = self.request;
+        let offset = session
+            .map(|s| s.continuation(self.access, request, self.history))
+            .transpose()?
+            .flatten();
+        if let Some(session) = session.filter(|s| !s.calls.is_empty()) {
+            let replies = continuation::replies(session, self.history, offset.unwrap_or(0))
+                .ok_or_else(|| invalid("工具结果与待答线程不匹配。"))?;
+            return replies.iter().try_fold(0usize, |sum, (_, value)| {
+                Ok(sum.saturating_add(crate::media::json_size(value)?))
+            });
+        }
+        let items = request.native_input(self.history, offset);
+        let initial = if session.is_none() {
+            crate::media::json_size(&request.dynamic_tools())?
+                + request.instructions.as_ref().map_or(0, String::len)
+        } else {
+            0
+        };
+        items.iter().try_fold(initial, |sum, item| {
+            Ok(sum.saturating_add(crate::media::json_size(item)?))
+        })
+    }
+}
+
+fn apply_http_settings(
+    state: &AdminState,
     access: &ClientAccess,
-    request: &Request,
-    history: &[Value],
-    session: Option<&reuse::Session>,
-) -> Result<usize> {
-    let offset = session
-        .map(|s| s.continuation(access, request, history))
-        .transpose()?
-        .flatten();
-    if let Some(session) = session.filter(|s| !s.calls.is_empty()) {
-        let replies = continuation::replies(session, history, offset.unwrap_or(0))
-            .ok_or_else(|| invalid("工具结果与待答线程不匹配。"))?;
-        return replies.iter().try_fold(0usize, |sum, (_, value)| {
-            Ok(sum.saturating_add(serde_json::to_vec(value)?.len()))
-        });
+    context: &mut crate::execution::RequestContext,
+    value: &mut Value,
+) -> Result<()> {
+    // A mixed group already resolved the model in upstream::dispatch.
+    if context.admission.is_none() {
+        context.original_model = state.operations.apply_model_mapping(access, value)?;
+        access.apply_fast_mode(value);
     }
-    let mut items = tool_catalog::native_input(
-        history,
-        request.tool_choice == "none",
-        &request.tools,
-        offset,
-    );
-    if let Some(rpc) = rpc {
-        items.extend(rpc.location_search_item(&request.tools, request.tool_choice == "none"));
-    }
-    let initial = if session.is_none() {
-        serde_json::to_vec(&request.dynamic_tools())?.len()
-            + request.instructions.as_ref().map_or(0, String::len)
-    } else {
-        0
-    };
-    items.iter().try_fold(initial, |sum, item| {
-        Ok(sum.saturating_add(serde_json::to_vec(item)?.len()))
-    })
+    Ok(())
 }
 
 pub async fn create(
     State(state): State<Arc<AdminState>>,
     Extension(access): Extension<ClientAccess>,
-    Extension(context): Extension<crate::execution::RequestContext>,
+    Extension(mut context): Extension<crate::execution::RequestContext>,
     body::JsonBody(mut value): body::JsonBody,
 ) -> Response {
-    access.apply_fast_mode(&mut value);
+    if let Err(error) = apply_http_settings(&state, &access, &mut context, &mut value) {
+        return crate::client_api::client_error(error);
+    }
     let request = match Request::parse(value) {
         Ok(r) => r,
         Err(e) => return crate::client_api::client_error(e),
@@ -191,11 +253,13 @@ pub async fn create(
 pub async fn compact(
     State(state): State<Arc<AdminState>>,
     Extension(access): Extension<ClientAccess>,
-    Extension(context): Extension<crate::execution::RequestContext>,
+    Extension(mut context): Extension<crate::execution::RequestContext>,
     body::JsonBody(mut value): body::JsonBody,
 ) -> Response {
     let original = crate::operations::request_content::request_snapshot(&value);
-    access.apply_fast_mode(&mut value);
+    if let Err(error) = apply_http_settings(&state, &access, &mut context, &mut value) {
+        return crate::client_api::client_error(error);
+    }
     value["stream"] = json!(false);
     value["store"] = json!(false);
     let compaction_body = value.clone();
@@ -353,8 +417,9 @@ async fn start_inner(
         }
         binding = Some(inferred);
     }
+    request::resolve_local_ids(&mut history)?;
     request::validate_history(&history)?;
-    let mut request = request.with_history(&history)?;
+    request.resolve_history(&history)?;
     if request.compact {
         request.parameter_handling = vec![
             json!({"path":"*","action":"adapted","reason":"显式压缩通过原生账户认证的 HTTP 传输执行；支持的模型参数和工具定义直接传给上游，本地身份仅用于选路"}),
@@ -379,6 +444,7 @@ async fn start_inner(
             crate::operations::RoutingRequest {
                 id: context.id,
                 model: request.model.clone(),
+                original_model: context.original_model.clone(),
                 streaming: request.stream,
                 endpoint: context.endpoint.clone(),
                 client_transport: context.endpoint.as_ref().map(|_| {

@@ -27,7 +27,7 @@ fn additional_tools_keep_position_schemas_and_register_callbacks() {
     .unwrap();
     assert_eq!(request.input[1]["id"], "tools_1");
     assert_eq!(request.input[1]["tools"][0]["parameters"], schema);
-    assert_eq!(request.input[1]["tools"][0]["strict"], false);
+    assert_eq!(request.input[1]["tools"][0]["strict"], true);
     assert!(request.input[1]["tools"][0].get("future_option").is_none());
     assert_eq!(request.input[2]["content"][0]["text"], "after");
     assert!(request.has_tool("echo"));

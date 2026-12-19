@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { pollWhileVisible } from '../pollWhileVisible';
 import { api } from '../api';
 import type { RequestPage, Statistics } from '../api';
 import { dateBounds } from '../dateRange';
@@ -56,7 +57,6 @@ export function useStatisticsData({
   useEffect(() => {
     const controller = new AbortController();
     statisticsRequest.current = controller;
-    let timer: ReturnType<typeof setTimeout>;
     setData(null);
     setLoading(true);
     const bounds = dateBounds(startDate, endDate);
@@ -105,17 +105,11 @@ export function useStatisticsData({
       } catch (e) {
         if (!controller.signal.aborted) setError(e instanceof Error ? e.message : '统计加载失败');
       } finally {
-        if (!controller.signal.aborted) {
-          setLoading(false);
-          timer = setTimeout(load, refreshSeconds * 1000);
-        }
+        if (!controller.signal.aborted) setLoading(false);
       }
     };
-    void load();
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
+    pollWhileVisible(load, refreshSeconds * 1000, controller.signal);
+    return () => controller.abort();
   }, [
     recordsOnly,
     token,

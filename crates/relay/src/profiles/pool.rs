@@ -31,25 +31,15 @@ impl Profiles {
     }
     /// Process selection is serialized only for preparation. In-flight Responses
     /// share a compatible process and hold their own activity lease afterwards.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn shared_response_slot(
         &self,
         account: Uuid,
         limit: usize,
         key: &[u8; 32],
         bytes: usize,
-        continuation: impl Fn(&Backend) -> Result<bool>,
-    ) -> Result<(Slot, OwnedMutexGuard<Option<Arc<Backend>>>)> {
-        self.shared_response_slot_planned(account, limit, key, bytes, None, continuation)
-            .await
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn shared_response_slot_planned(
-        &self,
-        account: Uuid,
-        limit: usize,
-        key: &[u8; 32],
-        bytes: usize,
         plans: Option<&std::collections::HashMap<u32, super::resources::Offer>>,
+        installation: &crate::installation::Installation,
         continuation: impl Fn(&Backend) -> Result<bool>,
     ) -> Result<(Slot, OwnedMutexGuard<Option<Arc<Backend>>>)> {
         let primary = self.slot(account).await?;
@@ -58,6 +48,7 @@ impl Profiles {
             let pool = pools
                 .entry(account)
                 .or_insert_with(|| vec![primary.clone()]);
+            let reuse_only = crate::installation::reuse_only(installation);
             let mut compatible = None;
             let mut idle = None;
             let mut preparing = None;
@@ -67,6 +58,9 @@ impl Profiles {
                     continue;
                 };
                 if let Some(backend) = worker.as_ref() {
+                    if reuse_only && backend.installation != *installation {
+                        continue;
+                    }
                     let continues = backend
                         .response_worker
                         .lock()
@@ -109,7 +103,13 @@ impl Profiles {
                     idle = Some((slot.clone(), worker));
                 }
             }
-            if let Some(slot) = compatible.or(idle) {
+            if let Some(slot) = compatible {
+                return Ok(slot);
+            }
+            // Never displace another host or cancel a parked turn when no
+            // replacement can be launched during installation recovery.
+            crate::installation::check_worker(installation, None)?;
+            if let Some(slot) = idle {
                 return Ok(slot);
             }
             if pool.len() < limit {
@@ -219,6 +219,68 @@ impl Profiles {
 mod tests {
     use super::*;
     use tokio_util::sync::CancellationToken;
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test(start_paused = true)]
+    async fn missing_binary_only_allows_the_matching_live_worker_until_recovery_or_expiry() {
+        use crate::installation::{self, managed::Manager};
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let manager = Manager::open(root.join("managed"), root.join("launch-config.json"));
+        let profiles = Profiles::open(root.join("accounts")).await.unwrap();
+        let id = profiles.create("runtime outage").await.unwrap().id;
+        let slot = profiles.slot(id).await.unwrap();
+        let path = root.join("codex");
+        std::fs::write(&path, "fixture").unwrap();
+        let mut host = Backend::test_backend();
+        host.installation.app_server_executable = path.clone();
+        host.installation.app_server_sha256 = installation::hash_file(&path).unwrap();
+        host.installation.native_client_info = Some(host.client_info.clone());
+        let host = Arc::new(host);
+        let install = &host.installation;
+        let key = [1; 32];
+        let mut worker = super::super::warm::Worker::new(key, tempfile::tempdir_in(root).unwrap());
+        worker.shared = true;
+        worker.standby = true;
+        *host.response_worker.lock().unwrap() = Some(worker);
+        *slot.lock().await = Some(host.clone());
+        installation::check_saved(&manager, install).await.unwrap();
+        std::fs::remove_file(&path).unwrap();
+        installation::check_saved(&manager, install)
+            .await
+            .unwrap_err();
+        assert!(installation::reuse_only(install));
+        profiles.drain_rejected(install).await;
+        assert!(host.alive().await);
+        assert!(installation::check_worker(install, None).is_err());
+        let mut different = install.clone();
+        different.prepared_at = 99.into();
+        assert!(installation::check_worker(install, Some(&different)).is_err());
+        assert!(
+            profiles
+                .shared_response_slot(id, 2, &[2; 32], 0, None, install, |_| Ok(false))
+                .await
+                .is_err()
+        );
+        let (_, selected) = profiles
+            .shared_response_slot(id, 2, &key, 0, None, install, |_| Ok(false))
+            .await
+            .unwrap();
+        let reused = selected.as_ref().unwrap();
+        assert!(Arc::ptr_eq(reused, &host) && reused.alive().await);
+        installation::check_worker(install, Some(&reused.installation)).unwrap();
+        drop(selected);
+
+        tokio::time::advance(std::time::Duration::from_secs(1800)).await;
+        assert!(!installation::reuse_only(install));
+        assert!(installation::check_worker(install, Some(install)).is_err());
+        profiles.drain_rejected(install).await;
+        assert!(!host.alive().await);
+        std::fs::write(&path, "fixture").unwrap();
+        installation::check_saved(&manager, install).await.unwrap();
+        installation::check_worker(install, None).unwrap();
+        profiles.shutdown().await;
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -372,6 +434,10 @@ mod tests {
             .unwrap();
         handoff.publish();
         handoff.finish(true);
+
+        // Failed validation must leave the parked callback and its host intact.
+        profiles.drain_rejected(&backend.installation).await;
+        assert!(backend.alive().await);
 
         // Under upgrade pressure an exclusive request must leave a parked turn
         // untouched. Restore the original generation to check ordinary pressure.

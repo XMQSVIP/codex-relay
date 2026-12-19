@@ -1,6 +1,6 @@
 //! Responses declarations stay in history; the current catalog registers native callbacks.
 //! app-server dynamic tools accept JSON functions, so freeform tools use an input string.
-use super::invalid;
+use super::{client_actions, invalid};
 use crate::error::{Error, Result};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -51,6 +51,8 @@ fn identities(tools: &[Value]) -> Vec<Identity> {
         for member in members {
             let name = if member["type"] == "tool_search" {
                 SEARCH_NAME
+            } else if let Some(action) = client_actions::definition(member) {
+                action.name
             } else if let Some(name) = member["name"].as_str() {
                 name
             } else {
@@ -62,7 +64,7 @@ fn identities(tools: &[Value]) -> Vec<Identity> {
                 native_namespace: namespace.map(|ns| native_name(ns, true)).or_else(|| {
                     (member["defer_loading"] == true).then(|| DEFERRED_NAMESPACE.into())
                 }),
-                native_name: native_name(name, false),
+                native_name: member_name(name, namespace.is_none()),
             });
         }
     }
@@ -71,6 +73,21 @@ fn identities(tools: &[Value]) -> Vec<Identity> {
 
 // app-server reserves these namespaces and the mcp prefix. Escape our own prefix
 // too, so a caller cannot collide with an escaped name. Names are stable across turns.
+fn member_name(name: &str, bare: bool) -> String {
+    if (bare && matches!(name, "exec_command" | "shell_command")) || name.contains('.') {
+        alias(name)
+    } else {
+        native_name(name, false)
+    }
+}
+
+fn alias(name: &str) -> String {
+    format!(
+        "relay_{}",
+        &hex::encode(Sha256::digest(name.as_bytes()))[..48]
+    )
+}
+
 fn native_name(name: &str, namespace: bool) -> String {
     let reserved = name == "mcp"
         || name.starts_with("mcp__")
@@ -96,10 +113,7 @@ fn native_name(name: &str, namespace: bool) -> String {
             ]
             .contains(&name));
     if reserved {
-        format!(
-            "relay_{}",
-            &hex::encode(Sha256::digest(name.as_bytes()))[..48]
-        )
+        alias(name)
     } else {
         name.to_owned()
     }
@@ -115,7 +129,7 @@ fn declarations(tools: &[Value], top_level: bool) -> Vec<Value> {
         .into_iter()
         .map(|mut tool| {
             if let Some(name) = tool["name"].as_str() {
-                tool["name"] = json!(native_name(name, tool["type"] == "namespace"));
+                tool["name"] = json!(if tool["type"]=="namespace" {native_name(name,true)} else {member_name(name,top_level)});
             }
             if tool["type"] == "namespace" {
                 tool["tools"] = declarations(tool["tools"].as_array().unwrap(), false).into();
@@ -279,18 +293,56 @@ pub(super) fn parse(value: &Value) -> Result<Vec<Value>> {
         .as_array()
         .ok_or_else(|| invalid("tools 必须是数组。"))?;
     validate_custom(tools)?;
-    let normalized = crate::protocol_tools::parse(&json!(functions(tools)))?;
+    let mut registrations = functions(tools);
+    // Validate dotted Responses names through a safe surrogate. The native
+    // protocol itself retains its original identifier rules.
+    fn prepare(batch: &mut [Value]) -> Result<()> {
+        for tool in batch {
+            if tool["type"] == "function" {
+                if tool["strict"] == true {
+                    tool["strict"] = json!(false);
+                }
+                if let Some(name) = tool["name"].as_str().filter(|n| n.contains('.')) {
+                    if name.len() > 128
+                        || !name.split('.').all(|s| {
+                            !s.is_empty()
+                                && s.bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                        })
+                    {
+                        return Err(invalid("函数名无效。"));
+                    }
+                    // A dot cannot occur in the native alphabet. Use a
+                    // temporary valid name only for shared schema checks.
+                    tool["name"] = json!(alias(name));
+                }
+            } else if let Some(nested) = tool.get_mut("tools").and_then(Value::as_array_mut) {
+                prepare(nested)?;
+            }
+        }
+        Ok(())
+    }
+    prepare(&mut registrations)?;
+    let normalized = crate::protocol_tools::parse(&Value::Array(registrations))?;
     Ok(restore_custom(normalized, tools))
 }
 
 fn validate_custom(tools: &[Value]) -> Result<()> {
     for tool in tools {
+        if let Some(action) = client_actions::definition(tool) {
+            action.validate(tool)?;
+        }
         match tool["type"].as_str() {
+            Some("mcp") => {
+                return Err(invalid(
+                    "远程 MCP 需要同组支持该协议的 API Key 直连账户，或由客户端注册 MCP 函数。",
+                ));
+            }
             Some("web_search") => super::search::validate(tool)?,
             Some("tool_search") => {
                 if tool["execution"] != "client" {
                     return Err(invalid(
-                        "当前原生适配支持 execution=client 的 tool_search；服务端工具搜索尚未开放。",
+                        "原生线路支持 execution=client 的 tool_search，服务端工具搜索需要支持该协议的 API Key 直连账户。",
                     ));
                 }
                 if !tool["parameters"].is_null() && !tool["parameters"].is_object() {
@@ -299,6 +351,12 @@ fn validate_custom(tools: &[Value]) -> Result<()> {
             }
             Some("namespace") => {
                 if let Some(members) = tool["tools"].as_array() {
+                    if members
+                        .iter()
+                        .any(|m| client_actions::definition(m).is_some())
+                    {
+                        return Err(invalid("电脑、终端和补丁工具应在工具目录顶层声明。"));
+                    }
                     validate_custom(members)?;
                 }
             }
@@ -333,12 +391,17 @@ fn restore_custom(normalized: Vec<Value>, original: &[Value]) -> Vec<Value> {
         .into_iter()
         .zip(original)
         .map(|(mut tool, original)| {
-            if original["type"] == "web_search" {
+            if original["type"] == "web_search" || client_actions::definition(original).is_some() {
                 tool = original.clone();
             } else if original["type"] == "custom" || original["type"] == "tool_search" {
                 tool = original.clone();
                 if tool["description"].is_null() {
                     tool["description"] = json!("");
+                }
+            } else if tool["type"] == "function" {
+                tool["name"] = original["name"].clone();
+                if original["strict"] == true {
+                    tool["strict"] = json!(true);
                 }
             } else if tool["type"] == "namespace" {
                 tool["tools"] = restore_custom(
@@ -356,7 +419,9 @@ pub(super) fn functions(tools: &[Value]) -> Vec<Value> {
     tools
         .iter()
         .map(|tool| {
-            if tool["type"] == "web_search" {
+            if let Some(action)=client_actions::definition(tool) {
+                action.function(tool)
+            } else if tool["type"] == "web_search" {
                 json!({"type":"web_search"})
             } else if tool["type"]=="tool_search" {
                 json!({"type":"function","name":SEARCH_NAME,"description":tool["description"],"strict":false,
@@ -400,25 +465,32 @@ pub(super) fn functions(tools: &[Value]) -> Vec<Value> {
 
 /// Later declarations update only the named namespace members, not its other tools.
 pub(super) fn resolve(top_level: &[Value], history: &[Value]) -> Result<Vec<Value>> {
+    // Request::parse has already normalized and validated the top-level catalog.
     let mut tools = top_level.to_vec();
+    let mut merged = false;
     for item in history {
         if item["type"] == "additional_tools" || item["type"] == "tool_search_output" {
             merge(&mut tools, parse(&item["tools"])?);
+            merged = true;
         }
     }
+    if !merged {
+        return Ok(tools);
+    }
     // Enforce the combined count and schema constraints, not just each individual batch.
-    parse(&json!(tools))
+    parse(&Value::Array(tools))
 }
 
 fn merge(tools: &mut Vec<Value>, incoming: Vec<Value>) {
+    fn key(tool: &Value) -> std::borrow::Cow<'_, str> {
+        match tool["name"].as_str() {
+            Some(name) => name.into(),
+            None => format!("@{}", tool["type"].as_str().unwrap_or("")).into(),
+        }
+    }
     for tool in incoming {
-        let key = |t: &Value| {
-            t["name"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("@{}", t["type"].as_str().unwrap_or("")))
-        };
-        if let Some(old) = tools.iter_mut().find(|old| key(old) == key(&tool)) {
+        let incoming_key = key(&tool);
+        if let Some(old) = tools.iter_mut().find(|old| key(old) == incoming_key) {
             if old["type"] == "namespace" && tool["type"] == "namespace" {
                 merge(
                     old["tools"].as_array_mut().unwrap(),
@@ -467,6 +539,14 @@ pub(super) fn native_history_with_catalog(
         .cloned()
         .flat_map(|mut item| {
             let original_type = item["type"].clone();
+            if let Some(mut call) = client_actions::function_call(&item) {
+                super::events::opaque_fields(&item, &mut call);
+                item = call;
+            } else if client_actions::is_result(&item) {
+                let mut result = client_actions::function_result(&item);
+                super::events::opaque_fields(&item, &mut result);
+                item = result;
+            }
             let original_call = matches!(
                 item["type"].as_str(),
                 Some("function_call" | "custom_tool_call")
@@ -490,7 +570,7 @@ pub(super) fn native_history_with_catalog(
             };
             let mut loaded = None;
             match item["type"].as_str() {
-                Some("compaction_trigger") => return vec![],
+                Some("compaction_trigger") => return [None, None],
                 Some("tool_search_call") if item["execution"] == "client" => {
                     item["type"] = json!("function_call");
                     item["name"] = json!(SEARCH_NAME);
@@ -551,14 +631,13 @@ pub(super) fn native_history_with_catalog(
                         item["namespace"] = json!(native_name(ns, true));
                     }
                     if let Some(name) = item["name"].as_str() {
-                        item["name"] = json!(native_name(name, false));
+                        item["name"] = json!(member_name(name, item["namespace"].is_null()));
                     }
                 }
             }
-            let mut result = vec![item];
-            result.extend(loaded);
-            result
+            [Some(item), loaded]
         })
+        .flatten()
         .collect()
 }
 
@@ -863,6 +942,38 @@ mod tests {
             client_identity(&tools, returned[1]["name"].as_str(), "deferred"),
             Some((None, "deferred".into()))
         );
+    }
+    #[test]
+    fn terminal_and_dotted_aliases_match_history_and_never_shadow_functions() {
+        for name in ["exec_command", "shell_command", "browser.open"] {
+            let tools=parse(&json!([{"type":"function","name":name},{"type":"namespace","name":"functions","description":"local","tools":[{"type":"function","name":name}]}])).unwrap();
+            let registered = native(&tools);
+            let alias = registered[0]["name"].as_str().unwrap();
+            assert_ne!(alias, name);
+            assert_eq!(
+                client_identity(&tools, Some("functions"), alias),
+                Some((None, name.to_owned()))
+            );
+            let history = vec![
+                json!({"type":"function_call","name":name,"call_id":"x","arguments":"{}"}),
+                json!({"type":"function_call_output","name":name,"call_id":"x","output":"done"}),
+            ];
+            for v in native_history_with_catalog(&history, false, &tools) {
+                assert_eq!(v["name"], alias);
+            }
+            let ns = registered[1]["name"].as_str();
+            assert_eq!(
+                client_identity(
+                    &tools,
+                    ns,
+                    registered[1]["tools"][0]["name"].as_str().unwrap()
+                ),
+                Some((Some("functions".into()), name.to_owned()))
+            );
+        }
+        for bad in ["a..b", "a.b!", "a."] {
+            assert!(parse(&json!([{"type":"function","name":bad}])).is_err());
+        }
     }
     #[test]
     fn reserved_names_are_reversible_and_cannot_collide_with_client_aliases() {

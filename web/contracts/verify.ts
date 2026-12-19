@@ -2,14 +2,21 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import {
+  consoleOverviewSchema,
+  clientKeySchema,
+  copiedGroupKeySchema,
+  groupKeysSchema,
+  groupMembersUpdatedSchema,
   installationSchema,
   installationErrorSchema,
   installationCheckedAtSchema,
   runtimeClientSchema,
   managedCodexSchema,
+  accessConfigSchema,
   debugSettingsSchema,
   nativeCapabilitiesSchema,
   modelCatalogSchema,
+  modelMappingsSchema,
   requestContentSchema,
   nativeAffinitySettingsSchema,
   accountMembershipSchema,
@@ -24,6 +31,19 @@ import {
 const cases = <T extends z.ZodType>(schema: T) =>
   z.array(z.object({ name: z.string(), value: schema })).nonempty();
 const corpusSchema = z.object({
+  consoleViews: z.array(consoleOverviewSchema).length(9),
+  editedKey: clientKeySchema.omit({ secret: true }),
+  copiedGroupKey: copiedGroupKeySchema,
+  groupKeys: groupKeysSchema,
+  groupMembersUpdated: groupMembersUpdatedSchema,
+  connectionOnly: z.object({
+    keys: z.tuple([]),
+    baseUrl: z.string(),
+    localBaseUrl: z.string(),
+    lanBaseUrls: z.array(z.string()),
+    networkEndpoints: z.array(z.unknown()),
+    inferenceEnabled: z.boolean(),
+  }),
   overviewInstallation: installationSchema.nullable(),
   installationError: installationErrorSchema,
   installationCheckedAt: installationCheckedAtSchema,
@@ -31,10 +51,12 @@ const corpusSchema = z.object({
   managedCodex: managedCodexSchema,
   modelCatalog: modelCatalogSchema,
   installations: cases(installationSchema),
+  accessSettings: cases(accessConfigSchema),
   debugSettings: cases(debugSettingsSchema),
   requestContents: cases(requestContentSchema),
   affinitySettings: cases(nativeAffinitySettingsSchema),
   operations: z.object({
+    modelMappings: modelMappingsSchema,
     accounts: z
       .array(accountMembershipSchema.extend({ capabilities: nativeCapabilitiesSchema.nullable() }))
       .nonempty(),
@@ -98,6 +120,12 @@ assert.deepEqual(
   new Set(['unknown', 'supported', 'unsupported', 'error']),
 );
 assert.ok(corpus.statistics.some((row) => row.value.records.length === 0));
+assert.ok(
+  corpus.requestPage.records.some(
+    (record) => record.originalModel === 'client-alias' && record.model === 'contract-model',
+  ),
+);
+assert.ok(corpus.requestPage.records.some((record) => record.originalModel === null));
 assert.deepEqual(
   new Set(
     corpus.statistics.flatMap((row) =>

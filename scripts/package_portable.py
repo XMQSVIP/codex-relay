@@ -8,7 +8,7 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from portable_contents import SHARED_FILES, collect_notices, prune_previous_packages
+from portable_contents import SHARED_FILES, prune_previous_packages, verify_payload
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -50,7 +50,7 @@ def imports(path):
 def main():
     binary = ROOT/'target/release/codex-relay.exe'
     assert binary.is_file() and (ROOT/'web/dist/index.html').is_file(), 'Build first'
-    dlls = imports(binary)
+    imports(binary)
     version = json.loads((ROOT/'package.json').read_text(encoding='utf-8'))['version']
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
     name = f'CodexRelay-{version}-windows-x64-{stamp}'
@@ -62,21 +62,22 @@ def main():
         with tempfile.TemporaryDirectory(prefix='.windows-package-', dir=destination) as temporary:
             stage = Path(temporary)/name
             stage.mkdir()
-            dependencies = stage_package(stage, binary, version, stamp, dlls)
+            stage_package(stage, binary)
             with zipfile.ZipFile(pending_archive, 'x', zipfile.ZIP_DEFLATED, compresslevel=9, strict_timestamps=False) as output:
                 for path in sorted(stage.rglob('*')):
                     if path.is_file():
                         output.write(path, (Path(name)/path.relative_to(stage)).as_posix())
+            verify_payload(stage, pending_archive, check_modes=False)
         pending_archive.rename(archive)
     finally:
         pending_archive.unlink(missing_ok=True)
     digest = sha(archive)
     archive.with_suffix('.zip.sha256').write_text(f'{digest}  {archive.name}\n', encoding='ascii')
     prune_previous_packages(destination, archive, 'windows-x64')
-    print(json.dumps({'archive': str(archive), 'bytes': archive.stat().st_size, 'sha256': digest, 'dependencies': dependencies}, indent=2))
+    print(json.dumps({'archive': str(archive), 'bytes': archive.stat().st_size, 'sha256': digest}, indent=2))
 
 
-def stage_package(stage, binary, version, stamp, dlls):
+def stage_package(stage, binary):
     shutil.copy2(binary, stage/'codex-relay.exe')
     shutil.copytree(ROOT/'web/dist', stage/'web/dist')
     for relative in (*SHARED_FILES, '启动中转站.cmd', 'scripts/Open-Relay.ps1'):
@@ -84,15 +85,8 @@ def stage_package(stage, binary, version, stamp, dlls):
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT/relative, dest)
     shutil.copy2(ROOT/'docs/PORTABLE-README.md', stage/'使用说明.md')
-    dependencies = collect_notices(ROOT, stage, 'x86_64-pc-windows-msvc')
     # Use a fresh allowlisted staging folder, never copy data/ or .cache/.
-    files = sorted(p for p in stage.rglob('*') if p.is_file())
     assert not (stage/'data').exists() and not (stage/'.cache').exists()
-    manifest = {'version': version, 'target': 'x86_64-pc-windows-msvc', 'buildUtc': stamp,
-                'staticCrt': True, 'imports': dlls,
-                'files': [{'path': p.relative_to(stage).as_posix(), 'sha256': sha(p), 'size': p.stat().st_size} for p in files]}
-    (stage/'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
-    return dependencies
 
 
 if __name__ == '__main__':

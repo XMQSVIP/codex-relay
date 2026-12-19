@@ -58,11 +58,14 @@ test('reasoning selection and both puzzle shortcuts send immediately without dup
   const dialog = page.getByRole('dialog');
   const effort = dialog.getByRole('combobox', { name: '推理强度', exact: true });
   await expect(effort).toHaveValue('low');
+  await expect(dialog.getByRole('button', { name: '糖果题' })).toHaveAccessibleDescription('正确答案 21');
+  await expect(dialog.getByRole('button', { name: '牛奶题' })).toHaveAccessibleDescription('正确答案 46.24');
   await effort.selectOption('high');
   await dialog.getByRole('button', { name: '糖果题', exact: true }).click();
   await expect.poll(() => bodies.length).toBe(1);
   expect(bodies[0].reasoningEffort).toBe('high');
   const candy = bodies[0].messages[0].content;
+  expect(candy).not.toContain('21');
   expect(candy).toContain('不使用任何外部工具回答以下问题');
   expect(candy).toContain('| 圆形 | 7 | 9 | 8 |');
   expect(candy).toContain('| 五角星形 | 7 | 6 | 4 |');
@@ -79,6 +82,7 @@ test('reasoning selection and both puzzle shortcuts send immediately without dup
   expect(bodies[1].reasoningEffort).toBeNull();
   expect(bodies[1].messages).toHaveLength(1);
   const milk = bodies[1].messages[0].content;
+  expect(milk).not.toContain('46.24');
   expect(milk).toContain('Hardy–Weinberg equilibrium');
   expect(milk).toContain('3 feet and 6 inches');
   expect(milk).toContain('four significant figures');

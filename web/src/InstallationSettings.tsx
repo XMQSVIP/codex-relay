@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Check, CircleAlert, Copy, LoaderCircle, RefreshCw, Terminal } from 'lucide-react';
 import { copyText } from './clipboard';
 import { api } from './api';
-import type { Overview } from './api';
+import type { DiagnosticOverview } from './api';
 import { ManagedCodexSettings } from './ManagedCodexSettings';
 import { InstallationVersions } from './InstallationVersions';
 
@@ -19,7 +19,7 @@ export function InstallationSettings({
   reload,
 }: {
   token: string;
-  data: Overview;
+  data: DiagnosticOverview;
   disabled: boolean;
   reload: () => void;
 }) {
@@ -40,7 +40,7 @@ export function InstallationSettings({
   const [acceptedId, setAcceptedId] = useState<string | null>(null);
   const installation = data.installation;
   const ready = installation && !data.installationError;
-  const clients = data.accounts.flatMap(account => account.clients ?? []);
+  const clients = data.clients;
   const pending = ready ? clients.filter(client =>
     client.appServerSha256 !== installation.appServerSha256 ||
     client.clientInfo.version !== installation.nativeClientInfo?.version
@@ -48,6 +48,13 @@ export function InstallationSettings({
   const running = [...new Set(clients.map(client =>
     client.appServerVersion?.replace(/^codex-cli /, '') ?? '未知版本'
   ))].sort();
+  const agents = new Map<string, number[]>();
+  for (const client of clients) {
+    const agent = client.userAgent?.trim() || '实例未上报 UA';
+    const pids = agents.get(agent);
+    if (pids) pids.push(client.pid);
+    else agents.set(agent, [client.pid]);
+  }
   const preparation = data.jobs.filter((job) => job.kind === 'prepare').at(-1);
   const accepted = data.jobs.find((job) => job.id === acceptedId);
   const waiting = accepted?.state === 'running' || (!!acceptedId && !accepted && data.busy);
@@ -75,7 +82,7 @@ export function InstallationSettings({
 
   const validating = submitting || waiting || preparation?.state === 'running';
   return (
-    <section className="panel runtime-settings" aria-labelledby="installation-title">
+    <section className="runtime-settings" aria-labelledby="installation-title">
       <header className="environment-section-heading">
         <span className="environment-section-icon">
           <Terminal size={20} aria-hidden="true" />
@@ -84,23 +91,31 @@ export function InstallationSettings({
           <h2 id="installation-title">原生运行环境</h2>
           <p>中转站启动原生进程时使用的 Codex 安装。</p>
         </div>
-        {mode !== 'managed' && (
-          <button
-            className="button primary"
-            type="submit"
-            form="installation-form"
-            disabled={busy || (standalone && !codexPath.trim())}
-          >
-            {validating ? (
-              <LoaderCircle size={16} className="spin" aria-hidden="true" />
-            ) : standalone ? (
-              <Check size={16} aria-hidden="true" />
-            ) : (
-              <RefreshCw size={16} aria-hidden="true" />
-            )}
-            {standalone ? '校验并保存路径' : installation ? '重新检测安装' : '检测安装'}
-          </button>
-        )}
+        <div className="runtime-check-actions">
+          {installation && (
+            <small className="runtime-check-time">
+              <span>上次安装校验</span>
+              <span>{data.installationCheckedAt ? new Date(data.installationCheckedAt).toLocaleString() : '尚未校验'}</span>
+            </small>
+          )}
+          {mode !== 'managed' && (
+            <button
+              className="button primary"
+              type="submit"
+              form="installation-form"
+              disabled={busy || (standalone && !codexPath.trim())}
+            >
+              {validating ? (
+                <LoaderCircle size={16} className="spin" aria-hidden="true" />
+              ) : standalone ? (
+                <Check size={16} aria-hidden="true" />
+              ) : (
+                <RefreshCw size={16} aria-hidden="true" />
+              )}
+              {standalone ? '校验并保存路径' : installation ? '重新检测安装' : '检测安装'}
+            </button>
+          )}
+        </div>
       </header>
       <form
         id="installation-form"
@@ -111,7 +126,7 @@ export function InstallationSettings({
         }}
       >
         <div className="runtime-mode-row">
-          <div className="account-field">
+          <div className="compact-select">
             <label htmlFor="installation-mode">运行模式</label>
             <select
               id="installation-mode"
@@ -235,10 +250,6 @@ export function InstallationSettings({
           <dl className="runtime-paths">
             <InstallationVersions installation={installation} />
             <div>
-              <dt>上次安装校验</dt>
-              <dd>{data.installationCheckedAt ? new Date(data.installationCheckedAt).toLocaleString() : '尚未校验'}</dd>
-            </div>
-            <div>
               <dt>运行中的后端</dt>
               <dd>
                 {running.length ? <code>{running.join(' / ')}</code> : '暂无运行实例'}
@@ -247,6 +258,19 @@ export function InstallationSettings({
                     {pending} 个旧实例等待退出。现有请求和工具回调结束后会自动回收。
                   </p>
                 )}
+              </dd>
+            </div>
+            <div>
+              <dt>原生上游 UA</dt>
+              <dd>
+                {!agents.size && '原生实例启动后显示'}
+                {Array.from(agents, ([agent, pids]) => (
+                  <div key={agent}>
+                    <code>{agent}</code>
+                    {clients.length > 1 && <small> · PID {pids.join('、')}</small>}
+                  </div>
+                ))}
+                <p className="runtime-pending">由运行实例初始化时上报，不含 API Key 直连请求。</p>
               </dd>
             </div>
             {pathFields

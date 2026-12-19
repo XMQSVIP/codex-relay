@@ -60,6 +60,28 @@ pub fn clean_env(command: &mut Command, isolated: bool) {
     command.env("NO_PROXY", format!("{no_proxy},127.0.0.1,localhost,::1"));
 }
 
+fn configure_desktop_environment(command: &mut Command, originator: &str) {
+    // A GUI launch has no terminal. Let app-server detect that and generate
+    // its own User-Agent, independent of the shell that launched the relay.
+    for key in [
+        "TERM",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+        "COLORTERM",
+        "WT_SESSION",
+        "ITERM_SESSION_ID",
+        "ITERM_PROFILE",
+        "KITTY_WINDOW_ID",
+        "GHOSTTY_RESOURCES_DIR",
+        "GNOME_TERMINAL_SCREEN",
+        "KONSOLE_VERSION",
+        "VTE_VERSION",
+    ] {
+        command.env_remove(key);
+    }
+    command.env("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", originator);
+}
+
 impl Backend {
     pub(crate) async fn start_test_chat(
         installation: &Installation,
@@ -286,7 +308,7 @@ impl Backend {
         catalog: Option<&Path>,
         private_session: bool,
     ) -> Result<Self> {
-        let client_info = installation.client_info()?;
+        let client_info = installation.runtime_client_info()?;
         let executable = installation
             .app_server_executable
             .canonicalize()
@@ -377,12 +399,15 @@ impl Backend {
             ]);
         }
         clean_env(&mut command, isolated);
+        configure_desktop_environment(&mut command, &client_info.name);
         proxy.apply(&mut command).await?;
         if let Some(home) = home {
             command.env("CODEX_HOME", home);
         }
         platform::hide(&mut command);
         crate::process_tree::ProcessTree::configure(&mut command);
+        // Preparation may have overlapped a failed installation check.
+        crate::installation::check_worker(installation, None)?;
         let mut child = command.spawn().map_err(|e| {
             crate::desktop_process::io_error("BACKEND_SPAWN", "启动原生 app-server", e)
         })?;
@@ -410,7 +435,7 @@ impl Backend {
         } else {
             Rpc::from_io(child.stdout.take().unwrap(), child.stdin.take().unwrap())
         };
-        let initialized = match rpc.initialize(client_info).await {
+        let initialized = match rpc.initialize(&client_info).await {
             Ok(value) => value,
             Err(error) => {
                 rpc.close();
@@ -424,7 +449,7 @@ impl Backend {
             endpoint,
             token,
             user_agent: initialized["userAgent"].as_str().map(str::to_owned),
-            client_info: client_info.clone(),
+            client_info,
             installation: installation.clone(),
             executable,
             child: Mutex::new(child),
@@ -559,6 +584,22 @@ pub async fn unused_port() -> Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_environment_replaces_shell_identity_for_native_children() {
+        let mut command = Command::new("unused");
+        command.env("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "other");
+        command.env("TERM", "dumb").env("TERM_PROGRAM", "iTerm.app");
+        configure_desktop_environment(&mut command, "Codex Desktop");
+        let env: std::collections::HashMap<_, _> = command.as_std().get_envs().collect();
+        assert_eq!(
+            env[std::ffi::OsStr::new("CODEX_INTERNAL_ORIGINATOR_OVERRIDE")],
+            Some(std::ffi::OsStr::new("Codex Desktop"))
+        );
+        for key in ["TERM", "TERM_PROGRAM", "WT_SESSION", "VTE_VERSION"] {
+            assert_eq!(env[std::ffi::OsStr::new(key)], None);
+        }
+    }
 
     #[test]
     fn child_proxy_bypass_survives_case_insensitive_windows_environment() {

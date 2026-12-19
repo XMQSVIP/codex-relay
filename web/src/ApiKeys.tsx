@@ -1,18 +1,20 @@
+import { pollWhileVisible } from './pollWhileVisible';
 import { useToast } from './Toast';
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { Copy, KeyRound, LoaderCircle, Plus, Search, Pencil, Pause, Play, ChevronLeft, ChevronRight, ArrowUpDown, Trash2, X, Terminal, Zap } from 'lucide-react';
 import { api } from './api';
 import { copyText } from './clipboard';
-import type { ClientKey, ClientKeys, CreatedClientKey, Operations } from './api';
+import type { ClientKey, ClientKeys, CreatedClientKey, KeyOperations } from './api';
 import { KeyEditor, validKeyConcurrency } from './KeyEditor';
 import { KeyFastMode } from './KeyFastMode';
+import { KeyModels, parseKeyModels } from './KeyModels';
 import type { KeyEditValues } from './KeyEditor';
 import { useQueryState, useQueryNumber } from './navigation';
 import { Tabs } from './ui';
 import { ClientConnection } from './ClientConnection';
 import { KeyUsage } from './KeyUsage';
 import { ApiKeyTransfer } from './ApiKeyTransfer';
-import { keyUsageUnavailable } from './codexConfig';
+import { keyUsageBlock } from './codexConfig';
 
 type KeySortField = 'name' | 'state' | 'createdAt' | 'lastAuthenticatedAt';
 const labels = { active: '已启用', paused: '已暂停', expired: '已过期', revoked: '已撤销' };
@@ -23,8 +25,9 @@ function KeyValue({ value }: { value: string }) {
   return <code title={value}><span className="key-value-start">{value.slice(0, value.length - suffixLength)}</span><span className="key-value-end">{value.slice(value.length - suffixLength)}</span></code>;
 }
 
-export function ApiKeys({ token, operations, refreshVersion, onChange, allowPublicAccess }: { token: string; operations: Operations; refreshVersion: number; onChange: () => void; allowPublicAccess: boolean }) {
+export function ApiKeys({ token, operations, refreshVersion, onChange, allowPublicAccess }: { token: string; operations: KeyOperations; refreshVersion: number; onChange: () => void; allowPublicAccess: boolean }) {
   const [tab] = useQueryState('tab', 'manage');
+  const connectionOnly = tab === 'guide';
   const [data, setData] = useState<ClientKeys | null>(null);
   const [refresh, setRefresh] = useState(0);
   const [loadError, setLoadError] = useState('');
@@ -45,6 +48,14 @@ export function ApiKeys({ token, operations, refreshVersion, onChange, allowPubl
   const [page, setPage] = useQueryNumber('page', 1);
   const [pageSize, setPageSize] = useQueryNumber('size', 20);
   const [editing, setEditing] = useState<ClientKey | null>(null);
+  const [editId, setEditId] = useQueryState('edit', '');
+  useEffect(() => {
+    if (!editId || !data || connectionOnly || editing || createOpen) return;
+    const key = data.keys.find(item => item.id === editId);
+    setEditId('');
+    if (key && (key.state === 'active' || key.state === 'paused')) setEditing(key);
+    else notify('密钥不存在或已失效，无法编辑。', 'error');
+  }, [editId, data, connectionOnly, editing, createOpen, notify, setEditId]);
   const editButton = useRef<HTMLButtonElement | null>(null);
   const [usingKeyId, setUsingKeyId] = useState<string | null>(null);
   const useButton = useRef<HTMLButtonElement | null>(null);
@@ -61,14 +72,14 @@ export function ApiKeys({ token, operations, refreshVersion, onChange, allowPubl
     if (new URLSearchParams(location.search).get('create') === '1') { setCreateOpen(true); createDialog.current?.showModal(); nameInput.current?.focus(); }
   }, []);
   useEffect(() => {
-    const controller = new AbortController(); let timer: ReturnType<typeof setTimeout>;
+    const controller = new AbortController();
     const load = async () => {
-      try { const next = await api<ClientKeys>(token, '/api-keys', undefined, controller.signal); if (!controller.signal.aborted) { setData(next); setLoadError(''); } }
+      try { const next = await api<ClientKeys>(token, connectionOnly ? '/api-keys?connectionOnly=true' : '/api-keys', undefined, controller.signal); if (!controller.signal.aborted) { setData(next); setLoadError(''); } }
       catch (cause) { if (!controller.signal.aborted) setLoadError(cause instanceof Error ? cause.message : '密钥列表加载失败'); }
-      finally { if (!controller.signal.aborted) timer = setTimeout(load, 15000); }
     };
-    void load(); return () => { controller.abort(); clearTimeout(timer); };
-  }, [token, refreshVersion, refresh]);
+    pollWhileVisible(load, 15000, controller.signal);
+    return () => controller.abort();
+  }, [token, refreshVersion, refresh, connectionOnly]);
   useEffect(() => {
     if (!createOpen) return;
     const previous = document.body.style.overflow;
@@ -83,9 +94,8 @@ export function ApiKeys({ token, operations, refreshVersion, onChange, allowPubl
   };
   const availableGroups = operations.groups.filter(item => item.enabled);
   const selectedGroup = group || availableGroups[0]?.id || '';
-  const modelList = [...new Set(models.split(/[\s,，]+/).filter(Boolean))];
-  const validModels = modelList.length <= 32 && modelList.every(model => /^[a-zA-Z0-9._:/-]{1,128}$/.test(model));
-  const valid = name.trim().length > 0 && availableGroups.some(item => item.id === selectedGroup) && validModels && validKeyConcurrency(maxConcurrency);
+  const { models: modelList, error: modelError } = parseKeyModels(models);
+  const valid = name.trim().length > 0 && availableGroups.some(item => item.id === selectedGroup) && !modelError && validKeyConcurrency(maxConcurrency);
   const busy = Boolean(pending) || operations.draining;
   const filtered = (data?.keys ?? []).filter(key => key.state !== 'revoked' && (filter === 'all' || key.state === filter) && [key.name, key.prefix, operations.groups.find(group => group.id === key.groupId)?.name ?? ''].some(value => value.toLocaleLowerCase().includes(search.toLocaleLowerCase())));
   filtered.sort((a, b) => {
@@ -150,13 +160,13 @@ export function ApiKeys({ token, operations, refreshVersion, onChange, allowPubl
         <th scope="col" aria-sort={sort.field === 'state' ? sort.asc ? 'ascending' : 'descending' : 'none'}><button onClick={() => sortBy('state')}>状态<ArrowUpDown size={13} /></button></th><th scope="col">分组</th><th scope="col">调用方并发</th>
         <th scope="col" aria-sort={sort.field === 'createdAt' ? sort.asc ? 'ascending' : 'descending' : 'none'}><button onClick={() => sortBy('createdAt')}>创建时间<ArrowUpDown size={13} /></button></th>
         <th scope="col" aria-sort={sort.field === 'lastAuthenticatedAt' ? sort.asc ? 'ascending' : 'descending' : 'none'}><button onClick={() => sortBy('lastAuthenticatedAt')}>最近鉴权<ArrowUpDown size={13} /></button></th><th scope="col">操作</th></tr></thead>
-        <tbody>{rows.map(key => { const usageUnavailable = keyUsageUnavailable(key); return <Fragment key={key.id}><tr>
+        <tbody>{rows.map(key => { const block = keyUsageBlock(key); const usageUnavailable = block?.message; return <Fragment key={key.id}><tr>
           <td data-label="名称" className="key-name-cell"><strong className="key-table-name">{key.name}{key.fastMode ? <span className="key-fast-mode-icon" role="img" aria-label="已开启强制快速模式" title="已开启强制快速模式"><Zap size={14} aria-hidden="true" /></span> : null}</strong><small title={key.models.join('、')}>{key.models.length ? key.models.join('、') : '不限制模型 ID'}</small>{key.expiresAt !== null ? <small>到期：{time(key.expiresAt)}</small> : null}</td>
           <td data-label="API Key" className="key-secret-cell"><div className="key-table-secret"><KeyValue value={key.secret ?? key.prefix} /><button className="icon-action" aria-label={`复制${key.name}完整密钥`} title={key.secret ? '复制完整密钥' : '密钥内容不可用'} disabled={!key.secret} onClick={() => key.secret && void copy(key.secret, '密钥')}><Copy size={16} aria-hidden="true" /></button></div>{!key.secret ? <small>密钥内容不可用</small> : null}</td>
           <td data-label="状态" className="key-state-cell"><span className={`key-state ${key.state}`}>{labels[key.state]}</span></td><td data-label="分组"><span className="key-group-badge">{operations.groups.find(item => item.id === key.groupId)?.name ?? '分组已删除'}</span>{operations.groups.some(item => item.id === key.groupId && !item.enabled) ? <small>分组已暂停</small> : null}</td>
           <td data-label="调用方并发"><span className="key-limit-value">{key.maxConcurrency || '∞'}</span><small>{key.maxConcurrency ? '个执行请求' : '不单独限制'}</small></td><td data-label="创建时间" className="key-table-date">{time(key.createdAt)}</td><td data-label="最近鉴权" className="key-table-date">{time(key.lastAuthenticatedAt)}</td>
           <td data-label="操作" className="key-actions-cell"><div className="key-table-actions">
-            <button type="button" className="icon-action key-use-button" aria-label={`使用密钥：${key.name}`} aria-haspopup="dialog" aria-describedby={usageUnavailable ? `key-usage-reason-${key.id}` : undefined} title={usageUnavailable || '使用密钥'} disabled={busy || !!usageUnavailable} onClick={event => { useButton.current = event.currentTarget; setUsingKeyId(key.id); setConfirm(null); }}><Terminal size={16} aria-hidden="true" /></button>
+            <button type="button" className="icon-action key-use-button" aria-label={`使用密钥：${key.name}`} aria-haspopup="dialog" aria-describedby={usageUnavailable ? `key-usage-reason-${key.id}` : undefined} title={usageUnavailable || '使用密钥'} disabled={busy || !!block} onClick={event => { useButton.current = event.currentTarget; setUsingKeyId(key.id); setConfirm(null); }}><Terminal size={16} aria-hidden="true" /></button>
             {['active','paused'].includes(key.state) ? <><button className="icon-action" title="编辑密钥" aria-label={`编辑${key.name}`} aria-haspopup="dialog" disabled={busy} onClick={event => { editButton.current = event.currentTarget; setEditing(key); setConfirm(null); }}><Pencil size={16} aria-hidden="true" /></button><button className="icon-action" title={key.state === 'active' ? '暂停密钥' : '启用密钥'} aria-label={`${key.state === 'active' ? '暂停' : '启用'}${key.name}`} disabled={busy} onClick={() => void change(key, key.state === 'active' ? 'paused' : 'active')}>{key.state === 'active' ? <Pause size={16} /> : <Play size={16} />}</button></> : null}<button className="icon-action destructive" title="删除密钥" aria-label={`删除${key.name}`} disabled={busy} onClick={() => { setConfirm(key.id); setEditing(null); }}><Trash2 size={16} aria-hidden="true" /></button></div>
             {usageUnavailable ? <small id={`key-usage-reason-${key.id}`} className="key-usage-unavailable">{usageUnavailable}</small> : null}
           </td>
@@ -173,7 +183,7 @@ export function ApiKeys({ token, operations, refreshVersion, onChange, allowPubl
       <form className="key-form" aria-busy={pending === 'create'} onSubmit={e => { e.preventDefault(); void create(); }}>
         <label htmlFor="key-name">密钥名称</label><input id="key-name" ref={nameInput} required maxLength={60} value={name} onChange={e => setName(e.target.value)} placeholder="例如：开发客户端" disabled={busy} />
         <label htmlFor="key-group">授权分组</label><select id="key-group" value={selectedGroup} onChange={e => setGroup(e.target.value)} disabled={busy || !availableGroups.length}>{!availableGroups.length ? <option value="">请先启用一个分组</option> : availableGroups.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select>
-        <label htmlFor="key-models">允许的模型 ID（选填）</label><textarea id="key-models" value={models} onChange={e => setModels(e.target.value)} placeholder="留空不限制模型 ID，由上游判断是否支持" rows={3} maxLength={4128} aria-describedby="key-model-help" disabled={busy} /><p id="key-model-help" className="helper">留空不单独限制模型；填写时最多 32 个确切 ID，以逗号或换行分隔。</p>
+        <KeyModels id="key-models" value={models} error={modelError} onChange={setModels} disabled={busy} />
         <p className="helper">新密钥长期有效，可随时暂停或删除。</p>
         <KeyFastMode value={fastMode} disabled={busy} onChange={setFastMode} />
         <label htmlFor="key-concurrency">调用方并发上限</label><input id="key-concurrency" type="number" min={0} max={256} step={1} required value={Number.isNaN(maxConcurrency) ? '' : maxConcurrency} onChange={e => setMaxConcurrency(e.target.valueAsNumber)} aria-invalid={!validKeyConcurrency(maxConcurrency)} aria-describedby="key-concurrency-help" disabled={busy} /><p id="key-concurrency-help" className="helper">0 表示不单独限制，最高 256。达到上限后进入有界等待队列；不同 Key 独立计数；实际执行仍受服务总容量和实例容量约束。</p>

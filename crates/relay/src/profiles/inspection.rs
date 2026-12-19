@@ -48,6 +48,7 @@ impl Profiles {
         let mut worker = slot.lock().await;
         if let Some(backend) = worker.as_ref() {
             require_idle(backend)?;
+            crate::installation::check_worker(&backend.installation, None)?;
         }
         super::warm::stop_owned(&mut worker).await?;
         let installation = installation::read_with_refresh().await?;
@@ -180,6 +181,7 @@ impl Profiles {
         let mut worker = slot.lock().await;
         if let Some(backend) = worker.as_ref() {
             require_idle(backend)?;
+            crate::installation::check_worker(&backend.installation, None)?;
         }
         super::warm::stop_owned(&mut worker).await?;
         let installation = installation::read_with_refresh().await?;

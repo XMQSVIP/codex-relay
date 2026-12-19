@@ -21,7 +21,7 @@ PR 和 `main` 的源码回归由独立的 `.github/workflows/checks.yml` 执行�
 
 构建前核对根目录和管理台 `package.json`、Rust package 与 `Cargo.lock` 中的项目版本；版本标签必须精确等于 `v<项目版本>`，不一致时直接失败。可在本地运行 `python scripts/check_versions.py --ref refs/tags/v0.2.7` 验证。发布任务下载全部平台产物后重新校验 ZIP 的 SHA-256，通过后才上传 Release。
 
-工作流安装 Node.js 24、项目指定的 pnpm、Python 3.12 和稳定 Rust，使用锁文件安装依赖并重新构建 release。Windows 使用静态 CRT；macOS 使用 arm64 架构并检查系统动态库依赖、执行权限和临时签名。macOS 包适用于 Apple Silicon，不生成 Intel 包；最低 macOS 版本记录在包内 `manifest.json`。Linux 使用 musl 静态链接，不依赖构建机的 glibc 版本；打包时检查 ELF 架构和静态依赖，包含前台启动器与 systemd 模板。
+工作流安装 Node.js 24、项目指定的 pnpm、Python 3.12 和稳定 Rust，使用锁文件安装依赖并重新构建 release。Windows 使用静态 CRT；macOS 使用 arm64 架构并检查系统动态库依赖、执行权限和临时签名。macOS 包适用于 Apple Silicon，不生成 Intel 包；最低 macOS 版本在打包日志中输出。Linux 使用 musl 静态链接，不依赖构建机的 glibc 版本；打包时检查 ELF 架构和静态依赖，包含前台启动器与 systemd 模板。
 
 只有完成打包和解压启动验证的产物才会上传。验证覆盖隔离目录启动、管理页面、空账户和密钥、重复启动及服务退出（Linux 还检查管理令牌、SIGTERM 和同目录重启）；不安装官方 Codex、不登录、不发送模型请求。每个架构独立运行，一个失败不会取消其他架构；同一分支的新推送会取消该架构的旧打包任务。Release 发布任务串行执行，开始上传后不因新推送而取消。
 

@@ -95,8 +95,20 @@ impl Rpc {
         }
         let id = uuid::Uuid::new_v4().to_string();
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        let message = json!({"id":id,"method":method,"params":params});
-        let bytes = serde_json::to_vec(&message)?.len();
+        // Serialize exactly once, after location alignment and before registering
+        // the pending request. The writer sends the same bytes we checked here.
+        #[derive(serde::Serialize)]
+        struct Envelope<'a> {
+            id: &'a str,
+            method: &'a str,
+            params: Value,
+        }
+        let message = serde_json::to_string(&Envelope {
+            id: &id,
+            method,
+            params,
+        })?;
+        let bytes = message.len();
         if bytes > super::MAX_BYTES {
             return Err(Error::new(
                 "RPC_SIZE",
@@ -146,7 +158,7 @@ impl Rpc {
             .await?;
         self.inner
             .outgoing
-            .try_send(json!({"method":"initialized"}))
+            .try_send(json!({"method":"initialized"}).to_string())
             .map_err(|_| Error::new("RPC_CLOSED", "原生连接已关闭。"))?;
         Ok(response)
     }

@@ -250,3 +250,79 @@ async fn queued_bytes_follow_pending_entries_on_cancel_drop_dispatch_and_shutdow
     active.complete(Ok(())).unwrap();
     assert_eq!(ops.snapshot()["queued"], 0);
 }
+
+#[tokio::test]
+async fn saturated_feature_route_does_not_hide_a_later_eligible_waiter() {
+    use crate::operations::{ApiKeyCreate, DEFAULT_GROUP};
+    let dir = tempfile::tempdir().unwrap();
+    let ops = Operations::open(dir.path()).unwrap();
+    let search = Uuid::new_v4();
+    let text = Uuid::new_v4();
+    ops.register_accounts(&[(search, "search".into()), (text, "text".into())])
+        .unwrap();
+    let revision = || ops.snapshot()["revision"].as_u64().unwrap();
+    for account in [search, text] {
+        let route = serde_json::from_value(serde_json::json!({
+            "id":"test","model":"m","baseUrl":"http://127.0.0.1:9/v1","auth":"none",
+            "forwardHeaders":[],"requiredHeaders":[],"mcpServers":[]
+        }))
+        .unwrap();
+        ops.set_inference_route(account, revision(), Some(route))
+            .unwrap();
+    }
+    ops.set_disabled_features(text, revision(), vec![Feature::WebSearch])
+        .unwrap();
+    let key = ops
+        .create_api_key(ApiKeyCreate {
+            fast_mode: false,
+            name: "test".into(),
+            group_id: DEFAULT_GROUP,
+            models: vec![],
+            expires_in_days: None,
+            max_concurrency: 0,
+        })
+        .unwrap();
+    let access = ops.authenticate_api_key(&key.secret).unwrap();
+    let hold = |account| {
+        ops.begin(Some(account), None, "management", "check", true)
+            .unwrap()
+    };
+    let busy = hold(search);
+    let other = hold(text);
+    let submit = |id, features| {
+        ops.acquire_inference(
+            &access,
+            RoutingRequest {
+                id,
+                model: "m".into(),
+                features,
+                ..Default::default()
+            },
+        )
+    };
+    let first = Uuid::new_v4();
+    let last = Uuid::new_v4();
+    let mut a = Box::pin(submit(first, vec![Feature::WebSearch]));
+    let mut b = Box::pin(submit(Uuid::new_v4(), vec![Feature::WebSearch]));
+    let mut c = Box::pin(submit(last, vec![]));
+    assert!(futures_util::poll!(&mut a).is_pending());
+    assert!(futures_util::poll!(&mut b).is_pending());
+    assert!(futures_util::poll!(&mut c).is_pending());
+    other.complete(Ok(())).unwrap();
+    assert_eq!(
+        Operations::first_eligible(&ops.inner.lock().unwrap()),
+        Some(last)
+    );
+    let lease = c.await.unwrap();
+    assert_eq!(lease.account_id, Some(text));
+    busy.complete(Ok(())).unwrap();
+    assert_eq!(
+        Operations::first_eligible(&ops.inner.lock().unwrap()),
+        Some(first)
+    );
+    assert!(futures_util::poll!(&mut b).is_pending());
+    assert_eq!(a.await.unwrap().account_id, Some(search));
+    assert_eq!(b.await.unwrap().account_id, Some(search));
+    lease.complete(Ok(())).unwrap();
+    assert_eq!(ops.snapshot()["queued"], 0);
+}

@@ -2,7 +2,7 @@ import { useToast } from './Toast';
 import { useState } from 'react';
 import { InstallationSettings } from './InstallationSettings';
 import { api } from './api';
-import type { AccessConfig, Overview } from './api';
+import type { AccessConfig, SettingsOverview } from './api';
 import { AccessSettingsPage } from './AccessSettings';
 import { ConnectionSettings } from './ConnectionSettings';
 import { RequestDebug } from './RequestDebug';
@@ -22,7 +22,7 @@ export function SystemSettings({
   onAccessSaved,
 }: {
   token: string;
-  data: Overview;
+  data: SettingsOverview;
   tab: string;
   reload: () => void;
   startJob: (kind: string) => void;
@@ -46,7 +46,7 @@ export function SystemSettings({
       setPending(false);
     }
   };
-  const preparation = data.jobs.filter((job) => job.kind === 'prepare').at(-1);
+  const preparation = data.view === 'diagnostics' ? data.jobs.filter((job) => job.kind === 'prepare').at(-1) : undefined;
   return (
     <>
       <div
@@ -72,7 +72,7 @@ export function SystemSettings({
         />
       </div>
 
-      {currentTab === 'connection' ? (
+      {currentTab === 'connection' && data.view === 'connection' ? (
         <div className="connection-settings-width connection-settings-content">
           <ConnectionSettings
             operations={data.operations}
@@ -90,25 +90,24 @@ export function SystemSettings({
       {currentTab === 'security' ? (
         <AccessSettingsPage token={token} onSaved={onAccessSaved} />
       ) : null}
-      {currentTab === 'diagnostics' ? (
+      {data.view === 'diagnostics' ? (
         <div className="environment-page environment-width">
-          <header className="environment-heading">
-            <div>
-              <h2>环境与诊断</h2>
-              <p>配置原生运行环境，按需检查本机连接与协议。</p>
-            </div>
-            <a className="text-button" href="?view=accounts">
-              管理账户与接入
-            </a>
-          </header>
           <div className="environment-layout">
             <div className="environment-main">
-              <InstallationSettings
-                token={token}
-                data={data}
-                disabled={pending || data.operations.draining || !data.operations.storageHealthy}
-                reload={reload}
-              />
+              <div className="panel">
+                <header className="settings-panel-header">
+                  <h2>环境与诊断</h2>
+                  <a className="text-button" href="?view=accounts">
+                    管理账户与接入
+                  </a>
+                </header>
+                <InstallationSettings
+                  token={token}
+                  data={data}
+                  disabled={pending || data.operations.draining || !data.operations.storageHealthy}
+                  reload={reload}
+                />
+              </div>
               <Diagnostics data={data} disabled={pending || data.busy} startJob={startJob} />
             </div>
             <aside className="environment-tools" aria-label="调试工具与检查记录">

@@ -13,6 +13,8 @@ export const formatDuration = (ms: number | null | undefined) => ms == null ? '�
 const cacheRate = (r: RequestRecord) => r.cachedInputTokens == null || !r.inputTokens ? '未知' : `${(r.cachedInputTokens / r.inputTokens * 100).toLocaleString('zh-CN', { maximumFractionDigits: 1 })}%`;
 const date = (ms: number) => new Date(ms).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 const action = (r: RequestRecord) => actions[r.action] ?? r.action;
+const mapped = (r: RequestRecord) => r.kind === 'inference' && r.originalModel && r.model && r.originalModel !== r.model;
+const modelLabel = (r: RequestRecord) => mapped(r) ? `${r.originalModel} → ${r.model}` : r.model ?? action(r);
 const effort = (r: RequestRecord) => r.reasoningEffort === 'default' ? '默认' : r.reasoningEffort ?? '—';
 const serviceModes: Record<string, string> = { priority: '快速模式', fast: '快速模式', ultrafast: '超快速模式', default: '普速', auto: '自动', flex: 'Flex', scale: 'Scale' };
 const isFastTier = (tier: string | null | undefined) => tier === 'priority' || tier === 'fast' || tier === 'ultrafast';
@@ -39,7 +41,16 @@ export function RequestRows({ records, onOpen }: { records: RequestRecord[]; onO
   return <tbody>{records.map(r => <tr key={r.id}>
     <td className="record-key"><strong title={r.keyName ?? r.keyId ?? undefined}>{r.keyName ?? (r.keyId ? `${r.keyId.slice(0, 8)}…` : '后台操作')}</strong><small>{requestKinds[r.kind] ?? r.kind}</small></td>
     <td className="record-account"><strong title={r.accountName ?? undefined}>{r.accountName ?? (r.kind === 'inference' ? '未分配账户' : '全局操作')}</strong><small title={r.groupName ?? undefined}>{r.groupName ?? '—'}</small></td>
-    <td className="record-model"><strong title={r.kind === 'inference' ? '请求模型' : undefined}>{r.model ?? action(r)}<RequestFastMode record={r} /></strong>{r.kind === 'inference' && r.responseModel && r.responseModel !== r.model ? <small className="record-response-model" title={`实际响应模型：${r.responseModel}`}><CornerDownRight size={13} aria-hidden="true" /><span><span className="visually-hidden">实际响应模型：</span>{r.responseModel}</span></small> : null}</td>
+    <td className="record-model">
+      <strong title={mapped(r) ? `模型映射：${modelLabel(r)}` : r.kind === 'inference' ? '请求模型' : undefined}>
+        {modelLabel(r)}<RequestFastMode record={r} />
+      </strong>
+      {r.kind === 'inference' && r.responseModel && r.responseModel !== r.model ? (
+        <small className="record-response-model" title={`实际响应模型：${r.responseModel}`}>
+          <CornerDownRight size={13} aria-hidden="true" /><span><span className="visually-hidden">实际响应模型：</span>{r.responseModel}</span>
+        </small>
+      ) : null}
+    </td>
     <td className="record-effort" data-label="推理强度" title={r.reasoningEffort === 'default' ? '请求未指定推理强度，使用原生配置或模型默认值' : undefined}>{r.kind === 'inference' ? effort(r) : '—'}{r.kind === 'inference' && r.subagentKind ? <span className="record-subagent" role="img" title={`子代理请求：${r.subagentKind}`} aria-label={`子代理请求：${r.subagentKind}`}><Bot size={14} aria-hidden="true" /></span> : null}</td>
     <td className="record-connection">
       <div className="record-endpoint" data-label="端点"><code>{r.endpoint ?? (r.kind === 'inference' ? '未知' : '—')}</code></div>
@@ -79,7 +90,8 @@ export function RequestDetailsDialog({ token, record: r, close }: { token: strin
   ];
   const fields = [
     ['密钥名称', r.keyName], ['Key ID', r.keyId], ['账户', r.accountName], ['分组', r.groupName],
-    ['请求模型', r.model], ['实际响应模型', r.responseModel ?? (r.kind === 'inference' ? '未记录' : null)], ['推理强度', effort(r)], ['请求服务模式', r.kind === 'inference' ? serviceMode(r.serviceTier) : '—'], ['实际服务模式', r.kind !== 'inference' ? '—' : r.responseServiceTier && r.responseServiceTier !== 'auto' ? serviceMode(r.responseServiceTier) : '未确认（上游未返回实际等级）'], ['User-Agent', r.userAgent], ['操作', action(r)], ['请求时间', date(r.startedAt)], ['请求 ID', r.id],
+    ...(mapped(r) ? [['原始请求模型', r.originalModel], ['映射后模型', r.model]] : [['请求模型', r.model]]),
+    ['实际响应模型', r.responseModel ?? (r.kind === 'inference' ? '未记录' : null)], ['推理强度', effort(r)], ['请求服务模式', r.kind === 'inference' ? serviceMode(r.serviceTier) : '—'], ['实际服务模式', r.kind !== 'inference' ? '—' : r.responseServiceTier && r.responseServiceTier !== 'auto' ? serviceMode(r.responseServiceTier) : '未确认（上游未返回实际等级）'], ['User-Agent', r.userAgent], ['操作', action(r)], ['请求时间', date(r.startedAt)], ['请求 ID', r.id],
     ['端点', r.endpoint], ['上游', transportLabel(r.upstreamTransport)], ['接入', transportLabel(r.clientTransport)],
     ['响应类型', responseMode(r)],
     ['账户调度', r.scheduling ? schedulingModes[r.scheduling.mode] ?? r.scheduling.mode : '未知'],
@@ -90,7 +102,7 @@ export function RequestDetailsDialog({ token, record: r, close }: { token: strin
     ['交付记录', r.deliveryStatus ? delivery[r.deliveryStatus] ?? r.deliveryStatus : null],
   ];
   return <dialog ref={dialog} className="request-detail-dialog" aria-labelledby={`${id}-heading`} aria-describedby={`${id}-timing`} onCancel={event => { event.preventDefault(); dismiss(); }}>
-    <div className="request-detail-heading"><div><h2 id={`${id}-heading`}>请求详情</h2><p>{r.model ?? action(r)} <span className={`record-status ${r.status}`}>{requestStatuses[r.status] ?? r.status}</span></p></div><button ref={closeButton} className="icon-action" type="button" aria-label="关闭请求详情" onClick={dismiss}><X size={18} aria-hidden="true" /></button></div>
+    <div className="request-detail-heading"><div><h2 id={`${id}-heading`}>请求详情</h2><p>{modelLabel(r)} <span className={`record-status ${r.status}`}>{requestStatuses[r.status] ?? r.status}</span></p></div><button ref={closeButton} className="icon-action" type="button" aria-label="关闭请求详情" onClick={dismiss}><X size={18} aria-hidden="true" /></button></div>
     <div className="request-detail-body dialog-body">
       <dl className="request-timing">{metrics.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
       <p id={`${id}-timing`} className="request-timing-note">首响从进入调度统计到首个有效输出（文本、推理摘要或工具调用），包含排队；模型首响从提交模型请求到首个有效输出（文本、推理摘要或工具调用），不含本地排队和提交前准备；总耗时到服务端执行结算，包含排队、执行与清理。尚未记录的用量与耗时显示“—”或“未知”。</p>

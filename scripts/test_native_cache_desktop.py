@@ -30,7 +30,22 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
             body = json.loads(data)
             # Controlled wire variants prove native-equivalent settings also
             # match. Response/history cases use the unmodified official client.
-            if case == "settings_null":
+            if case in ("parallel", "serial_violation"):
+                # The installed client may default to false. Send the same two
+                # model calls with each policy and verify both outcomes.
+                body["parallel_tool_calls"] = case == "parallel"
+            elif case == "compact_replay":
+                # SDKs often omit output-only defaults on input. Preserve IDs,
+                # ciphertext, function arguments and nonempty annotations.
+                for item in body["input"]:
+                    if item["type"] == "function_call" or item.get("role") == "assistant":
+                        if item.get("status") == "completed":
+                            item.pop("status")
+                        for part in item.get("content", []):
+                            for field in ("annotations", "logprobs"):
+                                if part.get(field) == []:
+                                    part.pop(field)
+            elif case == "settings_null":
                 body["reasoning"].pop("effort", None)
                 body["text"].pop("verbosity", None)
                 if ingress:
@@ -146,6 +161,21 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
             while time.monotonic() < deadline:
                 message = native.receive(max(.1, deadline - time.monotonic()))
                 if message.get("method") == "turn/completed" and message["params"]["threadId"] == thread:
+                    if case == "serial_violation":
+                        assert message["params"]["turn"]["status"] == "failed", message
+                        assert len(ingress) == len(model_wire) == 1
+                        frames = [json.loads(line[6:]) for line in ingress[0]["response"].splitlines()
+                                  if line.startswith("data: {")]
+                        assert frames[-1]["type"] == "response.failed"
+                        error = frames[-1]["response"]["error"]
+                        assert error["code"] == "UPSTREAM_INVALID_RESPONSE"
+                        assert "parallel_tool_calls=false" in error["message"]
+                        assert "audit-parallel" not in ingress[0]["response"]
+                        assert "audit-parallel" not in callbacks
+                        evidence = {"case": case, "status": "passed", "model_requests": len(model_wire),
+                                    "extra_call_blocked": True}
+                        (work / "desktop-result.json").write_text(json.dumps(evidence), encoding="utf-8")
+                        return evidence
                     assert message["params"]["turn"]["status"] == "completed", message
                     break
             else:
@@ -163,6 +193,9 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
         print(json.dumps(evidence), flush=True)
         expected_calls = 4 if case in TOOL_CASES else 3
         assert len(ingress) == len(model_wire) == len(records) == expected_calls, evidence
+        if case == "compact_replay":
+            assert [event["nativeReuseReason"] for event in preflights] == [
+                "no_candidate", "reused_tool", "reused_thread", "reused_thread"]
         if case == "persistent":
             for incoming, outgoing in zip(ingress, model_wire):
                 original, forwarded = incoming["body"], outgoing["body"]

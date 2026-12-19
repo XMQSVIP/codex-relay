@@ -123,18 +123,23 @@ pub(crate) async fn report() -> Value {
         ),
         (
             "forcedToolChoice",
-            "unsupported",
-            "Existing requests fall back to auto; parameter handling is recorded",
+            "adapted",
+            "Restrict the dynamic catalog and reject missing or mismatched calls",
+        ),
+        (
+            "clientActions",
+            "adapted",
+            "Computer, preview, local shell and patch actions use typed client callbacks",
         ),
         (
             "parallelToolControl",
-            "unsupported",
-            "No reliable caller-controlled native mapping",
+            "adapted",
+            "False blocks additional client calls. Native scheduling remains provider-controlled",
         ),
         (
             "functionStrict",
-            "unsupported",
-            "Dynamic function registration uses non-strict schemas",
+            "adapted",
+            "Local JSON Schema validation before function call delivery",
         ),
         (
             "maxOutputTokens",
@@ -159,7 +164,7 @@ pub(crate) async fn report() -> Value {
         (
             "serverToolSearch",
             "unsupported",
-            "Native dynamic tool RPC exposes no server-search registration",
+            "Hosted search requires an authorized direct Responses provider. Native requests support client tool search",
         ),
         (
             "customGrammarEnforcement",

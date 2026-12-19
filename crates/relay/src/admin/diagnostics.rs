@@ -4,9 +4,15 @@ use super::AdminState;
 use crate::{
     desktop,
     error::{Error, Result},
-    installation, probe,
+    installation,
+    operations::ConsoleView,
+    probe,
 };
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{
+    Json,
+    extract::{Query, State},
+    http::StatusCode,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::Ordering};
@@ -28,13 +34,64 @@ pub(super) async fn start_desktop(State(state): State<Arc<AdminState>>) -> Resul
 pub(super) async fn stop_desktop(State(state): State<Arc<AdminState>>) -> Json<Value> {
     Json(state.desktop_control.stop().await)
 }
-pub(super) async fn overview(State(state): State<Arc<AdminState>>) -> Result<Json<Value>> {
-    let (accounts, installation, automatic_proxy, desktop) = tokio::join!(
-        state.profiles.list(),
-        installation::read(),
-        crate::app_server_proxy::ProxyConfig::automatic_view(),
-        async { state.desktop_control.status() }
-    );
+#[derive(Deserialize)]
+pub(super) struct OverviewQuery {
+    view: Option<ConsoleView>,
+}
+
+pub(super) async fn overview(
+    State(state): State<Arc<AdminState>>,
+    Query(query): Query<OverviewQuery>,
+) -> Result<Json<Value>> {
+    let view = query.view;
+    let mut result = json!({"version":env!("CARGO_PKG_VERSION")});
+    if let Some(view) = view {
+        result["view"] = json!(view);
+    }
+    if view.is_none() || view == Some(ConsoleView::Accounts) {
+        let (accounts, automatic_proxy) = tokio::join!(
+            state.profiles.list(),
+            crate::app_server_proxy::ProxyConfig::automatic_view()
+        );
+        if view.is_some() {
+            result["accountCount"] = accounts.len().into();
+        }
+        result["accounts"] = json!(accounts);
+        result["automaticProxy"] = json!(automatic_proxy);
+    } else {
+        result["accountCount"] = state.profiles.account_count().await.into();
+    }
+    if view == Some(ConsoleView::Accounts) {
+        result["installationReady"] = installation::read().await.is_ok().into();
+    }
+    if view == Some(ConsoleView::Diagnostics) {
+        result["clients"] = json!(state.profiles.diagnostic_clients().await);
+    }
+    if view.is_none() || view == Some(ConsoleView::Diagnostics) {
+        add_diagnostics(&state, &mut result).await;
+    }
+    if let Some(view) = view {
+        result["operations"] = tokio::task::spawn_blocking(move || {
+            let mut snapshot = state.operations.console_snapshot(view);
+            if view == ConsoleView::History {
+                snapshot["responseBindings"] = state.responses.snapshot();
+            }
+            snapshot
+        })
+        .await
+        .map_err(|_| Error::new("OPERATIONS_STORAGE", "管理快照读取任务失败。"))?;
+    } else {
+        // The unfiltered endpoint is also used by external management clients.
+        result["implementation"] = json!("rust");
+        result["inferenceEnabled"] = state.operations.has_inference_routes().into();
+        result["operations"] = state.read_operations_snapshot().await?;
+    }
+    Ok(Json(result))
+}
+
+async fn add_diagnostics(state: &AdminState, result: &mut Value) {
+    let installation = installation::read().await;
+    let desktop = state.desktop_control.status();
     let mut reports = serde_json::Map::new();
     for kind in ["shared", "inspect-provider", "doctor"] {
         if let Ok(bytes) = tokio::fs::read(format!(".cache/rust-{kind}-probe.json")).await {
@@ -51,7 +108,14 @@ pub(super) async fn overview(State(state): State<Arc<AdminState>>) -> Result<Jso
             state.profiles.native_path_in_use(directory)
         });
     let installation_error = match &installation {
-        Ok(install) => installation::validation_error(install),
+        Ok(install) => installation::validation_error(install).map(|mut error| {
+            if installation::reuse_only(install) {
+                error
+                    .message
+                    .push_str(" 临时故障期间仅复用已验证的可用实例，最长 30 分钟。");
+            }
+            error
+        }),
         Err(error) if error.code != "LAUNCH_CONFIG" => Some(error.clone()),
         Err(_) => None,
     };
@@ -65,10 +129,14 @@ pub(super) async fn overview(State(state): State<Arc<AdminState>>) -> Result<Jso
             .map(|(_, at)| *at)
             .or_else(|| install.prepared_at.as_u64())
     });
-    let operations = state.read_operations_snapshot().await?;
-    Ok(Json(
-        json!({"implementation":"rust","version":env!("CARGO_PKG_VERSION"),"inferenceEnabled":state.operations.has_inference_routes(),"installation":installation.ok(),"installationCheckedAt":checked_at,"installationError":installation_error,"managedCodex":managed_codex,"automaticProxy":automatic_proxy,"desktop":desktop,"accounts":accounts,"operations":operations,"jobs":state.jobs.lock().await.clone(),"reports":reports,"busy":state.busy.load(Ordering::SeqCst)}),
-    ))
+    result["installation"] = json!(installation.ok());
+    result["installationCheckedAt"] = json!(checked_at);
+    result["installationError"] = json!(installation_error);
+    result["managedCodex"] = json!(managed_codex);
+    result["desktop"] = desktop;
+    result["jobs"] = json!(*state.jobs.lock().await);
+    result["reports"] = Value::Object(reports);
+    result["busy"] = state.busy.load(Ordering::SeqCst).into();
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

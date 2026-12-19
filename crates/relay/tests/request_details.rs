@@ -34,6 +34,14 @@ async fn desktop_history_effort_is_recorded_before_native_dispatch() {
         )
         .unwrap();
     let app = router(state.clone(), temp.path().join("web"));
+    state
+        .operations
+        .set_model_mappings(
+            state.operations.snapshot()["revision"].as_u64().unwrap(),
+            serde_json::from_value(json!([{"source":"test-model","target":"native-target"}]))
+                .unwrap(),
+        )
+        .unwrap();
     for (context, expected) in [(json!("all_turns"), "high"), (Value::Null, "low")] {
         let body = json!({"model":"test-model","reasoning":{"effort":"low","context":context},"input":[
             {"role":"user","content":"synthetic prompt"},
@@ -64,6 +72,9 @@ async fn desktop_history_effort_is_recorded_before_native_dispatch() {
             .find(|row| row["id"] == id)
             .unwrap();
         assert_eq!(row["reasoningEffort"], expected);
+        assert_eq!(row["originalModel"], "test-model");
+        assert_eq!(row["model"], "native-target");
+        assert!(row["scheduling"].is_null());
     }
 }
 
@@ -334,6 +345,7 @@ fn both_model_settlement_paths_exclude_preparation_but_preserve_total_first_resp
     let ops = Operations::open(temp.path()).unwrap();
     for record in stats(&ops)["records"].as_array().unwrap() {
         assert_eq!(record["model"], "requested-model");
+        assert!(record["originalModel"].is_null());
         assert_eq!(record["responseModel"], "actual-model");
         assert_eq!(record["responseServiceTier"], "default");
         assert_eq!(record["firstDeltaMs"], 100);
@@ -531,5 +543,77 @@ fn model_latency_never_falls_back_to_admission_and_survives_failed_results() {
                 assert_eq!(record["firstResponseMs"], json!(first));
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn model_mapping_survives_queue_dispatch_cancellation_and_restart() {
+    use codex_relay::operations::RoutingRequest;
+    let temp = tempfile::tempdir().unwrap();
+    let ops = Operations::open(temp.path()).unwrap();
+    let rev = || ops.snapshot()["revision"].as_u64().unwrap();
+    let account = Uuid::new_v4();
+    ops.register_accounts(&[(account, "mapped".into())])
+        .unwrap();
+    let provider = serde_json::from_value(json!({
+        "id":"fixture","model":"B","baseUrl":"http://127.0.0.1:9/v1","auth":"none",
+        "forwardHeaders":[],"requiredHeaders":[],"mcpServers":[]
+    }))
+    .unwrap();
+    ops.set_inference_route(account, rev(), Some(provider))
+        .unwrap();
+    ops.set_global(rev(), 1).unwrap();
+    let key = ops
+        .create_api_key(
+            serde_json::from_value(json!({"name":"test","groupId":DEFAULT_GROUP})).unwrap(),
+        )
+        .unwrap();
+    let access = ops.authenticate_api_key(&key.secret).unwrap();
+    let held = ops.acquire(None, None, "diagnostic", "held").await.unwrap();
+    let pending = |id| {
+        ops.acquire_inference(
+            &access,
+            RoutingRequest {
+                id,
+                model: "B".into(),
+                original_model: Some("A".into()),
+                ..Default::default()
+            },
+        )
+    };
+    let cancelled_id = Uuid::new_v4();
+    let mut cancelled = Box::pin(pending(cancelled_id));
+    assert!(futures_util::poll!(&mut cancelled).is_pending());
+    ops.cancel_queued(cancelled_id).unwrap();
+    assert_eq!(cancelled.await.err().unwrap().code, "REQUEST_CANCELLED");
+    let id = Uuid::new_v4();
+    let mut next = Box::pin(pending(id));
+    assert!(futures_util::poll!(&mut next).is_pending());
+    let row = |ops: &Operations, id: Uuid| {
+        stats(ops)["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id.to_string())
+            .unwrap()
+            .clone()
+    };
+    let queued = row(&ops, id);
+    assert_eq!(queued["status"], "queued");
+    assert_eq!(queued["originalModel"], "A");
+    assert!(queued["scheduling"].is_null());
+    held.complete(Ok(())).unwrap();
+    let active = next.await.unwrap();
+    let running = row(&ops, id);
+    assert_eq!(running["originalModel"], "A");
+    assert!(running["scheduling"]["mode"].is_string());
+    assert!(running["scheduling"].get("originalModel").is_none());
+    active.complete(Ok(())).unwrap();
+    drop(ops);
+    let ops = Operations::open(temp.path()).unwrap();
+    for record_id in [id, cancelled_id] {
+        let record = row(&ops, record_id);
+        assert_eq!(record["originalModel"], "A");
+        assert_eq!(record["model"], "B");
     }
 }

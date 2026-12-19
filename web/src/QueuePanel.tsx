@@ -1,9 +1,10 @@
+import { pollWhileVisible } from './pollWhileVisible';
 import { useToast } from './Toast';
 import { useEffect, useState } from 'react';
 import { ArrowLeft, ArrowRight, Clock3, LoaderCircle, RefreshCw, X } from 'lucide-react';
 import { api } from './api';
 import { useQueryState, useQueryNumber } from './navigation';
-import type { Operations, QueueSnapshot } from './api';
+import type { QueueOperations, QueueSnapshot } from './api';
 
 const actions: Record<string, string> = {
   responses: '文本推理', inspect_route: '读取模型路由',
@@ -14,7 +15,7 @@ const actions: Record<string, string> = {
 };
 
 export function QueuePanel({ token, operations, refreshVersion, onChange }: {
-  token: string; operations: Operations; refreshVersion: number; onChange: () => void;
+  token: string; operations: QueueOperations; refreshVersion: number; onChange: () => void;
 }) {
   const [group, setGroup] = useQueryState('groupId', '');
   const [page, setPage] = useQueryNumber('page', 1);
@@ -28,7 +29,6 @@ export function QueuePanel({ token, operations, refreshVersion, onChange }: {
 
   useEffect(() => {
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
     setData(null); setLoading(true);
     const query = new URLSearchParams({ page: String(page) });
     if (group) query.set('groupId', group);
@@ -43,11 +43,11 @@ export function QueuePanel({ token, operations, refreshVersion, onChange }: {
       } catch (error) {
         if (!controller.signal.aborted) setLoadError(error instanceof Error ? error.message : '队列读取失败');
       } finally {
-        if (!controller.signal.aborted) { setLoading(false); timer = setTimeout(load, 2000); }
+        if (!controller.signal.aborted) setLoading(false);
       }
     };
-    void load();
-    return () => { controller.abort(); clearTimeout(timer); };
+    pollWhileVisible(load, 2000, controller.signal);
+    return () => controller.abort();
   }, [token, group, page, refresh, refreshVersion]);
 
   const cancel = async (id: string) => {

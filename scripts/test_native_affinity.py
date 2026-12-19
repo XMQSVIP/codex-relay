@@ -7,12 +7,21 @@ from pathlib import Path
 def check_affinity(work, base, key, request, pool, wait, seen, unblock, wire, account_id):
     group = "00000000-0000-0000-0000-000000000000"
     second = request("/api/accounts", {"name": "affinity-second", "nativeConfig": True})["id"]
+    # The harness already enabled the first route. Re-enabling it during
+    # prewarming races its maintenance lease and can return HTTP 429.
+    ops = request("/api/operations")
+    request(f"/api/accounts/{second}/route", {"revision": ops["revision"], "enabled": True})
     for account in (account_id, second):
-        ops = request("/api/operations")
-        request(f"/api/accounts/{account}/route", {"revision": ops["revision"], "enabled": True})
         ops = request("/api/operations")
         request(f"/api/accounts/{account}/policy", {"revision": ops["revision"], "enabled": True,
                 "groupIds": [group], "maxConcurrency": 1})
+
+    def both_ready():
+        events = (work / "gateway.log").read_text(encoding="utf-8").splitlines()
+        ready = {json.loads(line)["accountId"] for line in events if '"event":"native_standby_ready"' in line}
+        return {account_id, second} <= ready and request("/api/operations")["active"] == 0
+
+    wait(both_ready)
 
     def records():
         return [row for row in request("/api/statistics")["records"] if row["action"] == "responses"]

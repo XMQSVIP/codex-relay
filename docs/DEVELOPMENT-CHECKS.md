@@ -85,7 +85,7 @@ pnpm test:web account-activation.spec.ts account-login.spec.ts
 `.github/workflows/checks.yml` 在 PR、推送到 `main` 和手动触发时执行：
 
 - Windows、macOS 和 Linux x64 / ARM64 分别运行 `pnpm check:rust` 和 `pnpm test:contracts`，覆盖平台分支及真实管理响应。
-- 同一四平台矩阵先运行 `python scripts/check_versions.py`，核对前后端声明与 Cargo 锁文件版本，并运行版本检查器和通用打包回归；源码归档、许可文件及平台清理规则在 PR 中即可检查。
+- 同一四平台矩阵先运行 `python scripts/check_versions.py`，核对前后端声明与 Cargo 锁文件版本，并运行版本检查器和通用打包回归；源码归档、便携包内容及平台清理规则在 PR 中即可检查。
 - Linux 同时运行 `python3 scripts/test_linux_package.py`，检查静态 ELF、发行文件范围和校验清单。
 - Ubuntu 安装与锁定 Playwright 版本配套的 Chromium 及系统依赖，再运行 `pnpm check:web`。`CI` 环境下禁止提交 `test.only`。
 - 浏览器检查失败时上传 `.cache/ui-tests/`，保留截图、trace 等证据 7 天。

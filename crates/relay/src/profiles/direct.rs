@@ -106,6 +106,7 @@ impl Profiles {
             }
         }
         let model = async {
+            let installation = installation::read_with_refresh().await?;
             let oauth = self.is_oauth(job.account).await?;
             let (slot, mut worker) = tokio::select! {
                 biased;
@@ -121,7 +122,6 @@ impl Profiles {
             };
             if cancel.is_cancelled() { return Err(Error::new("REQUEST_CANCELLED", "请求已取消。")); }
             if let Some(timing) = &mut timing { timing.mark("ingress_queue_and_slot"); }
-            let installation = installation::read_with_refresh().await?;
             // Prepared metadata only: full validation stays in setup/diagnostics.
             let features = match &input {
                 NativeInput::Response {request, history, ..} => request.required_features(history)?,
@@ -158,7 +158,10 @@ impl Profiles {
                         }
                     };
                     reuse = matches && backend.alive().await;
-                    if !reuse { warm::stop_owned(&mut worker).await?; }
+                    if !reuse {
+                        installation::check_replacement(&installation).await?;
+                        warm::stop_owned(&mut worker).await?;
+                    }
                 }
                 let (backend, mut state) = if reuse {
                     let backend = worker.as_ref().unwrap().clone();
@@ -284,8 +287,8 @@ impl Profiles {
             if cancel.is_cancelled() {
                 return Err(Error::new("STREAM_CANCELLED", "请求在实例启动前已取消。"));
             }
-            warm::stop_owned(&mut worker).await?;
             let installation = installation::read_with_refresh().await?;
+            warm::stop_owned(&mut worker).await?;
             let workspace = self.root.join(id.to_string()).join("workspace");
             let directory = tempfile::Builder::new()
                 .prefix("lan-worker-")

@@ -10,7 +10,7 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import type { Job, Overview, Report } from './api';
+import type { Job, DiagnosticOverview, Report } from './api';
 import { InstallationVersions } from './InstallationVersions';
 
 const diagnosticItems = [
@@ -171,7 +171,7 @@ export function Diagnostics({
   pendingKind,
   startJob,
 }: {
-  data: Overview;
+  data: DiagnosticOverview;
   disabled: boolean;
   pendingKind?: string;
   startJob: (kind: string) => void;

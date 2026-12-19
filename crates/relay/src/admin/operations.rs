@@ -104,6 +104,21 @@ pub(super) struct QueueInput {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct ModelMappingsInput {
+    revision: u64,
+    model_mappings: Vec<crate::operations::ModelMapping>,
+}
+pub(super) async fn set_model_mappings(
+    State(state): State<Arc<AdminState>>,
+    Json(input): Json<ModelMappingsInput>,
+) -> Result<Json<Value>> {
+    state
+        .operations
+        .set_model_mappings(input.revision, input.model_mappings)?;
+    Ok(Json(state.operations_snapshot()))
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct NativeAffinityInput {
     revision: u64,
     native_affinity_ttl_hours: u32,
@@ -178,6 +193,26 @@ pub(super) async fn update_group(
     state.operations.save_group(Some(id), input)?;
     Ok(Json(state.operations_snapshot()))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MemberChanges {
+    revision: u64,
+    add: Vec<uuid::Uuid>,
+    remove: Vec<uuid::Uuid>,
+}
+
+pub(super) async fn update_members(
+    State(state): State<Arc<AdminState>>,
+    Path(id): Path<uuid::Uuid>,
+    Json(input): Json<MemberChanges>,
+) -> Result<Json<Value>> {
+    let _setup = state.account_setup.lock().await;
+    state
+        .operations
+        .update_group_members(id, input.revision, &input.add, &input.remove)?;
+    Ok(Json(json!({"ok":true})))
+}
+
 pub(super) async fn delete_group(
     State(state): State<Arc<AdminState>>,
     Path(id): Path<uuid::Uuid>,

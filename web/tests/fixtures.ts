@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import type { Account, AccountPolicy, ClientKey, ModelCatalog, NativeCapabilities, Overview, RequestRecord, Statistics, UsageRanking } from '../src/api';
+import type { AccessConfig, Account, AccountPolicy, ClientKey, ConsoleView, KeyOperations, ModelCatalog, NativeCapabilities, Overview, RequestRecord, Statistics, UsageRanking } from '../src/api';
 
 export const modelCatalog = (): ModelCatalog => ({
   models: ['test-model', 'second-model'].map(slug => ({
@@ -34,7 +34,7 @@ export function overview(count = 3): Overview {
     installationCheckedAt: Date.now(),
     installation: { manuallyConfigured: false, desktopExecutable: 'C:\\Program Files\\Codex\\Codex.exe', archive: 'C:\\Program Files\\Codex\\resources\\app.asar', nativeClientInfo: { name: 'codex_desktop', title: 'Codex Desktop', version: '26.1209.22210' }, appServerVersion: 'codex-cli 0.177.1', appServerExecutable: 'C:\\Program Files\\Codex\\resources\\codex.exe', appServerSha256: 'fixture' },
     desktop: { state: 'stopped' }, accounts, jobs: [], reports: {},
-    operations: { revision: 1, globalLimit: count * 5, globalLimitAuto: true, manualGlobalLimit: 5, accountCapacity: count * 5, active: 0, queued: 1, queueLimit: 64, queueTimeoutSeconds: 30, nativeAffinityTtlHours: 24, storageHealthy: true, draining: false, retentionDays: 30, groups: [{ id: groupId, name: '默认分组', enabled: true, active: 0, queued: 1, memberCount: count }, { id: '20000000-0000-0000-0000-000000000001', name: '开发测试', enabled: true, active: 0, queued: 0, memberCount: 0 }], accounts: policies },
+    operations: { revision: 1, globalLimit: count * 5, globalLimitAuto: true, manualGlobalLimit: 5, accountCapacity: count * 5, active: 0, queued: 1, queueLimit: 64, queueTimeoutSeconds: 30, nativeAffinityTtlHours: 24, modelMappings: [], storageHealthy: true, draining: false, retentionDays: 30, groups: [{ id: groupId, name: '默认分组', enabled: true, active: 0, queued: 1, memberCount: count }, { id: '20000000-0000-0000-0000-000000000001', name: '开发测试', enabled: true, active: 0, queued: 0, memberCount: 0 }], accounts: policies },
   };
 }
 
@@ -102,21 +102,54 @@ function statisticsSummary(records: RequestRecord[]): Statistics['summary'] {
     cacheHitRate: cachedInputTokens != null && cacheKnownInputTokens ? cachedInputTokens / cacheKnownInputTokens : null };
 }
 
+export function keyOperations(ops: Overview['operations']): KeyOperations {
+  const {revision, queued, storageHealthy, draining} = ops;
+  return {revision, queued, storageHealthy, draining,
+    groups: ops.groups.map(({id,name,enabled})=>({id,name,enabled})),
+    accounts: ops.accounts.map(({groupIds,enabled,deleting,route})=>({groupIds,enabled,deleting:!!deleting,model:route?.model ?? null}))};
+}
+
+function menuSnapshot(data: Overview, view: ConsoleView) {
+  const base = {view, version:data.version, accountCount:data.accounts.length};
+  const {groups,accounts,responseBindings,modelMappings,...capacity} = data.operations;
+  const {revision, queued, storageHealthy, draining} = capacity;
+  const status = {revision, queued, storageHealthy, draining};
+  const labels = groups.map(({id,name})=>({id,name}));
+  switch (view) {
+    case 'accounts': return {...base,accounts:data.accounts,automaticProxy:data.automaticProxy,installationReady:!!data.installation,operations:{...capacity,groups,accounts,modelMappings}};
+    case 'groups': return {...base,operations:{...status, groups, accounts:accounts.map(({id,name,groupIds,enabled,route,maxConcurrency,active,queued,deleting})=>({id,name,groupIds,enabled,configured:!!route,maxConcurrency,active,queued,deleting:!!deleting}))}};
+    case 'keys': return {...base,operations:keyOperations(data.operations)};
+    case 'history': return {...base,operations:{...capacity,groups:labels,accounts:accounts.map(({id,name,groupIds})=>({id,name,groupIds})),responseBindings}};
+    case 'queue': return {...base,operations:{...status,groups:labels}};
+    case 'connection': return {...base,operations:{...capacity,modelMappings}};
+    case 'guide':
+    case 'security': return {...base,operations:status};
+    case 'diagnostics': {
+      const {desktop,installation,installationError,installationCheckedAt,managedCodex,busy,jobs,reports} = data;
+      return {...base,operations:status,clients:data.accounts.flatMap(a=>a.clients ?? []),desktop,installation,installationError,installationCheckedAt,managedCodex,busy,jobs,reports};
+    }
+  }
+}
+
 export async function mockConsole(page: Page, options: { count?: number; emptyRecords?: boolean; emptyKeys?: boolean; longNames?: boolean } = {}) {
   const logins = new Map<string, unknown>();
   const data = overview(options.count ?? 3);
   if (options.longNames) data.accounts[0].name = '超长账户名称'.repeat(8);
-  const key: ClientKey = { id: '30000000-0000-0000-0000-000000000001', name: '开发客户端', prefix: 'cr_fixture', secret: 'cr_test_secret_only_for_fixture', groupId, models: [], state: 'active', createdAt: Date.now(), expiresAt: null, lastAuthenticatedAt: null, revision: 1, maxConcurrency: 0 };
+  const key: ClientKey = { id: '30000000-0000-0000-0000-000000000001', name: '开发客户端', prefix: 'cr_fixture', secret: 'cr_test_secret_only_for_fixture', groupId, models: [], state: 'active', createdAt: Date.now(), expiresAt: null, lastAuthenticatedAt: null, revision: 1, maxConcurrency: 0, fastMode: false };
   const keys = options.emptyKeys ? [] : [key];
   const resetAutomation = new Map<string, { enabled: boolean; revision: number; pendingRequest: null }>();
-  const records: RequestRecord[] = options.emptyRecords ? [] : [{ id: '40000000-0000-0000-0000-000000000001', startedAt: Date.now(), kind: 'inference', action: 'responses', accountId: nativeId, accountName: '本机 Codex', groupId, groupName: '默认分组', status: 'succeeded', durationMs: 1500, totalMs: 1500, waitMs: 50, errorCode: null, responseServiceTier: null, endpoint: '/v1/responses', clientTransport: 'sse', upstreamTransport: 'native', model: 'test-model', inputTokens: 100, outputTokens: 25, cachedInputTokens: 50, firstResponseMs: 250, firstDeltaMs: 200, streaming: true, keyId: key.id, keyName: key.name, reasoningEffort: 'default', userAgent: 'fixture-sdk/1.0' }];
-  const state = { debug: { enabled: false, revision: 0 }, data, keys, records, queue: true, writes: [] as { path: string; body: any }[], offline: false, overviewCalls: 0, statisticsQueries: [] as URLSearchParams[], expired: false, conflict: false };
+  const records: RequestRecord[] = options.emptyRecords ? [] : [{ id: '40000000-0000-0000-0000-000000000001', startedAt: Date.now(), kind: 'inference', action: 'responses', accountId: nativeId, accountName: '本机 Codex', groupId, groupName: '默认分组', status: 'succeeded', durationMs: 1500, totalMs: 1500, waitMs: 50, errorCode: null, responseServiceTier: null, endpoint: '/v1/responses', clientTransport: 'sse', upstreamTransport: 'native', model: 'test-model', inputTokens: 100, outputTokens: 25, cachedInputTokens: 50, firstResponseMs: 250, firstDeltaMs: 200, streaming: true, keyId: key.id, keyName: key.name, reasoningEffort: 'default', userAgent: 'fixture-sdk/1.0', originalModel: null }];
+  const access: AccessConfig = { passwordEnabled: false, allowPublicAccess: true, userAgentAllowlist: { regex: false, rules: [] } };
+  const state = { access, debug: { enabled: false, revision: 0 }, data, keys, records, queue: true, writes: [] as { path: string; body: any }[], offline: false, overviewCalls: 0, statisticsQueries: [] as URLSearchParams[], expired: false, conflict: false };
   await page.route('**/api/**', async route => {
     const request = route.request(), url = new URL(request.url()), path = url.pathname.slice(4), method = request.method();
     const body = request.postDataJSON();
     const reply = (json: unknown, status = 200) => {
       data.operations.accountCapacity = data.operations.accounts.reduce((sum, account) => sum + account.maxConcurrency, 0);
       data.operations.globalLimit = data.operations.globalLimitAuto ? data.operations.accountCapacity : data.operations.manualGlobalLimit;
+      if (json === data && path === '/overview' && url.searchParams.has('view')) {
+        json = menuSnapshot(data, url.searchParams.get('view') as ConsoleView);
+      }
       return route.fulfill({ json, status });
     };
     if (path === '/session') return reply({ requiresToken: false, passwordEnabled: state.expired, allowPublicAccess: true, authenticated: !state.expired });
@@ -147,9 +180,16 @@ export async function mockConsole(page: Page, options: { count?: number; emptyRe
       return reply(current);
     }
     if (path === '/model-catalog' && method === 'GET') return reply(modelCatalog());
-    if (path === '/api-keys' && method === 'GET') return reply({ keys, baseUrl: 'http://127.0.0.1:4317/v1', localBaseUrl: 'http://127.0.0.1:4317/v1', networkEndpoints: [], inferenceEnabled: !!data.accounts.length });
+    if (path === '/api-keys' && method === 'GET') return reply({ keys: url.searchParams.get('connectionOnly') === 'true' ? [] : keys, baseUrl: 'http://127.0.0.1:4317/v1', localBaseUrl: 'http://127.0.0.1:4317/v1', networkEndpoints: [], inferenceEnabled: !!data.accounts.length });
     if (path === '/api-keys' && method === 'POST') { const created = { ...key, ...body, id: crypto.randomUUID() }; keys.unshift(created); return reply({ key: created, secret: created.secret }, 201); }
-    if (path.startsWith('/api-keys/')) { const item = keys.find(item => path.endsWith(item.id)); if (!item) return reply({}, 404); if (method === 'DELETE') keys.splice(keys.indexOf(item), 1); else Object.assign(item, body, { revision: item.revision + 1 }); return reply(item); }
+    if (path.startsWith('/api-keys/')) {
+      const item = keys.find(item => path.endsWith(item.id));
+      if (!item) return reply({}, 404);
+      if (body.revision !== item.revision) return reply({ error: { code: 'CONFIG_CONFLICT', message: '密钥设置已变化，请重新打开编辑窗口。' } }, 409);
+      if (method === 'DELETE') { keys.splice(keys.indexOf(item), 1); return reply({ deleted: true }); }
+      Object.assign(item, body, { revision: item.revision + 1 });
+      return reply({ ...item, secret: undefined });
+    }
     if (path === '/statistics') {
       state.statisticsQueries.push(url.searchParams);
       const from = Number(url.searchParams.get('from') ?? Date.now() - 86400000), to = Number(url.searchParams.get('to') ?? Date.now());
@@ -213,10 +253,35 @@ export async function mockConsole(page: Page, options: { count?: number; emptyRe
       }
       data.operations.revision++; return reply(data.operations);
     }
+    if (path.startsWith('/groups/') && path.endsWith('/copy')) {
+      const [, , group, , id] = path.split('/');
+      const key = keys.find(k => k.id === id && k.groupId === group && k.state !== 'revoked' && k.revision === body.revision);
+      return key ? reply({secret:key.secret}) : reply({error:{code:'CONFIG_CONFLICT',message:'密钥已变化'}},409);
+    }
+    if (path.startsWith('/groups/') && path.endsWith('/keys')) {
+      return reply({ keys: keys.filter(k => k.groupId === path.split('/')[2] && k.state !== 'revoked').map(({secret, ...summary}) => summary) });
+    }
     if (path === '/groups' || path.startsWith('/groups/')) {
       if (state.conflict) { state.conflict = false; return reply({ error: { code: 'CONFIG_CONFLICT', message: '配置已更新，请重新打开编辑后重试。' } }, 409); }
-      if (path === '/groups') data.operations.groups.push({ id: crypto.randomUUID(), ...body, active: 0, queued: 0, memberCount: 0 });
-      else { const group = data.operations.groups.find(g => path.endsWith(g.id)); if (group) Object.assign(group, body); }
+      const id = path.split('/')[2];
+      if (path === '/groups') {
+        const created = { id: crypto.randomUUID(), name:body.name, enabled:body.enabled, active: 0, queued: 0, memberCount: 0 };
+        data.operations.groups.push(created);
+        data.operations.revision++;
+        return reply({id:created.id},201);
+      }
+      if (path.endsWith('/members')) {
+        if (body.revision !== data.operations.revision) return reply({error:{code:'CONFIG_CONFLICT',message:'配置已更新'}},409);
+        for (const account of data.operations.accounts) {
+          if (body.add.includes(account.id)) account.groupIds.push(id);
+          if (body.remove.includes(account.id)) account.groupIds = account.groupIds.filter(value => value !== id);
+        }
+        for (const group of data.operations.groups) group.memberCount = data.operations.accounts.filter(account => account.groupIds.includes(group.id)).length;
+        data.operations.revision++;
+        return reply({ok:true});
+      }
+      if (method === 'DELETE') data.operations.groups = data.operations.groups.filter(g => g.id !== id);
+      else { const group = data.operations.groups.find(g => path.endsWith(g.id)); if (group) Object.assign(group, {name:body.name,enabled:body.enabled}); }
       data.operations.revision++; return reply(data.operations);
     }
     if (path === '/settings/debug') {
@@ -227,9 +292,20 @@ export async function mockConsole(page: Page, options: { count?: number; emptyRe
       return reply(state.debug);
     }
     if (/^\/requests\/[^/]+\/content$/.test(path)) return reply({ id: path.split('/')[2], request: null, response: null });
-    if (path === '/settings/access') return reply({ passwordEnabled: method === 'GET' ? false : body.passwordEnabled, allowPublicAccess: method === 'GET' ? true : body.allowPublicAccess });
+    if (path === '/settings/access') {
+      if (method === 'POST') {
+        access.passwordEnabled = body.passwordEnabled;
+        access.allowPublicAccess = body.allowPublicAccess;
+        if (body.userAgentAllowlist) access.userAgentAllowlist = body.userAgentAllowlist;
+      }
+      return reply(access);
+    }
     if (path === '/settings/concurrency') { data.operations.globalLimitAuto = body.globalLimitAuto === true; if (!data.operations.globalLimitAuto) data.operations.manualGlobalLimit = body.globalLimit; }
     if (path === '/settings/queue') Object.assign(data.operations, body);
+    if (path === '/settings/model-mappings') {
+      if (body.revision !== data.operations.revision) return reply({ error: { code: 'CONFIG_CONFLICT', message: '配置已更新，请刷新后重试。' } }, 409);
+      data.operations.modelMappings = body.modelMappings;
+    }
     if (path === '/settings/native-affinity') {
       if (state.conflict) { state.conflict = false; return reply({ error: { code: 'CONFIG_CONFLICT', message: '配置已更新，请刷新后重试。' } }, 409); }
       data.operations.nativeAffinityTtlHours = body.nativeAffinityTtlHours;

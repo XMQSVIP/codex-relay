@@ -10,7 +10,7 @@ for (const slow of ['overview', 'metrics'] as const) {
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     const calls = { overview: 0, metrics: 0 };
-    await page.route('**/api/overview', async route => {
+    await page.route('**/api/overview?view=accounts', async route => {
       calls.overview++;
       if (slow === 'overview') await gate;
       await route.fallback();
@@ -49,7 +49,7 @@ for (const failure of ['overview', 'metrics'] as const) {
     const usage = page.locator(`#account-${nativeId} .account-usage-cell strong`);
     await expect(usage).toHaveText('125');
     let failed = true;
-    await page.route(failure === 'overview' ? '**/api/overview' : '**/api/accounts/metrics?*', route => failed
+    await page.route(failure === 'overview' ? '**/api/overview?view=accounts' : '**/api/accounts/metrics?*', route => failed
       ? route.fulfill({ status: 503, json: { error: { code: 'TEMPORARY_ERROR', message: '暂时无法读取' } } })
       : route.fallback());
     await page.getByRole('button', { name: '刷新账号数据', exact: true }).click();

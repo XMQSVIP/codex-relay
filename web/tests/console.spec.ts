@@ -17,6 +17,7 @@ test('navigation, diagnostics links and shared session', async ({ page }) => {
   await expect(page.locator('main h1')).toHaveText('用量统计');
   await page.goto('/?view=settings&tab=diagnostics');
   await expect(page).toHaveURL(/view=settings&tab=diagnostics/);
+  await expect(page.getByRole('link', { name: '关于', exact: true })).toHaveCount(0);
   await expect(page.getByRole('heading', { name: '本机环境检查' })).toBeVisible();
   await expect(page.locator('.desktop-debug')).toHaveAttribute('open', '');
   await expect(page.getByRole('button', { name: '启动桌面调试', exact: true })).toBeVisible();
@@ -121,7 +122,7 @@ test('account scheduling has one settings entry and retries preserve drafts', as
   await expect(page.getByRole('heading', { name: '账户调度', exact: true })).toHaveCount(1);
   await page.getByRole('checkbox', { name: '开发测试', exact: true }).check();
   await page.getByRole('checkbox', { name: '默认分组', exact: true }).uncheck();
-  await page.waitForResponse(response => response.url().endsWith('/api/overview'));
+  await page.waitForResponse(response => response.url().endsWith('/api/overview?view=accounts'));
   await expect(page.getByRole('checkbox', { name: '开发测试', exact: true })).toBeChecked();
   await expect(page.getByRole('checkbox', { name: '默认分组', exact: true })).not.toBeChecked();
   await page.getByRole('button', { name: '保存调度', exact: true }).click();
@@ -233,7 +234,7 @@ for (const allowPublicAccess of [false, true]) {
   test(`guide shows LAN addresses with external access ${allowPublicAccess}`, async ({ page }) => {
     await mockConsole(page);
     await page.route('**/api/session', route => route.fulfill({ json: { requiresToken: false, passwordEnabled: false, allowPublicAccess, authenticated: true } }));
-    await page.route('**/api/api-keys', route => route.fulfill({ json: {
+    await page.route('**/api/api-keys?connectionOnly=true', route => route.fulfill({ json: {
       keys: [], baseUrl: 'http://127.0.0.1:4317/v1', localBaseUrl: 'http://127.0.0.1:4317/v1',
       lanBaseUrls: ['http://192.168.1.20:4317/v1', 'http://10.0.0.20:4317/v1'], networkEndpoints: [], inferenceEnabled: true,
     } }));
@@ -333,7 +334,7 @@ test('polling and manual refresh preserve settings drafts and open dialogs', asy
   await page.getByLabel('同时执行上限', { exact: true }).fill('9');
   await page.getByRole('button', { name: '停止中转站', exact: true }).click();
   await expect(page.getByRole('dialog')).toBeVisible();
-  await page.waitForResponse(response => response.url().endsWith('/api/overview'));
+  await page.waitForResponse(response => response.url().endsWith('/api/overview?view=connection'));
   await expect(page.getByRole('dialog')).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(page.getByLabel('同时执行上限', { exact: true })).toHaveValue('9');

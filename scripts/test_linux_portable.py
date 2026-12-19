@@ -1,5 +1,5 @@
 """Validate Linux ZIP contents, foreground startup, admin auth and graceful SIGTERM."""
-import hashlib
+import struct
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -27,7 +27,7 @@ def extract_verified(archive, destination):
         require(len(names) == len(set(names)), "ZIP 存在重复文件。")
         roots = set()
         root_files = {"codex-relay", "start-linux.sh", "codex-relay.service", "relay.config.json",
-                      "使用说明.md", "manifest.json"}
+                      "使用说明.md"}
         for info in bundle.infolist():
             path = PurePosixPath(info.filename)
             require(not path.is_absolute() and ".." not in path.parts and len(path.parts) >= 2
@@ -35,9 +35,7 @@ def extract_verified(archive, destination):
                     "ZIP 含不安全的路径。")
             require(stat.S_ISREG(info.external_attr >> 16), "ZIP 仅允许普通文件。")
             require((len(path.parts) == 2 and path.name in root_files)
-                    or (len(path.parts) > 3 and path.parts[1:3] == ("web", "dist"))
-                    or (len(path.parts) == 3 and path.parts[1] == "third-party"
-                        and path.name in {"dependencies.json", "LICENSES.txt"}), "ZIP 含非发行文件。")
+                    or (len(path.parts) > 3 and path.parts[1:3] == ("web", "dist")), "ZIP 含非发行文件。")
             require(not ({"data", ".cache", "node_modules", ".git", "__MACOSX"} & set(path.parts))
                     and not path.name.startswith(".env")
                     and path.name not in {"auth.json", "config.toml", ".DS_Store"}
@@ -46,33 +44,20 @@ def extract_verified(archive, destination):
             roots.add(path.parts[0])
         require(len(roots) == 1, "ZIP 必须只有一个顶层文件夹。")
         root = roots.pop()
-        manifest = json.loads(bundle.read(f"{root}/manifest.json"))
-        architecture = manifest.get("architecture")
         from package_linux import TARGETS, check_binary
-        require(architecture in TARGETS and manifest.get("target") == TARGETS[architecture][0]
-                and manifest.get("staticLinked") is True, "Linux 静态发行清单无效。")
-        expected = {f"{root}/manifest.json"}
-        for entry in manifest["files"]:
-            name = f"{root}/{entry['path']}"
-            require(name not in expected, "清单存在重复文件。")
-            expected.add(name)
-            data = bundle.read(name)
-            require(len(data) == entry["size"] and hashlib.sha256(data).hexdigest() == entry["sha256"],
-                    f"文件校验失败：{entry['path']}")
-            mode = stat.S_IMODE(bundle.getinfo(name).external_attr >> 16)
-            required_mode = 0o755 if entry["path"] in {"codex-relay", "start-linux.sh"} else 0o644
-            require(mode == int(entry["mode"], 8) == required_mode, "发行文件权限错误。")
-        required = root_files | {"web/dist/index.html", "third-party/dependencies.json", "third-party/LICENSES.txt"}
-        require({f"{root}/{name}" for name in required} <= expected and set(names) == expected,
-                "ZIP 文件与清单不一致或缺少必要文件。")
-        notices = bundle.read(f"{root}/third-party/LICENSES.txt")
-        packages = json.loads(bundle.read(f"{root}/third-party/dependencies.json"))
-        require(bool(packages), "缺少第三方依赖清单。")
-        for package in packages:
-            for original in package["licenseFiles"]:
-                data = notices[original["offset"]:original["offset"] + original["size"]]
-                require(len(data) == original["size"]
-                        and hashlib.sha256(data).hexdigest() == original["sha256"], "许可原文校验失败。")
+        required = root_files | {"web/dist/index.html"}
+        require({f"{root}/{name}" for name in required} <= set(names), "缺少必要的发行文件。")
+        with bundle.open(f"{root}/codex-relay") as binary:
+            header = binary.read(20)
+        require(len(header) == 20, "ELF 文件头不完整。")
+        machine = struct.unpack_from("<H", header, 18)[0]
+        architecture = next((key for key, (_, cpu) in TARGETS.items() if cpu == machine), None)
+        require(architecture is not None, "Linux 发行包架构无效。")
+        for info in bundle.infolist():
+            relative = PurePosixPath(info.filename).relative_to(root).as_posix()
+            required_mode = 0o755 if relative in {"codex-relay", "start-linux.sh"} else 0o644
+            require(stat.S_IMODE(info.external_attr >> 16) == required_mode, "发行文件权限错误。")
+        require(b'id="root"' in bundle.read(f"{root}/web/dist/index.html"), "管理界面入口无效。")
         require(bundle.testzip() is None, "ZIP CRC 校验失败。")
         # Paths and types are validated before creating anything outside the fresh destination.
         for info in bundle.infolist():
@@ -82,7 +67,7 @@ def extract_verified(archive, destination):
             target.chmod(stat.S_IMODE(info.external_attr >> 16))
     package = destination / root
     check_binary(package / "codex-relay", architecture)
-    return package, manifest
+    return package, TARGETS[architecture][0]
 
 
 def verify_archive(archive):
@@ -91,7 +76,7 @@ def verify_archive(archive):
     # Use disk-backed temp when supplied by the caller; no personal credentials are read.
     with tempfile.TemporaryDirectory(prefix="Codex Linux 验证 空格 ") as temporary:
         directory = Path(temporary)
-        package, manifest = extract_verified(archive, directory)
+        package, target = extract_verified(archive, directory)
         with socket.socket() as port_socket:
             port_socket.bind(("127.0.0.1", 0))
             port = port_socket.getsockname()[1]
@@ -181,7 +166,7 @@ def verify_archive(archive):
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=5)
-    return {"target": manifest["target"], "staticLinked": True, "portableLauncher": True,
+    return {"target": target, "staticLinked": True, "portableLauncher": True,
             "managementAuth": True, "gracefulShutdown": True, "restart": True}
 
 

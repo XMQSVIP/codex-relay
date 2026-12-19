@@ -21,6 +21,19 @@ pub fn inline_image(url: &str) -> Result<usize> {
     {
         return Err(invalid());
     }
+    // The same inline image is checked at admission, normalization, history
+    // accounting and prefix verification. Cache successful validations only,
+    // keyed by the entire data URL including MIME. Never retain image data.
+    use sha2::{Digest, Sha256};
+    use std::sync::Mutex;
+    static VALID: Mutex<std::collections::VecDeque<([u8; 32], usize)>> =
+        Mutex::new(std::collections::VecDeque::new());
+    let hash: [u8; 32] = Sha256::digest(url.as_bytes()).into();
+    if let Ok(entries) = VALID.lock()
+        && let Some((_, bytes)) = entries.iter().find(|(key, _)| *key == hash)
+    {
+        return Ok(*bytes);
+    }
     let bytes = STANDARD.decode(data).map_err(|_| invalid())?;
     let valid = match mime {
         "data:image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
@@ -42,6 +55,12 @@ pub fn inline_image(url: &str) -> Result<usize> {
     limits.max_image_height = Some(8192);
     reader.limits(limits);
     reader.decode().map_err(|_| invalid())?;
+    if let Ok(mut entries) = VALID.lock() {
+        if entries.len() == 64 {
+            entries.pop_front();
+        }
+        entries.push_back((hash, bytes.len()));
+    }
     Ok(bytes.len())
 }
 /// Count encoded bytes without allocating another full request buffer.
@@ -64,11 +83,24 @@ pub fn budget(value: &Value, text_limit: usize) -> Result<bool> {
     Ok(budget_with_size(value, text_limit)?.0)
 }
 pub(crate) fn budget_with_size(value: &Value, text_limit: usize) -> Result<(bool, usize)> {
+    measure(value, std::iter::once(value), text_limit)
+}
+pub(crate) fn history_budget(history: &[Value]) -> Result<bool> {
+    Ok(measure(history, history, BODY_LIMIT)?.0)
+}
+fn measure<'a>(
+    value: &(impl serde::Serialize + ?Sized),
+    roots: impl IntoIterator<Item = &'a Value>,
+    text_limit: usize,
+) -> Result<(bool, usize)> {
     fn walk(v: &Value, media: &mut usize, count: &mut usize, text: &mut usize) -> Result<()> {
         match v {
             Value::Object(map) => {
                 for (k, v) in map {
-                    if (k == "image_url" && map.get("type").is_some_and(|t| t == "input_image"))
+                    if (k == "image_url"
+                        && map
+                            .get("type")
+                            .is_some_and(|t| t == "input_image" || t == "computer_screenshot"))
                         || (k == "url" && map.get("type").is_some_and(|t| t == "image"))
                     {
                         *media += inline_image(
@@ -93,7 +125,9 @@ pub(crate) fn budget_with_size(value: &Value, text_limit: usize) -> Result<(bool
         Ok(())
     }
     let (mut media, mut count, mut text) = (0, 0, 0);
-    walk(value, &mut media, &mut count, &mut text)?;
+    for root in roots {
+        walk(root, &mut media, &mut count, &mut text)?;
+    }
     let bytes = json_size(value)?;
     if media > MEDIA_LIMIT || count > IMAGE_COUNT || text > text_limit || bytes > BODY_LIMIT {
         return Err(Error::new(

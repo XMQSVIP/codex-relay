@@ -1,6 +1,6 @@
 import { useId, useRef } from 'react';
 import { ChevronDown, Settings2 } from 'lucide-react';
-import type { Operations } from '../api';
+import type { HistoryOperations } from '../api';
 import { accountGroupIds } from '../accountMembership';
 import { requestKinds, requestStatuses } from '../RequestRecords';
 import type { StatisticsExtraFilters } from './useStatisticsData';
@@ -18,7 +18,7 @@ export function StatisticsFilters({
   onFilterChange,
   onExtraChange,
 }: {
-  operations: Operations;
+  operations: HistoryOperations;
   filters: Filters;
   id: string;
   open: boolean;

@@ -7,17 +7,50 @@ use crate::{
 };
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-pub(super) async fn api_keys(State(state): State<Arc<AdminState>>) -> Result<Json<Value>> {
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct KeyListQuery {
+    #[serde(default)]
+    connection_only: bool,
+}
+
+pub(super) async fn api_keys(
+    State(state): State<Arc<AdminState>>,
+    Query(query): Query<KeyListQuery>,
+) -> Result<Json<Value>> {
+    let keys = if query.connection_only {
+        Vec::new()
+    } else {
+        state.operations.list_api_keys()?
+    };
     Ok(Json(
-        json!({"keys":state.operations.list_api_keys()?,"baseUrl":state.network_endpoints.first().map(|e|e.base_url.clone()).unwrap_or_else(||format!("{}/v1",state.origin)),"localBaseUrl":format!("{}/v1",state.origin),"lanBaseUrls":crate::network::lan_base_urls(&state.origin),"networkEndpoints":state.network_endpoints,"inferenceEnabled":state.operations.has_inference_routes()}),
+        json!({"keys":keys,"baseUrl":state.network_endpoints.first().map(|e|e.base_url.clone()).unwrap_or_else(||format!("{}/v1",state.origin)),"localBaseUrl":format!("{}/v1",state.origin),"lanBaseUrls":crate::network::lan_base_urls(&state.origin),"networkEndpoints":state.network_endpoints,"inferenceEnabled":state.operations.has_inference_routes()}),
     ))
 }
+pub(super) async fn copy_group_key(
+    State(state): State<Arc<AdminState>>,
+    Path((group, key)): Path<(uuid::Uuid, uuid::Uuid)>,
+    Json(input): Json<RevisionInput>,
+) -> Result<Json<Value>> {
+    let secret = state
+        .operations
+        .group_key_secret(group, key, input.revision)?;
+    Ok(Json(json!({"secret":secret})))
+}
+
+pub(super) async fn group_keys(
+    State(state): State<Arc<AdminState>>,
+    Path(id): Path<uuid::Uuid>,
+) -> Result<Json<Value>> {
+    Ok(Json(json!({"keys":state.operations.group_keys(id)?})))
+}
+
 pub(super) async fn create_api_key(
     State(state): State<Arc<AdminState>>,
     Json(input): Json<ApiKeyCreate>,

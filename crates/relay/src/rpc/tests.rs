@@ -3,9 +3,59 @@ use crate::installation::NativeClientInfo;
 use serde_json::json;
 use std::{sync::atomic::Ordering, time::Duration};
 
+// Decode only when the test consumes the frame so queue backpressure is real.
+struct Frames(mpsc::Receiver<String>);
+
+fn test_rpc() -> (Rpc, Frames) {
+    let (rpc, receiver) = Rpc::new();
+    (rpc, Frames(receiver))
+}
+
+impl Frames {
+    async fn recv(&mut self) -> Option<Value> {
+        self.0
+            .recv()
+            .await
+            .map(|frame| serde_json::from_str(&frame).unwrap())
+    }
+
+    fn try_recv(&mut self) -> std::result::Result<Value, mpsc::error::TryRecvError> {
+        self.0
+            .try_recv()
+            .map(|frame| serde_json::from_str(&frame).unwrap())
+    }
+}
+
+#[tokio::test]
+async fn checked_frame_size_matches_escaped_wire_bytes_before_enqueue() {
+    let (rpc, mut frames) = Rpc::new();
+    let method = "test/size";
+    let prefix = "界\n\"\\";
+    let envelope =
+        json!({"id":uuid::Uuid::nil().to_string(), "method":method,"params":{"text":prefix}});
+    let room = MAX_BYTES - envelope.to_string().len();
+    let params = |len| json!({"text":format!("{prefix}{}", "x".repeat(len))});
+    let error = rpc.request(method, params(room + 1)).await.unwrap_err();
+    assert_eq!(error.code, "RPC_SIZE");
+    assert!(frames.try_recv().is_err());
+    assert!(rpc.inner.pending.lock().unwrap().is_empty());
+
+    let reply = async {
+        let wire = frames.recv().await.unwrap();
+        assert_eq!(wire.len(), MAX_BYTES);
+        let frame: Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(frame["params"], params(room));
+        rpc.receive(&json!({"id":frame["id"],"result":{}}).to_string())
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(rpc.request(method, params(room)), reply);
+    result.unwrap();
+    assert!(rpc.inner.pending.lock().unwrap().is_empty());
+}
+
 struct ReplyBatch {
     rpc: Rpc,
-    outgoing: mpsc::Receiver<Value>,
+    outgoing: Frames,
     access: crate::operations::ClientAccess,
     directory: tempfile::TempDir,
     session: Option<crate::responses::reuse::Session>,
@@ -17,7 +67,7 @@ struct ReplyBatch {
 async fn reply_batch() -> ReplyBatch {
     use crate::responses::{Request, continuation, reuse::Session};
 
-    let (rpc, outgoing) = Rpc::new();
+    let (rpc, outgoing) = test_rpc();
     rpc.enable_client_tools();
     let mut events = rpc.subscribe_thread("thread");
     let tools = json!([{"type":"function","name":"echo"}]);
@@ -77,7 +127,7 @@ async fn reply_batch() -> ReplyBatch {
     for _ in 1..rpc.inner.outgoing.max_capacity() {
         rpc.inner
             .outgoing
-            .try_send(json!({"fixture":true}))
+            .try_send(json!({"fixture":true}).to_string())
             .unwrap();
     }
     ReplyBatch {
@@ -300,7 +350,7 @@ async fn reply_batch_observer_preserves_echoes_output_usage_and_new_callbacks_fo
 
 #[tokio::test]
 async fn blocked_tool_reply_checks_validity_only_after_capacity_is_available() {
-    let (rpc, mut outgoing) = Rpc::new();
+    let (rpc, mut outgoing) = test_rpc();
     let _events = rpc.subscribe();
     rpc.enable_client_tools();
     rpc.receive(&json!({"id":"callback","method":"item/tool/call","params":{"threadId":"t","callId":"call","tool":"echo","arguments":{}}}).to_string()).unwrap();
@@ -308,7 +358,7 @@ async fn blocked_tool_reply_checks_validity_only_after_capacity_is_available() {
     for _ in 0..capacity {
         rpc.inner
             .outgoing
-            .try_send(json!({"fixture":true}))
+            .try_send(json!({"fixture":true}).to_string())
             .unwrap();
     }
     let valid = std::sync::atomic::AtomicBool::new(true);
@@ -349,7 +399,7 @@ async fn blocked_tool_reply_checks_validity_only_after_capacity_is_available() {
 
 #[tokio::test]
 async fn responses_thread_applies_account_location_without_rewriting_fixed_instructions() {
-    let (rpc, mut outgoing) = Rpc::new();
+    let (rpc, mut outgoing) = test_rpc();
     rpc.set_location(Some(crate::account_location::Location {
         timezone: "UTC".into(),
         ..Default::default()
@@ -388,7 +438,7 @@ async fn responses_thread_applies_account_location_without_rewriting_fixed_instr
 
 #[tokio::test]
 async fn checked_submission_revalidates_after_context_injection_without_leaking_pending_rpc() {
-    let (rpc, mut outgoing) = Rpc::new();
+    let (rpc, mut outgoing) = test_rpc();
     rpc.set_location(Some(crate::account_location::Location {
         timezone: "UTC".into(),
         ..Default::default()
@@ -426,7 +476,7 @@ async fn checked_submission_revalidates_after_context_injection_without_leaking_
 
 #[tokio::test]
 async fn shared_threads_isolate_events_callback_cleanup_and_rejection() {
-    let (rpc, mut outgoing) = Rpc::new();
+    let (rpc, mut outgoing) = test_rpc();
     rpc.enable_client_tools();
     let mut first = rpc.subscribe_thread("first");
     let mut second = rpc.subscribe_thread("second");
@@ -473,7 +523,7 @@ async fn shared_threads_isolate_events_callback_cleanup_and_rejection() {
 
 #[tokio::test]
 async fn host_time_callback_returns_unix_seconds_without_downstream_events() {
-    let (rpc, mut messages) = Rpc::new();
+    let (rpc, mut messages) = test_rpc();
     let mut events = rpc.subscribe();
     for id in [json!(17), json!("time-request")] {
         let before = std::time::SystemTime::now()
@@ -499,7 +549,7 @@ async fn host_time_callback_returns_unix_seconds_without_downstream_events() {
 
 #[tokio::test]
 async fn malformed_host_callbacks_cannot_become_downstream_notifications() {
-    let (rpc, mut messages) = Rpc::new();
+    let (rpc, mut messages) = test_rpc();
     let mut events = rpc.subscribe();
     for params in [
         json!(null),
@@ -529,7 +579,7 @@ async fn malformed_host_callbacks_cannot_become_downstream_notifications() {
 
 #[tokio::test]
 async fn auth_refresh_is_private_and_cannot_use_a_different_account() {
-    let (rpc, mut messages) = Rpc::new();
+    let (rpc, mut messages) = test_rpc();
     let mut events = rpc.subscribe();
     rpc.set_auth_refresh(|previous| {
         Box::pin(async move {
@@ -559,7 +609,7 @@ async fn auth_refresh_is_private_and_cannot_use_a_different_account() {
 #[tokio::test]
 async fn initializes_with_native_metadata_and_notifies_only_after_acknowledgment() {
     for enabled in [false, true] {
-        let (rpc, mut messages) = Rpc::new();
+        let (rpc, mut messages) = test_rpc();
         if enabled {
             rpc.set_attestation_provider(|| Box::pin(async { Ok("synthetic-proof".into()) }));
         }
@@ -591,7 +641,7 @@ async fn initializes_with_native_metadata_and_notifies_only_after_acknowledgment
 
 #[tokio::test]
 async fn attestation_proof_is_private_and_preserves_callback_id() {
-    let (rpc, mut messages) = Rpc::new();
+    let (rpc, mut messages) = test_rpc();
     let mut events = rpc.subscribe();
     rpc.set_attestation_provider(|| Box::pin(async { Ok("synthetic-private-proof".into()) }));
     for id in [json!(42), json!("proof-request")] {
@@ -609,7 +659,7 @@ async fn attestation_proof_is_private_and_preserves_callback_id() {
 
 #[tokio::test]
 async fn unavailable_and_invalid_attestation_never_reaches_api_events() {
-    let (rpc, mut messages) = Rpc::new();
+    let (rpc, mut messages) = test_rpc();
     let mut events = rpc.subscribe();
     rpc.receive(r#"{"id":1,"method":"attestation/generate","params":{}}"#)
         .unwrap();
@@ -651,7 +701,7 @@ async fn unavailable_and_invalid_attestation_never_reaches_api_events() {
 
 #[tokio::test]
 async fn attestation_is_bounded_and_cancelled_with_its_connection() {
-    let (rpc, mut messages) = Rpc::new();
+    let (rpc, mut messages) = test_rpc();
     rpc.set_attestation_provider(|| Box::pin(std::future::pending()));
     rpc.receive(r#"{"id":1,"method":"attestation/generate","params":{}}"#)
         .unwrap();
@@ -673,7 +723,7 @@ async fn attestation_is_bounded_and_cancelled_with_its_connection() {
 
 #[tokio::test]
 async fn attestation_timeout_releases_provider_slot() {
-    let (rpc, mut messages) = Rpc::new();
+    let (rpc, mut messages) = test_rpc();
     rpc.set_attestation_provider(|| Box::pin(std::future::pending()));
     rpc.receive(r#"{"id":1,"method":"attestation/generate","params":{}}"#)
         .unwrap();
@@ -688,7 +738,7 @@ async fn attestation_timeout_releases_provider_slot() {
 
 #[tokio::test]
 async fn correlates_out_of_order_responses_and_redacts_errors() {
-    let (rpc, mut messages) = Rpc::new();
+    let (rpc, mut messages) = test_rpc();
     let a = rpc.clone();
     let a = tokio::spawn(async move { a.request("a", json!({})).await });
     let first = messages.recv().await.unwrap();
@@ -706,7 +756,7 @@ async fn correlates_out_of_order_responses_and_redacts_errors() {
 
 #[tokio::test]
 async fn remote_errors_keep_method_code_and_safe_reason_without_replay() {
-    let (rpc, mut messages) = Rpc::new();
+    let (rpc, mut messages) = test_rpc();
     for (native_code, message, expected_code, reason) in [
         (
             -32600,
@@ -749,7 +799,7 @@ async fn remote_errors_keep_method_code_and_safe_reason_without_replay() {
 
 #[tokio::test]
 async fn cancellation_timeout_and_disconnect_release_slots_without_replay() {
-    let (rpc, mut messages) = Rpc::new();
+    let (rpc, mut messages) = test_rpc();
     let task_rpc = rpc.clone();
     let task = tokio::spawn(async move { task_rpc.request("cancel", json!({})).await });
     messages.recv().await.unwrap();
@@ -775,7 +825,7 @@ async fn cancellation_timeout_and_disconnect_release_slots_without_replay() {
 
 #[tokio::test]
 async fn callbacks_are_rejected_and_protocol_failures_close_stdio() {
-    let (rpc, mut messages) = Rpc::new();
+    let (rpc, mut messages) = test_rpc();
     let mut events = rpc.subscribe();
     rpc.receive(r#"{"id":1,"method":"account/chatgptAuthTokens/refresh","params":{"secret":"never-forward"}}"#).unwrap();
     let rejected = messages.recv().await.unwrap();
@@ -805,7 +855,7 @@ async fn callbacks_are_rejected_and_protocol_failures_close_stdio() {
 
 #[tokio::test]
 async fn quota_subscribers_ignore_tokens_and_claim_each_update_only_once() {
-    let (rpc, _messages) = Rpc::new();
+    let (rpc, _messages) = test_rpc();
     let mut first = rpc.subscribe_quota();
     let mut second = rpc.subscribe_quota();
     for _ in 0..600 {

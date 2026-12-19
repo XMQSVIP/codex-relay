@@ -97,7 +97,7 @@ async fn responses_auth_validation_and_storage_are_scoped_before_native_dispatch
     for field in [
         json!({"temperature":0.7}),
         json!({"top_p":0.9}),
-        json!({"tool_choice":"required"}),
+        json!({"tool_choice":"required","tools":[{"type":"function","name":"example"}]}),
         json!({"parallel_tool_calls":false}),
         json!({"background":true}),
         json!({"truncation":"auto"}),
@@ -316,7 +316,7 @@ fn standard_request_preserves_roles_and_validates_unsupported_features() {
         json!({"model":"m","input":"test","tools":[{"type":"function","name":"f","strict":true}]}),
     )
     .unwrap();
-    assert_eq!(r.tools[0]["strict"], false);
+    assert_eq!(r.tools[0]["strict"], true);
 }
 
 #[test]
@@ -334,7 +334,8 @@ fn unsupported_options_are_removed_without_changing_input_or_schemas() {
         "tools":[{"type":"namespace","name":"client","description":"test","future_option":true,
             "tools":[{"type":"function","name":"echo","parameters":schema,"strict":true,"future_option":true}]}]
     })).unwrap();
-    assert_eq!(r.tool_choice, "auto");
+    assert_eq!(r.tool_choice, json!({"type":"function","name":"echo"}));
+    assert_eq!(r.parallel_tool_calls, Some(false));
     assert_eq!(r.input[0]["content"][0]["text"], "KEEP_INPUT");
     assert_eq!(r.instructions.as_deref(), Some("KEEP_INSTRUCTIONS"));
     assert_eq!(r.reasoning, json!({"effort":"high"}));
@@ -342,7 +343,7 @@ fn unsupported_options_are_removed_without_changing_input_or_schemas() {
     assert!(r.text["format"].get("future_option").is_none());
     assert_eq!(r.text["format"]["schema"], schema);
     assert_eq!(r.tools[0]["tools"][0]["parameters"], schema);
-    assert_eq!(r.tools[0]["tools"][0]["strict"], false);
+    assert_eq!(r.tools[0]["tools"][0]["strict"], true);
     let mut turn = json!({});
     r.apply_turn(&mut turn);
     assert_eq!(turn, json!({"effort":"high","outputSchema":schema}));

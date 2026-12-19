@@ -286,7 +286,16 @@ pub(crate) fn callback(request: &Request, event: &Value) -> Result<Call> {
     Ok(Call {
         id: id.into(),
         rpc_id: event["id"].to_string(),
-        arguments: crate::profiles::warm::digest(&p["arguments"])?,
+        arguments: if let Some(action) = request
+            .tools
+            .iter()
+            .filter_map(super::client_actions::definition)
+            .find(|a| namespace.is_none() && a.name == name)
+        {
+            action.digest(&p["arguments"])?
+        } else {
+            crate::profiles::warm::digest(&p["arguments"])?
+        },
         custom: request.is_custom_tool(namespace.as_deref(), &name),
         name,
         namespace,
@@ -294,15 +303,7 @@ pub(crate) fn callback(request: &Request, event: &Value) -> Result<Call> {
 }
 
 pub(crate) fn calls_match(calls: &[Call], output: &[Value]) -> bool {
-    let emitted: Vec<_> = output
-        .iter()
-        .filter(|v| {
-            matches!(
-                v["type"].as_str(),
-                Some("function_call" | "custom_tool_call")
-            )
-        })
-        .collect();
+    let emitted: Vec<_> = output.iter().filter(|v| is_call(v)).collect();
     !calls.is_empty()
         && calls.len() == emitted.len()
         && calls.iter().all(|call| {
@@ -310,7 +311,8 @@ pub(crate) fn calls_match(calls: &[Call], output: &[Value]) -> bool {
                 .iter()
                 .filter(|v| {
                     v["call_id"] == call.id
-                        && v["name"] == call.name
+                        && super::client_actions::from_call(v)
+                            .map_or_else(|| v["name"] == call.name, |a| a.name == call.name)
                         && v["namespace"].as_str() == call.namespace.as_deref()
                         && (v["type"] == "custom_tool_call") == call.custom
                         && argument_digest(v).is_some_and(|digest| digest == call.arguments)
@@ -320,7 +322,16 @@ pub(crate) fn calls_match(calls: &[Call], output: &[Value]) -> bool {
         })
 }
 
+fn is_call(item: &Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some("function_call" | "custom_tool_call")
+    ) || super::client_actions::from_call(item).is_some()
+}
 fn argument_digest(item: &Value) -> Option<[u8; 32]> {
+    if let Some(action) = super::client_actions::from_call(item) {
+        return action.digest(&action.arguments(item)).ok();
+    }
     let arguments = if item["type"] == "custom_tool_call" {
         json!({"input":item["input"].as_str()?})
     } else {
@@ -330,29 +341,23 @@ fn argument_digest(item: &Value) -> Option<[u8; 32]> {
 }
 
 pub(crate) fn eligible(output: &[Value]) -> bool {
-    output.iter().any(|v| {
-        matches!(
-            v["type"].as_str(),
-            Some("function_call" | "custom_tool_call")
-        )
-    }) && output.iter().all(|v| {
-        !matches!(
-            v["type"].as_str(),
-            Some("tool_search_call" | "tool_search_output")
-        )
-    }) && output
-        .iter()
-        .filter(|v| {
-            matches!(
+    output.iter().any(|v| is_call(v))
+        && output.iter().all(|v| {
+            !matches!(
                 v["type"].as_str(),
-                Some("function_call" | "custom_tool_call")
+                Some("tool_search_call" | "tool_search_output")
             )
         })
-        .all(|v| argument_digest(v).is_some())
+        && output
+            .iter()
+            .filter(|v| is_call(v))
+            .all(|v| argument_digest(v).is_some())
 }
 
 /// Validate the complete batch before any callback is answered. Supplemental code-mode
-/// notifications and image detail overrides keep the full-history compatibility path.
+/// notifications keep the full-history compatibility path. Both injected tool
+/// results and DynamicToolCallResponse carry only the image URL on this RPC.
+/// Keep detail in the caller ledger (and digest), never re-encode the image.
 pub(crate) fn replies(
     session: &Session,
     history: &[Value],
@@ -376,7 +381,14 @@ pub(crate) fn replies(
     }
     let mut replies = Vec::new();
     for call in &session.calls {
-        let item = outputs.get(call.id.as_str())?;
+        let item = *outputs.get(call.id.as_str())?;
+        let converted;
+        let item = if super::client_actions::is_result(item) {
+            converted = super::client_actions::function_result(item);
+            &converted
+        } else {
+            item
+        };
         if item["type"]
             != if call.custom {
                 "custom_tool_call_output"
@@ -399,7 +411,13 @@ pub(crate) fn replies(
                     "input_text" => {
                         content.push(json!({"type":"inputText","text":part["text"].as_str()?}))
                     }
-                    "input_image" if part["detail"].is_null() || part["detail"] == "auto" => {
+                    "input_image"
+                        if part["detail"].is_null()
+                            || matches!(
+                                part["detail"].as_str(),
+                                Some("auto" | "low" | "high" | "original")
+                            ) =>
+                    {
                         content.push(
                             json!({"type":"inputImage","imageUrl":part["image_url"].as_str()?}),
                         )
@@ -411,10 +429,7 @@ pub(crate) fn replies(
         };
         let id = serde_json::from_str::<Value>(&call.rpc_id).ok()?;
         let result = json!({"contentItems":content,"success":true});
-        if serde_json::to_vec(&json!({"id":id,"result":result}))
-            .ok()?
-            .len()
-            > crate::rpc::MAX_BYTES
+        if crate::media::json_size(&json!({"id":id,"result":result})).ok()? > crate::rpc::MAX_BYTES
         {
             return None;
         }

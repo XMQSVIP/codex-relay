@@ -50,9 +50,10 @@ pub use history::StatsQuery;
 pub use queue::QueueQuery;
 pub use runtime::{Feature, NativeCapabilities};
 pub use scheduler::RequestClass;
+pub(crate) use settings::ConsoleView;
 pub use settings::{
     AccountInput, AccountPolicy, DEFAULT_ACCOUNT_CONCURRENCY, DEFAULT_GROUP, DESKTOP_ACCOUNT,
-    Group, GroupInput, Settings,
+    Group, GroupInput, ModelMapping, Settings,
 };
 
 use settings::valid_name;
@@ -93,6 +94,7 @@ struct Pending {
     cancellation: Arc<OnceLock<Error>>,
 }
 struct Selection {
+    capacity_blocked: bool,
     key_full: bool,
     account: Option<AccountPolicy>,
     group: Option<Group>,

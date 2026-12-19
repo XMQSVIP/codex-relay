@@ -22,6 +22,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod user_agent;
+use user_agent::Allowlist;
+
+const CONFIG_LIMIT: usize = 64 * 1024;
 const ITERATIONS: u32 = 600_000;
 const TTL: Duration = Duration::from_secs(12 * 3600);
 const COOKIE: &str = "cb_admin_session";
@@ -40,18 +44,22 @@ struct Stored {
     // Existing files without this field retain their previous local-only behavior.
     #[serde(default)]
     allow_public_access: bool,
+    #[serde(default)]
+    user_agent_allowlist: Allowlist,
 }
 impl Default for Stored {
     fn default() -> Self {
         Self {
             password: None,
             allow_public_access: true,
+            user_agent_allowlist: Allowlist::default(),
         }
     }
 }
 
 struct Inner {
     settings: Stored,
+    allowed_agents: Option<Arc<regex::RegexSet>>,
     generation: u64,
     sessions: HashMap<String, Instant>,
     attempts: VecDeque<Instant>,
@@ -111,7 +119,7 @@ pub(crate) fn cookie(value: Option<&str>, headers: &HeaderMap) -> HeaderValue {
 impl Access {
     pub(crate) async fn open(path: PathBuf) -> Result<Arc<Self>> {
         let settings: Stored = match tokio::fs::read(&path).await {
-            Ok(bytes) if bytes.len() <= 4096 => serde_json::from_slice(&bytes)?,
+            Ok(bytes) if bytes.len() <= CONFIG_LIMIT => serde_json::from_slice(&bytes)?,
             Ok(_) => return Err(Error::new("ADMIN_AUTH_CONFIG", "后台访问设置无效。")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Stored::default(),
             Err(e) => return Err(e.into()),
@@ -126,6 +134,7 @@ impl Access {
         Ok(Arc::new(Self {
             path,
             inner: Mutex::new(Inner {
+                allowed_agents: settings.user_agent_allowlist.compile()?,
                 settings,
                 generation: 0,
                 sessions: HashMap::new(),
@@ -137,6 +146,18 @@ impl Access {
     }
     pub(crate) fn public(&self) -> bool {
         self.inner.lock().unwrap().settings.allow_public_access
+    }
+    pub(crate) fn check_user_agent(&self, agent: Option<&str>) -> Result<()> {
+        let allowed = self.inner.lock().unwrap().allowed_agents.clone();
+        if let Some(allowed) = allowed
+            && !agent.is_some_and(|ua| allowed.is_match(ua))
+        {
+            return Err(Error::new(
+                "USER_AGENT_REJECTED",
+                "客户端 User-Agent 未获准调用模型。",
+            ));
+        }
+        Ok(())
     }
     pub(crate) fn enabled(&self) -> bool {
         self.inner.lock().unwrap().settings.password.is_some()
@@ -150,7 +171,11 @@ impl Access {
     }
     pub(crate) fn view(&self) -> Value {
         let inner = self.inner.lock().unwrap();
-        json!({"passwordEnabled":inner.settings.password.is_some(),"allowPublicAccess":inner.settings.allow_public_access})
+        json!({
+            "passwordEnabled": inner.settings.password.is_some(),
+            "allowPublicAccess": inner.settings.allow_public_access,
+            "userAgentAllowlist": inner.settings.user_agent_allowlist,
+        })
     }
     fn issue(inner: &mut Inner) -> Result<String> {
         let value = hex::encode(random::<32>()?);
@@ -265,22 +290,35 @@ impl Access {
         let next = Stored {
             password,
             allow_public_access: input.allow_public_access,
+            user_agent_allowlist: input.user_agent_allowlist.unwrap_or_else(|| {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .settings
+                    .user_agent_allowlist
+                    .clone()
+            }),
         };
-        let bytes = serde_json::to_vec(&next)?;
         let path = self.path.clone();
-        tokio::task::spawn_blocking(move || {
+        let (next, allowed_agents) = tokio::task::spawn_blocking(move || {
             use std::io::Write;
+            let allowed_agents = next.user_agent_allowlist.compile()?;
+            let bytes = serde_json::to_vec(&next)?;
+            if bytes.len() > CONFIG_LIMIT {
+                return Err(Error::new("INVALID_INPUT", "访问设置过大，请减少规则。"));
+            }
             let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
             file.write_all(&bytes)?;
             file.as_file().sync_all()?;
             file.persist(&path)
                 .map_err(|_| Error::new("ADMIN_AUTH_STORAGE", "后台访问设置保存失败。"))?;
-            Ok::<_, Error>(())
+            Ok::<_, Error>((next, allowed_agents))
         })
         .await
         .map_err(|_| Error::new("ADMIN_AUTH_STORAGE", "后台访问设置保存失败。"))??;
         let mut inner = self.inner.lock().unwrap();
         inner.settings = next;
+        inner.allowed_agents = allowed_agents;
         inner.generation += 1;
         inner.sessions.clear();
         inner.attempts.clear();
@@ -296,6 +334,7 @@ impl Access {
 pub(crate) struct SettingsInput {
     password_enabled: bool,
     allow_public_access: bool,
+    user_agent_allowlist: Option<Allowlist>,
     password: Option<String>,
     current_password: Option<String>,
 }

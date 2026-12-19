@@ -1,3 +1,4 @@
+import { pollWhileVisible } from './pollWhileVisible';
 import { useEffect, useState } from 'react';
 import { ChevronDown, Copy, LoaderCircle } from 'lucide-react';
 import { api } from './api';
@@ -25,12 +26,12 @@ export function RequestFailureContent({ token, requestId }: { token: string; req
   useEffect(() => {
     if (!content?.request?.debug && !content?.response?.debug) return;
     const controller = new AbortController();
-    const timer = window.setInterval(() => {
-      void api<{ enabled: boolean; revision: number }>(token, '/settings/debug', undefined, controller.signal)
+    pollWhileVisible(async () => {
+      await api<{ enabled: boolean; revision: number }>(token, '/settings/debug', undefined, controller.signal)
         .then(value => { if (!controller.signal.aborted && (!value.enabled || (content?.request?.debugRevision != null && content.request.debugRevision !== value.revision))) setContent({ id: requestId, request: null, response: null }); })
         .catch(() => {});
-    }, 2000);
-    return () => { window.clearInterval(timer); controller.abort(); };
+    }, 2000, controller.signal, { delayed: true });
+    return () => controller.abort();
   }, [token, requestId, content?.request?.debug, content?.response?.debug, content?.request?.debugRevision]);
   const requestJson = content?.request ? (content.request.debug ? String(content.request.body) : JSON.stringify(content.request.body, null, 2)) : '';
   const responseJson = content?.response ? (content.response.debug ? String(content.response.body) : JSON.stringify(content.response.body, null, 2)) : '';

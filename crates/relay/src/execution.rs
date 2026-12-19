@@ -14,6 +14,7 @@ pub struct RequestContext {
     pub websocket: bool,
     pub user_agent: Option<String>,
     pub subagent_kind: Option<String>,
+    pub(crate) original_model: Option<String>,
     pub(crate) identity_headers: crate::responses::affinity::identity::Headers,
     pub(crate) native_handoff: std::sync::Arc<crate::profiles::continuations::Handoff>,
     pub(crate) native_observation: std::sync::Arc<crate::profiles::continuations::Observation>,
@@ -46,6 +47,7 @@ impl Default for RequestContext {
             websocket: false,
             user_agent: None,
             subagent_kind: None,
+            original_model: None,
             identity_headers: Default::default(),
             native_handoff: Default::default(),
             native_observation: Default::default(),
@@ -64,6 +66,7 @@ pub(crate) struct PreflightTiming {
     pub reused_process: bool,
     pub native_process_id: Option<u32>,
     pub reused_thread: bool,
+    pub native_reuse_reason: &'static str,
 }
 impl PreflightTiming {
     pub fn new(context: &RequestContext) -> Self {
@@ -75,6 +78,7 @@ impl PreflightTiming {
             reused_process: false,
             native_process_id: None,
             reused_thread: false,
+            native_reuse_reason: "not_evaluated",
         }
     }
     pub fn mark(&mut self, stage: &'static str) {
@@ -82,6 +86,14 @@ impl PreflightTiming {
         self.stages.push(
             serde_json::json!({"stage":stage,"ms":now.duration_since(self.last).as_millis()}),
         );
+        self.last = now;
+    }
+    pub fn mark_history(&mut self, items: usize, batches: usize, rpc_time: std::time::Duration) {
+        let now = Instant::now();
+        self.stages.push(serde_json::json!({
+            "stage":"history_injection","ms":now.duration_since(self.last).as_millis(),
+            "items":items,"batches":batches,"rpcMs":rpc_time.as_millis()
+        }));
         self.last = now;
     }
     pub fn submitted(&self) {
@@ -95,7 +107,10 @@ impl PreflightTiming {
                 "measurementEnd":end,
                 "totalMs":self.context.started.elapsed().as_millis(),
                 "cachedNativeCatalog":self.cached_catalog,"reusedNativeProcess":self.reused_process,"nativeProcessId":self.native_process_id,
-                "reusedNativeThread":self.reused_thread,"stages":self.stages
+                "reusedNativeThread":self.reused_thread,"stages":self.stages,
+                "nativeReuseReason": if self.reused_thread {
+                    if end == "native_tool_results_submit" { "reused_tool" } else { "reused_thread" }
+                } else { self.native_reuse_reason }
             })
         );
     }

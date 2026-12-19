@@ -269,6 +269,27 @@ fn rpc() -> Rpc {
     let (a, b) = tokio::io::duplex(4096);
     Rpc::from_io(a, b)
 }
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn rejected_installation_waits_for_login_to_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    let profiles = Profiles::open(dir.path().join("accounts")).await.unwrap();
+    let id = profiles.create("login").await.unwrap().id;
+    let backend = std::sync::Arc::new(crate::backend::Backend::test_backend());
+    *profiles.slot(id).await.unwrap().lock().await = Some(backend.clone());
+    let login = Uuid::new_v4().to_string();
+    profiles.logins.sessions.lock().unwrap().insert(
+        id,
+        prepare_session(&response(&login), "chatgpt", backend.rpc.clone()).unwrap(),
+    );
+    profiles.drain_rejected(&backend.installation).await;
+    assert!(backend.alive().await);
+    session::finish(&profiles.logins.sessions, id, &login, "cancelled", None);
+    profiles.drain_rejected(&backend.installation).await;
+    assert!(!backend.alive().await);
+}
+
 #[tokio::test]
 async fn session_is_correlated_terminal_and_redacted() {
     let id = Uuid::new_v4();

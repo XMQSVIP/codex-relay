@@ -8,16 +8,16 @@
   min-width: 0;
 }
 
-.connection-settings-header {
+.settings-panel-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 12px 24px;
-  padding: 24px;
+  gap: 0 12px;
+  padding: 6px 24px;
 }
 
-.connection-settings-header .text-button {
+.settings-panel-header .text-button {
   min-height: 44px;
 }
 
@@ -59,13 +59,96 @@
   max-width: 32em;
 }
 
+.connection-setting-card.capacity-card {
+  container-type: inline-size;
+  gap: 16px;
+}
+
+.capacity-card .connection-setting-description {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: center;
+  gap: 8px 16px;
+}
+
+.capacity-card .connection-setting-description > .helper {
+  grid-area: 3 / 1 / auto / -1;
+  margin: 0;
+  max-width: none;
+}
+
+.capacity-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+  align-items: end;
+  gap: 10px 16px;
+  min-width: 0;
+}
+
+.capacity-form > div {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.capacity-form label {
+  margin: 0;
+  flex: none;
+}
+
+.capacity-form .capacity-mode:only-of-type {
+  grid-column: span 2;
+}
+
+.capacity-form :is(select, input, .connection-number) {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+}
+
+.capacity-form :is(select, input, button) {
+  min-height: 44px;
+}
+
+.capacity-form > p {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+@container (max-width: 560px) {
+  .capacity-form > div:not(:only-of-type) {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+}
+
+@container (max-width: 410px) {
+  .capacity-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .capacity-form .capacity-mode:only-of-type {
+    grid-column: auto;
+  }
+
+  .capacity-form > div:not(:only-of-type) {
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .capacity-form label {
+    min-width: 7em;
+  }
+}
+
 .connection-setting-status {
   display: flex;
   align-items: baseline;
   gap: 8px;
-  margin-top: 16px;
-  color: var(--muted);
   font-size: 12px;
+  color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
 
@@ -78,9 +161,8 @@
 .connection-setting-meter {
   display: block;
   width: 100%;
-  max-width: 240px;
+  grid-area: 2 / 1 / auto / -1;
   height: 5px;
-  margin-top: 8px;
   appearance: none;
   overflow: hidden;
   border: 0;
@@ -182,6 +264,10 @@
     gap: 24px;
   }
 
+  .connection-setting-card.capacity-card {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .connection-settings-footer {
     flex-direction: row;
     align-items: center;
@@ -209,15 +295,12 @@
 }
 
 @media (max-width: 760px) {
-  .connection-settings-header,
   .connection-setting-card {
     padding: 20px;
   }
 
-  .connection-settings-header {
-    align-items: flex-start;
-    flex-direction: column;
-    gap: 4px;
+  .settings-panel-header {
+    padding-inline: 20px;
   }
 
   .connection-settings-rules {
@@ -238,5 +321,80 @@
 
   .connection-settings-footer > .button {
     width: 100%;
+  }
+}
+
+.model-mappings {
+  grid-column: 1 / -1;
+}
+.model-mappings form {
+  min-width: 0;
+}
+.mapping-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) 44px;
+  align-items: end;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.mapping-row label {
+  min-width: 0;
+  margin: 0;
+}
+.mapping-row label span {
+  display: block;
+  margin-bottom: 6px;
+}
+.mapping-direction {
+  grid-area: 1 / 2;
+  margin-bottom: 14px;
+  color: var(--muted);
+}
+.mapping-row input,
+.mapping-row button,
+.mapping-actions button {
+  min-height: 44px;
+}
+.mapping-row button {
+  justify-content: center;
+  color: var(--muted);
+}
+.mapping-row button:hover {
+  color: var(--error);
+}
+.mapping-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px 16px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+.mapping-actions button:first-child {
+  margin-right: auto;
+}
+@media (min-width: 1200px) {
+  .model-mappings {
+    display: grid;
+    grid-template-columns: minmax(240px, 1fr) minmax(0, 2fr);
+    gap: 36px;
+  }
+}
+@media (max-width: 560px) {
+  .mapping-row {
+    grid-template-columns: minmax(0, 1fr) 44px;
+    gap: 8px;
+  }
+  .mapping-row label {
+    grid-column: 1;
+  }
+  .mapping-row button {
+    grid-area: 1 / 2;
+  }
+  .mapping-direction {
+    display: none;
+  }
+  .mapping-row + .mapping-row {
+    border-top: 1px solid var(--line);
+    padding-top: 12px;
   }
 }

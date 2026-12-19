@@ -75,3 +75,52 @@ async fn images_routes_authenticate_and_record_rejections_instead_of_static_405(
     let records = state.operations.statistics(StatsQuery::default()).unwrap();
     assert_eq!(records["summary"]["total"], 2);
 }
+
+#[tokio::test]
+async fn mapped_image_rejections_keep_the_request_id_and_exclude_the_prompt() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = AdminState::new(4317, temp.path().join("accounts"), "a".repeat(64))
+        .await
+        .unwrap();
+    let ops = &state.operations;
+    let key = ops
+        .create_api_key(
+            serde_json::from_value(json!({
+                "name":"limited", "groupId": DEFAULT_GROUP, "models":["alias"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    ops.set_model_mappings(
+        ops.snapshot()["revision"].as_u64().unwrap(),
+        serde_json::from_value(json!([{"source":"alias", "target":"gpt-image-2"}])).unwrap(),
+    )
+    .unwrap();
+    let response = router(state.clone(), temp.path().join("web"))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/images/generations")
+                .header("host", "127.0.0.1:4317")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", key.secret))
+                .body(Body::from(
+                    json!({"model":"alias","prompt":"PRIVATE_IMAGE_PROMPT"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let id = response.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let saved = ops.request_content(id).unwrap();
+    assert_eq!(
+        saved["response"]["body"]["error"]["code"],
+        "MODEL_NOT_ALLOWED"
+    );
+    assert!(!saved.to_string().contains("PRIVATE_IMAGE_PROMPT"));
+}

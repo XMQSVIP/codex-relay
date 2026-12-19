@@ -4,13 +4,14 @@ import { X } from 'lucide-react';
 import { ApiError } from './api';
 import type { ClientKey, Group } from './api';
 import { KeyFastMode } from './KeyFastMode';
+import { KeyModels, parseKeyModels } from './KeyModels';
 import './key-editor.css';
 
 export const validKeyConcurrency = (value: number) => Number.isInteger(value) && value >= 0 && value <= 256;
-export type KeyEditValues = { name: string; groupId: string; maxConcurrency: number; fastMode: boolean };
+export type KeyEditValues = Pick<ClientKey, 'name' | 'groupId' | 'models' | 'maxConcurrency' | 'fastMode'>;
 
 export function KeyEditor({ value, groups, disabled, save, close }: {
-  value: ClientKey; groups: Group[]; disabled: boolean; save: (values: KeyEditValues) => Promise<void>; close: () => void;
+  value: ClientKey; groups: Pick<Group, 'id' | 'name' | 'enabled'>[]; disabled: boolean; save: (values: KeyEditValues) => Promise<void>; close: () => void;
 }) {
   const id = useId();
   const dialog = useRef<HTMLDialogElement>(null);
@@ -19,7 +20,9 @@ export function KeyEditor({ value, groups, disabled, save, close }: {
   const [name, setName] = useState(value.name);
   const [groupId, setGroup] = useState(value.groupId);
   const [limit, setLimit] = useState(value.maxConcurrency);
-  const [fastMode, setFastMode] = useState(value.fastMode ?? false);
+  const [modelText, setModelText] = useState(value.models.join('\n'));
+  const { models, error: modelError } = parseKeyModels(modelText);
+  const [fastMode, setFastMode] = useState(value.fastMode);
   const notify = useToast();
   const [conflict, setConflict] = useState(false);
   const [pending, setPending] = useState(false);
@@ -28,18 +31,19 @@ export function KeyEditor({ value, groups, disabled, save, close }: {
     dialog.current?.showModal(); nameField.current?.focus();
     return () => { document.body.style.overflow = previous; };
   }, []);
-  const valid = !!name.trim() && [...name.trim()].length <= 60 && !/[\u0000-\u001f\u007f]/.test(name) && validKeyConcurrency(limit) && groups.some(group => group.id === groupId && (group.enabled || group.id === value.groupId));
-  const dirty = name.trim() !== value.name || groupId !== value.groupId || limit !== value.maxConcurrency || fastMode !== (value.fastMode ?? false);
+  const valid = !modelError && !!name.trim() && [...name.trim()].length <= 60 && !/[\u0000-\u001f\u007f]/.test(name) && validKeyConcurrency(limit) && groups.some(group => group.id === groupId && (group.enabled || group.id === value.groupId));
+  const modelsChanged = models.length !== value.models.length || models.some(model => !value.models.includes(model));
+  const dirty = modelsChanged || name.trim() !== value.name || groupId !== value.groupId || limit !== value.maxConcurrency || fastMode !== value.fastMode;
   const dismiss = () => { dialog.current?.close(); close(); };
   const submit = async () => {
     if (submitting.current || disabled || !valid || !dirty || conflict) return;
     submitting.current = true; setPending(true);
-    try { await save({ name: name.trim(), groupId, maxConcurrency: limit, fastMode }); dismiss(); }
+    try { await save({ name: name.trim(), groupId, models, maxConcurrency: limit, fastMode }); dismiss(); }
     catch (cause) { notify(cause instanceof TypeError ? '无法确认保存结果，请检查连接并重新打开编辑窗口。' : cause instanceof Error ? cause.message : '保存失败，请重试。', 'error'); if (cause instanceof ApiError && cause.code === 'CONFIG_CONFLICT') setConflict(true); }
     finally { submitting.current = false; setPending(false); }
   };
   return <dialog ref={dialog} className="key-create-dialog key-edit-dialog" aria-labelledby={`${id}-heading`} aria-describedby={`${id}-description`} onCancel={event => { event.preventDefault(); if (!pending) dismiss(); }}>
-    <div className="section-heading"><div><h2 id={`${id}-heading`}>编辑 API Key</h2><p id={`${id}-description`}>修改名称、所属分组、调用方并发与快速模式。</p></div><button type="button" className="button secondary key-dialog-close" aria-label="关闭编辑窗口" disabled={pending} onClick={dismiss}><X size={18} aria-hidden="true" /></button></div>
+    <div className="section-heading"><div><h2 id={`${id}-heading`}>编辑 API Key</h2><p id={`${id}-description`}>保存后密钥内容不变，客户端无需更换密钥。</p></div><button type="button" className="button secondary key-dialog-close" aria-label="关闭编辑窗口" disabled={pending} onClick={dismiss}><X size={18} aria-hidden="true" /></button></div>
     <div className="dialog-body">
     <form className="key-form" aria-busy={pending} onSubmit={event => { event.preventDefault(); void submit(); }}>
       <div className="key-edit-field">
@@ -55,7 +59,7 @@ export function KeyEditor({ value, groups, disabled, save, close }: {
           <p id={`${id}-limit-help`} className="helper">0 为不限，最高 256。超限排队，调低不影响已执行请求。</p>
         </div>
       </div>
-      <dl className="key-edit-models"><dt>模型范围</dt><dd>{value.models.length ? value.models.join('、') : '不单独限制模型 ID'}</dd></dl>
+      <KeyModels id={`${id}-models`} value={modelText} error={modelError} onChange={setModelText} disabled={pending} />
       <KeyFastMode value={fastMode} disabled={pending} onChange={setFastMode} />
 
       <div className="key-dialog-actions"><button type="button" className="button secondary" disabled={pending} onClick={dismiss}>{conflict ? '关闭后重新编辑' : '取消'}</button><button type="submit" className="button primary" disabled={disabled || pending || !valid || !dirty || conflict}>{pending ? '正在保存…' : '保存修改'}</button></div>

@@ -51,6 +51,20 @@ async fn management_responses_cover_console_contract_variants() {
         .await
         .unwrap();
     let app = router(state.clone(), temp.path().join("web"));
+    let access_default = call(&app, "/api/settings/access", None).await;
+    let access_changed = call(
+        &app,
+        "/api/settings/access",
+        Some(json!({
+            "passwordEnabled":false,"allowPublicAccess":true,
+            "userAgentAllowlist":{"regex":true,"rules":["^Codex/","^SDK/"]}
+        })),
+    )
+    .await;
+    assert_eq!(
+        access_changed["userAgentAllowlist"]["rules"],
+        json!(["^Codex/", "^SDK/"])
+    );
     let affinity_default = call(&app, "/api/operations", None).await;
     assert_eq!(affinity_default["nativeAffinityTtlHours"], 24);
     let affinity_changed = call(
@@ -62,6 +76,17 @@ async fn management_responses_cover_console_contract_variants() {
     )
     .await;
     assert_eq!(affinity_changed["nativeAffinityTtlHours"], 30);
+    assert_eq!(affinity_default["modelMappings"], json!([]));
+    let mappings = json!([{"source":"client-alias","target":"contract-model"}]);
+    let mapped = call(
+        &app,
+        "/api/settings/model-mappings",
+        Some(json!({"revision":affinity_changed["revision"],"modelMappings":mappings})),
+    )
+    .await;
+    assert_eq!(mapped["modelMappings"], mappings);
+    let connection = call(&app, "/api/overview?view=connection", None).await;
+    assert_eq!(connection["operations"]["modelMappings"], mappings);
     let isolated = call(
         &app,
         "/api/accounts",
@@ -208,8 +233,8 @@ async fn management_responses_cover_console_contract_variants() {
         ).unwrap();
     }
     db.execute(
-        "UPDATE requests SET first_delta_ms=200,first_response_ms=250,wait_ms=50 WHERE input_tokens=100",
-        [],
+        "UPDATE requests SET first_delta_ms=200,first_response_ms=250,wait_ms=50,scheduling=?1 WHERE input_tokens=100",
+        [json!({"originalModel":"client-alias"}).to_string()],
     )
     .unwrap();
     let populated = call(&app, &stats_path, None).await;
@@ -249,6 +274,88 @@ async fn management_responses_cover_console_contract_variants() {
     assert_eq!(bucket["cacheHitRate"], 0.0);
     let overview = call(&app, "/api/overview", None).await;
     assert_eq!(overview["accounts"].as_array().unwrap().len(), 3);
+    let created = call(
+        &app,
+        "/api/api-keys",
+        Some(json!({"name":"console-fixture","groupId":DEFAULT_GROUP})),
+    )
+    .await;
+    let edited_key = call(&app,
+        &format!("/api/api-keys/{}", created["key"]["id"].as_str().unwrap()),
+        Some(json!({"revision":created["key"]["revision"],"models":["contract-model","client-alias","client-alias"]})),
+    ).await;
+    assert_eq!(edited_key["id"], created["key"]["id"]);
+    assert_eq!(
+        edited_key["models"],
+        json!(["client-alias", "contract-model"])
+    );
+    assert!(edited_key.get("secret").is_none());
+    let keys = call(&app, "/api/api-keys", None).await;
+    let guide = call(&app, "/api/api-keys?connectionOnly=true", None).await;
+    assert!(
+        keys["keys"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    );
+    assert_eq!(guide["keys"], json!([]));
+    for field in [
+        "baseUrl",
+        "localBaseUrl",
+        "networkEndpoints",
+        "inferenceEnabled",
+    ] {
+        assert_eq!(guide[field], keys[field]);
+    }
+    let mut console_views = Vec::new();
+    for view in [
+        "accounts",
+        "groups",
+        "keys",
+        "guide",
+        "history",
+        "queue",
+        "connection",
+        "security",
+        "diagnostics",
+    ] {
+        let data = call(&app, &format!("/api/overview?view={view}"), None).await;
+        assert_eq!(data["view"], view);
+        assert_eq!(data["version"], overview["version"]);
+        assert_eq!(data["accountCount"], 3);
+        for key in ["draining", "storageHealthy", "revision", "queued"] {
+            assert_eq!(data["operations"][key], overview["operations"][key]);
+        }
+        if view == "accounts" {
+            assert_eq!(data["accounts"], overview["accounts"]);
+            // Window usage ends at each read's timestamp.
+            let policies = |snapshot: &Value| {
+                let mut policies = snapshot["operations"]["accounts"]
+                    .as_array()
+                    .unwrap()
+                    .clone();
+                for policy in &mut policies {
+                    if let Some(windows) = policy["quota"]["windows"].as_array_mut() {
+                        for window in windows {
+                            if let Some(usage) = window["usage"].as_object_mut() {
+                                usage.remove("to");
+                            }
+                        }
+                    }
+                }
+                policies
+            };
+            assert_eq!(policies(&data), policies(&overview));
+        } else {
+            assert!(data.get("accounts").is_none());
+        }
+        if view == "history" {
+            assert_eq!(
+                data["operations"]["responseBindings"],
+                overview["operations"]["responseBindings"]
+            );
+        }
+        console_views.push(data);
+    }
     assert!(
         overview["accounts"]
             .as_array()
@@ -270,6 +377,52 @@ async fn management_responses_cover_console_contract_variants() {
         .iter()
         .map(|account| account["id"].clone())
         .collect();
+    let group = call(
+        &app,
+        "/api/groups",
+        Some(json!({
+            "revision":state.operations.snapshot()["revision"],"name":"team","enabled":true
+        })),
+    )
+    .await;
+    let group_id = group["id"].as_str().unwrap();
+    let changed = call(
+        &app,
+        &format!("/api/groups/{group_id}/members"),
+        Some(json!({
+            "revision":state.operations.snapshot()["revision"],"add":ids,"remove":[]
+        })),
+    )
+    .await;
+    assert_eq!(
+        state.operations.snapshot()["groups"][1]["memberCount"],
+        ids.len()
+    );
+    let team_key = call(
+        &app,
+        "/api/api-keys",
+        Some(json!({"name":"team key","groupId":group_id})),
+    )
+    .await;
+    let paused = call(
+        &app,
+        &format!("/api/api-keys/{}", team_key["key"]["id"].as_str().unwrap()),
+        Some(json!({"revision":1,"state":"paused"})),
+    )
+    .await;
+    let copied = call(
+        &app,
+        &format!(
+            "/api/groups/{group_id}/keys/{}/copy",
+            paused["id"].as_str().unwrap()
+        ),
+        Some(json!({"revision":paused["revision"]})),
+    )
+    .await;
+    assert_eq!(copied["secret"], team_key["secret"]);
+    let group_keys = call(&app, &format!("/api/groups/{group_id}/keys"), None).await;
+    assert_eq!(group_keys["keys"], json!([paused]));
+    assert!(group_keys["keys"][0].get("secret").is_none());
     let backup = call(
         &app,
         "/api/accounts/export",
@@ -329,6 +482,13 @@ async fn management_responses_cover_console_contract_variants() {
     .unwrap();
     let corpus = json!({
         "modelCatalog": model_catalog,
+        "consoleViews":console_views,
+        "connectionOnly":guide,
+        "accessSettings":[{"name":"default","value":access_default},{"name":"allowlist","value":access_changed}],
+        "editedKey":edited_key,
+        "copiedGroupKey":copied,
+        "groupKeys":group_keys,
+        "groupMembersUpdated":changed,
         "overviewInstallation": overview["installation"],
         "installationError": overview.get("installationError").expect("installation check result"),
         "installationCheckedAt": overview.get("installationCheckedAt").expect("last installation check"),

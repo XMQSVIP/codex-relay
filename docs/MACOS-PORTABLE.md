@@ -5,7 +5,7 @@
 3. 本机配置或 ChatGPT 账户需要官方 Codex。在“系统设置 → 环境与诊断 → 原生运行环境”选择自动模式时，保持官方桌面运行并检测安装；选择独立模式时，填写中转站所在机器上 `codex` 的绝对路径并点击“校验并保存路径”，无需桌面。
 4. 添加并验证自己的账户、启用接入，再创建对应分组的 API Key。客户端使用页面提供的 Base URL、Key 和模型 ID。
 
-GitHub 自动构建提供用于 Apple Silicon 的 `arm64` 包；在 Intel Mac 本机打包可生成 `x64` 包。最低系统版本记录在 `manifest.json`。本包未使用 Apple Developer ID 签名或公证，首次运行可能需要按系统提示允许；若解压工具丢失执行权限，在包目录执行 `chmod +x codex-relay 启动中转站.command`。
+GitHub 自动构建提供用于 Apple Silicon 的 `arm64` 包；在 Intel Mac 本机打包可生成 `x64` 包。最低系统版本在打包完成时输出。本包未使用 Apple Developer ID 签名或公证，首次运行可能需要按系统提示允许；若解压工具丢失执行权限，在包目录执行 `chmod +x codex-relay 启动中转站.command`。
 
 前台运行可在包目录执行 `./codex-relay serve`，按 Ctrl+C 退出；有独立网络配置时追加 `--network-config data/network.json`。不要与后台实例同时启动。
 
@@ -49,4 +49,4 @@ GitHub 自动构建提供用于 Apple Silicon 的 `arm64` 包；在 Intel Mac �
 
 官方桌面升级后，保持桌面运行。中转站会自动检测安装变化，也可以在“原生运行环境”点击“重新检测安装”。该页面显示最近一次校验时间和运行中的后端。若有旧实例等待退出，请等待原有请求和工具回调完成。“官方桌面版本”对应应用本身，“内置后端版本”来自随应用安装的 `codex-cli`。独立模式只显示所选程序的后端版本。
 
-便携包只保留程序、界面、启动入口、端口配置、此说明、`manifest.json` 文件校验清单和 `third-party/` 许可原文。无需安装开发工具。第三方许可在 `third-party/LICENSES.txt`，来源和校验信息在 `third-party/dependencies.json`。
+便携包只保留程序、界面、启动入口、端口配置和此说明。无需安装开发工具。

@@ -1,4 +1,5 @@
 use super::*;
+use crate::responses::ReservationPlan;
 
 fn access() -> ClientAccess {
     ClientAccess {
@@ -44,7 +45,9 @@ fn namespace_description_tails_participate_in_reuse_and_resource_accounting() {
             .map(|item| serde_json::to_vec(item).unwrap().len())
             .sum::<usize>();
     assert_eq!(
-        crate::responses::reservation_bytes(None, &access, &first, &first.input, None).unwrap(),
+        ReservationPlan::new(&access, &first, &first.input)
+            .bytes(None, None)
+            .unwrap(),
         expected
     );
     assert!(injected[0].to_string().contains("ORIGINAL_TAIL"));
@@ -57,7 +60,8 @@ fn namespace_description_tails_participate_in_reuse_and_resource_accounting() {
             Some(2)
         );
         assert_eq!(
-            crate::responses::reservation_bytes(None, &access, &next, &next.input, Some(&session))
+            ReservationPlan::new(&access, &next, &next.input)
+                .bytes(None, Some(&session))
                 .unwrap(),
             serde_json::to_vec(&next.input[2]).unwrap().len()
         );
@@ -106,14 +110,41 @@ fn resource_reservation_counts_only_new_history_on_continuation() {
         json!({"type":"message","role":"user","content":[{"type":"input_text","text":"next"}]});
     history.push(next.clone());
     let request = Request::parse(json!({"model":"m","input":history})).unwrap();
-    let delta =
-        crate::responses::reservation_bytes(None, &access, &request, &history, Some(&session))
-            .unwrap();
+    let mut plan = ReservationPlan::new(&access, &request, &history);
+    let delta = plan.bytes(None, Some(&session)).unwrap();
     assert_eq!(delta, serde_json::to_vec(&next).unwrap().len());
-    assert!(
-        crate::responses::reservation_bytes(None, &access, &request, &history, None).unwrap()
-            > delta + 10_000
+    let full = plan.bytes(None, None).unwrap();
+    assert!(full > delta + 10_000);
+    assert_eq!(plan.bytes(None, Some(&session)).unwrap(), delta);
+    // A replacement session can have the same thread id but a different ledger.
+    let mut changed = session.clone();
+    changed.prefix[0] ^= 1;
+    assert_eq!(plan.bytes(None, Some(&changed)).unwrap(), full - 2); // no dynamic tools array
+    assert_eq!(plan.bytes(None, None).unwrap(), full);
+}
+
+#[test]
+fn reservation_rechecks_the_current_backend_location() {
+    let access = access();
+    let request =
+        Request::parse(json!({"model":"m","input":"search","tools":[{"type":"web_search"}]}))
+            .unwrap();
+    let mut plan = ReservationPlan::new(&access, &request, &request.input);
+    let (rpc, _frames) = crate::rpc::Rpc::new();
+    let base = plan.bytes(None, None).unwrap();
+    rpc.set_location(Some(crate::account_location::Location {
+        country: "JP".into(),
+        region: "Tokyo".into(),
+        city: "Tokyo".into(),
+        timezone: "Asia/Tokyo".into(),
+    }));
+    let item = rpc.location_search_item(&request.tools, false).unwrap();
+    assert_eq!(
+        plan.bytes(Some(&rpc), None).unwrap(),
+        base + serde_json::to_vec(&item).unwrap().len()
     );
+    rpc.set_location(None);
+    assert_eq!(plan.bytes(Some(&rpc), None).unwrap(), base);
 }
 
 #[test]
@@ -554,5 +585,204 @@ fn settings_normalization_preserves_nulls_inside_schemas() {
         property.as_object_mut().unwrap().remove("default");
         let changed = Request::parse(body).unwrap();
         assert_ne!(settings(&original).unwrap(), settings(&changed).unwrap());
+    }
+}
+
+#[test]
+fn replay_defaults_and_plain_text_preserve_the_owned_transcript() {
+    let owner = access();
+    let enabled = crate::native_cache::enabled();
+    let first = Request::parse(json!({"model":"m","input":"first"})).unwrap();
+    let compact =
+        json!({"role":"assistant","id":"msg_fixture","phase":"final_answer","content":"answer"});
+    let plain = json!({"role":"assistant","phase":"final_answer","content":"answer"});
+    for identity in [None, Some([7; 32])] {
+        let mut request = first.clone();
+        request.client_session = identity;
+        let session = Session::new(
+            "thread".into(),
+            "dir".into(),
+            &owner,
+            &request,
+            &request.input,
+            &[output()],
+        )
+        .unwrap();
+        let check = |reply: Value, expected: bool| {
+            let mut next = Request::parse(json!({"model":"m","input":[
+                first.input[0],reply,{"role":"user","content":"next"}]}))
+            .unwrap();
+            next.client_session = identity;
+            let original = next.input.clone();
+            let mut matcher = Matcher::new(&owner, &next, &next.input);
+            assert_eq!(matcher.accepts(&session).unwrap(), expected);
+            assert_eq!(
+                session.continuation(&owner, &next, &next.input).unwrap(),
+                expected.then_some(2)
+            );
+            assert_eq!(next.input, original);
+            let other = access();
+            let mut foreign = Matcher::new(&other, &next, &next.input);
+            assert!(!foreign.accepts(&session).unwrap());
+            if enabled {
+                assert_eq!(foreign.reason(), "no_candidate");
+                if !expected {
+                    assert_eq!(matcher.reason(), "history_changed");
+                }
+            }
+        };
+        check(output(), true);
+        check(compact.clone(), enabled);
+        check(plain.clone(), enabled && identity.is_some());
+        let mut nullable = output();
+        nullable["content"][0]["annotations"] = Value::Null;
+        nullable["content"][0]["logprobs"] = Value::Null;
+        nullable["encrypted_content"] = Value::Null;
+        check(nullable, enabled);
+        for (key, value) in [
+            ("id", json!("msg_different")),
+            ("phase", json!("commentary")),
+            ("status", json!("in_progress")),
+            ("role", json!("developer")),
+            ("content", json!("answer ")),
+            ("encrypted_content", json!("opaque")),
+            ("agent", json!({"name":"new"})),
+        ] {
+            let mut changed = compact.clone();
+            changed[key] = value;
+            check(changed, false);
+        }
+        for key in ["annotations", "logprobs"] {
+            let mut changed = output();
+            changed["content"][0][key] = json!([{"value":1}]);
+            check(changed, false);
+        }
+    }
+}
+
+#[test]
+fn missing_message_id_never_matches_opaque_or_checkpointed_history() {
+    let owner = access();
+    let mut request = Request::parse(json!({"model":"m","input":"first"})).unwrap();
+    request.client_session = Some([3; 32]);
+    let mut plain = output();
+    plain.as_object_mut().unwrap().remove("id");
+    for (checkpoint, extra) in [
+        (true, None),
+        (
+            false,
+            Some(json!({"type":"reasoning","summary":[],"encrypted_content":"opaque"})),
+        ),
+    ] {
+        let mut history = request.input.clone();
+        history.extend(extra);
+        let mut session = Session::new(
+            "thread".into(),
+            "dir".into(),
+            &owner,
+            &request,
+            &history,
+            &[output()],
+        )
+        .unwrap();
+        session.native_checkpoint = checkpoint.then_some([1; 32]);
+        history.extend([
+            plain.clone(),
+            json!({"type":"message","role":"user","content":"next"}),
+        ]);
+        assert_eq!(
+            session.continuation(&owner, &request, &history).unwrap(),
+            None
+        );
+    }
+}
+
+#[test]
+fn identical_catalog_can_be_appended_in_place_but_a_replacement_rebuilds() {
+    let owner = access();
+    let tools = json!([{"type":"function","name":"lookup","description":"original"}]);
+    let first = Request::parse(json!({"model":"m","tools":tools,"input":"first"})).unwrap();
+    let session = Session::new(
+        "thread".into(),
+        "dir".into(),
+        &owner,
+        &first,
+        &first.input,
+        &[output()],
+    )
+    .unwrap();
+    for changed in [false, true] {
+        let mut catalog = tools.clone();
+        if changed {
+            catalog[0]["description"] = json!("different");
+        }
+        let next = Request::parse(
+            json!({"model":"m","tools":tools,"input":[first.input[0],output(),
+            {"type":"additional_tools","role":"developer","tools":catalog},
+            {"role":"user","content":"continue"}]}),
+        )
+        .unwrap();
+        let offset = session.continuation(&owner, &next, &next.input).unwrap();
+        assert_eq!(
+            offset,
+            (!changed && crate::native_cache::enabled()).then_some(2)
+        );
+        if offset.is_some() {
+            assert_eq!(
+                next.native_input(&next.input, offset),
+                next.native_input(&next.input, None)[2..]
+            );
+        }
+    }
+}
+
+#[test]
+fn compact_tool_replay_requires_the_same_call_and_result_identity() {
+    let owner = access();
+    let tools = json!([{"type":"function","name":"lookup"}]);
+    let first = Request::parse(json!({"model":"m","tools":tools,"input":"first"})).unwrap();
+    let mut call = json!({"type":"function_call","id":"fc_1","name":"lookup","call_id":"c1",
+        "arguments":"{}","status":"completed","encrypted_function_args":"encrypted"});
+    let mut session = Session::new(
+        "thread".into(),
+        "dir".into(),
+        &owner,
+        &first,
+        &first.input,
+        &[call.clone()],
+    )
+    .unwrap();
+    session.calls.push(crate::responses::continuation::Call {
+        id: "c1".into(),
+        rpc_id: "1".into(),
+        name: "lookup".into(),
+        namespace: None,
+        custom: false,
+        arguments: [1; 32],
+    });
+    call.as_object_mut().unwrap().remove("status");
+    let check = |item: Value, id: &str, expected: bool| {
+        let next = Request::parse(
+            json!({"model":"m","tools":tools,"input":[first.input[0],item,
+            {"type":"function_call_output","call_id":id,"output":"result"}]}),
+        )
+        .unwrap();
+        assert_eq!(
+            session.continuation(&owner, &next, &next.input).unwrap(),
+            expected.then_some(2)
+        );
+    };
+    check(call.clone(), "c1", crate::native_cache::enabled());
+    check(call.clone(), "other", false);
+    for key in [
+        "id",
+        "call_id",
+        "arguments",
+        "encrypted_function_args",
+        "name",
+    ] {
+        let mut changed = call.clone();
+        changed[key] = json!("different");
+        check(changed, "c1", false);
     }
 }

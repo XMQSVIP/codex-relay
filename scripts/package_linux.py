@@ -13,7 +13,7 @@ import sys
 import tempfile
 import zipfile
 
-from portable_contents import collect_notices, prune_previous_packages
+from portable_contents import prune_previous_packages, verify_payload
 
 ROOT = Path(__file__).resolve().parent.parent
 TARGETS = {"x64": ("x86_64-unknown-linux-musl", 62),
@@ -75,7 +75,7 @@ def copy_file(source, destination, executable=False):
     destination.chmod(0o755 if executable else 0o644)
 
 
-def write_archive(root, binary, archive, name, architecture, stamp):
+def write_archive(root, binary, archive, name, architecture):
     check_binary(binary, architecture)
     with tempfile.TemporaryDirectory(prefix=".linux-package-", dir=archive.parent) as temporary:
         stage = Path(temporary) / name
@@ -94,19 +94,9 @@ def write_archive(root, binary, archive, name, architecture, stamp):
                 raise RuntimeError(f"管理界面不能包含符号链接：{source}")
             if source.is_file():
                 copy_file(source, stage / "web/dist" / source.relative_to(web))
-        collect_notices(root, stage, TARGETS[architecture][0])
         for path in stage.rglob("*"):
             if path.is_file():
                 path.chmod(0o755 if path.name in {"codex-relay", "start-linux.sh"} else 0o644)
-        manifest = {"format": 1, "version": json.loads((root / "package.json").read_text())["version"],
-                    "target": TARGETS[architecture][0], "architecture": architecture,
-                    "staticLinked": True, "buildUtc": stamp, "configuration": "release",
-                    "files": [{"path": p.relative_to(stage).as_posix(), "sha256": sha(p),
-                               "size": p.stat().st_size, "mode": oct(stat.S_IMODE(p.stat().st_mode))}
-                              for p in sorted(stage.rglob("*")) if p.is_file()]}
-        (stage / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2),
-                                             encoding="utf-8")
-        (stage / "manifest.json").chmod(0o644)
         with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED, compresslevel=9) as bundle:
             for path in sorted(stage.rglob("*")):
                 if path.is_file():
@@ -116,6 +106,7 @@ def write_archive(root, binary, archive, name, architecture, stamp):
                     info.external_attr = (stat.S_IFREG | stat.S_IMODE(path.stat().st_mode)) << 16
                     with path.open("rb") as source, bundle.open(info, "w", force_zip64=True) as output:
                         shutil.copyfileobj(source, output)
+        verify_payload(stage, archive)
 
 
 def main():
@@ -141,7 +132,7 @@ def main():
     archive = destination / f"{name}.zip"
     pending = destination / f"{name}.zip.partial"
     try:
-        write_archive(ROOT, binary, pending, name, architecture, stamp)
+        write_archive(ROOT, binary, pending, name, architecture)
         from test_linux_portable import verify_archive
         report = verify_archive(pending)
         pending.rename(archive)

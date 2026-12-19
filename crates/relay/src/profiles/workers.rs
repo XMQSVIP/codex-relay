@@ -72,11 +72,22 @@ impl Profiles {
         clients.sort_by_key(|client| client.pid);
         clients
     }
+    pub(crate) async fn drain_outdated(&self, current: &installation::Installation) {
+        self.continuations.set_runtime(current);
+        self.drain_idle(current, true).await;
+    }
+
+    /// A hard failure or expired grace period also retires matching standby hosts. Never
+    /// publish the rejected installation as the verified continuation runtime.
+    pub(crate) async fn drain_rejected(&self, rejected: &installation::Installation) {
+        self.drain_idle(rejected, installation::reuse_only(rejected))
+            .await;
+    }
+
     /// Selection owns the slot until its activity lease is registered. Never
     /// enqueue a writer behind an active turn: a parked callback still needs a
     /// read lease to finish on the same process.
-    pub(crate) async fn drain_outdated(&self, current: &installation::Installation) {
-        self.continuations.set_runtime(current);
+    async fn drain_idle(&self, observed: &installation::Installation, keep_matching: bool) {
         let mut pools = self.response_slots.lock().await.clone();
         for (id, primary) in self.slots.lock().await.iter() {
             pools.entry(*id).or_insert_with(|| vec![primary.clone()]);
@@ -89,8 +100,9 @@ impl Profiles {
                 let Some(backend) = worker.as_ref() else {
                     continue;
                 };
-                if backend.installation.same_runtime(current)
-                    || backend.installation.prepared_at.as_u64() > current.prepared_at.as_u64()
+                // A manual repair may have started newer hosts since this check.
+                if backend.installation.prepared_at.as_u64() > observed.prepared_at.as_u64()
+                    || (keep_matching && backend.installation.same_runtime(observed))
                     || self.require_no_login(id).is_err()
                     || backend.response_activity.try_write().is_err()
                 {
@@ -143,12 +155,11 @@ impl Profiles {
         }
         let slot = self.slot(id).await?;
         let mut worker = slot.lock().await;
+        let installation = installation::read_with_refresh().await?;
         if let Some(backend) = worker.as_ref() {
             if backend.response_worker.lock().unwrap().is_none()
                 && backend.alive().await
-                && backend
-                    .installation
-                    .same_runtime(&installation::read_with_refresh().await?)
+                && backend.installation.same_runtime(&installation)
             {
                 return Ok(());
             }
@@ -161,7 +172,6 @@ impl Profiles {
             backend.stop().await?;
             *worker = None;
         }
-        let installation = installation::read_with_refresh().await?;
         installation::validate(&installation).await?;
         let directory = self.root.join(id.to_string());
         let native_config = self.source(id).await? == "native-config";
@@ -232,6 +242,19 @@ impl Profiles {
             json!({"accountId":id,"pid":backend.pid,"credentialsLoaded":!result["account"].is_null(),"inferenceDispatched":false}),
         )
     }
+    pub(crate) async fn account_count(&self) -> usize {
+        self.records.lock().await.len()
+    }
+
+    pub(crate) async fn diagnostic_clients(&self) -> Vec<super::RuntimeClient> {
+        let ids: Vec<_> = self.records.lock().await.iter().map(|p| p.id).collect();
+        futures_util::future::join_all(ids.into_iter().map(|id| self.current_clients(id)))
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
     pub async fn list(&self) -> Vec<ProfileView> {
         let records = self.records.lock().await.clone();
         let mut slots = self.slots.lock().await.clone();
@@ -243,7 +266,7 @@ impl Profiles {
                 slots.insert(*id, slot.clone());
             }
         }
-        let generating: Vec<_> = self
+        let generating: std::collections::HashSet<_> = self
             .inference
             .lock()
             .unwrap()
@@ -263,7 +286,11 @@ impl Profiles {
                 }
                 view.credential_source=self.credential_source(view.profile.id).await.ok().flatten();
                 view.subscription=self.subscription_view(view.profile.id);
-                view.plan_type=view.subscription.as_ref().and_then(|s|s["planType"].as_str()).map(str::to_owned).or(self.credential_plan_type(view.profile.id).await.ok().flatten());
+                // Only read and parse credentials when the subscription lacks a plan.
+                view.plan_type = match view.subscription.as_ref().and_then(|s| s["planType"].as_str()) {
+                    Some(plan) => Some(plan.to_owned()),
+                    None => self.credential_plan_type(view.profile.id).await.ok().flatten(),
+                };
                 if active {view.state="generating".into();return view;}
                 if let Some(slot)=slot{
                     let Ok(worker)=slot.try_lock() else{view.state="starting".into();return view;};
@@ -340,6 +367,83 @@ impl Profiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn rejected_installation_reaps_standby_after_last_lease_and_retries_failed_stop() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = Profiles::open(dir.path().join("accounts")).await.unwrap();
+        let id = profiles.create("failed check").await.unwrap().id;
+        let slot = profiles.slot(id).await.unwrap();
+        let backend = Arc::new(Backend::test_backend());
+        let workspace = tempfile::tempdir_in(dir.path()).unwrap();
+        let path = workspace.path().to_owned();
+        let mut worker = super::super::warm::Worker::new([0; 32], workspace);
+        worker.standby = true;
+        *backend.response_worker.lock().unwrap() = Some(worker);
+        *slot.lock().await = Some(backend.clone());
+        let rejected = &backend.installation;
+
+        let locked = slot.lock().await;
+        profiles.drain_rejected(rejected).await;
+        drop(locked);
+        let first = backend.response_activity.read().await;
+        let sibling = backend.response_activity.read().await;
+        drop(first);
+        profiles.drain_rejected(rejected).await;
+        assert!(backend.alive().await);
+        assert!(
+            !backend
+                .response_worker
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .retired
+        );
+        drop(sibling);
+
+        backend.stop_failure.store(true, Ordering::SeqCst);
+        profiles.drain_rejected(rejected).await;
+        assert!(backend.alive().await && path.exists());
+        assert!(slot.lock().await.is_some());
+        backend.stop_failure.store(false, Ordering::SeqCst);
+        profiles.drain_rejected(rejected).await;
+        assert!(!backend.alive().await && !path.exists());
+        assert!(slot.lock().await.is_none());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn failed_check_drains_older_hosts_but_spares_a_newer_manual_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = Profiles::open(dir.path().join("accounts")).await.unwrap();
+        let id = profiles.create("repair").await.unwrap().id;
+        let primary = profiles.slot(id).await.unwrap();
+        let old = Arc::new(Backend::test_backend());
+        *primary.lock().await = Some(old.clone());
+        let mut rejected = old.installation.clone();
+        rejected.prepared_at = 2.into();
+        rejected.app_server_sha256 = "replacement".into();
+        let mut repaired = Backend::test_backend();
+        repaired.installation = rejected.clone();
+        repaired.installation.prepared_at = 3.into();
+        let repaired = Arc::new(repaired);
+        let extra = Arc::new(Mutex::new(Some(repaired.clone())));
+        profiles
+            .response_slots
+            .lock()
+            .await
+            .insert(id, vec![primary, extra]);
+
+        profiles.drain_rejected(&rejected).await;
+        assert!(!old.alive().await);
+        assert!(repaired.alive().await);
+        profiles.drain_outdated(&repaired.installation).await;
+        assert!(repaired.alive().await);
+        profiles.shutdown().await;
+    }
 
     #[cfg(any(unix, windows))]
     #[tokio::test]

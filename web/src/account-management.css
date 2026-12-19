@@ -13,6 +13,11 @@
 
 .batch-result{width:100%;overflow-wrap:anywhere}.batch-result p{margin:0}.batch-result li{margin:5px 0}
 
+.quota-reset-countdown{font-size:13px;font-weight:650;line-height:1.5;color:var(--info);font-variant-numeric:tabular-nums}
+.quota-reset-countdown[data-unit="hours"]{color:var(--warning)}
+.quota-reset-countdown[data-unit="minutes"]{color:var(--success)}
+.account-list-page .quota-benefits:has(.quota-reset-countdown){column-gap:4px}
+.account-list-page .quota-reset-countdown+.quota-reset-trigger{font-size:12px}
 .quota-benefits{display:grid;gap:4px;font-size:12px;overflow-wrap:anywhere}.quota-reset-cards{padding-left:18px;font-size:12px}.quota-reset-cards li{margin:8px 0;overflow-wrap:anywhere}
 
 .capability-details>summary{min-height:44px;padding:10px 12px;border:1px solid var(--control-border);border-radius:6px;background:var(--surface-subtle);color:var(--link);font-weight:550}
@@ -48,7 +53,7 @@
 #account-location .location-enable{display:flex;align-items:center;gap:10px;min-height:32px;margin:0 0 14px}
 #account-location .location-enable input{width:16px;height:16px;margin:0;flex:none;accent-color:var(--accent)}
 #account-location .location-disabled-help{max-width:70ch;line-height:1.8;margin:0;color:var(--muted)}
-#account-location form>select{width:100%;max-width:320px}
+#account-location .compact-select{align-self:flex-start;width:100%;max-width:320px}
 #account-location form>.helper{max-width:80ch;line-height:1.8;overflow-wrap:anywhere}
 .location-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-top:16px}
 .location-fields>div{min-width:0}
@@ -84,7 +89,7 @@
 @media(max-width:600px){
   .account-detail-section .detail-form{padding:20px}
   #account-proxy .proxy-fields,.location-fields,.settings-scheduling-body{grid-template-columns:minmax(0,1fr)}
-  #account-location form>select{max-width:none}
+  #account-location .compact-select{max-width:none}
   .settings-card-actions .button{white-space:normal}
 }
 
@@ -127,7 +132,7 @@
 .account-list-page .account-control-cell p{margin-top:3px;font-size:12px}
 .account-list-page .quota-summary{gap:4px}
 .account-list-page .quota-summary-trigger{gap:3px;padding:0}
-.account-list-page .quota-benefits{grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:8px}
+.account-list-page .quota-benefits{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:2px 8px}
 .account-list-page .quota-summary>.helper{margin:0}
 .account-list-page .subscription-trigger{gap:4px;padding:2px 0}
 .account-list-page .subscription-date{display:flex;flex-wrap:wrap;justify-content:center;gap:0 4px}
@@ -212,5 +217,4 @@
   .account-list-page .account-heading-actions>.button svg{display:none}
   .account-list-page .account-filter-select{min-width:0}
   .account-list-page .account-filter-select select{padding-inline:4px}
-  .account-list-page .quota-benefits{grid-template-columns:1fr;gap:2px}
 }

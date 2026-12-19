@@ -141,7 +141,7 @@ node scripts/cargo-with-memory.mjs test --locked --test account_management nativ
 
 ## 实例客户端身份
 
-账户列表展示运行实例实际使用的客户端名称与版本，详情展示每个实例的 PID、启动时的后端版本、`clientInfo.name/title/version` 和原生初始化返回的 User-Agent。数据取自实例初始化时发送的 clientInfo；不会以最新安装版本替代已有实例的身份。多实例分别列出，正在推理时也可读取；未运行时明确显示无运行实例。此信息只读，不改变客户端身份或发送模型请求。
+账户列表展示运行实例实际使用的客户端名称与版本，详情展示每个实例的 PID、启动时的后端版本、`clientInfo.name/title/version` 和原生初始化返回的 User-Agent。数据取自实例初始化时发送的 clientInfo；不会以最新安装版本替代已有实例的身份。多实例分别列出，正在推理时也可读取；未运行时明确显示无运行实例。“系统设置 → 环境与诊断 → 原生运行环境”按上游 UA 汇总运行实例，多实例时标出对应 PID。该值来自原生初始化响应，不含 API Key 直连请求。此信息只读，不改变客户端身份或发送模型请求。
 
 
 ## 账户代理摘要

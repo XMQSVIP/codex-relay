@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
 import { buildCodexConfig, keyModelChoices } from '../src/codexConfig';
 import type { ClientKey } from '../src/api';
-import { groupId, mockConsole, overview } from './fixtures';
+import { groupId, keyOperations, mockConsole, overview } from './fixtures';
 
 const useKey = (page: Page, name = '开发客户端') => page.getByRole('button', { name: `使用密钥：${name}`, exact: true });
 const usage = (page: Page) => page.getByRole('dialog', { name: '使用密钥', exact: true });
@@ -39,7 +39,7 @@ test('TOML escapes credentials and preserves URL paths while removing trailing s
 });
 
 test('model defaults respect key scope, enabled groups and account routes', () => {
-  const operations = overview().operations;
+  const operations = keyOperations(overview().operations);
   const key = { groupId, models: ['allowed-first', 'test-model'] } as ClientKey;
   expect(keyModelChoices(key, operations)).toEqual({ choices: ['allowed-first', 'test-model'], preferred: 'test-model' });
   key.models = ['test-model', 'gpt-6.1-sol'];
@@ -49,7 +49,7 @@ test('model defaults respect key scope, enabled groups and account routes', () =
   key.models = [];
   operations.accounts[0].enabled = false;
   operations.accounts[1].groupIds = ['another-group'];
-  operations.accounts[2].route!.model = 'chosen-route';
+  operations.accounts[2].model = 'chosen-route';
   expect(keyModelChoices(key, operations)).toEqual({ choices: ['gpt-6.1-sol', 'chosen-route'], preferred: 'gpt-6.1-sol' });
   operations.groups[0].enabled = false;
   expect(keyModelChoices(key, operations)).toEqual({ choices: ['gpt-6.1-sol'], preferred: 'gpt-6.1-sol' });
@@ -121,8 +121,8 @@ for (const allowPublicAccess of [false, true]) {
     const gateway = 'https://relay.example.test/proxy/v1///';
     const lan = 'http://192.168.1.20:4317/v1';
     const local = 'http://127.0.0.1:4317/v1';
-    await page.route('**/api/api-keys', route => route.fulfill({ json: {
-      keys: state.keys, baseUrl: gateway, localBaseUrl: local, lanBaseUrls: [lan],
+    await page.route(url => url.pathname === '/api/api-keys', route => route.fulfill({ json: {
+      keys: new URL(route.request().url()).searchParams.has('connectionOnly') ? [] : state.keys, baseUrl: gateway, localBaseUrl: local, lanBaseUrls: [lan],
       networkEndpoints: [{ baseUrl: gateway, listen: '127.0.0.1:4317', transport: 'reverse-proxy' }], inferenceEnabled: true,
     } }));
     await page.goto('/?view=keys&tab=guide');
@@ -164,7 +164,7 @@ for (const [agent, platform, path] of [
   });
 }
 
-test('unusable keys have disabled actions and visible explanations', async ({ page }) => {
+test('paused keys stay disabled without a redundant warning', async ({ page }) => {
   const state = await mockConsole(page);
   state.keys[0].state = 'paused';
   state.keys.push({ ...state.keys[0], id: 'expired', name: '过期密钥', state: 'expired' });
@@ -172,7 +172,9 @@ test('unusable keys have disabled actions and visible explanations', async ({ pa
   state.keys.push({ ...state.keys[0], id: 'past', name: '已到期密钥', state: 'active', expiresAt: Date.now() - 1 });
   await page.goto('/?view=keys');
   for (const key of state.keys) await expect(useKey(page, key.name)).toBeDisabled();
-  await expect(page.getByText('密钥已暂停，请先启用密钥。', { exact: true })).toBeVisible();
+  await expect(page.locator('.key-state.paused')).toHaveText('已暂停');
+  await expect(page.getByText('密钥已暂停，请先启用密钥。', { exact: true })).toHaveCount(0);
+  await expect(useKey(page)).toHaveAttribute('title', '使用密钥');
   await expect(page.getByText('未取得完整密钥，无法生成配置，请刷新密钥列表。', { exact: true })).toBeVisible();
   await expect(page.getByText('密钥已过期，请创建新密钥。', { exact: true })).toHaveCount(2);
 });
@@ -189,7 +191,8 @@ for (const change of ['delete', 'pause', 'expire', 'lose-secret'] as const) {
     else state.keys[0].secret = null;
     await page.clock.fastForward(16_000);
     await expect(usage(page)).toHaveCount(0);
-    await expect(page.locator('.toast-error')).toBeVisible();
+    if (change === 'pause') await expect(page.locator('.toast-error')).toHaveCount(0);
+    else await expect(page.locator('.toast-error')).toBeVisible();
     await expect(page.getByRole('button', { name: '创建 API Key', exact: true })).toBeFocused();
     expect(state.writes).toEqual([]);
   });

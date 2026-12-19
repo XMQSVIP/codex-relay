@@ -1,3 +1,4 @@
+import { pollWhileVisible } from './pollWhileVisible';
 import { useToast } from './Toast';
 import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -16,6 +17,16 @@ function quotaDuration(minutes?: number | null): string | undefined {
 }
 
 type QuotaWindow = Quota['windows'][number];
+function ResetCountdown({ resetsAt, now }: { resetsAt?: number | null; now: number }) {
+  if (resetsAt == null || resetsAt <= now) return null;
+  const remaining = resetsAt - now;
+  const [unit, label] = remaining >= 86_400_000
+    ? ['days', `${Math.floor(remaining / 86_400_000)} 天后重置`]
+    : remaining >= 3_600_000
+      ? ['hours', `${Math.floor(remaining / 3_600_000)} 小时后重置`]
+      : ['minutes', `${Math.ceil(remaining / 60_000)} 分钟后重置`];
+  return <span className="quota-reset-countdown" data-unit={unit} title={`重置时间：${timestamp(resetsAt)}`}>{label}</span>;
+}
 function quotaTone(window?: QuotaWindow, now = Date.now()) {
   if (window?.usedPercent == null || window.resetsAt == null || window.resetsAt <= now) return 'neutral';
   if (window.usedPercent >= 100) return 'error';
@@ -67,25 +78,52 @@ function ResetCardsButton({ quota, ...props }: QuotaProps) {
   const [busy, setBusy] = useState(false);
   return <>{quota?.status !== 'unsupported' ? <button className="text-button quota-reset-trigger" onClick={() => setOpen(true)}>重置卡：{quota?.resetCredits == null ? '未知' : `${quota.resetCredits.availableCount} 张`}</button> : null}{open ? <Modal title="重置卡" trapFocus busy={busy} close={() => setOpen(false)}><AccountQuotaPanel {...props} quota={quota} resetControls onBusyChange={setBusy} /></Modal> : null}</>;
 }
-function QuotaBenefits({ quota, reset }: { quota?: Quota; reset?: QuotaProps }) {
+function QuotaBenefits({ quota, reset, children }: { quota?: Quota; reset?: QuotaProps; children?: React.ReactNode }) {
   const supported = quota?.status !== 'unsupported';
-  if (!supported && !reset) return null;
+  if (!supported && !reset && !children) return null;
   // Keep an open reset dialog mounted when a refresh changes support status.
-  return <div className="quota-benefits">{supported ? <span>点数：{creditBalance(quota)}</span> : null}{reset ? <ResetCardsButton {...reset} quota={quota} /> : <span>重置卡：{quota?.resetCredits == null ? '未知' : `${quota.resetCredits.availableCount} 张`}</span>}</div>;
+  return <div className="quota-benefits">{children}{supported && !(children && reset) ? <span>点数：{creditBalance(quota)}</span> : null}{reset ? <ResetCardsButton {...reset} quota={quota} /> : <span>重置卡：{quota?.resetCredits == null ? '未知' : `${quota.resetCredits.availableCount} 张`}</span>}</div>;
 }
 type ResetAttempt = { context: string; idempotencyKey: string; creditId?: string | null };
 type ResetAutomation = { enabled: boolean; revision: number; pendingRequest?: ResetAttempt | null; lastResult?: string | null };
 function savedAttempt(id: string): ResetAttempt | null {
   try { const value = JSON.parse(sessionStorage.getItem(`quota-reset:${id}`) ?? 'null'); return value && typeof value.context === 'string' && typeof value.idempotencyKey === 'string' ? value : null; } catch { return null; }
 }
-export function AccountQuotaCell({ quota, apiAccount = false, ...reset }: QuotaProps & { apiAccount?: boolean }) {
-  const available = quota?.status === 'supported' && quota.windows.some(w =>
-    (w.bucket === 'codex' || !w.bucket) && w.usedPercent != null && w.resetsAt != null && w.resetsAt > Date.now());
-  if (apiAccount && !available) return <span className="helper">不支持</span>;
-  return <QuotaUsageCell quota={quota} reset={apiAccount ? undefined : { ...reset, quota }} />;
+const isGeneralWindow = (w: QuotaWindow) => w.bucket === 'codex' || !w.bucket;
+
+export function useQuotaClock(quotas: (Quota | undefined)[]) {
+  const [tick, setTick] = useState(0);
+  const now = Date.now();
+  let nextReset = Infinity;
+  for (const quota of quotas) {
+    for (const w of quota?.windows ?? []) {
+      if (isGeneralWindow(w) && w.resetsAt != null && w.resetsAt > now) {
+        nextReset = Math.min(nextReset, w.resetsAt);
+      }
+    }
+  }
+  // A normal overview refresh must not postpone the next tick. Wake earlier
+  // for an expiring window, then choose the next deadline from the current page.
+  useEffect(() => {
+    if (!Number.isFinite(nextReset)) return;
+    const controller = new AbortController();
+    const delay = Math.max(0, Math.min(60_000, nextReset - Date.now()));
+    pollWhileVisible(async () => setTick(value => value + 1), delay, controller.signal, {
+      delayed: true, repeat: () => false,
+    });
+    return () => controller.abort();
+  }, [nextReset, tick]);
+  return now;
 }
-function QuotaUsageCell({ quota, reset }: { quota?: Quota; reset?: QuotaProps }) {
-  const windows = quota?.windows.filter(w => w.bucket === 'codex' || !w.bucket) ?? [];
+
+export function AccountQuotaCell({ quota, now, apiAccount = false, ...reset }: QuotaProps & { now: number; apiAccount?: boolean }) {
+  const available = quota?.status === 'supported' && quota.windows.some(w =>
+    isGeneralWindow(w) && w.usedPercent != null && w.resetsAt != null && w.resetsAt > now);
+  if (apiAccount && !available) return <span className="helper">不支持</span>;
+  return <QuotaUsageCell now={now} quota={quota} reset={apiAccount ? undefined : { ...reset, quota }} />;
+}
+function QuotaUsageCell({ quota, reset, now }: { quota?: Quota; reset?: QuotaProps; now: number }) {
+  const windows = quota?.windows.filter(isGeneralWindow) ?? [];
   const [open, setOpen] = useState(false);
   const [position, setPosition] = useState({ top: 0, left: 0 });
   const trigger = useRef<HTMLButtonElement>(null);
@@ -125,7 +163,6 @@ function QuotaUsageCell({ quota, reset }: { quota?: Quota; reset?: QuotaProps })
       window.removeEventListener('resize', dismiss);
     };
   }, [open]);
-  const now = Date.now();
   const current = (w: Quota['windows'][number]) => w.resetsAt != null && w.resetsAt > now;
   const primary = windows.filter(current).reduce<Quota['windows'][number] | undefined>((longest, w) => !longest || (w.durationMins ?? 0) > (longest.durationMins ?? 0) ? w : longest, undefined);
   const usage = primary?.usage;
@@ -141,7 +178,9 @@ function QuotaUsageCell({ quota, reset }: { quota?: Quota; reset?: QuotaProps })
       <span className="quota-summary-meta"><span>{primary ? duration(primary) : '周期用量未知'}</span><span className={`quota-rate ${tone(primary)}`}>使用率 {percent(primary)}</span></span>
       <span className="quota-summary-bars" aria-hidden="true">{windows.map(w => <span key={`${w.bucket}:${w.window}`} className={`quota-mini-track ${tone(w)}`}><span style={{ width: `${current(w) ? Math.max(0, Math.min(100, w.usedPercent ?? 0)) : 0}%` }} /></span>)}</span>
     </button>
-    <QuotaBenefits quota={quota} reset={reset} />
+    <QuotaBenefits quota={quota} reset={reset}>
+        {primary ? <ResetCountdown resetsAt={primary.resetsAt} now={now} /> : null}
+    </QuotaBenefits>
     {quota?.blocked ? <small className="quota-stale">额度受限</small> : null}
     <QuotaRefreshFailure quota={quota} details={reset} />
     {!windows.length && quota?.status !== 'error' ? <small className="helper">{quotaLabel(quota)}</small> : null}
@@ -155,6 +194,7 @@ function QuotaUsageCell({ quota, reset }: { quota?: Quota; reset?: QuotaProps })
           <div className="quota-tooltip-window-heading"><strong>{duration(w)}</strong><span className={`quota-rate ${tone(w)}`}>{percent(w)}</span></div>
           {w.usedPercent != null ? <progress max={100} value={Math.max(0, Math.min(100, w.usedPercent))} aria-label={`${duration(w)}使用率`} /> : null}
           <dl><div><dt>窗口消耗</dt><dd title={data?.totalTokens != null ? `${exactTokens(data.totalTokens)} Token` : undefined}>{formatTokens(data?.totalTokens)}{data?.totalTokens != null ? ' Token' : ''}</dd></div><div><dt>重置时间</dt><dd>{timestamp(w.resetsAt)}</dd></div></dl>
+          {current(w) ? <p><ResetCountdown resetsAt={w.resetsAt} now={now} /></p> : null}
           {!current(w) && w.resetsAt != null ? <p className="quota-stale">窗口已结束，等待刷新</p> : null}
           {data && data.usageKnownRequests < data.requestCount ? <p className="quota-stale">{data.requestCount - data.usageKnownRequests} 个请求尚无完整 Token 用量</p> : null}
         </section>;
@@ -180,14 +220,12 @@ export function AccountQuotaPanel({ id, token, quota, configured, onQuotaChange,
   useEffect(() => {
     if (!resetControls) return;
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
     const read = async () => {
       try { const next = await api<ResetAutomation>(token, `/accounts/${id}/quota/reset/automation`, undefined, controller.signal); if (!controller.signal.aborted) { setAutomation(next); setAutomationError(false); } }
       catch { if (!controller.signal.aborted) setAutomationError(true); }
-      finally { if (!controller.signal.aborted) timer = setTimeout(() => void read(), 15_000); }
     };
-    void read();
-    return () => { controller.abort(); clearTimeout(timer); };
+    pollWhileVisible(read, 15_000, controller.signal);
+    return () => controller.abort();
   }, [id, token, resetControls]);
   useEffect(() => { onBusyChange?.(resetPending || automationBusy || pending); }, [resetPending, automationBusy, pending, onBusyChange]);
   const notify = useToast();

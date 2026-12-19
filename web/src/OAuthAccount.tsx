@@ -75,11 +75,13 @@ export function OAuthAccount({ id, token, policy, credentialSource, disabled, sh
         <p id={`${prefix}-file-help`} className="helper">支持 JSON 文件，最大 256 KiB。</p>
       </div>
       <div className="account-field">
-        <label htmlFor={`${prefix}-token-type`}>纯文本令牌类型</label>
-        <select id={`${prefix}-token-type`} value={tokenType} disabled={busy} onChange={event => { setTokenType(event.target.value as 'accessToken' | 'refreshToken'); setFeedback(null); }}>
-          <option value="accessToken">Access Token</option>
-          <option value="refreshToken">Refresh Token</option>
-        </select>
+        <div className="compact-select">
+          <label htmlFor={`${prefix}-token-type`}>纯文本令牌类型</label>
+          <select id={`${prefix}-token-type`} value={tokenType} disabled={busy} onChange={event => { setTokenType(event.target.value as 'accessToken' | 'refreshToken'); setFeedback(null); }}>
+            <option value="accessToken">Access Token</option>
+            <option value="refreshToken">Refresh Token</option>
+          </select>
+        </div>
         <p id={`${prefix}-token-help`} className="helper">JSON 按字段识别，无需选择类型。单独 RT 会先联网补全凭据，再交由原生后端自动续期。</p>
       </div>
       <div className="account-field">

@@ -72,15 +72,20 @@ pub async fn endpoint(
     State(state): State<Arc<AdminState>>,
     Extension(access): Extension<ClientAccess>,
     Extension(context): Extension<crate::execution::RequestContext>,
+    headers: axum::http::HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
+    let client_agent = crate::client_api::client_user_agent(&headers).map(str::to_owned);
     ws.max_message_size(crate::media::BODY_LIMIT)
         .max_frame_size(crate::media::BODY_LIMIT)
         .on_upgrade(move |socket| async move {
-            let task = state
-                .tasks
-                .clone()
-                .spawn(socket_session(socket, state, access, context));
+            let task = state.tasks.clone().spawn(socket_session(
+                socket,
+                state,
+                access,
+                context,
+                client_agent,
+            ));
             let _ = task.await;
         })
 }
@@ -90,11 +95,17 @@ async fn emit(tx: &mpsc::Sender<Value>, v: Value) -> Result<()> {
         .map_err(|_| Error::new("STREAM_BACKPRESSURE", "客户端读取超时。"))?
         .map_err(|_| Error::new("STREAM_CONSUMER_CLOSED", "客户端已断开。"))
 }
+fn bridge_error(id: uuid::Uuid, error: &Error) -> Value {
+    json!({"method":"bridge/error","params":{
+        "code":error.code,"message":error.message,"requestId":id
+    }})
+}
 async fn socket_session(
     socket: WebSocket,
     state: Arc<AdminState>,
     access: ClientAccess,
     context: crate::execution::RequestContext,
+    client_agent: Option<String>,
 ) {
     let cancel = state.shutdown.child_token();
     let (mut sink, mut stream) = socket.split();
@@ -106,12 +117,27 @@ async fn socket_session(
         "websocket",
     )));
     let read_debug = debug.clone();
+    let policy = state.access.clone();
+    let errors = tx.clone();
     let read_cancel = cancel.clone();
     let reader = tokio::spawn(async move {
         while let Some(Ok(message)) = stream.next().await {
             match message {
                 Message::Text(text) => match serde_json::from_str::<Value>(&text) {
                     Ok(v) => {
+                        // A changed allowlist applies to new turns, without blocking
+                        // interrupts or client tool results for a turn already running.
+                        if matches!(v["method"].as_str(), Some("thread/start" | "turn/start"))
+                            && let Err(error) = policy.check_user_agent(client_agent.as_deref())
+                        {
+                            if emit(&errors, bridge_error(context.id, &error))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
                         if let Some(capture) = &mut *read_debug.lock().unwrap() {
                             capture.request_frame(&v);
                         }
@@ -153,9 +179,14 @@ async fn socket_session(
     let result=async {
         let start=tokio::select! { _=cancel.cancelled()=>return Err(Error::new("STREAM_CANCELLED","会话已取消。")), r=tokio::time::timeout(Duration::from_secs(15),incoming.recv())=>r.map_err(|_|invalid())?.ok_or_else(invalid)? };
         original=Some(crate::operations::request_content::request_snapshot(&start));
+        let mut start = start;
+        let original_model = match start.get_mut("params") {
+            Some(params) => state.operations.apply_model_mapping(&access, params)?,
+            None => None,
+        };
         let s=start_params(&start)?;
         if !access.allows(&s.model){return Err(Error::new("MODEL_NOT_ALLOWED","此密钥未授权该模型。"));}
-        let lease=tokio::select! { _=cancel.cancelled()=>return Err(Error::new("STREAM_CANCELLED","会话已取消。")), r=state.operations.acquire_inference(&access,crate::operations::RoutingRequest{id:context.id,model:s.model.clone(),streaming:true,endpoint:context.endpoint.clone(),client_transport:Some("ws".into()),reasoning_effort:None,service_tier:None,user_agent:context.user_agent.clone(),subagent_kind:context.subagent_kind.clone(),features:s.features.clone(),class:crate::operations::RequestClass::NativeSession,soft_affinity:None,parent_affinity:None})=>r? };
+        let lease=tokio::select! { _=cancel.cancelled()=>return Err(Error::new("STREAM_CANCELLED","会话已取消。")), r=state.operations.acquire_inference(&access,crate::operations::RoutingRequest{id:context.id,original_model,model:s.model.clone(),streaming:true,endpoint:context.endpoint.clone(),client_transport:Some("ws".into()),reasoning_effort:None,service_tier:None,user_agent:context.user_agent.clone(),subagent_kind:context.subagent_kind.clone(),features:s.features.clone(),class:crate::operations::RequestClass::NativeSession,soft_affinity:None,parent_affinity:None})=>r? };
         let account=lease.account_id.ok_or_else(invalid)?;
         let provider=lease.provider.clone().ok_or_else(invalid)?;
         if let Err(e)=state.operations.check_inference_route(account,&access,&provider,&s.model){return lease.complete(Err(e));}
@@ -172,7 +203,7 @@ async fn socket_session(
         }
     }
     if let Err(e) = result {
-        let response = json!({"method":"bridge/error","params":{"code":e.code,"message":e.message,"requestId":context.id}});
+        let response = bridge_error(context.id, &e);
         let _ = state.operations.record_failure_content(
             context.id,
             original.as_ref(),

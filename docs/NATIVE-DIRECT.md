@@ -83,6 +83,8 @@ node scripts/cargo-with-memory.mjs test --locked --test native_direct -- --ignor
 
 ## 客户端身份与证明
 
-原生 `clientInfo` 取自已校验安装，模型侧 User-Agent 和客户端标识由原生程序生成。协议适配和本地抓包不能证明中转站与桌面 GUI 的提示词、工具、网络指纹或设备身份完全相同。
+安装检测保留启动配置中的 `codex_desktop`。中转站启动原生 app-server 时，将 `CODEX_INTERNAL_ORIGINATOR_OVERRIDE` 和会话初始化的 `clientInfo.name` 设为 `Codex Desktop`，移除子进程继承的终端标识。原生程序据此生成 User-Agent 和 Originator。桌面安装使用检测到的应用版本，独立安装使用实际 CLI 版本。图片、搜索和压缩走独立 HTTP 时复用该实例的身份。API Key 直连不受此设置影响。
+
+可在账户详情查看运行实例的 User-Agent。协议适配和本地抓包不能证明中转站与桌面 GUI 的提示词、工具、网络指纹或设备身份完全相同。
 
 `Rpc::set_attestation_provider` 可在初始化前注册私有证明回调；普通后端未注册真实提供方，声明 `requestAttestation: false`。已注册时，`attestation/generate` 只接受空参数，同一连接最多一个待处理请求，8 秒超时，返回值须为非空、最多 64 KiB 且可作为 HTTP 头的令牌。令牌仅回到原生 RPC，不进入客户端事件流；回调不验证签名或服务端接受状态。协议探测入口见 [开发检查](DEVELOPMENT-CHECKS.md#协议探测与实验)，协议依据为 [官方 app-server 文档](https://learn.chatgpt.com/docs/app-server)。

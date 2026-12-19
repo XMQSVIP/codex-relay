@@ -23,6 +23,8 @@ const QUEUE_BYTE_LIMIT: usize = 256 * 1024 * 1024;
 pub struct RoutingRequest {
     pub id: Uuid,
     pub model: String,
+    /// Client-supplied ID only when a mapping changed it. Routing uses `model`.
+    pub original_model: Option<String>,
     pub streaming: bool,
     pub endpoint: Option<String>,
     pub client_transport: Option<String>,
@@ -34,6 +36,30 @@ pub struct RoutingRequest {
     pub class: super::RequestClass,
     pub soft_affinity: Option<[u8; 32]>,
     pub parent_affinity: Option<[u8; 32]>,
+}
+
+// The scheduling JSON captures model routing even while a queued request
+// has no account decision. Write both together when the waiter is admitted.
+pub(super) fn routing_snapshot(
+    original_model: Option<&str>,
+    decision: Option<&super::scheduler::Decision>,
+) -> Option<String> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Snapshot<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        original_model: Option<&'a str>,
+        #[serde(flatten)]
+        decision: Option<&'a super::scheduler::Decision>,
+    }
+
+    (original_model.is_some() || decision.is_some()).then(|| {
+        serde_json::to_string(&Snapshot {
+            original_model,
+            decision,
+        })
+        .expect("finite scheduling scores")
+    })
 }
 
 impl Operations {
@@ -48,12 +74,18 @@ impl Operations {
             })
             .count()
     }
+    fn global_full(inner: &Inner) -> bool {
+        // Keep one administrative slot before any accounts exist.
+        Self::active_count(inner, None, None)
+            >= inner.settings.effective_global_limit().max(1) as usize
+    }
     fn denial(
         inner: &Inner,
         account: Option<&AccountPolicy>,
         group: Option<&Group>,
         maintenance: bool,
         exclusive: bool,
+        global_full: bool,
     ) -> Option<Error> {
         if account.is_some_and(|a| inner.proxy_changes.contains_key(&a.id)) {
             return Some(Error::new(
@@ -66,11 +98,7 @@ impl Operations {
         {
             return Some(Error::new("ROUTE_DISABLED", "账户或分组已暂停。"));
         }
-        // Keep one administrative slot before any accounts exist. Client requests
-        // still require an eligible account and its own capacity.
-        if Self::active_count(inner, None, None)
-            >= inner.settings.effective_global_limit().max(1) as usize
-        {
+        if global_full {
             return Some(Error::new("CONCURRENCY_LIMIT", "已达到全局并发上限。"));
         }
         // 登录、凭据导入和实例维护改变整个账户；它们与客户端推理互斥，不能按普通并发叠加。
@@ -153,11 +181,24 @@ impl Operations {
             return Err(Error::new("ROUTE_CHANGED", "账户已不属于请求授权的分组。"));
         }
         let mut rejection = None;
+        let mut capacity_blocked = false;
+        let global_full = Self::global_full(inner);
         let mut scheduling = account
             .as_ref()
             .and(routing)
             .map(|_| super::scheduler::Decision::bound());
         if let (Some(account), Some(request)) = (&account, routing) {
+            if request.class == super::RequestClass::HostedTools
+                && !account
+                    .route
+                    .as_ref()
+                    .is_some_and(|p| p.execution == crate::provider::Execution::ApiKey)
+            {
+                return Err(Error::new(
+                    "CAPABILITY_UNAVAILABLE",
+                    "当前响应链绑定的原生账户不支持托管工具或远程媒体，请在支持该能力的 API Key 直连账户开始新会话。",
+                ));
+            }
             let disabled = runtime::disabled_requirements(account, request);
             if !disabled.is_empty() {
                 return Err(Error::new(
@@ -183,18 +224,32 @@ impl Operations {
                             && runtime::requirements(inner, a, r)
                     })
                 })
-                .cloned()
                 .collect();
             let start = inner
                 .cursor
                 .get(&g.id)
                 .and_then(|last| candidates.iter().position(|a| a.id == *last))
                 .map_or(0, |i| i + 1);
+            // Only static capacity denials survive the rest of a locked scan.
+            // A cooldown or quota window may expire even while we hold the lock.
+            capacity_blocked = !candidates.is_empty();
             let available: Vec<_> = (0..candidates.len())
-                .map(|offset| &candidates[(start + offset) % candidates.len()])
+                .map(|offset| candidates[(start + offset) % candidates.len()])
                 .filter(|a| {
-                    Self::denial(inner, Some(a), Some(g), maintenance, client.is_none()).is_none()
-                        && (routing.is_none() || runtime::available(inner, a))
+                    if Self::denial(
+                        inner,
+                        Some(a),
+                        Some(g),
+                        maintenance,
+                        client.is_none(),
+                        global_full,
+                    )
+                    .is_some()
+                    {
+                        return false;
+                    }
+                    capacity_blocked = false;
+                    routing.is_none() || runtime::available(inner, a)
                 })
                 .collect();
             if let (Some(request), Some(access)) = (routing, client) {
@@ -210,6 +265,13 @@ impl Operations {
             if account.is_none() {
                 rejection = if !g.enabled {
                     Some(Error::new("ROUTE_DISABLED", "账户或分组已暂停。"))
+                } else if candidates.is_empty()
+                    && routing.is_some_and(|r| r.class == super::RequestClass::HostedTools)
+                {
+                    Some(Error::new(
+                        "CAPABILITY_UNAVAILABLE",
+                        "当前分组没有允许该托管工具或远程媒体请求的 API Key 直连账户。",
+                    ))
                 } else if candidates.is_empty() {
                     Some(
                         if let Some(request) = routing.filter(|_| {
@@ -250,8 +312,15 @@ impl Operations {
                         },
                     )
                 } else {
-                    Self::denial(inner, None, Some(g), maintenance, client.is_none())
-                        .or_else(|| Some(Error::new("CONCURRENCY_LIMIT", "组内账户并发已满。")))
+                    Self::denial(
+                        inner,
+                        None,
+                        Some(g),
+                        maintenance,
+                        client.is_none(),
+                        global_full,
+                    )
+                    .or_else(|| Some(Error::new("CONCURRENCY_LIMIT", "组内账户并发已满。")))
                 };
             }
         }
@@ -262,7 +331,9 @@ impl Operations {
                 group.as_ref(),
                 maintenance,
                 client.is_none(),
+                global_full,
             );
+            capacity_blocked = rejection.is_some();
         }
         if client.is_some()
             && account
@@ -290,6 +361,7 @@ impl Operations {
             ));
         }
         Ok(Selection {
+            capacity_blocked,
             key_full,
             account,
             group,
@@ -301,17 +373,27 @@ impl Operations {
         Self::next_waiter(inner).map(|p| p.id)
     }
     pub(super) fn next_waiter(inner: &Inner) -> Option<&Pending> {
-        if inner.pending.is_empty()
-            || Self::active_count(inner, None, None)
-                >= inner.settings.effective_global_limit().max(1) as usize
-        {
+        if inner.pending.is_empty() || Self::global_full(inner) {
             return None;
         }
         let now = tokio::time::Instant::now();
         // A full key cannot become eligible again within this lock acquisition.
         let mut full = std::collections::HashSet::new();
+        // Skip only routes proven to have no slots in this scan. Include all
+        // inputs to runtime::requirements and distinguish exclusive maintenance.
+        // Key permissions and scheduling scores are never reused for admission.
+        let mut blocked = std::collections::HashSet::new();
         for p in &inner.pending {
             if p.deadline <= now || p.client.as_ref().is_some_and(|c| full.contains(&c.key_id)) {
+                continue;
+            }
+            let route = (
+                p.account,
+                p.group,
+                p.client.is_none(),
+                p.routing.as_ref().map(|r| (r.class, r.features.as_slice())),
+            );
+            if blocked.contains(&route) {
                 continue;
             }
             let Ok(selection) = Self::select(
@@ -327,6 +409,9 @@ impl Operations {
             };
             if selection.rejection.is_none() {
                 return Some(p);
+            }
+            if selection.capacity_blocked {
+                blocked.insert(route);
             }
             if selection.key_full {
                 if let Some(client) = &p.client {
@@ -608,7 +693,7 @@ impl Operations {
                     request.map(|r|r.reasoning_effort.as_deref().unwrap_or("default")),
                     request.and_then(|r|r.user_agent.as_deref()),
                     request.map(|r|r.streaming),
-                    scheduling.as_ref().map(|d|serde_json::to_string(d).expect("finite scheduling scores")),
+                    routing_snapshot(request.and_then(|r| r.original_model.as_deref()), scheduling.as_ref()),
                     request.and_then(|r|r.subagent_kind.as_deref()),
                     request.and_then(|r|r.service_tier.as_deref()),
                     request.and_then(|r|r.endpoint.as_deref()),

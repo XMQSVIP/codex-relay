@@ -203,7 +203,7 @@ impl Waiter {
         let provider = selected.account.as_ref().and_then(|a| a.route.clone());
         let account_id = selected.account.as_ref().map(|a| a.id);
         let group_id = selected.group.as_ref().map(|g| g.id);
-        let result = inner.write_request("UPDATE requests SET status='running',wait_ms=?1,account_id=?2,account_name=?3,scheduling=?5 WHERE id=?4 AND status='queued'", params![self.started.elapsed().as_millis().min(i64::MAX as u128) as i64,account_id.map(|id|id.to_string()),selected.account.map(|a|a.name),self.id.to_string(),selected.scheduling.as_ref().map(|d|serde_json::to_string(d).expect("finite scheduling scores"))]);
+        let result = inner.write_request("UPDATE requests SET status='running',wait_ms=?1,account_id=?2,account_name=?3,scheduling=?5 WHERE id=?4 AND status='queued'", params![self.started.elapsed().as_millis().min(i64::MAX as u128) as i64,account_id.map(|id|id.to_string()),selected.account.map(|a|a.name),self.id.to_string(),super::admission::routing_snapshot(pending.routing.as_ref().and_then(|r|r.original_model.as_deref()), selected.scheduling.as_ref())]);
         if let Err(e) = result {
             inner.storage_healthy = false;
             return Err(storage(e));

@@ -3,7 +3,7 @@ use crate::{admin::AdminState, error::Error, operations::ClientAccess};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Extension, Request, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -14,9 +14,10 @@ use std::sync::Arc;
 pub(crate) fn client_error_payload(error: &Error) -> (StatusCode, Value) {
     let (status, kind) = match error.code.as_str() {
         "INVALID_API_KEY" => (StatusCode::UNAUTHORIZED, "authentication_error"),
-        "API_KEY_GROUP_DISABLED" | "MODEL_NOT_ALLOWED" | "ORIGIN_REJECTED" => {
-            (StatusCode::FORBIDDEN, "permission_error")
-        }
+        "API_KEY_GROUP_DISABLED"
+        | "MODEL_NOT_ALLOWED"
+        | "USER_AGENT_REJECTED"
+        | "ORIGIN_REJECTED" => (StatusCode::FORBIDDEN, "permission_error"),
         "INVALID_INPUT" | "SERVICE_TIER_UNAVAILABLE" | "REASONING_EFFORT_UNAVAILABLE" => {
             (StatusCode::BAD_REQUEST, "invalid_request_error")
         }
@@ -110,6 +111,13 @@ async fn usage(
         Err(e) => client_error(e),
     }
 }
+// Match the complete, unambiguous client header, not the shortened journal value.
+pub(crate) fn client_user_agent(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(header::USER_AGENT).iter();
+    let value = values.next()?.to_str().ok()?.trim();
+    (values.next().is_none() && !value.is_empty() && value.len() <= 8192).then_some(value)
+}
+
 async fn authorize(
     State(state): State<Arc<AdminState>>,
     Extension(policy): Extension<crate::network::AccessPolicy>,
@@ -135,6 +143,21 @@ async fn authorize(
         Ok(access) => access,
         Err(error) => return client_error(error),
     };
+    // Both the main listener and dedicated client listeners nest this router at /v1.
+    let model_request = matches!(
+        (request.method(), request.uri().path()),
+        (
+            &Method::POST,
+            "/responses"
+                | "/responses/compact"
+                | "/images/generations"
+                | "/images/edits"
+                | "/alpha/search"
+        ) | (&Method::GET, "/responses" | "/native")
+    );
+    if model_request && let Err(error) = state.access.check_user_agent(client_user_agent(headers)) {
+        return client_error(error);
+    }
     request.extensions_mut().insert(access);
     next.run(request).await
 }

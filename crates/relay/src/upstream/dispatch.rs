@@ -52,6 +52,30 @@ impl Raw {
             value,
         })
     }
+    async fn map_model(
+        &mut self,
+        state: &AdminState,
+        access: &ClientAccess,
+        context: &mut RequestContext,
+    ) -> Result<()> {
+        let Some(source) = self.value["model"].as_str() else {
+            return Ok(());
+        };
+        if let Some(target) = state.operations.mapped_model(access, source)? {
+            if let Some(body) = self.body.take() {
+                let content_type = self
+                    .headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or_else(|| super::invalid("缺少图片编辑 Content-Type。"))?;
+                self.body = Some(crate::images::map_multipart(body, content_type, &target).await?);
+                self.headers.remove(header::CONTENT_LENGTH);
+            }
+            context.original_model = Some(source.to_owned());
+            self.value["model"] = Value::String(target);
+        }
+        Ok(())
+    }
     fn take_body(&mut self) -> Result<Bytes> {
         match self.body.take() {
             Some(bytes) => Ok(bytes),
@@ -183,6 +207,9 @@ pub(crate) fn native_prewarm_route(
     if !access.allows(model) {
         return Err(Error::new("MODEL_NOT_ALLOWED", "此密钥未授权该模型。"));
     }
+    if super::requirements::requires_direct(value) {
+        return Ok(None);
+    }
     let selected = if let Some(account) = bound_account(state, access, value, model)? {
         let provider = state
             .operations
@@ -236,6 +263,9 @@ pub(crate) async fn prepare(
     } else {
         features = super::requirements::features(&raw.value);
     }
+    if raw.path == "responses" && super::requirements::requires_direct(&raw.value) {
+        class = RequestClass::HostedTools;
+    }
     let reasoning_effort = if raw.path == "responses" {
         crate::responses::admission_reasoning_effort(&state.responses, access, &raw.value)
     } else {
@@ -265,6 +295,7 @@ pub(crate) async fn prepare(
         RoutingRequest {
             id: context.id,
             model: model.into(),
+            original_model: context.original_model.clone(),
             streaming: raw.value["stream"] == true,
             endpoint: context.endpoint.clone(),
             client_transport: context.endpoint.as_ref().map(|_| {
@@ -324,7 +355,7 @@ pub(crate) async fn middleware(
         .trim_start_matches("/v1/")
         .trim_start_matches('/')
         .to_owned();
-    let context = request
+    let mut context = request
         .extensions()
         .get::<RequestContext>()
         .cloned()
@@ -357,6 +388,21 @@ pub(crate) async fn middleware(
         Ok(v) => v,
         Err(e) => return crate::client_api::client_error(e),
     };
+    if let Err(error) = raw.map_model(&state, &access, &mut context).await {
+        let operation = match raw.path.as_str() {
+            "images/generations" => crate::images::Operation::Generate,
+            "images/edits" => crate::images::Operation::Edit,
+            _ => return crate::client_api::client_error(error),
+        };
+        return crate::images::reject(
+            &state,
+            &access,
+            &context,
+            operation,
+            raw.value["model"].as_str(),
+            error,
+        );
+    }
     if ["responses", "responses/compact"].contains(&raw.path.as_str()) {
         access.apply_fast_mode(&mut raw.value);
     }
@@ -382,7 +428,6 @@ pub(crate) async fn middleware(
     *forwarded.headers_mut() = raw.headers;
     drop(raw.value);
     *forwarded.extensions_mut() = extensions;
-    let mut context = context;
     context.admit(lease);
     forwarded.extensions_mut().insert(context.clone());
     let response = next.run(forwarded).await;

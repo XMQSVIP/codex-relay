@@ -25,7 +25,7 @@ impl Rpc {
         let reply_error = |code, message| {
             self.inner
                 .outgoing
-                .try_send(json!({"id":id,"error":{"code":code,"message":message}}))
+                .try_send(json!({"id":id,"error":{"code":code,"message":message}}).to_string())
                 .map_err(|_| Error::new("RPC_BACKPRESSURE", "原生发送队列已满。"))
         };
         if !params.is_null() && !params.as_object().is_some_and(|p| p.is_empty()) {
@@ -68,7 +68,7 @@ impl Rpc {
             tokio::select! {
                 biased;
                 _ = owner.cancel.cancelled() => {},
-                _ = owner.outgoing.send(reply) => {},
+                _ = owner.outgoing.send(reply.to_string()) => {},
             }
         });
         Ok(())

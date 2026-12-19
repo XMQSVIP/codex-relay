@@ -1,10 +1,10 @@
 import { useId } from 'react';
 import { ArrowUpRight } from 'lucide-react';
-import type { Operations } from './api';
+import type { HistoryOperations } from './api';
 
 const number = new Intl.NumberFormat('zh-CN');
 
-export function UsageScheduling({ operations }: { operations: Operations }) {
+export function UsageScheduling({ operations }: { operations: HistoryOperations }) {
   const headingId = useId();
   const free = Math.max(0, operations.globalLimit - operations.active);
   return (

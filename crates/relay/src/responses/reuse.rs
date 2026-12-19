@@ -5,7 +5,10 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 mod context;
+mod matcher;
+mod transcript;
 pub(super) use context::Context;
+pub(crate) use matcher::Matcher;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Session {
@@ -23,6 +26,7 @@ pub(crate) struct Session {
     pub(super) default_summary: Option<String>,
     pub(super) default_service_tier: Option<Option<String>>,
     prefix: [u8; 32],
+    plain_reply: Option<[u8; 32]>,
     count: usize,
     // The client transcript is an append-only verification ledger, not a copy
     // of native's current prompt. This checkpoint pairs that ledger with the
@@ -52,46 +56,9 @@ fn digest(value: &impl serde::Serialize) -> Result<[u8; 32]> {
 pub(super) fn provider_digest(provider: &crate::provider::Provider) -> Result<[u8; 32]> {
     digest(&provider.route_identity())
 }
-fn history_digest(history: &[Value]) -> Result<[u8; 32]> {
-    let mut history = super::request::normalize_input(&json!(history))?;
-    if crate::native_cache::enabled() {
-        for item in &mut history {
-            // Codex may replay omitted reasoning content as null, or omit an
-            // empty array. These all contain no plaintext reasoning. Preserve
-            // nonempty content, summaries and encrypted content exactly.
-            if item["type"] == "reasoning"
-                && (item["content"].is_null()
-                    || item["content"].as_array().is_some_and(Vec::is_empty))
-            {
-                item.as_object_mut().unwrap().remove("content");
-            }
-            let field = "internal_chat_message_metadata_passthrough";
-            if let Some(metadata) = item.get_mut(field) {
-                if let Some(fields) = metadata.as_object_mut() {
-                    // Codex clears message provenance when replaying to a custom
-                    // provider. It is not model context. Keep execution metadata
-                    // (cell_id/executed_tool_calls/tool_calls_complete) and all
-                    // unknown fields, so changed tool results still miss reuse.
-                    for key in [
-                        "turn_id",
-                        "create_time",
-                        "content_item_kinds",
-                        "content_item_metadata",
-                    ] {
-                        fields.remove(key);
-                    }
-                }
-                if metadata.is_null() || metadata.as_object().is_some_and(|m| m.is_empty()) {
-                    item.as_object_mut().unwrap().remove(field);
-                }
-            }
-        }
-    }
-    digest(&history)
-}
 fn settings_value(request: &Request) -> Value {
     let mut settings = json!({"model":request.model,"instructions":request.instructions,
-        "tools":request.tools,"toolChoice":request.tool_choice,"reasoning":request.reasoning,
+        "tools":request.declared_tools(),"toolChoice":request.tool_choice,"parallelToolCalls":request.parallel_tool_calls,"reasoning":request.reasoning,
         "text":request.text,"serviceTier":request.service_tier,"cyberAccessProgram":request.cyber_access_program,"clientMetadata":request.client_metadata,"clientSession":request.client_session});
     if crate::native_cache::enabled() {
         // Per-response tracing, including root_turn_id, changes on every desktop
@@ -168,61 +135,40 @@ pub(crate) fn text_history(history: &[Value]) -> bool {
         _ => false,
     })
 }
-fn appended_user_turn(history: &[Value]) -> bool {
-    history
-        .iter()
-        .any(|item| item["type"] == "message" && item["role"] == "user")
-        && history.iter().all(|item| {
-            (item["type"] == "message"
-                && (item["role"] == "user"
-                    || (crate::native_cache::enabled()
-                        && matches!(item["role"].as_str(), Some("system" | "developer")))))
-                || (crate::native_cache::enabled() && item["type"] == "configuration_update")
-        })
+fn appended_user_turn(history: &[Value], request: &Request) -> bool {
+    let enabled = crate::native_cache::enabled();
+    let mut has_user = false;
+    for item in history {
+        match item["type"].as_str() {
+            Some("message") if item["role"] == "user" => has_user = true,
+            Some("message")
+                if enabled && matches!(item["role"].as_str(), Some("system" | "developer")) => {}
+            Some("configuration_update") if enabled => {}
+            // A repeated declaration is still injected in its original position.
+            // Namespaces can affect the initial description supplements, so keep
+            // rebuilding those even if their resolved tools are unchanged.
+            Some("additional_tools")
+                if enabled
+                    && item["tools"].as_array().is_some_and(|tools| {
+                        tools.as_slice() == request.declared_tools()
+                            && tools.iter().all(|tool| {
+                                matches!(tool["type"].as_str(), Some("function" | "custom"))
+                            })
+                    }) => {}
+            _ => return false,
+        }
+    }
+    has_user
 }
-pub(crate) fn matching_sessions(
+
+#[cfg(test)]
+fn matching_sessions(
     access: &ClientAccess,
     request: &Request,
     history: &[Value],
     sessions: Vec<Session>,
 ) -> Result<std::collections::HashSet<Session>> {
-    let mut matches = std::collections::HashSet::new();
-    if sessions.is_empty() {
-        return Ok(matches);
-    }
-    if !crate::native_cache::enabled() && (!request.tools.is_empty() || !text_history(history)) {
-        return Ok(matches);
-    }
-    let settings = settings(request)?;
-    let thread_settings = thread_settings(request)?;
-    let mut prefixes = std::collections::HashMap::new();
-    for session in sessions {
-        if session.owner != access.key_id
-            || !session.matches_settings(request, settings, thread_settings)
-            || history.len() <= session.count
-        {
-            continue;
-        }
-        if session.calls.is_empty() {
-            if !appended_user_turn(&history[session.count..]) {
-                continue;
-            }
-        } else if super::continuation::replies(&session, history, session.count).is_none() {
-            continue;
-        }
-        let prefix = match prefixes.get(&session.count) {
-            Some(value) => *value,
-            None => {
-                let value = history_digest(&history[..session.count])?;
-                prefixes.insert(session.count, value);
-                value
-            }
-        };
-        if prefix == session.prefix {
-            matches.insert(session);
-        }
-    }
-    Ok(matches)
+    Matcher::new(access, request, history).matching_sessions(sessions)
 }
 
 impl Session {
@@ -323,7 +269,11 @@ impl Session {
         history: &[Value],
         output: &[Value],
     ) -> Result<Self> {
-        let all = history.iter().chain(output).cloned().collect::<Vec<_>>();
+        let fingerprint = transcript::fingerprint(
+            history,
+            output,
+            request.client_session.is_some() && request.declared_tools().is_empty(),
+        )?;
         Ok(Self {
             thread,
             directory,
@@ -338,8 +288,9 @@ impl Session {
             default_effort: None,
             default_summary: None,
             default_service_tier: None,
-            prefix: history_digest(&all)?,
-            count: all.len(),
+            prefix: fingerprint.exact,
+            plain_reply: fingerprint.plain_reply,
+            count: history.len() + output.len(),
             native_checkpoint: None,
             calls: vec![],
             reusable: request.reuse_allowed,
@@ -351,23 +302,9 @@ impl Session {
         request: &Request,
         history: &[Value],
     ) -> Result<Option<usize>> {
-        if self.owner != access.key_id
-            || !self.matches_settings(request, settings(request)?, thread_settings(request)?)
-            || (!crate::native_cache::enabled() && !request.tools.is_empty())
-            || history.len() <= self.count
-            || (!crate::native_cache::enabled() && !text_history(history))
-            || history_digest(&history[..self.count])? != self.prefix
-        {
-            return Ok(None);
-        }
-        if self.calls.is_empty() {
-            if !appended_user_turn(&history[self.count..]) {
-                return Ok(None);
-            }
-        } else if super::continuation::replies(self, history, self.count).is_none() {
-            return Ok(None);
-        }
-        Ok(Some(self.count))
+        Ok(Matcher::new(access, request, history)
+            .accepts(self)?
+            .then_some(self.count))
     }
 }
 

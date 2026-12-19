@@ -23,16 +23,19 @@ impl Profiles {
         F: FnOnce(reqwest::Client, url::Url, reqwest::header::HeaderMap) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
+        let installation = crate::installation::read_with_refresh().await?;
         let (_slot, mut worker) = tokio::select! {
             _ = cancel.cancelled() => return Err(cancelled()),
-            slot = self.shared_response_slot(job.account, ops.account_concurrency(job.account)?, &[0xff;32], 0, |_| Ok(false)) => slot?,
+            slot = self.shared_response_slot(job.account, ops.account_concurrency(job.account)?, &[0xff;32], 0, None, &installation, |_| Ok(false)) => slot?,
         };
-        super::warm::stop_owned(&mut worker).await?;
+        if worker.is_some() {
+            crate::installation::check_replacement(&installation).await?;
+            super::warm::stop_owned(&mut worker).await?;
+        }
         let directory = tempfile::Builder::new()
             .prefix("standalone-")
             .tempdir_in(self.root.join(job.account.to_string()).join("workspace"))?;
         let cwd = directory.path().to_path_buf();
-        let installation = crate::installation::read_with_refresh().await?;
         let oauth = self.is_oauth(job.account).await?;
         let home = self.home(job.account);
         let proxy = self.account_proxy(job.account);

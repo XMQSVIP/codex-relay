@@ -34,7 +34,7 @@ export function CapabilityStatus({policy,token,revision,disabled,onChange}:{poli
     </details>
   </div>;
 }
-export function StorageStatus({operations}:{operations:Operations}) {
+export function StorageStatus({operations}:{operations:Pick<Operations, 'responseBindings'>}) {
   const s=operations.responseBindings;
   if (!s) return null;
   return <details className="storage-status"><summary><span>续聊账户绑定</span><span>{'error' in s ? '读取失败' : `${s.count} 个指纹`}</span><ChevronDown size={14} aria-hidden="true" /></summary>

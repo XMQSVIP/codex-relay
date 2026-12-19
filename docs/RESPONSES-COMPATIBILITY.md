@@ -8,7 +8,7 @@ SDK/curl → 中转站 → 服务端官方 app-server → 模型
 桌面或 SDK/curl → 中转站 → API Key 账户配置的上游 Responses 服务
 ```
 
-SDK/curl 所在机器无需安装 Codex，不需要桌面会话、专有请求头或特定 User-Agent。原生账户的普通生成使用 prepare 检测到的官方原版程序，由它持有模型 HTTP/TLS、WebSocket、代理、认证及内部自动压缩；显式压缩使用账户认证的 HTTP 传输。API Key 账户已有独立的直接转发路径，无需 app-server；下文的原生 RPC 映射与限制针对原生账户，API Key 路径差异见[context_management 与直接转发](RESPONSES.md#context_management-与直接转发)。
+SDK/curl 所在机器无需安装 Codex，不需要桌面会话或专有请求头。默认不限制 User-Agent，若管理员启用了[模型请求 UA 白名单](NETWORK-ACCESS.md#模型请求-ua-白名单)，客户端须符合相应规则。原生账户的普通生成使用 prepare 检测到的官方原版程序，由它持有模型 HTTP/TLS、WebSocket、代理、认证及内部自动压缩；显式压缩使用账户认证的 HTTP 传输。API Key 账户已有独立的直接转发路径，无需 app-server；下文的原生 RPC 映射与限制针对原生账户，API Key 路径差异见[context_management 与直接转发](RESPONSES.md#context_management-与直接转发)。
 
 ## 桌面配置
 

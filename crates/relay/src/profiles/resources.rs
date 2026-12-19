@@ -279,14 +279,11 @@ pub(crate) async fn close_context(
 }
 
 impl super::Profiles {
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn resource_offers(
         &self,
         account: Uuid,
         key: &[u8; 32],
-        access: &crate::operations::ClientAccess,
-        request: &crate::responses::Request,
-        history: &[serde_json::Value],
+        plan: &mut crate::responses::ReservationPlan<'_>,
         matched: &HashMap<u32, std::collections::HashSet<crate::responses::reuse::Session>>,
         waiting: Option<(u32, &crate::responses::reuse::Session)>,
     ) -> Result<HashMap<u32, Offer>> {
@@ -340,13 +337,7 @@ impl super::Profiles {
             };
             let offer = Offer {
                 thread: session.as_ref().map(|s| s.thread.clone()),
-                bytes: crate::responses::reservation_bytes(
-                    Some(&backend.rpc),
-                    access,
-                    request,
-                    history,
-                    session.as_ref(),
-                )?,
+                bytes: plan.bytes(Some(&backend.rpc), session.as_ref())?,
             };
             let fits = backend
                 .response_worker
@@ -419,13 +410,7 @@ impl super::Profiles {
                 }
                 if offer.thread.as_deref() == Some(&victim) {
                     offer.thread = None;
-                    offer.bytes = crate::responses::reservation_bytes(
-                        Some(&backend.rpc),
-                        access,
-                        request,
-                        history,
-                        None,
-                    )?;
+                    offer.bytes = plan.bytes(Some(&backend.rpc), None)?;
                 }
             }
             offers.insert(backend.pid, offer);

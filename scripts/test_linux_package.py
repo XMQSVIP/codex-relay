@@ -5,11 +5,9 @@ import stat
 import struct
 import tempfile
 import unittest
-from unittest.mock import patch
 import zipfile
 
 import package_linux
-from portable_contents import write_notices
 from test_linux_portable import extract_verified
 
 
@@ -61,22 +59,21 @@ class LinuxPackageTests(unittest.TestCase):
             path.write_text(content)
         binary = root / "codex-relay"
         binary.write_bytes(elf())
-        license_dir = root / "dependency"
-        license_dir.mkdir()
-        (license_dir / "LICENSE").write_bytes(b"Copyright test\r\nMIT\r\n")
         archive = root / "linux.zip"
-        with patch.object(package_linux, "collect_notices", side_effect=lambda _, stage, target:
-                          write_notices(stage, [("rust", {"name": "fixture", "version": "1",
-                                                        "license": "MIT"}, license_dir)])):
-            package_linux.write_archive(root, binary, archive, "CodexRelay-test", "x64", "test")
+        package_linux.write_archive(root, binary, archive, "CodexRelay-test", "x64")
         return archive
 
     def test_package_preserves_modes_and_excludes_private_data(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             archive = self.make_package(root)
-            package, manifest = extract_verified(archive, root / "extracted")
-            self.assertEqual(manifest["target"], "x86_64-unknown-linux-musl")
+            package, target = extract_verified(archive, root / "extracted")
+            self.assertFalse((package / "manifest.json").exists())
+            self.assertFalse((package / "LICENSES.txt").exists())
+            self.assertEqual((package / "使用说明.md").read_bytes(), (root / "docs/LINUX-SERVER.md").read_bytes())
+            self.assertEqual((package / "web/dist/assets/index.js").read_bytes(),
+                             (root / "web/dist/assets/index.js").read_bytes())
+            self.assertEqual(target, "x86_64-unknown-linux-musl")
             self.assertEqual(json.loads((package / "relay.config.json").read_text()), {"port": 4317})
             self.assertFalse((package / "data").exists())
             self.assertFalse((package / ".cache").exists())

@@ -41,7 +41,8 @@ impl Rpc {
         self.inner
             .outgoing
             .try_send(
-                json!({"id":id,"error":{"code":-32601,"message":"Client callbacks are disabled."}}),
+                json!({"id":id,"error":{"code":-32601,"message":"Client callbacks are disabled."}})
+                    .to_string(),
             )
             .map_err(|_| Error::new("RPC_BACKPRESSURE", "原生发送队列已满。"))?;
         self.publish(json!({"method":"bridge/callbackRejected","params":{"method":method,"threadId":thread}}));
@@ -89,7 +90,9 @@ impl Rpc {
         {
             return Err(Error::new("NATIVE_TOOL_ID", "工具请求不存在或已回复。"));
         }
-        permit.send(json!({"id":id,"result":result}));
+        let mut reply = json!({"id":id});
+        reply["result"] = result;
+        permit.send(reply.to_string());
         Ok(())
     }
 }

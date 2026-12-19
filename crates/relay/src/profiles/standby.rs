@@ -95,7 +95,15 @@ impl Profiles {
         let key = warm::digest(&json!({"installation":installation,"proxy":proxy,
             "images":false,"model":(!crate::native_cache::enabled()).then_some(&provider.model),"oauth":oauth,"location":location}))?;
         let (slot, mut worker) = self
-            .shared_response_slot(id, ops.account_concurrency(id)?, &key, 0, |_| Ok(false))
+            .shared_response_slot(
+                id,
+                ops.account_concurrency(id)?,
+                &key,
+                0,
+                None,
+                &installation,
+                |_| Ok(false),
+            )
             .await?;
         if let Some(backend) = worker.as_ref() {
             let compatible = backend
@@ -108,6 +116,7 @@ impl Profiles {
                 self.pin_response(id, backend);
                 return refresh_catalog(ops, id, backend, &provider).await;
             }
+            installation::check_replacement(&installation).await?;
             backend.stop().await?;
             *worker = None;
         }

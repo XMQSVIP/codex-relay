@@ -116,7 +116,16 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
         <button type="button" className="text-button" onClick={clear} disabled={busy || !turns.length}><Trash2 size={15} aria-hidden="true" />清空对话</button>
       </div>
       {customModel && models.length ? <label className="test-chat-custom-model" htmlFor={`${id}-custom-model`}>自定义模型 ID<input id={`${id}-custom-model`} value={model} placeholder="输入上游模型 ID" maxLength={128} disabled={busy || turns.length > 0} onChange={event => setModel(event.target.value)} /></label> : null}
-      <div className="test-chat-presets"><span>快捷提问</span>{testChatPresets.map(preset => <button key={preset.label} type="button" className="button secondary" disabled={busy} onClick={() => void send(preset.prompt)}>{preset.label}</button>)}<small>点击即发送</small></div>
+      <div className="test-chat-presets">
+        <span>快捷提问</span>
+        {testChatPresets.map((preset, index) => (
+          <div className="test-chat-preset" key={preset.label}>
+            <button type="button" className="button secondary" disabled={busy} aria-describedby={`${id}-answer-${index}`} onClick={() => void send(preset.prompt)}>{preset.label}</button>
+            <small id={`${id}-answer-${index}`}>正确答案 <strong>{preset.answer}</strong></small>
+          </div>
+        ))}
+        <small>点击即发送</small>
+      </div>
       <div className="test-chat-transcript" role="log" aria-label="临时测试对话" aria-live="off" onScroll={event => { const node = event.currentTarget; follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 64; }}>
         {!turns.length ? <div className="test-chat-empty"><MessageSquare size={28} aria-hidden="true" /><p>发送一条消息，查看账户是否能正常回复。</p><small>支持临时多轮对话，可随时停止。</small></div> : turns.map((turn, index) => <div className="test-chat-turn" key={index}><div className="test-chat-message user"><small>你</small><p>{turn.prompt}</p></div><div className="test-chat-message assistant"><small>助手</small><p>{turn.reply || (turn.state === 'pending' ? '等待回复…' : '未收到回复')}</p>{turn.error ? <p className="test-chat-error" role="alert">{turn.error}</p> : null}{turn.metrics ? <div className="test-chat-metrics"><span>首响 {formatDuration(turn.metrics.firstResponseMs)}</span><span>总耗时 {formatDuration(turn.metrics.totalMs)}</span><span>Token {turn.metrics.usage?.totalTokens?.toLocaleString() ?? '—'}</span></div> : null}</div></div>)}<div ref={end} />
       </div>

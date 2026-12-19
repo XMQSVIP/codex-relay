@@ -146,9 +146,7 @@ impl Store {
     pub fn find(
         &self,
         account: Uuid,
-        access: &ClientAccess,
-        request: &Request,
-        history: &[Value],
+        matcher: &mut crate::responses::reuse::Matcher<'_>,
         matches_host: impl Fn(&crate::backend::Backend, &[u8; 32]) -> Result<bool>,
     ) -> Result<Option<Arc<Entry>>> {
         let entries: Vec<_> = self
@@ -162,10 +160,7 @@ impl Store {
         for entry in entries {
             if !entry.cancel.is_cancelled()
                 && entry.expires > Instant::now()
-                && entry
-                    .session
-                    .continuation(access, request, history)?
-                    .is_some()
+                && matcher.accepts(&entry.session)?
                 && let Some(backend) = entry.backend.upgrade()
                 && matches_host(&backend, &entry.key)?
             {
@@ -295,16 +290,13 @@ impl Profiles {
             .cloned()
             .collect();
         let mut observed = Vec::new();
+        let mut matcher = crate::responses::reuse::Matcher::new(access, request, history);
         for entry in entries {
-            if !entry.cancel.is_cancelled()
-                && entry
-                    .session
-                    .continuation(access, request, history)?
-                    .is_some()
-            {
+            if !entry.cancel.is_cancelled() && matcher.accepts(&entry.session)? {
                 observed.push(entry);
             }
         }
+        drop(matcher);
         *request.native_observation.0.lock().unwrap() = observed.clone();
         let check = || {
             if observed
@@ -346,12 +338,9 @@ impl Profiles {
             .filter(|e| e.claimed.load(Ordering::Acquire) && !e.cancel.is_cancelled())
             .cloned()
             .collect();
+        let mut matcher = crate::responses::reuse::Matcher::new(access, request, history);
         for entry in entries {
-            if entry
-                .session
-                .continuation(access, request, history)?
-                .is_some()
-            {
+            if matcher.accepts(&entry.session)? {
                 return Err(busy());
             }
         }

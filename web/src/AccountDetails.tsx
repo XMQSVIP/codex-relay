@@ -6,7 +6,7 @@ import { Settings2 } from 'lucide-react';
 import { api } from './api';
 import { AccountMetadata } from './AccountMetadata';
 import { AccountLogin } from './AccountLogin';
-import type { Account, AccountProxy, Operations, Overview } from './api';
+import type { Account, AccountProxy, Operations, AccountOverview } from './api';
 import { AccountSummary, accountProxyLabel } from './Accounts';
 import { AccountTestChatButton } from './AccountTestChat';
 import { NativeAccount } from './NativeAccount';
@@ -32,7 +32,7 @@ export function AccountDetails({
   reload,
 }: {
   account: Account;
-  data: Overview;
+  data: AccountOverview;
   token: string;
   section: string;
   reload: () => void;
@@ -305,7 +305,7 @@ export function AccountDetails({
                       <AccountActivationHelp
                         account={account}
                         configured={!!policy?.route}
-                        installationReady={!!data.installation}
+                        installationReady={data.installationReady}
                       />
                     )
                   }
@@ -381,7 +381,7 @@ export function AccountDetails({
                 policy={policy}
                 token={token}
                 disabled={disabled}
-                canStart={!!data.installation && data.operations.storageHealthy}
+                canStart={data.installationReady && data.operations.storageHealthy}
                 onChange={reload}
               />
             </section>

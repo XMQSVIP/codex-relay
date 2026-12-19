@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Check, Copy, LoaderCircle, Monitor, Terminal, X } from 'lucide-react';
-import type { ClientKey, ClientKeys, Operations } from './api';
+import type { ClientKey, ClientKeys, KeyOperations } from './api';
 import { clientEndpoints } from './clientEndpoints';
-import { buildCodexConfig, keyModelChoices, keyUsageUnavailable, validCodexModel } from './codexConfig';
+import { buildCodexConfig, keyModelChoices, keyUsageBlock, validCodexModel } from './codexConfig';
 import { copyText } from './clipboard';
 import { useToast } from './Toast';
 import { ModelCatalogDownload } from './ModelCatalogDownload';
 import './key-usage.css';
 
 export function KeyUsage({ token, value, data, operations, allowPublicAccess, close }: {
-  token: string; value: ClientKey | undefined; data: ClientKeys; operations: Operations;
+  token: string; value: ClientKey | undefined; data: ClientKeys; operations: KeyOperations;
   allowPublicAccess: boolean; close: () => void;
 }) {
   const id = useId();
@@ -31,8 +31,8 @@ export function KeyUsage({ token, value, data, operations, allowPublicAccess, cl
     ? selectedModel !== null && models.includes(selectedModel) ? selectedModel : preferredModel
     : selectedModel ?? preferredModel;
   const validModel = validCodexModel(model.trim()) && (!restricted || models.includes(model.trim()));
-  const unavailable = keyUsageUnavailable(value);
-  const config = !unavailable && validModel && baseUrl && value?.secret
+  const blockMessage = keyUsageBlock(value)?.message;
+  const config = blockMessage === undefined && validModel && baseUrl && value?.secret
     ? buildCodexConfig({ secret: value.secret, baseUrl, model: model.trim(), websocketEnabled }) : '';
   const configPath = platform === 'windows' ? '%USERPROFILE%\\.codex\\config.toml' : '~/.codex/config.toml';
   const copying = copyState === 'copying';
@@ -48,7 +48,7 @@ export function KeyUsage({ token, value, data, operations, allowPublicAccess, cl
   }, []);
 
   useEffect(() => {
-    if (unavailable) { dismiss(); notify(unavailable, 'error'); return; }
+    if (blockMessage !== undefined) { dismiss(); if (blockMessage) notify(blockMessage, 'error'); return; }
     if (value?.expiresAt == null) return;
     // Recheck long lifetimes without overflowing the browser's signed 32-bit timeout.
     let timer: ReturnType<typeof setTimeout>;
@@ -59,13 +59,13 @@ export function KeyUsage({ token, value, data, operations, allowPublicAccess, cl
     };
     checkExpiry();
     return () => clearTimeout(timer);
-  }, [unavailable, value?.expiresAt, dismiss, notify]);
+  }, [blockMessage, value?.expiresAt, dismiss, notify]);
 
   useEffect(() => { copyAttempt.current++; setCopyState('idle'); }, [config]);
 
   const copy = async () => {
-    const reason = keyUsageUnavailable(value);
-    if (reason) { dismiss(); notify(reason, 'error'); return; }
+    const reason = keyUsageBlock(value);
+    if (reason) { dismiss(); if (reason.message) notify(reason.message, 'error'); return; }
     if (!config || copying) return;
     const attempt = ++copyAttempt.current;
     setCopyState('copying');

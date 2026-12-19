@@ -98,7 +98,7 @@ impl Control {
                 "响应正在中断，请在下一轮提交输入。",
             ));
         }
-        let items = super::request::normalize_input(&input)?;
+        let items = super::request::normalize_input(input)?;
         let mut native = vec![];
         for item in &items {
             if item["type"] != "message" || item["role"] != "user" {
@@ -125,9 +125,9 @@ impl Control {
         all.extend(self.additions());
         all.extend(items.clone());
         super::request::validate_history(&all)?;
-        crate::media::budget(&json!(all), crate::media::BODY_LIMIT)?;
+        crate::media::history_budget(&all)?;
         if let Some(tracker) = self.tracker.lock().unwrap().as_ref() {
-            tracker.reserve_input(serde_json::to_vec(&native)?.len())?;
+            tracker.reserve_input(crate::media::json_size(&native)?)?;
         }
         rpc.request(
             "turn/steer",

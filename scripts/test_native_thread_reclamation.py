@@ -97,11 +97,12 @@ def check(work, base, key, other_key, admin, wire, account):
         pending.result(timeout=30)
     cross,_=call("HOT",bearer=other_key)
     assert cross["session"]!=hot["session"]
-    # Full replay grows beyond the configured 32 MiB cumulatively, while the
-    # native context only receives the large initial message once.
+    # Stay below native auto-compaction so the one-call-per-turn assertion
+    # measures relay replays. 65 submissions still carry over 32 MiB in total,
+    # while the native context receives the large initial message only once.
     budget_start=len(wire)
-    budget,_=call("BUDGET",edit="x"*(6*1024*1024))
-    for _ in range(6):
+    budget,_=call("BUDGET",edit="x"*(512*1024))
+    for _ in range(64):
         continued,_=call("BUDGET")
         assert continued["session"]==budget["session"],"full histories were charged repeatedly"
     for row in wire[budget_start:]:

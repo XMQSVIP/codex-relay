@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, time::Duration};
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Feature {
     ImageInput,
@@ -208,6 +208,14 @@ pub(super) fn requirements(
     account: &AccountPolicy,
     request: &super::RoutingRequest,
 ) -> bool {
+    if request.class == super::RequestClass::HostedTools
+        && !account
+            .route
+            .as_ref()
+            .is_some_and(|p| p.execution == crate::provider::Execution::ApiKey)
+    {
+        return false;
+    }
     if request.class == super::RequestClass::NativeSession
         && account
             .route

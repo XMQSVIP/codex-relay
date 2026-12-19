@@ -52,7 +52,7 @@ pub(crate) struct SearchResponse {
     pub value: Value,
 }
 impl SearchRequest {
-    async fn parse(request: Request) -> Result<Self> {
+    async fn decode(request: Request) -> Result<Value> {
         let ct = request
             .headers()
             .get(header::CONTENT_TYPE)
@@ -72,7 +72,9 @@ impl SearchRequest {
         let body = to_bytes(request.into_body(), crate::media::BODY_LIMIT)
             .await
             .map_err(|_| Error::new("PAYLOAD_TOO_LARGE", "搜索请求超过 32 MiB 或读取失败。"))?;
-        let value = crate::responses::decode_body(&body, &encoding)?;
+        crate::responses::decode_body(&body, &encoding)
+    }
+    fn parse(value: Value) -> Result<Self> {
         let id = value["id"]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
@@ -180,10 +182,13 @@ pub(crate) async fn read_response(mut response: reqwest::Response) -> Result<Sea
 pub(crate) async fn create(
     State(state): State<Arc<AdminState>>,
     Extension(access): Extension<ClientAccess>,
-    Extension(context): Extension<RequestContext>,
+    Extension(mut context): Extension<RequestContext>,
     request: Request,
 ) -> Response {
-    let request = match SearchRequest::parse(request).await {
+    let request = match SearchRequest::decode(request).await.and_then(|mut value| {
+        context.original_model = state.operations.apply_model_mapping(&access, &mut value)?;
+        SearchRequest::parse(value)
+    }) {
         Ok(request) => request,
         Err(error) => return reject(&state, &access, &context, None, error),
     };
@@ -205,6 +210,7 @@ pub(crate) async fn create(
                 endpoint: context.endpoint.clone(),
                 client_transport: Some("http".into()),
                 model: request.model.clone(),
+                original_model: context.original_model.clone(),
                 user_agent: context.user_agent.clone(),
                 subagent_kind: context.subagent_kind.clone(),
                 class: RequestClass::Search,
@@ -342,7 +348,7 @@ mod tests {
                 );
             }
             assert!(
-                matches!(SearchRequest::parse(request).await, Err(error) if error.code == "UNSUPPORTED_MEDIA_TYPE")
+                matches!(SearchRequest::decode(request).await, Err(error) if error.code == "UNSUPPORTED_MEDIA_TYPE")
             );
         }
     }

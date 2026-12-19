@@ -5,14 +5,43 @@ use crate::{
 };
 use serde_json::{Value, json};
 
-pub(super) async fn inject(rpc: &Rpc, thread: &str, items: Vec<Value>) -> Result<()> {
+#[derive(Debug, Default)]
+pub(super) struct Injection {
+    pub batches: usize,
+    pub items: usize,
+    pub rpc_time: std::time::Duration,
+}
+
+async fn inject_batch(
+    rpc: &Rpc,
+    thread: &str,
+    batch: Vec<Value>,
+    stats: &mut Injection,
+) -> Result<()> {
+    let mut params = json!({"threadId":thread});
+    params["items"] = Value::Array(batch);
+    let start = std::time::Instant::now();
+    rpc.request("thread/inject_items", params).await?;
+    stats.rpc_time += start.elapsed();
+    stats.batches += 1;
+    Ok(())
+}
+
+pub(super) async fn inject(rpc: &Rpc, thread: &str, items: Vec<Value>) -> Result<Injection> {
+    let mut stats = Injection {
+        items: items.len(),
+        ..Default::default()
+    };
     let mut batch = vec![];
     // Native requests use UUID string IDs. Include the exact JSON envelope,
     // escaped thread ID and array separators when choosing each batch.
-    let envelope = serde_json::to_vec(&json!({"id":uuid::Uuid::nil().to_string(),"method":"thread/inject_items","params":{"threadId":thread,"items":[]}}))?.len();
+    let envelope = crate::media::json_size(&json!({
+        "id":uuid::Uuid::nil().to_string(),"method":"thread/inject_items",
+        "params":{"threadId":thread,"items":[]}
+    }))?;
     let mut size = envelope;
     for item in items {
-        let bytes = serde_json::to_vec(&item)?.len();
+        let bytes = crate::media::json_size(&item)?;
         if bytes + envelope > crate::rpc::MAX_BYTES {
             return Err(Error::new(
                 "PAYLOAD_TOO_LARGE",
@@ -23,25 +52,16 @@ pub(super) async fn inject(rpc: &Rpc, thread: &str, items: Vec<Value>) -> Result
             ));
         }
         if !batch.is_empty() && size + bytes + 1 > crate::rpc::MAX_BYTES {
-            rpc.request(
-                "thread/inject_items",
-                json!({"threadId":thread,"items":batch}),
-            )
-            .await?;
-            batch.clear();
+            inject_batch(rpc, thread, std::mem::take(&mut batch), &mut stats).await?;
             size = envelope;
         }
         size += bytes + usize::from(!batch.is_empty());
         batch.push(item);
     }
     if !batch.is_empty() {
-        rpc.request(
-            "thread/inject_items",
-            json!({"threadId":thread,"items":batch}),
-        )
-        .await?;
+        inject_batch(rpc, thread, batch, &mut stats).await?;
     }
-    Ok(())
+    Ok(stats)
 }
 
 #[cfg(test)]
@@ -138,7 +158,8 @@ mod tests {
             batches
         });
         let items = (0..3).map(|n|json!({"id":format!("item-{n}"),"type":"message","role":"user","content":[{"type":"input_text","text":"x".repeat(3*1024*1024)}]})).collect();
-        inject(&rpc, "escaped-\"thread", items).await.unwrap();
+        let stats = inject(&rpc, "escaped-\"thread", items).await.unwrap();
+        assert_eq!((stats.items, stats.batches), (3, 2));
         assert_eq!(
             receiver.await.unwrap(),
             vec![vec!["item-0", "item-1"], vec!["item-2"]]

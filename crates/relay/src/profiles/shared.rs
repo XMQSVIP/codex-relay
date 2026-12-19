@@ -29,7 +29,7 @@ impl Profiles {
     ) -> ExecutionOutcome {
         let mut timing = PreflightTiming::new(context);
         let model = async {
-            let installation = crate::installation::read_with_refresh().await?;
+            let installation = crate::installation::read_for_reuse().await?;
             let features = request.required_features(history)?;
             ops.check_capability_generation(job.account, &installation.app_server_sha256, &features)?;
             let oauth = self.is_oauth(job.account).await?;
@@ -52,10 +52,11 @@ impl Profiles {
             let key_for = |installation: &crate::installation::Installation| warm::digest(&json!({"installation":installation,"proxy":proxy,
                         "images":images,"model":(!crate::native_cache::enabled()).then_some(&job.model),"oauth":oauth,"location":location}));
             let current_key = key_for(&installation)?;
+            let mut plan = responses::ReservationPlan::new(&job.access, request, history);
             let bytes = if crate::native_cache::enabled() {
-                responses::reservation_bytes(None, &job.access, request, history, None)?
+                plan.bytes(None, None)?
             } else {
-                serde_json::to_vec(history)?.len()
+                crate::media::json_size(history)?
             };
             let home = self.home(job.account);
             let workspace = self.root.join(job.account.to_string()).join("workspace");
@@ -73,9 +74,10 @@ impl Profiles {
                     .filter_map(std::sync::Weak::upgrade)
                     .collect();
                 let mut matches = std::collections::HashMap::new();
+                let mut matcher = responses::reuse::Matcher::new(&job.access, request, history);
                 let retained = if crate::native_cache::enabled() {
                     self.continuations
-                        .find(job.account, &job.access, request, history, |backend, saved| {
+                        .find(job.account, &mut matcher, |backend, saved| {
                             let old = &backend.installation;
                             // Only a matching, still-owned tool reply may finish on an
                             // older generation. Recompute every other startup setting.
@@ -97,11 +99,10 @@ impl Profiles {
                         .as_ref()
                         .map(|state| state.sessions.clone())
                         .unwrap_or_default();
-                    matches.insert(
-                        backend.pid,
-                        responses::reuse::matching_sessions(&job.access, request, history, sessions)?,
-                    );
+                    matches.insert(backend.pid, matcher.matching_sessions(sessions)?);
                 }
+                timing.native_reuse_reason = matcher.reason();
+                drop(matcher);
                 timing.mark("session_match");
                 let preparation = tokio::select! {
                     _ = cancel.cancelled() => return Err(cancelled()),
@@ -113,9 +114,7 @@ impl Profiles {
                         self.resource_offers(
                             job.account,
                             &key,
-                            &job.access,
-                            request,
-                            history,
+                            &mut plan,
                             &matches,
                             retained.as_ref().map(|e| (e.pid, &e.session)),
                         )
@@ -126,7 +125,7 @@ impl Profiles {
                 };
                 let (slot, mut worker) = tokio::select! {
                     _ = cancel.cancelled() => return Err(cancelled()),
-                    selected = self.shared_response_slot_planned(job.account, ops.account_concurrency(job.account)?, &key, bytes, offers.as_ref(), |backend| {
+                    selected = self.shared_response_slot(job.account, ops.account_concurrency(job.account)?, &key, bytes, offers.as_ref(), &installation, |backend| {
                         let state = backend.response_worker.lock().unwrap();
                         Ok(retained.as_ref().is_some_and(|e|e.pid==backend.pid) || matches.get(&backend.pid).is_some_and(|matched|
                             state.as_ref().unwrap().sessions.iter().any(|session| matched.contains(session))))
@@ -164,8 +163,11 @@ impl Profiles {
                     // different process under the old identity or replay its turn.
                     return Err(cancelled());
                 }
+                crate::installation::check_worker(&installation,
+                    worker.as_ref().filter(|_| reused).map(|b| &b.installation))?;
                 if !reused {
                     if let Some(backend) = worker.as_ref() {
+                        crate::installation::check_replacement(&installation).await?;
                         if let Some(state) = backend.response_worker.lock().unwrap().as_ref() {
                             for token in state.retained.values() {
                                 token.cancel();
@@ -204,6 +206,7 @@ impl Profiles {
                 // All models in this process use the sanitized startup catalog.
                 // Never let an unknown model fall back to native host tools.
                 if !backend.supports_response_model(&job.model) {
+                    crate::installation::check_worker(&installation, None)?;
                     warm::retire(&slot, &backend);
                     drop(worker);
                     if attempt == 0 {
@@ -250,13 +253,7 @@ impl Profiles {
                             .filter(|e| e.pid == backend.pid)
                             .map(|e| &e.session)
                     });
-                    let bytes = responses::reservation_bytes(
-                        Some(&backend.rpc),
-                        &job.access,
-                        request,
-                        history,
-                        previous,
-                    )?;
+                    let bytes = plan.bytes(Some(&backend.rpc), previous)?;
                     let identity = if request.reuse_allowed {
                         request.client_session.map(|id| {
                             warm::digest(&json!({

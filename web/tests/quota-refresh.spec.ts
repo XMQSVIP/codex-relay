@@ -34,7 +34,7 @@ for (const source of ['cell', 'expanded'] as const) {
     const panel = page.locator(`#insights-${nativeId} > .account-insights > .account-quota-panel`);
     await expect(panel.getByRole('button', { name: '刷新额度', exact: true })).toBeEnabled();
     expect(refreshRequests).toBe(0);
-    await page.route('**/api/overview', async () => {});
+    await page.route('**/api/overview?view=accounts', async () => {});
     const trigger = (source === 'cell' ? cell : panel).getByRole('button', { name: /^重置卡：/ });
     const dialog = page.getByRole('dialog', { name: '重置卡', exact: true });
     for (const opening of [1, 2]) {
@@ -125,7 +125,7 @@ test('count-only refresh explains missing details and recovered cards survive re
   const panel = page.locator(`#insights-${nativeId} > .account-insights > .account-quota-panel`);
   await expect(cell).toContainText('使用率 45.0%');
   // Shared state must update from the refresh response without an overview poll.
-  await page.route('**/api/overview', async () => {});
+  await page.route('**/api/overview?view=accounts', async () => {});
   await cell.getByRole('button', { name: '重置卡：2 张', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: '重置卡', exact: true });
   await expect(dialog.getByRole('status')).toContainText('暂未读到重置卡明细');

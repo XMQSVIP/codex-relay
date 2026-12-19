@@ -1,4 +1,4 @@
-"""Packaging regressions: verbatim notices, payload boundaries and cleanup."""
+"""Packaging regressions: payload boundaries and cleanup."""
 import contextlib
 import hashlib
 import io
@@ -16,7 +16,7 @@ import zipfile
 import package_portable
 import package_source
 import test_macos_portable
-from portable_contents import SHARED_FILES, write_notices
+from portable_contents import SHARED_FILES, verify_payload
 
 
 class PackageLayoutTests(unittest.TestCase):
@@ -71,20 +71,14 @@ class PackageLayoutTests(unittest.TestCase):
                 '使用说明.md': b'readme',
                 'web/dist/index.html': b'<div id="root"></div>',
                 'web/dist/assets/index.js': b'console.log("fixture")',
-                'third-party/dependencies.json': b'[{"licenseFiles":[]}]',
-                'third-party/LICENSES.txt': b'license fixture',
             }
-            manifest = {'target': 'aarch64-apple-darwin', 'files': []}
             with zipfile.ZipFile(archive, 'w') as bundle:
                 for name, data in payload.items():
                     mode = 0o755 if name in {'codex-relay', '启动中转站.command'} else 0o644
-                    manifest['files'].append({'path': name, 'size': len(data),
-                        'sha256': hashlib.sha256(data).hexdigest(), 'mode': oct(mode)})
                     info = zipfile.ZipInfo('CodexRelay/' + name)
                     info.create_system = 3
                     info.external_attr = (stat.S_IFREG | mode) << 16
                     bundle.writestr(info, data)
-                bundle.writestr('CodexRelay/manifest.json', json.dumps(manifest))
 
             launches = []
             stopped = []
@@ -136,35 +130,21 @@ class PackageLayoutTests(unittest.TestCase):
             self.assertTrue(report['gracefulShutdown'])
             self.assertNotIn('portableShellScripts', report)
 
-    def test_notices_preserve_original_bytes_and_attribution(self):
+    def test_corrupted_payload_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            source = root / 'dependency'
-            source.mkdir()
-            originals = {'LICENSE': b'Copyright Example\r\nMIT\r\n',
-                         'NOTICE': '额外声明\n'.encode(),
-                         'custom.txt': b'Custom license\xff\x00'}
-            for name, data in originals.items():
-                (source / name).write_bytes(data)
-            (source / 'README.md').write_text('Not a license')
-            package = {'name': 'sample', 'version': '1.0', 'license': 'MIT',
-                       'license_file': 'custom.txt'}
             stage = root / 'stage'
             stage.mkdir()
-            self.assertEqual(write_notices(stage, [('rust', package, source)] * 2), 1)
-            self.assertEqual(len(list((stage / 'third-party').iterdir())), 2)
-            inventory = json.loads((stage / 'third-party/dependencies.json').read_text())
-            text = (stage / 'third-party/LICENSES.txt').read_bytes()
-            self.assertEqual(len(inventory[0]['licenseFiles']), 3)
-            for original in inventory[0]['licenseFiles']:
-                data = text[original['offset']:original['offset'] + original['size']]
-                self.assertEqual(data, originals[original['name']])
-                self.assertEqual(hashlib.sha256(data).hexdigest(), original['sha256'])
-                self.assertIn(('rust / sample / 1.0 / ' + original['name']).encode(), text)
+            (stage / 'app').write_bytes(b'original')
+            archive = root / 'bad.zip'
+            with zipfile.ZipFile(archive, 'w') as bundle:
+                bundle.writestr('stage/app', b'modified')
+            with self.assertRaises(RuntimeError):
+                verify_payload(stage, archive, check_modes=False)
 
     def make_root(self, root):
         files = (*SHARED_FILES, 'target/release/codex-relay.exe', 'web/dist/index.html',
-                 '启动中转站.cmd', '首次准备.cmd', 'scripts/Open-Relay.ps1',
+                 'web/dist/assets/index.js', '启动中转站.cmd', '首次准备.cmd', 'scripts/Open-Relay.ps1',
                  'scripts/Prepare-Relay.ps1', 'scripts/Start-Relay.ps1',
                  'docs/PORTABLE-README.md', 'examples/private-future-example.json',
                  'data/auth.json', '.cache/private.log', 'docs/GATEWAY-EVOLUTION.md')
@@ -177,8 +157,6 @@ class PackageLayoutTests(unittest.TestCase):
     def run_package(self, root):
         with patch.object(package_portable, 'ROOT', root), \
              patch.object(package_portable, 'imports', return_value=[]), \
-             patch.object(package_portable, 'collect_notices',
-                          side_effect=lambda _, stage, target: write_notices(stage, [])), \
              contextlib.redirect_stdout(io.StringIO()):
             package_portable.main()
 
@@ -200,8 +178,8 @@ class PackageLayoutTests(unittest.TestCase):
                 self.run_package(root)
             archive, = (root / 'dist').glob('*.zip')
             with zipfile.ZipFile(archive) as bundle:
-                manifest = json.loads(bundle.read(f'{archive.stem}/manifest.json'))
-                self.assertEqual(manifest['version'], metadata['version'])
+                self.assertIn(f"CodexRelay-{metadata['version']}-windows-", archive.name)
+                self.assertNotIn(f'{archive.stem}/manifest.json', bundle.namelist())
 
     def test_payload_allowlist_and_no_unpacked_copy(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -213,6 +191,12 @@ class PackageLayoutTests(unittest.TestCase):
             with zipfile.ZipFile(archive) as bundle:
                 names = {'/'.join(Path(name).parts[1:]) for name in bundle.namelist()}
                 self.assertTrue(set(SHARED_FILES) <= names)
+                self.assertNotIn('LICENSES.txt', names)
+                self.assertNotIn('manifest.json', names)
+                for relative in ('web/dist/assets/index.js', '使用说明.md', 'codex-relay.exe'):
+                    self.assertEqual(bundle.read(f'{archive.stem}/{relative}'), b'fixture')
+                self.assertNotIn('dependencies.json', names)
+                self.assertFalse(any(name.startswith('third-party/') for name in names))
                 self.assertIn('使用说明.md', names)
                 self.assertIn('relay.config.json', names)
                 self.assertFalse(any(name.startswith(('docs/', 'examples/')) for name in names))

@@ -131,6 +131,9 @@ for (const width of [375, 800, 801, 1280, 1440, 1920]) for (const theme of ['lig
     await expect(scroll).toBeFocused();
     const rankingBounds = await keys.boundingBox();
     const qualityBounds = await page.locator('.usage-quality').boundingBox();
+    const lastMetric = await page.locator('.usage-quality .metric-strip small').last().boundingBox();
+    const queue = await page.locator('.usage-quality .queue-metrics').boundingBox();
+    expect(queue!.y - (lastMetric!.y + lastMetric!.height)).toBeLessThanOrEqual(36);
     expect(rankingBounds!.height).toBeCloseTo(560, 0);
     if (width > 800) {
       expect(qualityBounds!.y).toBeCloseTo(rankingBounds!.y, 0);

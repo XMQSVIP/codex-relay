@@ -1,11 +1,11 @@
-"""Shared portable payload and compact, lossless third-party notices."""
+"""Shared portable payload verification and cleanup."""
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
+import stat
+import zipfile
 
 
 # Portable runtime only; full documentation and examples stay in the source tree.
@@ -39,55 +39,18 @@ def prune_previous_packages(destination, archive, platform):
             path.unlink()
 
 
-def collect_notices(root, stage, target):
-    metadata = json.loads(subprocess.check_output([
-        "cargo", "metadata", "--locked", "--offline", "--filter-platform", target,
-        "--format-version", "1",
-    ], cwd=root))
-    sources = [("rust", package, Path(package["manifest_path"]).parent)
-               for package in metadata["packages"] if package["source"]]
-    store = root / "node_modules/.pnpm"
-    if not store.is_dir():
-        raise RuntimeError("Missing license sources; run pnpm install --frozen-lockfile first.")
-    for pattern in ("*/node_modules/*/package.json", "*/node_modules/@*/*/package.json"):
-        for manifest in sorted(store.glob(pattern)):
-            sources.append(("javascript", json.loads(manifest.read_text(encoding="utf-8")), manifest.parent))
-    return write_notices(stage, sources)
-
-
-def write_notices(stage, sources):
-    notices = stage / "third-party"
-    notices.mkdir()
-    packages, seen = [], set()
-    # Preserve original bytes, including copyright notices and line endings.
-    # Byte ranges in the inventory allow each original file to be verified/extracted.
-    with (notices / "LICENSES.txt").open("wb") as output:
-        output.write(b"Third-party notices. Inventory includes build/test dependencies.\n"
-                     b"Original license files follow verbatim. Official Codex binaries are not included.\n")
-        for ecosystem, package, directory in sorted(sources, key=lambda item: (
-                item[0], item[1]["name"], item[1]["version"])):
-            identity = (ecosystem, package["name"], package["version"])
-            if identity in seen:
-                continue
-            seen.add(identity)
-            candidates = {p for p in directory.iterdir() if p.is_file()
-                          and p.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE"))}
-            if ecosystem == "rust" and package.get("license_file"):
-                candidates.add(directory / package["license_file"])
-            originals = []
-            for source in sorted(candidates):
-                if not source.is_file():
-                    continue
-                data = source.read_bytes()
-                heading = "\n\n===== " + " / ".join((*identity, source.name)) + " =====\n"
-                output.write(heading.encode("utf-8"))
-                originals.append({"name": source.name, "offset": output.tell(), "size": len(data),
-                                  "sha256": hashlib.sha256(data).hexdigest()})
-                output.write(data)
-            packages.append({"ecosystem": ecosystem, "name": package["name"],
-                             "version": package["version"], "license": package.get("license"),
-                             "texts": ["third-party/LICENSES.txt"] if originals else [],
-                             "licenseFiles": originals})
-    (notices / "dependencies.json").write_text(
-        json.dumps(packages, ensure_ascii=False, indent=2), encoding="utf-8")
-    return len(packages)
+def verify_payload(stage, archive, check_modes=True):
+    """Compare the ZIP with the private staging tree before publishing it."""
+    files = {f"{stage.name}/{p.relative_to(stage).as_posix()}": p
+             for p in stage.rglob("*") if p.is_file()}
+    with zipfile.ZipFile(archive) as bundle:
+        if len(files) != len(bundle.namelist()) or set(files) != set(bundle.namelist()):
+            raise RuntimeError("ZIP 文件与打包目录不一致。")
+        for name, path in files.items():
+            info = bundle.getinfo(name)
+            if (path.name in {"manifest.json", "LICENSES.txt"} or
+                    info.file_size != path.stat().st_size or
+                    hashlib.sha256(bundle.read(info)).digest() != hashlib.sha256(path.read_bytes()).digest()):
+                raise RuntimeError(f"ZIP 文件校验失败：{name}")
+            if check_modes and stat.S_IMODE(info.external_attr >> 16) != stat.S_IMODE(path.stat().st_mode):
+                raise RuntimeError(f"ZIP 文件权限不匹配：{name}")

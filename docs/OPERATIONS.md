@@ -4,11 +4,17 @@
 
 ## 管理界面
 
+管理台可见时每 4 秒通过 `/api/overview?view=…` 更新账户数、版本、存储健康和退出状态，并读取当前菜单所需的数据。只有账户页读取完整账户列表、额度和运行状态。分组页读取成员及并发，密钥页读取可用分组和路由模型，接入指南只读取连接信息和全局状态。请求记录和用量统计共用筛选项、容量及续聊绑定状态。环境与诊断单独读取客户端版本和检查报告。不带 `view` 的 `/api/overview` 仍返回完整概览。
+
+切换菜单时停止旧页面的定时读取。浏览器标签页隐藏或窗口最小化后，所有定时读取暂停，包括账户用量、登录进度、额度自动化、密钥列表、排队、统计和调试状态。已发出的操作可正常完成。恢复可见时，每项已到期的数据只补读一次，未到期的按原计划刷新。隐藏管理台不影响服务端调度、请求处理和登录流程。
+
 - **账户管理**：默认首页，列表展示所属分组、实例运行状态、账户启用开关与并发。日常只使用“启用账户”：开启后自动预热一个可接收推理的实例（不调用模型），健康的常驻实例不因空闲回收，额外实例空闲 120 秒回收；后台每 30 秒在账户空闲时补齐失效实例，服务重启后恢复已启用且分组未暂停的原生账户实例，API Key 账户直接连接上游、无需实例；关闭后拒绝新请求，等待当前任务完成后停止实例，保留配置与登录凭据。操作区提供测试对话、展开详情、账户设置和删除入口，手动启动、停止和重启统一位于详情“高级能力 → 实例维护”，手动启停不改变账户启用状态；启用账户被手动停止后，后台会恢复其常驻实例，需要持续停止时应关闭账户启用开关。详情“接入与调度”只保留同一个启用账户开关，以及所属分组、并发设置；已配置路由的账户也可设置1–256个并行请求。列表点击所属分组可勾选多个分组并保存，执行或排队期间不可修改归属。
-- **分组管理**：创建、编辑、暂停分组、删除空分组并运行调度检查。每个账户可同时属于多个分组，至少保留一个；默认分组不可删除，有账户归属的分组不能删除。账户归属与并发设置统一在“账户管理”及账户详情的“接入与调度”管理。
+- **分组管理**：在左侧菜单按分组名或账户名搜索，点击分组切换右侧详情。窄屏下菜单位于详情上方。可创建、编辑、暂停分组和运行调度检查。默认分组、有成员、有执行或排队请求、仍绑定未过期且未撤销密钥的分组均不能删除。
+  - 在“组内账户 → 管理成员”中勾选加入、取消勾选移出，保存前可查看变更数量。搜索后全选或取消全选只作用于当前可调整的搜索结果。每个账户至少保留一个分组，若要移出唯一分组，先将其加入其他分组。执行中、排队中、正在删除的账户和桌面调试连接无法批量调整。保存只改变当前组的归属，保留其他分组、账户开关和并发上限。配置冲突或任一变更失败时整批不写入。
+  - “关联密钥”按需读取当前组的未撤销 API Key，支持按名称、前缀和模型搜索。只显示脱敏前缀，可查看密钥状态、模型范围、并发上限和有效期。点击复制时才读取所选密钥的完整内容。编辑会跳转到“客户端接入”并打开对应密钥。移出分组须选择另一个已启用分组并确认，保留原密钥与启停状态。已过期密钥不可编辑或移组。点击顶部刷新按钮可更新列表。
 - **等待队列**：位于“请求监控”的“等待队列”标签。查看真实入队顺序、操作、账户 / 分组、已等待时间与距离超时的时间；每 2 秒刷新，支持分组筛选与每页 50 条分页。可逐项取消尚未执行的请求。
 - **调度检查**：组内轮询选择启用且有剩余容量的账户，启动该账户的原生实例并调用 `account/read`。结果只证明派发和原生连接正常，不证明模型推理可用。实例可在账户页停止。
-- **用量统计与请求记录**：默认显示浏览器本地时区的今天，可筛选开始、结束日期，并按分组、账户、请求类型和状态过滤；模型用量概览、24 段趋势、账户／密钥／模型排行和运行质量见下方[用量统计页面](#用量统计页面)。明细默认每页 20 条，可切换 50 或 100 条。两个页面均每 30 秒自动更新，也可点击刷新图标。日期范围通过 `/api/statistics?from=<毫秒>&to=<毫秒>` 查询，包含两端边界；`hours` 查询与日期参数互斥。
+- **用量统计与请求记录**：默认显示浏览器本地时区的今天，可筛选开始、结束日期，并按分组、账户、请求类型和状态过滤；模型用量概览、24 段趋势、账户／密钥／模型排行和运行质量见下方[用量统计页面](#用量统计页面)。明细默认每页 20 条，可切换 50 或 100 条。两个页面可见时每 30 秒自动更新，也可点击刷新图标。日期范围通过 `/api/statistics?from=<毫秒>&to=<毫秒>` 查询，包含两端边界；`hours` 查询与日期参数互斥。
 - **系统设置**：连接与调度在同一面板分区管理总并发、队列参数、账户亲和时间和请求记录保留天数，各区独立保存；访问安全承载后台密码及公网访问；环境与诊断承载安装准备、诊断和桌面调试。停止中转站位于侧栏底部版本信息旁的电源图标，所有页面均可打开确认弹窗；手机端先展开导航菜单。
 - 页面右上角通过图标切换浅色和深色模式。
 
@@ -42,7 +48,7 @@
 
 “用量统计”的“用量排行”通过分段按钮切换账户、API 密钥和模型，默认按密钥聚合，选择写入 URL 的 `usageBy`（`account` / `key` / `model`）并在刷新后保留。表格显示当前筛选范围各实体的请求次数、请求占比、失败次数、输入／输出／总 Token、用量占比、平均首响、平均模型首响、平均总耗时和缓存命中率。点击“请求次数”或“总 Token”列标题的排序图标，可切换对应的降序排列；默认按用量，排序保存在 URL 的 `usageSort`（`tokens` / `requests`）。同值按 ID 排列，未知用量排在最后；切换排序不重新请求统计数据。占比分母为当前聚合维度全部匹配记录的请求次数或已知 Token 总量。
 
-`GET /api/statistics` 返回 `accountUsage`、`keyUsage`、`modelUsage`，每项包含 `id`、`name`、`requestCount`、`failedRequests`、`inputTokens`、`outputTokens`、`totalTokens`、`usageKnownRequests`、`averageFirstResponseMs`、`averageModelFirstResponseMs`、`averageTotalMs`、`cachedInputTokens`、`cacheKnownInputTokens`、`cacheKnownRequests`、`cacheHitRate`；汇总全部匹配记录，不受明细分页影响。账户与密钥排行包含管理和检查等全部匹配记录；模型排行只包含推理记录，按请求模型 ID 聚合，未记录模型时返回空字符串 ID、null 名称，界面显示“未知模型”。失败次数仅统计 `failed` 状态，响应耗时和缓存指标只使用推理请求中的已知样本。
+`GET /api/statistics` 返回 `accountUsage`、`keyUsage`、`modelUsage`，每项包含 `id`、`name`、`requestCount`、`failedRequests`、`inputTokens`、`outputTokens`、`totalTokens`、`usageKnownRequests`、`averageFirstResponseMs`、`averageModelFirstResponseMs`、`averageTotalMs`、`cachedInputTokens`、`cacheKnownInputTokens`、`cacheKnownRequests`、`cacheHitRate`；汇总全部匹配记录，不受明细分页影响。账户与密钥排行包含管理和检查等全部匹配记录；模型排行只包含推理记录，按映射后的请求模型 ID 聚合，未记录模型时返回空字符串 ID、null 名称，界面显示“未知模型”。失败次数仅统计 `failed` 状态，响应耗时和缓存指标只使用推理请求中的已知样本。
 
 总 Token 只累加输入、输出都已知的记录，缓存已包含在输入中，不重复累加；全部未知时为 null，明确的 0 保持为 0，输入或输出的单项已知合计不一定能相加得到完整样本的总 Token。请求次数包含未知用量、失败、拒绝等匹配记录；未分配账户的请求仍计入对应密钥次数。仅列出筛选范围内有记录的实体，账户和密钥按 ID 合并，名称使用范围内最近的非空快照；删除实体后其历史排行仍保留，清空请求历史时一起清除。
 
@@ -81,7 +87,7 @@ Key 配额调整会唤醒队列；降额保留执行中的请求。暂停或撤�
 | GET `/api/session` | 登录方式、公网开关及当前会话状态 |
 | POST `/api/session/login` | 使用 password 登录，设置 HttpOnly 会话 Cookie |
 | POST `/api/session/logout` | 注销当前后台会话 |
-| GET / POST `/api/settings/access` | passwordEnabled、allowPublicAccess；可选 password、currentPassword。保存即生效并注销其他后台会话 |
+| GET / POST `/api/settings/access` | `passwordEnabled`、`allowPublicAccess`、[模型请求 UA 白名单](NETWORK-ACCESS.md#模型请求-ua-白名单) `userAgentAllowlist`（`regex` 布尔值和 `rules` 字符串数组）。提交时省略名单保留原规则，空数组取消限制。可选 `password`、`currentPassword`。保存即生效并注销其他后台会话 |
 | GET `/api/operations` | 配置版本、分组、账户策略、实时并发和 nativeAffinityTtlHours |
 | GET `/api/statistics` | 概览、趋势、accountUsage / keyUsage / modelUsage 和分页明细；支持 from/to 或 hours，以及 groupId、accountId、kind、status、keyId、model、errorCode、keyName、accountName、groupName、page、pageSize、recordsOnly |
 | DELETE `/api/requests` | 清空全部请求记录；JSON body 为 `{"confirmed":true}`，返回删除条数；有执行中或排队请求时返回 409 |
@@ -94,6 +100,9 @@ Key 配额调整会唤醒队列；降额保留执行中的请求。暂停或撤�
 | POST `/api/settings/retention` | revision、retentionDays（1–365 天） |
 | POST `/api/groups` | revision、name、enabled |
 | POST `/api/groups/{id}` | 更新分组，字段同上 |
+| POST `/api/groups/{id}/members` | 提交 revision、add 和 remove 两个账户 UUID 数组，合计 1–32 个且不重复。原子保存，返回 `{"ok":true}` |
+| POST `/api/groups/{id}/keys/{key}/copy` | 提交密钥 revision，校验分组、版本及撤销状态后返回所选密钥的 secret |
+| GET `/api/groups/{id}/keys` | 返回 `{"keys":[...]}`，包含暂停及过期密钥，排除已撤销密钥，不读取或返回 secret |
 | DELETE `/api/groups/{id}` | 删除空组，JSON body 携带 revision |
 | POST `/api/accounts/{id}/policy` | revision、groupIds（非空 UUID 数组）、enabled、maxConcurrency；不接受单个 groupId |
 | POST `/api/accounts/{id}/check` | 指定账户原生检查 |
@@ -103,7 +112,7 @@ Key 配额调整会唤醒队列；降额保留执行中的请求。暂停或撤�
 | POST `/api/accounts/{id}/login/cancel` | `{loginId}`；幂等取消当前或保留中的终态会话，不自动恢复接入 |
 | POST `/api/groups/{id}/check` | 按组选择账户并进行原生检查 |
 
-“用量统计”展示请求活动与模型用量概览，可带当前筛选跳转至“请求监控”的请求记录。请求表格直接显示密钥、账户与分组、模型与推理强度、UA 标识、输入/输出及缓存 Token、首响、模型首响、总耗时、状态和请求时间，详情通过弹窗查看。`model` 保存请求模型，`responseModel` 单独保存上游报告的实际模型；模型列仅在两者不同时，在第二行用转向箭头显示实际模型。推理强度单独一列。实际模型来自直通响应的 `response.model` 或原生 `model/rerouted.toModel`，不以请求值或路由配置推测；原生接口未报告、旧记录未保存时为 null，详情显示“未记录”。`reasoningEffort` 保存请求的 `reasoning.effort`；新请求未指定时为 `default`，界面显示“默认”，表示由原生配置或模型决定，并不推测具体等级。`userAgent` 记录调用方的 User-Agent，最多保留 512 个字符，超长内容用省略号标记；未提供时保持未知。密钥名称在准入时保存快照，后续密钥改名或删除不改写历史名称。
+“用量统计”展示请求活动与模型用量概览，可带当前筛选跳转至“请求监控”的请求记录。请求表格直接显示密钥、账户与分组、模型与推理强度、UA 标识、输入/输出及缓存 Token、首响、模型首响、总耗时、状态和请求时间，详情通过弹窗查看。命中[模型映射](CLIENT-ACCESS.md#模型映射)时，模型列和详情标题显示“原始请求模型 → 映射后模型”，例如 `A → B`。详情分列显示两个 ID。统计接口的 `originalModel` 只在映射生效时记录原始 ID，未映射或历史记录未保存时为 null。`model` 保存调度使用的模型 ID，模型筛选和用量排行仍按此字段计算。`responseModel` 单独保存上游报告的实际模型，仅在与 `model` 不同时在第二行用转向箭头显示。推理强度单独一列。实际模型来自直通响应的 `response.model` 或原生 `model/rerouted.toModel`，不以请求值或路由配置推测；原生接口未报告、旧记录未保存时为 null，详情显示“未记录”。`reasoningEffort` 保存请求的 `reasoning.effort`；新请求未指定时为 `default`，界面显示“默认”，表示由原生配置或模型决定，并不推测具体等级。`userAgent` 记录调用方的 User-Agent，最多保留 512 个字符，超长内容用省略号标记；未提供时保持未知。密钥名称在准入时保存快照，后续密钥改名或删除不改写历史名称。
 
 `firstResponseMs`（界面显示为“首响”）从请求进入调度统计起，到记录首个有效输出（文本增量、推理摘要增量或工具调用输出），包含排队时间；`firstDeltaMs`（界面显示为“模型首响”）从提交模型请求起，到记录首个有效输出（文本增量、推理摘要增量或工具调用输出），不含本地排队和提交前准备；`totalMs` 从进入统计起到服务端结算，包含排队、执行和清理，不代表客户端完整接收用时。两个首响指标独立保存，不能再用“模型首响 + 排队时间”推算完整首响。HTTP 直连从调用上游发送开始计时（包含该次发送中的连接与网络等待）；WebSocket 从握手完成后发送生成消息开始计时；原生账户从向 app-server 提交 turn/start 开始计时，工具续接从本次请求提交首个工具结果开始计时，均不包含本地进程、线程、历史与设置准备。原生边界不能观测 app-server 内部真正发往模型的时刻，仍可能包含其内部处理和网络等待；这些指标均不等同于客户端收到首个字节的时间。未完成的请求没有总耗时，未记录有效输出的请求没有首响或模型首响；提交时间未知或晚于首个输出时模型首响为 null，不使用准入时间替代；明确的 0 保留为 0。原生函数调用、自定义工具调用、工具搜索及服务端工具输出在通过校验并生成对外事件时记录首响；只有创建事件或不含可见增量的推理元数据不会触发计时，后续输出不覆盖首次时间。原生工具仅报告完整调用时，此时间表示完整调用可供转发的时刻，不推测参数的首字节时间。
 
@@ -225,6 +234,10 @@ API 密钥支持 `fastMode`（默认 `false`）。创建和编辑窗口可开启
 `python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --capacity` 额外创建 10 个隔离账户，各允许 10 并发；让本地模拟上游同时挂起 100 个请求，断言每账户均有 10 个在途请求，再释放并核对全部完成。该测试使用真实原生进程，但不调用真实模型，也不代表真实 ChatGPT 服务端限流、长上下文内存峰值或长时间运行容量。大范围统计仍扫描匹配记录，深分页使用 OFFSET；应使用实际数据量测量开销，不以单次跑分承诺性能。其他检查入口见 [开发检查](DEVELOPMENT-CHECKS.md#验证边界)。
 
 请求准备日志 `request_preflight` 区分 `session_match`、`account_preparation_wait`、`slot_selection`、`native_worker` 和 `account_and_route`，便于分别衡量锁外历史匹配、账户锁等待、实例选择/启动和并行认证配置的耗时。已认证实例复用与当前绑定及凭据摘要匹配的有效认证结果；凭据变更或接近到期会重新读取，并发刷新合并。客户端密钥权限仍逐请求校验。
+
+`reusedNativeThread` 记录是否实际续用原生线程。`nativeReuseReason` 为 `reused_thread` 或 `reused_tool` 时分别表示续聊或提交待答工具结果。未复用时，日志按同一 Key 的候选会话走到的最远检查步骤记录原因，如 `no_candidate`（无候选）、`settings_or_identity_changed`（设置或身份不匹配）、`history_not_extended`（未追加）、`not_user_append`（追加内容不支持）、`tool_results_mismatch`（回调不匹配）、`history_changed`（历史前缀不符）或 `matched_not_acquired`（匹配但未取得）。该字段仅用于定位本地重建原因，不包含消息正文。上游 Token 命中率仍按实际返回的缓存用量计算。
+
+`request_preflight` 中的 `request_setup` 从请求进入服务开始计时，可能包含解析、排队和准入。选槽和最终预留在同一请求内复用相同会话的字节数，账户位置按实际后端重新计算。原生 `history_injection` 阶段的 `ms` 包含历史转换、分批和注入，`items`、`batches` 分别记录注入条目和批次，`rpcMs` 是其中各次 `thread/inject_items` 从发起到收到确认的累计毫秒数，包含编码、传输和原生处理。续接待答工具时三个计数均为零。该阶段发生在请求提交前，排查慢首响时可结合“模型首响”判断时间主要花在提交前还是提交后。
 
 原生账户亲和与逻辑身份验收可运行 `python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --affinity-only`，覆盖首轮完成前建立绑定、繁忙时临时分流、恢复后回到原账户、子线程继承与独立绑定，以及 WebSocket 逐帧身份隔离。`scripts/test_native_affinity.py` 是该入口调用的辅助模块，不单独运行。使用隔离账户、安装版 app-server 和本地合成上游，不发送真实模型请求；默认 Rust 与浏览器测试不能代替此验收。
 

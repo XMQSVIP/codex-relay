@@ -145,10 +145,37 @@ test('runtime versions distinguish draining instances even when version labels m
     { ...client, pid: 83, appServerVersion: 'codex-cli 0.176.0', appServerSha256: 'earlier' }];
   await page.goto('/?view=settings&tab=diagnostics');
   const panel = page.getByRole('region', { name: '原生运行环境' });
-  await expect(panel.getByText('上次安装校验')).toBeVisible();
+  const checked = panel.locator('.runtime-check-time');
+  await expect(checked).toContainText('上次安装校验');
+  await expect(checked).toContainText(await page.evaluate(at => new Date(at).toLocaleString(), data.installationCheckedAt!));
+  const time = (await checked.boundingBox())!;
+  const button = (await panel.getByRole('button', { name: '重新检测安装' }).boundingBox())!;
+  expect(time.x + time.width).toBeLessThan(button.x);
+  expect(time.y + time.height / 2).toBeCloseTo(button.y + button.height / 2, 0);
   await expect(panel.getByText('0.176.0 / 0.177.1')).toBeVisible();
   await expect(panel.getByText(/2 个旧实例等待退出/)).toBeVisible();
   data.accounts[0].clients = [client];
   await page.reload();
   await expect(panel.getByText(/个旧实例等待退出/)).toHaveCount(0);
+});
+
+test('diagnostics show native upstream UAs grouped by live instance without guessing', async ({ page }) => {
+  const { data, writes } = await mockConsole(page);
+  const install = data.installation!;
+  const agent = 'Codex Desktop/0.177.1 (Mac OS; arm64) unknown (Codex Desktop; 26.1209)';
+  const client = { pid: 81, appServerVersion: install.appServerVersion, appServerSha256: install.appServerSha256,
+    clientInfo: install.nativeClientInfo!, userAgent: agent };
+  await page.setViewportSize({ width: 375, height: 900 });
+  await page.goto('/?view=settings&tab=diagnostics');
+  const panel = page.getByRole('region', { name: '原生运行环境' });
+  await expect(panel.getByText('原生实例启动后显示')).toBeVisible();
+  data.accounts[0].clients = [client, { ...client, pid: 82 }];
+  data.accounts[1].clients = [{ ...client, pid: 83, userAgent: 'old-agent/1' }, { ...client, pid: 84, userAgent: null }];
+  await page.reload();
+  await expect(panel.getByText(agent, { exact: true })).toBeVisible();
+  await expect(panel).toContainText('PID 81、82');
+  await expect(panel).toContainText('old-agent/1');
+  await expect(panel).toContainText('实例未上报 UA');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  expect(writes).toEqual([]);
 });

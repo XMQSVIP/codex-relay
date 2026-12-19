@@ -28,4 +28,12 @@
 @media (max-width: 540px) { .test-chat-transcript { padding: 10px; } .test-chat-context small { font-size: 12px; } }
 .account-list-page .account-row-actions { flex-wrap: wrap; }
 .test-chat-presets{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
-.test-chat-presets>span,.test-chat-presets>small{font-size:12px;color:var(--muted)}
+.test-chat-presets>span,.test-chat-presets small{font-size:12px;color:var(--muted)}
+.test-chat-preset{display:flex;align-items:center;gap:8px;margin-right:6px}
+.test-chat-preset strong{color:var(--ink);font-size:13px;font-variant-numeric:tabular-nums}
+@media (max-width: 540px) {
+  .test-chat-presets{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 10px}
+  .test-chat-presets>small{grid-area:1/2;justify-self:end}
+  .test-chat-preset{flex-direction:column;gap:4px;margin:0}
+  .test-chat-preset button{width:100%}
+}

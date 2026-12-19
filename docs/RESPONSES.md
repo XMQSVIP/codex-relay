@@ -21,6 +21,8 @@ with client.responses.stream(model="<模型名>", input="写一段介绍", store
 
 ## 请求与输出
 
+管理员可配置[模型映射](CLIENT-ACCESS.md#模型映射)。两条执行路径均在选路前将客户端指定的模型 ID 替换为匹配的目标 ID，响应中的模型名不会反向改写。
+
 | 接口 | 原生账户适配 | API Key 直连 |
 | --- | --- | --- |
 | `POST /v1/responses` | 省略 `stream` 或传 null 返回完整 JSON，`stream=true` 返回 SSE | 请求交给上游处理；HTTP/SSE 返回上游内容，WS 优先模式按调用方的 stream 设置转换为 SSE 或完整 JSON |
@@ -52,7 +54,7 @@ DeepSeek 官方 Responses 可用 API Key 直连账户，基础 URL 填 `https://
 
 以下参数映射、输入类型及工具适配限制仅适用于原生账户。
 
-支持 `model`、文本 `input`、`instructions`、`stream`、`store`、`previous_response_id`、`metadata`、function `tools`、`tool_choice=auto/none`、`reasoning.effort/summary`、`text.format=text/json_object/json_schema`、`text.verbosity`、`service_tier`。顶层 `instructions` 映射到 `developerInstructions`，`baseInstructions` 设为空。调用方固定提示在模型输入的初始 `developer` 上下文出现一次，历史 `system` 消息转为 `developer` 并保留其历史位置。原生仍会按策略加入权限、环境和工具上下文，详见兼容说明。
+支持 `model`、文本 `input`、`instructions`、`stream`、`store`、`previous_response_id`、`metadata`、函数及客户端操作 `tools`、`tool_choice=auto/none/required` 和指定工具、`reasoning.effort/summary`、`text.format=text/json_object/json_schema`、`text.verbosity`、`service_tier`。顶层 `instructions` 映射到 `developerInstructions`，`baseInstructions` 设为空。调用方固定提示在模型输入的初始 `developer` 上下文出现一次，历史 `system` 消息转为 `developer` 并保留其历史位置。原生仍会按策略加入权限、环境和工具上下文，详见兼容说明。
 
 SDK 调用 `responses.create(...)` 时可省略 `stream`，默认读取完整 JSON；需要流式响应时显式传 `stream=True`，或使用 `responses.stream(...)`。流式开关不改变 `reasoning.effort`；`high` 仍原样传给原生后端。请求记录中的“响应类型”保存实际采用的流式/非流式设置，原生 WebSocket 会话记为流式；没有该字段时显示“未知”。
 
@@ -69,6 +71,21 @@ Codex 桌面发送的 `{"type":"additional_tools","role":"developer","tools":[..
 app-server 禁止动态工具使用 `functions` 等保留命名空间和 `mcp__` 前缀。HTTP 适配器为这些标识生成稳定的内部别名，同步转换工具定义、历史与回调，在客户端响应中还原原始 name/namespace；不会将客户端工具指向中转站宿主工具。原生仍会在本轮加入它自己的工具上下文，因此不保证上下文逐字节等同于直接 Responses 请求。
 
 Responses HTTP 和 WebSocket 共用 custom 适配：裸工具及 namespace 内均接受省略 format、`format.type=text` 或 `grammar`（lark/regex）。官方 app-server 的 DynamicToolSpec 仅支持 function/namespace，因此内部将 custom 映射为接收 `{"input":"原始文本"}` 的函数，同时转换注入的 custom 调用/结果历史；对客户端恢复 `custom_tool_call`、`custom_tool_call_output` 与 `response.custom_tool_call_input.delta/done` 事件，保留 namespace、call_id 和原始文本。工具仍由调用方执行。grammar 原文作为工具说明传递，**不提供原生 grammar 约束解码保证**。`/v1/native` 的动态工具协议保持独立。
+
+### 客户端操作与托管工具
+
+`computer`、`computer_use_preview`、本地 `shell`、`local_shell` 和 `apply_patch` 由客户端执行。原生线路把声明映射成动态函数，返回相应的专用调用条目。模型可见普通函数声明，专用模型的内建操作能力和安全分类器不能由该映射提供。客户端负责执行权限、人工审核、沙箱和截图采集。电脑操作保留 `pending_safety_checks`，存在待确认项时，结果必须包含对应 ID 的 `acknowledged_safety_checks`。不要替用户自动确认。
+
+| 声明 | 响应条目 | 客户端回传 |
+| --- | --- | --- |
+| `computer` / `computer_use_preview` | `computer_call` 的 `actions` / `action` | `computer_call_output`，内嵌 `computer_screenshot` |
+| `shell`，使用本地环境 | `shell_call` | `shell_call_output`，包含标准输出、标准错误和退出结果 |
+| `local_shell` | `local_shell_call` | `local_shell_call_output`，支持通过调用条目 ID 关联 |
+| `apply_patch` | `apply_patch_call` | `apply_patch_call_output`，保留成功或失败状态 |
+
+工具截图的 `auto/low/high/original` 均可在完整匹配后续接存活回调。精度保留在客户端历史和匹配摘要中。当前原生回调只传原始图片数据，无法控制模型侧图片精度。原图仍受图片数量、容量、解码及账户权限限制。
+
+远程 MCP、容器 shell、服务端工具搜索及远程图片依赖可处理它们的 API Key 直连上游。混合分组只在本组已授权直连账户中调度这些请求，保留原响应链的账户绑定，不自动改投其他账户。纯原生分组可使用客户端声明的 MCP 函数及内嵌图片。中转站不访问调用方提供的远程图片地址和 MCP 服务。
 
 工具映射与历史回放规则见[工具协议与排障](TOOL-PROTOCOL.md)，安装版复验入口见[桌面接入说明](RESPONSES-COMPATIBILITY.md#容量诊断和验证)。回归覆盖 HTTP JSON/SSE 入口、工具目录合并和连接内续接，以及本机原生进程连接合成上游的 function/custom 工具往返。
 
@@ -143,7 +160,7 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 
 逐轮参数验收可运行 `python scripts/test_native_cache_audit.py --binary target/debug/codex-relay.exe --cases turn_effort turn_tier settings_reset tool_turn_settings tool_settings_changed`。前两项由官方客户端实际切换强度和服务等级；后两项检查工具链结束后切换、等待工具结果时修改允许参数均能复用。`settings_reset` 使用隔离代理构造“显式参数 → 默认值”的转换，核对上游真正收到的强度和等级，避免仅验证线程 ID。`python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --turn-settings-only` 另外覆盖 JSON Schema、摘要切换及默认值恢复、追加指令和 WebSocket 待答参数更新，检查前缀与缓存身份以及工具结果仅发送一次。
 
-扩大客户端往返检查可运行 `python scripts/test_native_cache_audit.py --binary target/debug/codex-relay.exe`；`--cases` 可选择单项。该检查覆盖文本与分段消息、空/非空推理内容、摘要、function/custom/namespace、并行工具、图片及错误文本结果。参数空值、auto、默认值恢复、工具等待时的参数变化和逻辑身份用例在隔离代理中调整请求；其他用例直接使用安装版客户端发出的历史。检查同时断言回调次数、每请求用量、线程/会话头/缓存键和模型可见前缀。消息密文被客户端移除时应回退，不能为了复用而忽略真实上下文变化。报告保存在 `.cache/native-cache-audit-*/result.json`，失败项返回非零退出码；默认 Rust 测试不代替此检查。
+扩大客户端往返检查可运行 `python scripts/test_native_cache_audit.py --binary target/debug/codex-relay.exe`；`--cases` 可选择单项。该检查覆盖文本与分段消息、空/非空推理内容、摘要、function/custom/namespace、并行工具、图片及错误文本结果。参数空值、auto、默认值恢复、工具等待时的参数变化、并行开关和逻辑身份用例在隔离代理中调整请求；其他用例直接使用安装版客户端发出的历史。检查同时断言回调次数、每请求用量、线程/会话头/缓存键和模型可见前缀。消息密文被客户端移除时应回退，不能为了复用而忽略真实上下文变化。报告保存在 `.cache/native-cache-audit-*/result.json`，失败项返回非零退出码；默认 Rust 测试不代替此检查。
 
 逻辑身份矩阵可使用 `--cases identity_header_rotation identity_thread_change identity_conflict identity_anonymous_child`，检查连接头变化、显式线程切换、冲突身份和无独立身份的子线程。双账户亲和与 WebSocket 逐帧身份验收使用 `python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --affinity-only`，入口与范围见 [本地调度负载验证](OPERATIONS.md#本地调度负载验证)。macOS 将二进制路径替换为实际的 `target/debug/codex-relay`。
 
@@ -151,7 +168,7 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 
 模型 HTTP/TLS、代理、认证、压缩、重试由原生 app-server 处理；不创建过滤路由，不用中转站 HTTP 库请求模型。HTTP Response ID 与 SSE 事件封装由适配层产生；回答、函数参数、call_id 和用量来自原生事件。函数参数和推理摘要在原生完整条目到达后发出，文本支持增量输出。原生函数之外的宿主工具行为仍受 [原生工具边界](NATIVE-DIRECT.md#工具执行边界) 约束。
 
-原生适配提供标准 Responses **文本与函数工具子集**，不是官方所有能力的等价实现。未支持的可选参数在原生请求解析时自动忽略，不转发、不执行，也不因这些参数返回 400。例如 `temperature`、`top_p`、`background`、`truncation`、`parallel_tool_calls` 以及未知顶层字段。强制/指定 `tool_choice` 回退为 `auto`，`none` 保持禁用工具；function 的 `strict` 被忽略并按原生非严格模式执行。`reasoning`、`text`、已知 `text.format` 和已支持工具定义中的未知选项同样移除，JSON Schema 内容保持原样。
+原生适配提供标准 Responses **文本与函数工具子集**，不是官方所有能力的等价实现。未支持的可选参数在原生请求解析时自动忽略，不转发、不执行，也不因这些参数返回 400。例如 `temperature`、`top_p`、`background`、`truncation` 以及未知顶层字段。工具控制参数见下表。`reasoning`、`text`、已知 `text.format` 和已支持工具定义中的未知选项同样移除，JSON Schema 内容保持原样。
 
 自动忽略仅针对可选控制参数。`model`、`input` 等必需字段，以及已支持参数的类型和值仍需合法；不支持的音频/文件内容、其他工具类型或被明确关闭的能力仍报错，不会悄悄删除用户消息或绕过能力开关。仅提供被忽略的 `prompt`/`conversation` 不能替代 `model`/`input`。返回字段描述实际行为：`background=false`、`truncation=disabled`、`temperature/top_p/max_output_tokens=null`。JSON 与 SSE 采用相同规则。
 
@@ -169,9 +186,9 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 | `text.format.type=json_object` | 适配层指令与 JSON 对象校验；不提供逐 token 正文，不伪造原生 JSON mode |
 | `service_tier` | 支持 auto/default/flex/priority/ultrafast；default 使用标准速度、auto 继承原生配置。显式 ultrafast 在发送 turn 或回答工具回调前检查当前原生进程的模型目录；未声明时返回 SERVICE_TIER_UNAVAILABLE，不静默降速。目录声明不代替上游账户授权或实际计费等级 |
 | `stream`、`store`、`previous_response_id`、`metadata` | 中转站实现 SSE 和同一 WebSocket 内的历史续接；store=true 被忽略，响应返回 store=false；metadata 仅随响应返回 |
-| `tools`、`tool_choice` | function/custom/namespace 及已验收的搜索、生图子集；支持 input.additional_tools；auto/none 生效，其余选择忽略并回退 auto |
+| `tools`、`tool_choice` | 支持函数、命名空间、custom、客户端操作、搜索、生图和 input.additional_tools。auto/none 保持原语义。required 校验至少一次调用，指定工具时只注册唯一匹配项，未声明或有歧义时拒绝。未知选择仍回退 auto |
 | `web_search.search_context_size/filters/user_location/external_web_access` | 映射到独立原生线程：搜索上下文 low/medium/high、最多 100 个域名、approximate 位置及实时访问布尔值；false 使用 cached，默认 live。账户位置策略优先；参数改变会重建线程，避免继承旧限制。生图工具选项仍未映射 |
-| `parallel_tool_calls` | 忽略；传入 false 不能强制串行，传入 true 也不保证并行；原生实际调度由其工具系统决定 |
+| `parallel_tool_calls` | false 限制每条响应最多一个客户端调用，true 允许多个。原生程序决定实际并行调度 |
 | `include` | 忽略选择列表，不能用它要求额外返回或过滤字段；原生已提供且适配器支持的输出及用于续接的加密推理历史仍保留 |
 | `background`、`truncation` | 忽略，实际为 false / disabled，不提供后台任务或自动截断 |
 | `stream_options` | 忽略；适配层 SSE 当前不生成混淆填充 |
@@ -184,7 +201,8 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 | `prompt_cache_options`、`prompt_cache_breakpoint` | 原生 app-server 线路在发出 turn 前返回 HTTP 400／`INVALID_INPUT`（WebSocket 返回同码错误事件）。API Key 直连将字段交给上游，是否支持由上游决定 |
 | `safety_identifier`、`user` | 忽略，不更改原生安全标识 |
 | `client_metadata` | 优化开启时先提取本地会话、线程和父线程身份；仅将 `x-codex-turn-metadata` JSON 字符串里的非保留字符串字段映射到原生轮次元数据，其余不按原值转发 |
-| `max_tool_calls`、function `strict` | 忽略；函数实际按非严格模式执行 |
+| `max_tool_calls` | 忽略 |
+| function `strict=true` | 交付前按 JSON Schema 校验参数。校验器只解析本地 Schema，禁止读取文件或远程引用。原生生成阶段没有强制解码开关 |
 | 未知顶层参数、已支持配置对象中的未知选项 | 忽略；不影响保留的参数、消息、metadata 或 JSON Schema 内容 |
 | 音频、文件、远程图片、其他托管工具 | 未建立对应处理及验收链路，拒绝 |
 
@@ -203,7 +221,7 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 管理台的“参数兼容说明（N 项）”展示原生适配记录到的参数处理差异，N 是说明条目数，不是失败次数。“已忽略”表示该参数不能控制下游行为；“适配”表示通过转换实现部分语义，不保证与直接调用完全一致。这些说明本身不表示请求失败，也不保证请求成功，需结合请求状态、错误码和客户端工具结果判断。以下解释针对原生路径；API Key 直连没有这些原生过滤提示，也不能据此推断上游一定支持所有字段。
 
 - **附加输出与续聊**：`include` 被忽略不等于删除推理历史；适配器保留原生返回的受支持条目，但不会因为 include 中指定了某项就补出原生未提供的数据。普通 HTTP 续聊仍需客户端回传历史。
-- **工具并行**：不能依靠 `parallel_tool_calls=false` 阻止一轮返回多个工具调用。Responses 响应目前固定返回 `parallel_tool_calls=true`，该值不是本轮发生并行执行的观测结果。需要工具按顺序执行时，调用方还应控制自己的执行顺序。
+- **工具并行**：响应回显调用方开关，省略时默认 true。false 时会阻止第二个客户端调用并返回失败。模型漏调必选工具、选择未注册工具或严格参数校验失败时也会报告失败，不自动重放模型请求。客户端应检查响应终态再执行工具。
 - **缓存与速度**：`prompt_cache_key` 用于本地选路。实际命中以原生报告的缓存输入 Token 为准，可查看管理台或 `usage.input_tokens_details.cached_tokens`。未报告时保留未知。需要显式缓存断点的调用方可选择确认支持该参数的 API Key 直连。用 `node scripts/cargo-with-memory.mjs test --locked --test responses_api --test api_key_upstreams` 验证原生拒绝和直连字段保留，测试使用本地合成上游。
 - **元数据与追踪**：`client_metadata` 的其他顶层字段、非字符串值及保留的身份字段不按原值转发，可能影响依赖这些字段的追踪关联。中转站本地识别子代理标记是独立逻辑，可识别的字段范围不等于转发范围，见[子代理请求标记](OPERATIONS.md#子代理请求标记)。
 - **custom 工具与 grammar**：工具仍可调用，原始输入文本交给客户端执行；grammar 仅作为工具说明，不提供约束解码。客户端仍需处理格式或解析失败，不能把出现该提示当作已经发生工具错误。所有 custom 声明都会记录这项适配说明，即使没有设置 grammar。

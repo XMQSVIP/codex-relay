@@ -4,15 +4,15 @@ import json
 import uuid
 
 CASES = (
-    "text", "message_null_cipher", "message_empty_metadata", "message_parts",
+    "text", "message_null_cipher", "message_empty_metadata", "message_parts", "compact_replay",
     "reasoning_missing", "reasoning_null", "reasoning_empty", "reasoning_summary",
-    "reasoning_plain", "reasoning_text", "message_cipher", "function", "parallel",
+    "reasoning_plain", "reasoning_text", "message_cipher", "function", "parallel", "serial_violation",
     "namespace", "image_result", "error_result", "custom", "settings_null", "settings_auto",
     "turn_effort", "turn_tier", "turn_model", "settings_reset", "tool_turn_settings", "tool_settings_changed",
     "identity_header_rotation", "identity_thread_change", "identity_conflict", "identity_anonymous_child",
 )
 FALLBACK_CASES = {"message_cipher", "identity_thread_change"}
-TOOL_CASES = {"function", "parallel", "namespace", "image_result", "error_result", "custom", "tool_turn_settings", "tool_settings_changed"}
+TOOL_CASES = {"function", "compact_replay", "parallel", "serial_violation", "namespace", "image_result", "error_result", "custom", "tool_turn_settings", "tool_settings_changed"}
 
 
 def response_items(case, call_index, message, model_body):
@@ -65,5 +65,5 @@ def response_items(case, call_index, message, model_body):
                 "status": "completed", "encrypted_content": None}
         if namespace:
             call["namespace"] = namespace
-        return [call, {**call, "id": "fc_" + uuid.uuid4().hex, "call_id": "audit-parallel"}] if case == "parallel" else [call]
+        return [call, {**call, "id": "fc_" + uuid.uuid4().hex, "call_id": "audit-parallel"}] if case in ("parallel", "serial_violation") else [call]
     return [item]

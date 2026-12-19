@@ -1,3 +1,4 @@
+import { pollWhileVisible } from './pollWhileVisible';
 import { useEffect, useRef, useState } from 'react';
 import { ExternalLink, KeyRound, LogIn } from 'lucide-react';
 import { api, ApiError } from './api';
@@ -29,7 +30,6 @@ export function AccountLogin({ id, token, disabled, onChange, onActiveChange }: 
   useEffect(() => {
     const controller = new AbortController();
     const current = generation.current;
-    let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       let again = true;
       try {
@@ -45,19 +45,19 @@ export function AccountLogin({ id, token, disabled, onChange, onActiveChange }: 
           setLogin(null); expectedId.current = null; setLoaded(true);
           setError('登录会话已失效，请重新发起。'); setConnection(''); again = false;
         } else { setConnection('状态连接中断，正在重试；这不代表授权失败。'); }
-      } finally {
-        if (again && !controller.signal.aborted && current === generation.current) timer = setTimeout(() => void poll(), 2000);
       }
+      return again && current === generation.current;
     };
-    void poll();
-    return () => { controller.abort(); clearTimeout(timer); };
+    pollWhileVisible(poll, 2000, controller.signal, { repeat: Boolean });
+    return () => controller.abort();
   }, [token, path, cycle]);
 
   useEffect(() => { onActiveChange(loaded ? busy : null); return () => onActiveChange(null); }, [loaded, busy, onActiveChange]);
   useEffect(() => {
     if (!busy) { setCallback(''); return; }
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
+    const controller = new AbortController();
+    pollWhileVisible(async () => setNow(Date.now()), 1000, controller.signal);
+    return () => controller.abort();
   }, [busy]);
   useEffect(() => {
     if (login && !active(login) && reported.current !== login.loginId) {

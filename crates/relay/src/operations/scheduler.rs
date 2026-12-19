@@ -24,6 +24,7 @@ pub enum RequestClass {
     ImageEdit,
     Search,
     NativeSession,
+    HostedTools,
     LegacyText,
 }
 

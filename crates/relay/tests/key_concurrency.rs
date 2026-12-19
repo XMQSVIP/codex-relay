@@ -463,3 +463,40 @@ fn revoked_keys_are_hidden_and_group_edit_keeps_secret_across_restart() {
     );
     ops.delete_api_key(key.key.id, 3).unwrap();
 }
+
+#[tokio::test]
+async fn model_scope_change_wakes_old_waiters_and_releases_the_queue_slot() {
+    let temp = tempfile::tempdir().unwrap();
+    let ops = Operations::open(temp.path()).unwrap();
+    let id = account(&ops, "shared", 2);
+    let key = ops.create_api_key(input(1)).unwrap();
+    let access = ops.authenticate_api_key(&key.secret).unwrap();
+    let held = ops.acquire_client(id, &access).await.unwrap();
+    let pending = spawn(&ops, id, &access);
+    queued(&ops, 1).await;
+    ops.update_api_key(
+        key.key.id,
+        ApiKeyUpdate {
+            revision: 1,
+            models: Some(vec!["b".into()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let rejected = tokio::time::timeout(Duration::from_secs(2), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rejected.err().unwrap().code, "INVALID_API_KEY");
+    assert_eq!(ops.snapshot()["queued"], 0);
+    assert_eq!(ops.snapshot()["active"], 1);
+    held.complete(Ok(())).unwrap();
+    let fresh = ops.authenticate_api_key(&key.secret).unwrap();
+    assert!(fresh.allows("b"));
+    ops.acquire_client(id, &fresh)
+        .await
+        .unwrap()
+        .complete(Ok(()))
+        .unwrap();
+    assert_eq!(ops.snapshot()["active"], 0);
+}

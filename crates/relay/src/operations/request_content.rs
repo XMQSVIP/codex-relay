@@ -58,18 +58,20 @@ fn snapshot(value: &Value, request: bool) -> Value {
                     }
                     *budget -= key.len() * 6;
                     let normalized = key.to_ascii_lowercase().replace(['_', '-'], "");
-                    let secret = matches!(
-                        normalized.as_str(),
-                        "authorization"
-                            | "apikey"
-                            | "secret"
-                            | "password"
-                            | "cookie"
-                            | "setcookie"
-                            | "accesstoken"
-                            | "refreshtoken"
-                            | "idtoken"
-                    );
+                    let secret = (values.get("type").is_some_and(|v| v == "mcp")
+                        && matches!(normalized.as_str(), "headers" | "serverurl"))
+                        || matches!(
+                            normalized.as_str(),
+                            "authorization"
+                                | "apikey"
+                                | "secret"
+                                | "password"
+                                | "cookie"
+                                | "setcookie"
+                                | "accesstoken"
+                                | "refreshtoken"
+                                | "idtoken"
+                        );
                     let omitted = matches!(
                         normalized.as_str(),
                         "developerinstructions" | "baseinstructions"
@@ -222,6 +224,14 @@ mod tests {
         assert_eq!(value["body"]["text"]["format"]["type"], "json_object");
         assert!(!value.to_string().contains("private"));
         assert!(!value.to_string().contains("secret"));
+    }
+    #[test]
+    fn mcp_connection_details_are_hidden() {
+        let data = request_snapshot(
+            &json!({"tools":[{"type":"mcp","server_label":"example","server_url":"https://example.invalid/?token=private","authorization":"private","headers":{"X-Custom":"private"}}]}),
+        );
+        assert!(!data.to_string().contains("private"));
+        assert_eq!(data["body"]["tools"][0]["server_label"], "example");
     }
     #[test]
     fn oversized_content_stays_valid_json_and_reports_truncation() {

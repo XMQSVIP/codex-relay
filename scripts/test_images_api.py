@@ -37,7 +37,9 @@ class Images(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         raw = self.rfile.read(int(self.headers["Content-Length"]))
         assert self.headers["Authorization"] == "Bearer SYNTHETIC_IMAGE_PROVIDER"
-        assert self.headers["Originator"] == "codex_desktop"
+        assert self.headers["Originator"] == "Codex Desktop"
+        assert self.headers["User-Agent"].startswith("Codex Desktop/")
+        assert " unknown (Codex Desktop; " in self.headers["User-Agent"]
         assert self.headers["X-Image-Fixture"] == "native-config-header"
         if self.path == "/v1/alpha/search":
             assert len(self.headers.get_all("Content-Type")) == 1
@@ -140,7 +142,7 @@ def main():
         (root / "web").mkdir()
         (root / "web/index.html").write_text("Isolated Images integration", encoding="utf-8")
         shutil.copyfile(ROOT / ".cache/launch-config.json", root / ".cache/launch-config.json")
-        shutil.copyfile(args.relay_binary, root / "codex-relay.exe")
+        shutil.copy(args.relay_binary, root / "codex-relay.exe")
         env = {key:value for key,value in os.environ.items() if not key.upper().startswith(
             ("CODEX_", "OPENAI_", "CHATGPT_", "ANTHROPIC_", "AZURE_OPENAI_"))}
         env["NO_PROXY"] = "127.0.0.1,localhost"

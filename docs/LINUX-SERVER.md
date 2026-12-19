@@ -115,7 +115,7 @@ sh ./打包便携版.sh
 
 ARM64 设置 `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc`。入口按本机架构打包，不能在 x64 上直接生成 ARM64 包。还可运行 `pnpm package:linux`，两者均转发参数至 `scripts/package_linux.py`；例如 `sh ./打包便携版.sh --skip-build` 复用已完成的前端及对应 musl release 构建，`--help` 查看参数。
 
-打包器依次构建前端、通过内存检查入口构建 Rust release、检查静态 ELF 并执行解压启动验证；仅验证通过后才在 `dist/` 生成 `CodexRelay-版本-linux-x64或arm64-时间.zip` 和 `.zip.sha256`。包中包含程序、前端、`start-linux.sh`、systemd 模板、默认配置、清单和第三方许可证，不包含运行数据或登录凭据。解压验证覆盖含空格路径、无 Node 环境启动、管理鉴权、页面资源、重复实例拒绝、SIGTERM 和同目录重启。
+打包器依次构建前端、通过内存检查入口构建 Rust release、检查静态 ELF 并执行解压启动验证；仅验证通过后才在 `dist/` 生成 `CodexRelay-版本-linux-x64或arm64-时间.zip` 和 `.zip.sha256`。包中包含程序、前端、`start-linux.sh`、systemd 模板、默认配置和使用说明，不包含运行数据或登录凭据。解压验证覆盖含空格路径、无 Node 环境启动、管理鉴权、页面资源、重复实例拒绝、SIGTERM 和同目录重启。
 
 定向检查：
 

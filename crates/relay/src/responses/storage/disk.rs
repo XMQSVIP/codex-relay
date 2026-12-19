@@ -67,15 +67,17 @@ fn check_budget(db: &Connection, budget: usize) -> Result<()> {
     }
     Ok(())
 }
+const LOOKUP: &str = "SELECT binding FROM response_affinities
+    WHERE owner=?1 AND group_id=?2 AND model=?3 AND fingerprint=?4 AND expires>?5";
+
 fn lookup(
-    db: &Connection,
-    access: &ClientAccess,
-    model: &str,
-    key: &str,
-    now: i64,
+    statement: &mut rusqlite::Statement<'_>,
+    params: impl rusqlite::Params,
 ) -> Result<Option<Binding>> {
-    let value: Option<String>=db.query_row("SELECT binding FROM response_affinities WHERE owner=?1 AND group_id=?2 AND model=?3 AND fingerprint=?4 AND expires>?5",
-        params![access.key_id.to_string(),access.group_id.to_string(),model,key,now],|r|r.get(0)).optional().map_err(sql)?;
+    let value: Option<String> = statement
+        .query_row(params, |r| r.get(0))
+        .optional()
+        .map_err(sql)?;
     value
         .map(|v| serde_json::from_str(&v).map_err(Into::into))
         .transpose()
@@ -88,26 +90,48 @@ impl Disk {
         history: &[Value],
         renew: Option<&Binding>,
     ) -> Result<Option<Binding>> {
-        self.ops.with_response_db(|db|{
-            let now=crate::now_ms() as i64;
-            let tx=db.transaction().map_err(sql)?;
-            authorized(&tx,access,model)?;
-            let mut found=None;
-            for item in history {
-                for key in Store::history_keys(item) {
-                    if let Some(binding)=lookup(&tx,access,model,&key,now)? {
-                        if found.as_ref().is_some_and(|v|v!=&binding) {return Err(mismatch());}
-                        found=Some(binding);
+        // Only immutable request data is processed outside the admission lock.
+        // Authorization, expiry, conflict checks and renewal share one transaction.
+        let keys: Vec<_> = history.iter().flat_map(Store::history_keys).collect();
+        let owner = access.key_id.to_string();
+        let group = access.group_id.to_string();
+        self.ops.with_response_db(|db| {
+            let now = crate::now_ms() as i64;
+            let tx = db.transaction().map_err(sql)?;
+            authorized(&tx, access, model)?;
+            let mut found = None;
+            if !keys.is_empty() {
+                let mut read = tx.prepare_cached(LOOKUP).map_err(sql)?;
+                let mut update = renew
+                    .map(|_| {
+                        tx.prepare_cached(
+                            "UPDATE response_affinities SET expires=?6
+                     WHERE owner=?1 AND group_id=?2 AND model=?3 AND fingerprint=?4 AND expires>?5",
+                        )
+                    })
+                    .transpose()
+                    .map_err(sql)?;
+                for key in &keys {
+                    let Some(binding) = lookup(&mut read, params![owner, group, model, key, now])?
+                    else {
+                        continue;
+                    };
+                    if found.as_ref().is_some_and(|v| v != &binding) {
+                        return Err(mismatch());
                     }
-                    if renew.is_some() {
-                        tx.execute("UPDATE response_affinities SET expires=?5 WHERE owner=?1 AND group_id=?2 AND model=?3 AND fingerprint=?4 AND expires>?6",params![access.key_id.to_string(),access.group_id.to_string(),model,key,now+RETENTION_MS,now]).map_err(sql)?;
+                    found = Some(binding);
+                    if let Some(stmt) = &mut update {
+                        stmt.execute(params![owner, group, model, key, now, now + RETENTION_MS])
+                            .map_err(sql)?;
                     }
                 }
             }
-            if let Some(expected)=renew {
-                if found.as_ref().is_some_and(|v|v!=expected){return Err(mismatch());}
+            if let Some(expected) = renew {
+                if found.as_ref().is_some_and(|v| v != expected) {
+                    return Err(mismatch());
+                }
             }
-            cleanup(&tx,now)?;
+            cleanup(&tx, now)?;
             tx.commit().map_err(sql)?;
             Ok(found)
         })
@@ -119,17 +143,34 @@ impl Disk {
         response: &Value,
         binding: &Binding,
     ) -> Result<()> {
-        self.ops.with_response_db(|db|{
-            let now=crate::now_ms() as i64;
-            let tx=db.transaction().map_err(sql)?;
-            authorized(&tx,access,&binding.model)?;
-            cleanup(&tx,now)?;
-            let serialized=serde_json::to_string(binding)?;
-            for key in Store::exchange_keys(history,response) {
-                    if key.starts_with("encrypted:") && lookup(&tx,access,&binding.model,&key,now)?.is_some_and(|old|old!=*binding) {return Err(mismatch());}
-                    tx.execute("INSERT INTO response_affinities(owner,group_id,model,fingerprint,account,binding,expires) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(owner,group_id,model,fingerprint) DO UPDATE SET binding=excluded.binding,account=excluded.account,expires=excluded.expires",params![access.key_id.to_string(),access.group_id.to_string(),binding.model,key,binding.account.to_string(),serialized,now+RETENTION_MS]).map_err(sql)?;
+        let keys: Vec<_> = Store::exchange_keys(history, response).collect();
+        let owner = access.key_id.to_string();
+        let group = access.group_id.to_string();
+        let account = binding.account.to_string();
+        let serialized = serde_json::to_string(binding)?;
+        self.ops.with_response_db(|db| {
+            let now = crate::now_ms() as i64;
+            let tx = db.transaction().map_err(sql)?;
+            authorized(&tx, access, &binding.model)?;
+            cleanup(&tx, now)?;
+            if !keys.is_empty() {
+                let mut read = tx.prepare_cached(LOOKUP).map_err(sql)?;
+                let mut write = tx.prepare_cached(
+                    "INSERT INTO response_affinities(owner,group_id,model,fingerprint,account,binding,expires)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(owner,group_id,model,fingerprint)
+                     DO UPDATE SET binding=excluded.binding,account=excluded.account,expires=excluded.expires"
+                ).map_err(sql)?;
+                for key in &keys {
+                    if key.starts_with("encrypted:")
+                        && lookup(&mut read, params![owner, group, binding.model, key, now])?
+                            .is_some_and(|old| old != *binding)
+                    {
+                        return Err(mismatch());
+                    }
+                    write.execute(params![owner, group, binding.model, key, account, serialized, now + RETENTION_MS]).map_err(sql)?;
+                }
             }
-            check_budget(&tx,self.budget)?;
+            check_budget(&tx, self.budget)?;
             tx.commit().map_err(sql)?;
             Ok(())
         })

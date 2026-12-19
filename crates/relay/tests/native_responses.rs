@@ -181,7 +181,7 @@ async fn responses_preserve_native_transport_and_stateless_tool_history() {
         mcp_servers: vec![],
     };
     let tools = json!([{"type":"function","name":"client_echo","description":"Client echo","parameters":{"type":"object","properties":{"text":{"type":"string"}}},"strict":false}]);
-    let request=responses::Request::parse(json!({"model":"gpt-6.1-sol","input":[{"role":"system","content":"SYSTEM_TEST"},{"type":"additional_tools","role":"developer","tools":tools},{"role":"user","content":"Call client echo"}],"store":false,"max_output_tokens":1,"reasoning":{"effort":"high"}})).unwrap();
+    let request=responses::Request::parse(json!({"model":"gpt-6.1-sol","input":[{"role":"system","content":"SYSTEM_TEST"},{"type":"additional_tools","role":"developer","tools":tools},{"role":"user","content":"Call client echo"}],"store":false,"tool_choice":"required","max_output_tokens":1,"reasoning":{"effort":"high"}})).unwrap();
     async fn one(
         backend: &Backend,
         provider: &Provider,
@@ -222,6 +222,7 @@ async fn responses_preserve_native_transport_and_stateless_tool_history() {
         events.last().unwrap()["response"].clone()
     }
     let first = one(&backend, &provider, &cwd, &request).await;
+    assert_eq!(first["tool_choice"], "required");
     assert_eq!(first["output"][0]["type"], "function_call");
     assert_eq!(first["output"][0]["call_id"], "native_call");
     assert_eq!(first["output"][0]["arguments"], "{\"text\":\"hello\"}");
@@ -240,7 +241,7 @@ async fn responses_preserve_native_transport_and_stateless_tool_history() {
     let next = responses::Request::parse(
         json!({"model":"gpt-6.1-sol","input":history,"store":false,"max_output_tokens":1,"text":{"verbosity":"high"},"service_tier":"priority",
             "temperature":0.5,"top_p":0.8,"background":true,"parallel_tool_calls":false,
-            "truncation":"auto","tool_choice":"required","future_parameter":"ignored"}),
+            "truncation":"auto","tool_choice":"auto","future_parameter":"ignored"}),
     )
     .unwrap();
     let second = one(&backend, &provider, &cwd, &next).await;
@@ -255,6 +256,7 @@ async fn responses_preserve_native_transport_and_stateless_tool_history() {
     assert_eq!(second["background"], false);
     assert_eq!(second["truncation"], "disabled");
     assert_eq!(second["tool_choice"], "auto");
+    assert_eq!(second["parallel_tool_calls"], false);
     let image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFUlEQVR4nGNgYPhPIhrVMKph2GoAAJLb/wFh5Z4RAAAAAElFTkSuQmCC";
     let namespaced = json!([{"type":"namespace","name":"client","description":"Client namespace","tools":tools}]);
     let image_request=responses::Request::parse(json!({"model":"gpt-6.1-sol","input":[{"role":"user","content":[{"type":"input_text","text":"Describe image and call client_echo"},{"type":"input_image","image_url":image}]}],"tools":namespaced,"store":false})).unwrap();

@@ -318,3 +318,76 @@ fn hash_only_key_data_is_rejected_without_rewriting_it() {
         1
     );
 }
+
+#[test]
+fn editing_model_scope_preserves_identity_and_only_changes_revision_for_new_permissions() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let ops = Operations::open(temp.path()).unwrap();
+    let key = ops.create_api_key(input(DEFAULT_GROUP)).unwrap();
+    let id = key.key.id;
+    let edit = |revision, models| ApiKeyUpdate {
+        revision,
+        models: Some(models),
+        ..Default::default()
+    };
+    let unchanged = ops
+        .update_api_key(
+            id,
+            edit(
+                1,
+                vec!["model-b".into(), "model-a".into(), "model-b".into()],
+            ),
+        )
+        .unwrap();
+    assert_eq!(unchanged.revision, 1);
+    for invalid in [
+        vec!["".into()],
+        vec!["bad model".into()],
+        vec!["*".into()],
+        vec!["a".repeat(129)],
+        (0..33).map(|i| i.to_string()).collect(),
+    ] {
+        assert_eq!(
+            ops.update_api_key(id, edit(1, invalid)).unwrap_err().code,
+            "INVALID_INPUT"
+        );
+    }
+    let prior = ops.authenticate_api_key(&key.secret).unwrap();
+    let changed = ops
+        .update_api_key(id, edit(1, vec!["vendor/c:1".into()]))
+        .unwrap();
+    assert_eq!(changed.revision, 2);
+    assert_eq!(changed.prefix, key.key.prefix);
+    assert_eq!(changed.expires_at, key.key.expires_at);
+    assert_eq!(changed.created_at, key.key.created_at);
+    assert!(changed.secret.is_none());
+    assert!(ops.revalidate_api_key(&prior).is_err());
+    assert_eq!(
+        ops.update_api_key(id, edit(1, vec![])).unwrap_err().code,
+        "CONFIG_CONFLICT"
+    );
+    drop(ops);
+    let ops = Operations::open(temp.path()).unwrap();
+    let access = ops.authenticate_api_key(&key.secret).unwrap();
+    assert_eq!(access.key_id, id);
+    assert!(access.allows("vendor/c:1"));
+    assert!(!access.allows("model-a"));
+    let backup = serde_json::to_value(ops.export_api_keys().unwrap()).unwrap();
+    assert_eq!(backup["keys"][0]["models"], json!(["vendor/c:1"]));
+    assert_eq!(backup["keys"][0]["secret"], key.secret);
+    let paused = ops.update_api_key(id, update(2, "paused")).unwrap();
+    assert_eq!(paused.models, ["vendor/c:1"]);
+    let cleared = ops.update_api_key(id, edit(3, vec![])).unwrap();
+    assert_eq!(cleared.state, "paused");
+    assert!(ops.authenticate_api_key(&key.secret).is_err());
+    ops.update_api_key(id, update(4, "active")).unwrap();
+    assert!(ops.authenticate_api_key(&key.secret).unwrap().allows("any"));
+    ops.update_api_key(id, update(5, "revoked")).unwrap();
+    assert_eq!(
+        ops.update_api_key(id, edit(6, vec!["a".into()]))
+            .unwrap_err()
+            .code,
+        "CONFIG_CONFLICT"
+    );
+}

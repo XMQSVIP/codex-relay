@@ -11,6 +11,8 @@ use std::{
 };
 
 pub(crate) mod managed;
+mod validation;
+pub(crate) use validation::{check_worker, reuse_only, validation_error};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SourceFile {
@@ -76,6 +78,16 @@ impl Installation {
                 "缺少原生客户端信息，请重新检测或设置安装路径。",
             )
         })
+    }
+
+    // The archive's --startup-client-info is for config discovery. Desktop uses
+    // its display name for the live initialize handshake and originator.
+    pub(crate) fn runtime_client_info(&self) -> Result<NativeClientInfo> {
+        let mut info = self.client_info()?.clone();
+        if info.name == "codex_desktop" && info.title == "Codex Desktop" {
+            info.name.clone_from(&info.title);
+        }
+        Ok(info)
     }
 }
 
@@ -317,43 +329,30 @@ fn paths_missing(installation: &Installation) -> bool {
             .any(|path| !path.is_file())
 }
 
-// A failed refresh leaves the user's saved paths intact for repair. Do not
-// start workers with a stale identity. A newly prepared installation supersedes
-// this entry without a process restart.
-static REJECTED: std::sync::Mutex<Option<(Installation, Error)>> = std::sync::Mutex::new(None);
-
-pub(crate) fn validation_error(installation: &Installation) -> Option<Error> {
-    REJECTED
-        .lock()
-        .unwrap()
-        .as_ref()
-        .filter(|(cached, _)| cached == installation)
-        .map(|(_, error)| error.clone())
-}
-
-pub(crate) async fn check_saved(manager: &managed::Manager, cached: &Installation) -> Result<()> {
+pub(crate) async fn check_saved(
+    manager: &managed::Manager,
+    cached: &Installation,
+) -> Result<Installation> {
     let managed = manager
         .snapshot(Some(cached), |_| false)
         .active_version
         .is_some();
     let result = check_cached(cached, managed).await;
-    *REJECTED.lock().unwrap() = result
-        .as_ref()
-        .err()
-        .map(|error| (cached.clone(), error.clone()));
+    validation::record(cached, &result);
     result
 }
 
-async fn check_cached(cached: &Installation, managed: bool) -> Result<()> {
+async fn check_cached(cached: &Installation, managed: bool) -> Result<Installation> {
     if cached.format != 1 {
         return Err(Error::new(
             "LAUNCH_FORMAT",
             "原生安装记录格式无效，请重新检测安装。",
         ));
     }
-    if !paths_missing(cached) {
+    let missing = paths_missing(cached);
+    if !missing {
         match validate(cached).await {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(cached.clone()),
             Err(e)
                 if managed
                     || !matches!(
@@ -366,36 +365,45 @@ async fn check_cached(cached: &Installation, managed: bool) -> Result<()> {
             Err(_) => {}
         }
     }
-    if managed || (cached.manually_configured && paths_missing(cached)) {
-        return Err(Error::new(
-            "DESKTOP_PATH",
-            "已配置的原生文件不存在，请检查安装路径。",
-        ));
+    if missing && (managed || cached.manually_configured) {
+        return Err(validation::missing_error());
     }
     if cached.manually_configured {
-        prepare_standalone(cached.app_server_executable.clone()).await?;
+        prepare_standalone(cached.app_server_executable.clone()).await
     } else {
-        prepare(None).await?;
+        prepare(None).await
     }
-    Ok(())
 }
 
 /// Discover the installation on first use, or recover after Codex has been upgraded. Windows
 /// installs use versioned paths for both the desktop package and app-server,
 /// so an old launch-config can otherwise produce a generic process I/O error.
 pub async fn read_with_refresh() -> Result<Installation> {
-    let cached = read().await;
-    if let Ok(install) = &cached
-        && let Some(error) = validation_error(install)
-    {
-        // The monitor retries failed validation. Avoid a discovery storm on
-        // the request path while the desktop updater is replacing files.
-        return Err(error);
+    refresh_installation(false, read().await, prepare(None)).await
+}
+
+pub(crate) async fn read_for_reuse() -> Result<Installation> {
+    refresh_installation(true, read().await, prepare(None)).await
+}
+
+/// Slot selection can wait across an installation change. Only re-read the
+/// saved configuration when a live host would actually be displaced.
+pub(crate) async fn check_replacement(expected: &Installation) -> Result<()> {
+    if read().await? != *expected {
+        return Err(Error::new(
+            "DESKTOP_INSTALLATION_STALE",
+            "准备期间原生安装已切换，请重试。",
+        ));
     }
-    refresh_installation(cached, prepare(None)).await
+    if paths_missing(expected) {
+        validation::missing(expected);
+        return Err(validation::missing_error());
+    }
+    check_worker(expected, None)
 }
 
 async fn refresh_installation(
+    allow_reuse: bool,
     cached: Result<Installation>,
     preparation: impl std::future::Future<Output = Result<Installation>>,
 ) -> Result<Installation> {
@@ -403,7 +411,18 @@ async fn refresh_installation(
         Err(error) if error.code == "LAUNCH_CONFIG" => return preparation.await,
         result => result?,
     };
+    if let Some(error) = validation_error(&installation) {
+        return if allow_reuse && reuse_only(&installation) {
+            Ok(installation)
+        } else {
+            Err(error)
+        };
+    }
     if !paths_missing(&installation) {
+        return Ok(installation);
+    }
+    if validation::missing(&installation) {
+        check_worker(&installation, allow_reuse.then_some(&installation))?;
         return Ok(installation);
     }
     if installation.manually_configured {
@@ -472,6 +491,12 @@ pub async fn prepare(pid: Option<u32>) -> Result<Installation> {
         .parent()
         .unwrap()
         .join("resources/app.asar");
+    if [&desktop_executable, &app_server_executable, &archive]
+        .iter()
+        .any(|p| matches!(p.try_exists(), Ok(false)))
+    {
+        return Err(validation::missing_error());
+    }
     prepare_paths(
         InstallationPaths {
             desktop_executable: Some(desktop_executable),
@@ -676,12 +701,20 @@ fn standalone_client_info(version: &str) -> Result<NativeClientInfo> {
     })
 }
 
+// Wake the monitor after a successful manual, managed or recovery install.
+static SAVED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub(crate) async fn wait_for_save() {
+    SAVED.notified().await;
+}
+
 fn save_installation(result: &Installation, path: &Path) -> Result<()> {
     // Replace only after every check succeeds; readers never see a partial configuration.
     let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
     serde_json::to_writer_pretty(&mut file, result)?;
     file.as_file().sync_all()?;
     file.persist(path).map_err(|error| error.error)?;
+    SAVED.notify_one();
     Ok(())
 }
 
@@ -890,7 +923,7 @@ mod tests {
         );
     }
 
-    fn cached_installation(path: &Path) -> Installation {
+    pub(super) fn cached_installation(path: &Path) -> Installation {
         Installation {
             format: 1,
             manually_configured: false,
@@ -909,16 +942,19 @@ mod tests {
     async fn missing_installation_is_prepared_on_first_use_and_reports_discovery_errors() {
         let directory = tempfile::tempdir().unwrap();
         let prepared = cached_installation(directory.path());
-        let result =
-            refresh_installation(Err(Error::new("LAUNCH_CONFIG", "not prepared")), async {
-                Ok(prepared.clone())
-            })
-            .await
-            .unwrap();
+        let result = refresh_installation(
+            false,
+            Err(Error::new("LAUNCH_CONFIG", "not prepared")),
+            async { Ok(prepared.clone()) },
+        )
+        .await
+        .unwrap();
         assert_eq!(result.app_server_executable, prepared.app_server_executable);
-        let error = refresh_installation(Err(Error::new("LAUNCH_CONFIG", "not prepared")), async {
-            Err(Error::new("DESKTOP_SELECTION", "keep the desktop running"))
-        })
+        let error = refresh_installation(
+            false,
+            Err(Error::new("LAUNCH_CONFIG", "not prepared")),
+            async { Err(Error::new("DESKTOP_SELECTION", "keep the desktop running")) },
+        )
         .await
         .unwrap_err();
         assert_eq!(error.code, "DESKTOP_SELECTION");
@@ -930,15 +966,17 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("native");
         std::fs::write(&path, "fixture").unwrap();
-        let result = refresh_installation(Ok(cached_installation(&path)), async {
+        let result = refresh_installation(false, Ok(cached_installation(&path)), async {
             panic!("valid cache must not trigger discovery")
         })
         .await
         .unwrap();
         assert_eq!(result.app_server_executable, path);
-        let error = refresh_installation(Err(Error::new("JSON_ERROR", "corrupt cache")), async {
-            panic!("corrupt cache must not be silently replaced")
-        })
+        let error = refresh_installation(
+            false,
+            Err(Error::new("JSON_ERROR", "corrupt cache")),
+            async { panic!("corrupt cache must not be silently replaced") },
+        )
         .await
         .unwrap_err();
         assert_eq!(error.code, "JSON_ERROR");
@@ -964,7 +1002,7 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         assert_eq!(
             check_cached(&cached, false).await.unwrap_err().code,
-            "DESKTOP_PATH"
+            "INSTALLATION_MISSING"
         );
     }
 
@@ -987,6 +1025,11 @@ mod tests {
         std::fs::write(&path, "previous configuration").unwrap();
         save_installation(&install, &path).unwrap();
         let saved: Installation = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let runtime = saved.runtime_client_info().unwrap();
+        assert_eq!(runtime.name, "Codex Desktop");
+        assert_eq!(runtime.title, "Codex Desktop");
+        assert_eq!(runtime.version, "0.163.0");
+        assert_eq!(saved.client_info().unwrap().name, "codex_desktop");
         assert!(saved.manually_configured);
         assert!(saved.desktop_executable.is_none() && saved.archive.is_none());
         assert_eq!(
@@ -994,7 +1037,7 @@ mod tests {
             "DESKTOP_UNAVAILABLE"
         );
         validate(&saved).await.unwrap();
-        refresh_installation(Ok(saved.clone()), async {
+        refresh_installation(false, Ok(saved.clone()), async {
             panic!("standalone must not discover desktop")
         })
         .await
@@ -1062,7 +1105,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut cached = cached_installation(&directory.path().join("removed-native"));
         cached.manually_configured = true;
-        let error = refresh_installation(Ok(cached), async {
+        let error = refresh_installation(false, Ok(cached), async {
             panic!("manual paths must not silently switch installations")
         })
         .await
@@ -1102,7 +1145,7 @@ mod tests {
     async fn missing_cached_paths_still_report_upgrade_recovery_guidance() {
         let directory = tempfile::tempdir().unwrap();
         let cached = cached_installation(&directory.path().join("removed-native"));
-        let error = refresh_installation(Ok(cached), async {
+        let error = refresh_installation(false, Ok(cached), async {
             Err(Error::new("DESKTOP_SELECTION", "desktop not running"))
         })
         .await

@@ -51,6 +51,7 @@ pub struct ApiKeyUpdate {
     pub state: Option<String>,
     pub name: Option<String>,
     pub group_id: Option<Uuid>,
+    pub models: Option<Vec<String>>,
     pub max_concurrency: Option<u32>,
     pub fast_mode: Option<bool>,
 }
@@ -145,12 +146,23 @@ fn valid_secret(secret: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-fn model_name(model: &str) -> bool {
+pub(super) fn model_name(model: &str) -> bool {
     !model.is_empty()
         && model.len() <= 128
         && model
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.:/".contains(&b))
+}
+fn normalize_models(mut models: Vec<String>) -> Result<Vec<String>> {
+    if models.len() > 32 || models.iter().any(|model| !model_name(model)) {
+        return Err(Error::new(
+            "INVALID_INPUT",
+            "模型范围可留空，最多 32 个确切 ID，每个 ID 只能包含英文字母、数字和 -_.:/，长度为 1–128 个字符。",
+        ));
+    }
+    models.sort();
+    models.dedup();
+    Ok(models)
 }
 pub(super) fn validate_access(inner: &super::Inner, access: &ClientAccess) -> Result<ApiKeyView> {
     let key = inner
@@ -211,18 +223,14 @@ impl Operations {
             || input
                 .expires_in_days
                 .is_some_and(|days| !(1..=365).contains(&days))
-            || input.models.len() > 32
-            || input.models.iter().any(|s| !model_name(s))
             || input.max_concurrency > 256
         {
             return Err(Error::new(
                 "INVALID_INPUT",
-                "名称应为 1–60 字符；模型可留空，最多 32 个确切 ID，每个最长 128 字符；默认长期有效，指定有效期时为 1–365 天；Key 并发上限为 0–256。",
+                "名称应为 1–60 字符；默认长期有效，指定有效期时为 1–365 天；Key 并发上限为 0–256。",
             ));
         }
-        let mut models = input.models;
-        models.sort();
-        models.dedup();
+        let models = normalize_models(input.models)?;
         let mut inner = self.inner.lock().unwrap();
         if !inner
             .settings
@@ -269,6 +277,29 @@ impl Operations {
         }
         Ok(ApiKeyCreated { key, secret })
     }
+    pub(crate) fn group_key_secret(&self, group: Uuid, key: Uuid, revision: u64) -> Result<String> {
+        let inner = self.inner.lock().unwrap();
+        inner.db.query_row(
+            "SELECT secret FROM api_keys WHERE id=?1 AND group_id=?2 AND revision=?3 AND state!='revoked'",
+            params![key.to_string(), group.to_string(), revision as i64], |row| row.get(0)
+        ).optional().map_err(storage)?.ok_or_else(|| Error::new("CONFIG_CONFLICT","密钥已移出、已删除或已更新，请刷新后重试。"))
+    }
+
+    pub(crate) fn group_keys(&self, id: Uuid) -> Result<Vec<ApiKeyView>> {
+        let inner = self.inner.lock().unwrap();
+        if !inner.settings.groups.iter().any(|g| g.id == id) {
+            return Err(Error::new("NOT_FOUND", "分组不存在。"));
+        }
+        // This view never reads the secret column.
+        let mut statement = inner.db.prepare(&format!(
+            "SELECT {COLUMNS} FROM api_keys WHERE group_id=?1 AND state!='revoked' ORDER BY created_at DESC,id DESC"
+        )).map_err(storage)?;
+        statement
+            .query_map([id.to_string()], decode)
+            .map_err(storage)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage)
+    }
     pub fn list_api_keys(&self) -> Result<Vec<ApiKeyView>> {
         let inner = self.inner.lock().unwrap();
         let mut statement = inner
@@ -303,12 +334,13 @@ impl Operations {
                 "密钥名称应为 1–60 个可见字符，并发上限应为 0–256 的整数。",
             ));
         }
-        if input.state.is_none()
-            && input.name.is_none()
-            && input.group_id.is_none()
-            && input.max_concurrency.is_none()
-            && input.fast_mode.is_none()
-        {
+        let models = input.models.map(normalize_models).transpose()?;
+        let settings_changed = input.name.is_some()
+            || input.group_id.is_some()
+            || models.is_some()
+            || input.max_concurrency.is_some()
+            || input.fast_mode.is_some();
+        if input.state.is_none() && !settings_changed {
             return Err(Error::new("INVALID_INPUT", "请提供需要修改的密钥设置。"));
         }
         let mut inner = self.inner.lock().unwrap();
@@ -322,10 +354,6 @@ impl Operations {
             .optional()
             .map_err(storage)?
             .ok_or_else(|| Error::new("NOT_FOUND", "API Key 不存在。"))?;
-        let settings_changed = input.name.is_some()
-            || input.group_id.is_some()
-            || input.max_concurrency.is_some()
-            || input.fast_mode.is_some();
         if key.state == "revoked" && input.state.as_deref() == Some("revoked") && !settings_changed
         {
             return Ok(key);
@@ -359,21 +387,37 @@ impl Operations {
             .name
             .map(|name| name.trim().to_owned())
             .unwrap_or_else(|| key.name.clone());
+        // Omitting models preserves the scope. An explicit empty array clears it.
+        let models = models.unwrap_or_else(|| key.models.clone());
         let max_concurrency = input.max_concurrency.unwrap_or(key.max_concurrency);
         let fast_mode = input.fast_mode.unwrap_or(key.fast_mode);
         if key.state == state
             && key.name == name
             && key.group_id == group_id
+            && key.models == models
             && key.max_concurrency == max_concurrency
             && key.fast_mode == fast_mode
         {
             return Ok(key);
         }
-        // All editor fields commit together; a stale or invalid change never
-        // leaves a renamed key with the old group or concurrency settings.
-        if let Err(error) = inner.db.execute("UPDATE api_keys SET name=?1,state=?2,group_id=?3,max_concurrency=?4,revision=revision+1,fast_mode=?7 WHERE id=?5 AND revision=?6",
-            params![name,state,group_id.to_string(),max_concurrency,id.to_string(),input.revision as i64,fast_mode]) {
-            inner.storage_healthy = false; inner.changed.notify_waiters(); return Err(storage(error));
+        // Commit policy changes together without writing the credential or its hash.
+        if let Err(error) = inner.db.execute(
+            "UPDATE api_keys SET name=?1,state=?2,group_id=?3,max_concurrency=?4,
+             fast_mode=?5,models=?6,revision=revision+1 WHERE id=?7 AND revision=?8",
+            params![
+                name,
+                state,
+                group_id.to_string(),
+                max_concurrency,
+                fast_mode,
+                serde_json::to_string(&models)?,
+                id.to_string(),
+                input.revision as i64
+            ],
+        ) {
+            inner.storage_healthy = false;
+            inner.changed.notify_waiters();
+            return Err(storage(error));
         }
         if state == "revoked" {
             inner.runtime.scheduling.invalidate_key(id);
@@ -381,6 +425,7 @@ impl Operations {
         key.name = name;
         key.state = state;
         key.group_id = group_id;
+        key.models = models;
         key.max_concurrency = max_concurrency;
         key.fast_mode = fast_mode;
         key.revision += 1;
@@ -607,5 +652,36 @@ mod fast_mode_tests {
             );
             assert_eq!(turn["effort"], "high");
         }
+    }
+}
+
+#[cfg(test)]
+mod group_copy_tests {
+    use super::*;
+    #[test]
+    fn copy_checks_group_revision_and_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = Operations::open(dir.path()).unwrap();
+        let group = super::super::DEFAULT_GROUP;
+        let created = ops
+            .create_api_key(
+                serde_json::from_value(serde_json::json!({"name":"test","groupId":group})).unwrap(),
+            )
+            .unwrap();
+        let id = created.key.id;
+        assert_eq!(ops.group_key_secret(group, id, 1).unwrap(), created.secret);
+        assert!(ops.group_key_secret(Uuid::new_v4(), id, 1).is_err());
+        assert!(ops.group_key_secret(group, id, 2).is_err());
+        let revoked = ops
+            .update_api_key(
+                id,
+                ApiKeyUpdate {
+                    revision: 1,
+                    state: Some("revoked".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(ops.group_key_secret(group, id, revoked.revision).is_err());
     }
 }

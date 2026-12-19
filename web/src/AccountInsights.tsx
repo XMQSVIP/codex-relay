@@ -1,3 +1,4 @@
+import { pollWhileVisible } from './pollWhileVisible';
 import { useToast } from './Toast';
 import { useEffect, useRef, useState } from 'react';
 import { api } from './api';
@@ -16,16 +17,13 @@ export function useAccountMetrics(token: string, accountId: string, revision: nu
   const previousKey = useRef('');
   const refreshMetrics = useRef<() => Promise<boolean>>(async () => false);
   useEffect(() => {
-    const timer = setInterval(() => setDay(localDate()), 30_000);
-    return () => clearInterval(timer);
-  }, []);
-  useEffect(() => {
+    const lifetime = new AbortController();
     let controller: AbortController | undefined;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const key = `${token}:${accountId}:${day}`;
-    if (previousKey.current !== key) { setData(null); previousKey.current = key; }
     const load = async (): Promise<boolean> => {
-      clearTimeout(timer);
+      const day = localDate();
+      setDay(day);
+      const key = `${token}:${accountId}:${day}`;
+      if (previousKey.current !== key) { setData(null); previousKey.current = key; }
       controller?.abort();
       const request = new AbortController();
       controller = request;
@@ -39,12 +37,11 @@ export function useAccountMetrics(token: string, accountId: string, revision: nu
       } catch {
         if (!request.signal.aborted) setError('用量读取失败，显示最近成功读取的数据。');
         return false;
-      } finally { if (!request.signal.aborted) timer = setTimeout(load, 30_000); }
+      }
     };
-    refreshMetrics.current = load;
-    void load();
-    return () => { controller?.abort(); clearTimeout(timer); refreshMetrics.current = async () => false; };
-  }, [token, accountId, revision, day]);
+    refreshMetrics.current = pollWhileVisible(load, 30_000, lifetime.signal);
+    return () => { lifetime.abort(); controller?.abort(); refreshMetrics.current = async () => false; };
+  }, [token, accountId, revision]);
   return { data, error, day, reload: () => refreshMetrics.current() };
 }
 
@@ -53,7 +50,11 @@ export function AccountInsights({ account, policy, token, refresh, retentionDays
   const metric = data?.accounts.find(row => row.id === account.id);
   const [now, setNow] = useState(Date.now);
   const notify = useToast();
-  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer); }, []);
+  useEffect(() => {
+    const controller = new AbortController();
+    pollWhileVisible(async () => setNow(Date.now()), 1000, controller.signal);
+    return () => controller.abort();
+  }, []);
   const health = policy?.health;
   const remaining = Math.max(0, Math.ceil(((health?.retryAt ?? 0) - now) / 1000));
   const code = safeErrorCode(health?.reason);

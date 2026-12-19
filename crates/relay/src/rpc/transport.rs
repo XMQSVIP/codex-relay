@@ -40,7 +40,7 @@ impl Rpc {
                     _ = write_rpc.inner.cancel.cancelled() => break,
                     next = outgoing.recv() => match next {
                         Some(value) => {
-                            if tokio::time::timeout(Duration::from_secs(10), framed.send(value.to_string())).await.map_or(true, |v| v.is_err()) {
+                            if tokio::time::timeout(Duration::from_secs(10), framed.send(value.as_str())).await.map_or(true, |v| v.is_err()) {
                                 break;
                             }
                             #[cfg(test)]
@@ -118,7 +118,7 @@ impl Rpc {
                     _ = write_rpc.inner.cancel.cancelled() => break,
                     next = outgoing.recv() => match next {
                         Some(value) => {
-                            if tokio::time::timeout(Duration::from_secs(10), writer.send(Message::Text(value.to_string().into()))).await.map_or(true, |v| v.is_err()) {
+                            if tokio::time::timeout(Duration::from_secs(10), writer.send(Message::Text(value.into()))).await.map_or(true, |v| v.is_err()) {
                                 break;
                             }
                         },

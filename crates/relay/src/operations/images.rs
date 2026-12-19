@@ -19,8 +19,8 @@ impl Operations {
     ) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
         let now = crate::now_ms() as i64;
-        let saved = inner.db.execute("INSERT OR IGNORE INTO requests(id,started_at,finished_at,kind,action,group_id,status,duration_ms,error_code,key_id,key_name,model,user_agent,streaming,subagent_kind,endpoint,client_transport) VALUES(?1,?2,?2,'inference',?3,?4,'rejected',0,?5,?6,(SELECT name FROM api_keys WHERE id=?6),?7,?8,0,?9,?10,'http')",
-            params![context.id.to_string(),now,action,access.group_id.to_string(),error.code,access.key_id.to_string(),model,context.user_agent,context.subagent_kind,context.endpoint]);
+        let saved = inner.db.execute("INSERT OR IGNORE INTO requests(id,started_at,finished_at,kind,action,group_id,status,duration_ms,error_code,key_id,key_name,model,user_agent,streaming,subagent_kind,endpoint,client_transport,scheduling) VALUES(?1,?2,?2,'inference',?3,?4,'rejected',0,?5,?6,(SELECT name FROM api_keys WHERE id=?6),?7,?8,0,?9,?10,'http',?11)",
+            params![context.id.to_string(),now,action,access.group_id.to_string(),error.code,access.key_id.to_string(),model,context.user_agent,context.subagent_kind,context.endpoint,super::admission::routing_snapshot(model.and(context.original_model.as_deref()), None)]);
         if saved.is_err() {
             inner.storage_healthy = false;
         }

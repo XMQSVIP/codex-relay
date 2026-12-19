@@ -294,8 +294,49 @@ impl Operations {
                     .any(|g| a.belongs_to(g.id) && g.enabled)
         })
     }
+    // Resolve once at ingress, before binding lookup and admission. The chosen
+    // target stays fixed while queued and goes through normal route checks.
+    pub(crate) fn mapped_model(
+        &self,
+        access: &ClientAccess,
+        source: &str,
+    ) -> Result<Option<String>> {
+        let inner = self.inner.lock().unwrap();
+        let Some(rule) = inner
+            .settings
+            .model_mappings
+            .iter()
+            .find(|rule| rule.source == source)
+        else {
+            return Ok(None);
+        };
+        if !access.allows(source) || !access.allows(&rule.target) {
+            return Err(Error::new(
+                "MODEL_NOT_ALLOWED",
+                "此密钥未授权该模型或其映射目标。",
+            ));
+        }
+        Ok(Some(rule.target.clone()))
+    }
+
+    pub(crate) fn apply_model_mapping(
+        &self,
+        access: &ClientAccess,
+        body: &mut Value,
+    ) -> Result<Option<String>> {
+        if let Some(source) = body["model"].as_str()
+            && let Some(target) = self.mapped_model(access, source)?
+        {
+            let original = source.to_owned();
+            body["model"] = Value::String(target);
+            return Ok(Some(original));
+        }
+        Ok(None)
+    }
+
     pub fn inference_models(&self, access: Option<&ClientAccess>) -> Vec<String> {
         let inner = self.inner.lock().unwrap();
+        let mut has_route = false;
         let mut models: Vec<_> = inner
             .settings
             .accounts
@@ -314,6 +355,7 @@ impl Operations {
                 a.route
                     .as_ref()
                     .map(|p| {
+                        has_route = true;
                         let mut available = inner
                             .runtime
                             .catalogs
@@ -337,6 +379,15 @@ impl Operations {
                     .unwrap_or_default()
             })
             .collect();
+        if has_route {
+            for rule in &inner.settings.model_mappings {
+                if access.is_none_or(|key| key.allows(&rule.source) && key.allows(&rule.target)) {
+                    models.push(rule.source.clone());
+                } else {
+                    models.retain(|id| id != &rule.source);
+                }
+            }
+        }
         models.sort();
         models.dedup();
         models

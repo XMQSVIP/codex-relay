@@ -57,8 +57,8 @@ use api_keys::{
 use diagnostics::{overview, start_desktop, start_job, stop_desktop};
 use operations::{
     account_policy, cancel_request, clear_request_history, create_group, delete_group, operations,
-    queue, request_content, set_concurrency, set_native_affinity, set_queue, set_retention,
-    statistics, update_group,
+    queue, request_content, set_concurrency, set_model_mappings, set_native_affinity, set_queue,
+    set_retention, statistics, update_group,
 };
 use routing::{
     capabilities, check_account, check_group, set_features, set_route, test_connection,
@@ -259,6 +259,7 @@ pub fn router(state: Arc<AdminState>, web: PathBuf) -> Router {
         .route("/accounts/{id}/location/detect", post(location::detect))
         .route("/location/options", get(location::options))
         .route("/settings/queue", post(set_queue))
+        .route("/settings/model-mappings", post(set_model_mappings))
         .route("/settings/native-affinity", post(set_native_affinity))
         .route("/settings/retention", post(set_retention))
         .route(
@@ -267,6 +268,12 @@ pub fn router(state: Arc<AdminState>, web: PathBuf) -> Router {
         )
         .route("/groups", post(create_group))
         .route("/groups/{id}", post(update_group).delete(delete_group))
+        .route("/groups/{id}/members", post(operations::update_members))
+        .route(
+            "/groups/{id}/keys/{key}/copy",
+            post(api_keys::copy_group_key),
+        )
+        .route("/groups/{id}/keys", get(api_keys::group_keys))
         .route("/groups/{id}/check", post(check_group))
         .route("/accounts/{id}/policy", post(account_policy))
         .route("/accounts/{id}/check", post(check_account))

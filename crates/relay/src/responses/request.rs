@@ -20,7 +20,9 @@ pub struct Request {
     pub instructions: Option<String>,
     pub tools: Vec<Value>,
     top_level_tools: Vec<Value>,
+    full_catalog: Option<std::sync::Arc<Vec<Value>>>,
     pub tool_choice: Value,
+    pub parallel_tool_calls: Option<bool>,
     pub reasoning: Value,
     reasoning_context_all_turns: bool,
     pub text: Value,
@@ -168,7 +170,7 @@ impl Request {
         };
         let client_metadata = super::compatibility::client_metadata(&v);
         let subagent_kind = crate::subagent::from_body(&v);
-        let v = super::compatibility::normalize(v)?;
+        let mut v = super::compatibility::normalize(v)?;
         // Accept the public option, but never persist response bodies.
         boolean(&v, "store", false)?;
         let model = nonempty(&v, "model")?.to_owned();
@@ -188,7 +190,7 @@ impl Request {
         };
         let top_level_tools = super::tool_catalog::parse(&v["tools"])?;
         let (_, body_bytes) = crate::media::budget_with_size(&v, crate::media::BODY_LIMIT)?;
-        let input = normalize_input(&v["input"])?;
+        let input = normalize_input(v["input"].take())?;
         let compact = input
             .iter()
             .any(|item| item["type"] == "compaction_trigger");
@@ -286,7 +288,9 @@ impl Request {
             instructions: optional_string(&v, "instructions")?,
             tools,
             top_level_tools,
+            full_catalog: None,
             tool_choice,
+            parallel_tool_calls: v["parallel_tool_calls"].as_bool(),
             reasoning,
             reasoning_context_all_turns,
             text,
@@ -325,12 +329,34 @@ impl Request {
     }
     pub fn with_history(&self, history: &[Value]) -> Result<Self> {
         let mut request = self.clone();
-        request.tools = super::tool_catalog::resolve(&self.top_level_tools, history)?;
+        request.resolve_history(history)?;
+        Ok(request)
+    }
+    pub(super) fn resolve_history(&mut self, history: &[Value]) -> Result<()> {
+        self.tools = super::tool_catalog::resolve(&self.top_level_tools, history)?;
+        self.full_catalog = self
+            .tool_choice
+            .is_object()
+            .then(|| std::sync::Arc::new(self.tools.clone()));
+        super::tool_policy::select(&mut self.tools, &self.tool_choice)?;
         let effort = effective_effort(&self.reasoning, history, self.reasoning_context_all_turns);
         if !effort.is_null() {
-            request.reasoning["effort"] = effort.clone();
+            self.reasoning["effort"] = effort.clone();
         }
-        Ok(request)
+        Ok(())
+    }
+    pub(super) fn declared_tools(&self) -> &[Value] {
+        self.full_catalog.as_deref().unwrap_or(&self.tools)
+    }
+    pub(super) fn native_input(&self, history: &[Value], offset: Option<usize>) -> Vec<Value> {
+        // Named choices register just the selected tool. Do not reintroduce
+        // other tools via historical additional_tools or tool_search_output.
+        super::tool_catalog::native_input(
+            history,
+            self.tool_choice == "none" || self.tool_choice.is_object(),
+            &self.tools,
+            offset,
+        )
     }
     pub fn dynamic_tools(&self) -> Vec<Value> {
         if self.tool_choice == "none" {
@@ -342,7 +368,7 @@ impl Request {
     pub fn required_features(&self, history: &[Value]) -> Result<Vec<crate::operations::Feature>> {
         use crate::operations::Feature;
         let mut features = vec![];
-        if crate::media::budget(&json!(history), crate::media::BODY_LIMIT)? {
+        if crate::media::history_budget(history)? {
             features.push(Feature::ImageInput);
         }
         if self.tools.iter().any(|t| t["type"] == "namespace") {
@@ -386,6 +412,7 @@ impl Request {
                  Tool calls may be used when needed; the final answer must be a JSON object.",
             );
         }
+        super::tool_policy::instructions(self, &mut instructions);
         params["developerInstructions"] = json!(instructions);
     }
     pub fn json_object(&self) -> bool {
@@ -470,14 +497,15 @@ pub(super) fn configuration_effort(value: &Value) -> Result<&str> {
     Ok(effort)
 }
 
-pub(super) fn normalize_input(input: &Value) -> Result<Vec<Value>> {
-    let values = if let Some(text) = input.as_str() {
-        vec![json!({"role":"user","content":text})]
-    } else {
-        input
-            .as_array()
-            .cloned()
-            .ok_or_else(|| invalid("input 必须是字符串或消息数组。"))?
+pub(super) fn normalize_input(input: Value) -> Result<Vec<Value>> {
+    let values = match input {
+        Value::String(text) => {
+            let mut item = json!({"role":"user"});
+            item["content"] = Value::String(text);
+            vec![item]
+        }
+        Value::Array(values) => values,
+        _ => return Err(invalid("input 必须是字符串或消息数组。")),
     };
     if values.len() > crate::media::HISTORY_COUNT {
         return Err(invalid("input 最多包含 16384 个条目。"));
@@ -510,6 +538,18 @@ pub(super) fn normalize_input(input: &Value) -> Result<Vec<Value>> {
                 nonempty(&v,"author")?;nonempty(&v,"recipient")?;
                 if !v["content"].as_array().is_some_and(|a|a.iter().all(|part|match part["type"].as_str(){Some("input_text")=>part["text"].is_string(),Some("encrypted_content")=>part["encrypted_content"].as_str().is_some_and(|s|!s.is_empty()),_=>false})){return Err(invalid("agent_message 内容须为 input_text 或 encrypted_content。"));}
             },
+            "computer_call"|"local_shell_call"|"shell_call"|"apply_patch_call"=>{
+                keys(&v,&["type","id","call_id","status","action","actions","pending_safety_checks","operation","environment","caller"])?;
+                nonempty(&v,"call_id")?;
+                if !super::client_actions::from_call(&v).is_some_and(|action|action.valid(&v)){
+                    return Err(invalid("客户端操作历史格式无效。"));
+                }
+            },
+            _ if super::client_actions::is_result(&v)=>{
+                keys(&v,&["type","id","call_id","status","output","acknowledged_safety_checks","max_output_length","caller"])?;
+                if kind=="local_shell_call_output" && v["call_id"].is_null(){nonempty(&v,"id")?;}else{nonempty(&v,"call_id")?;}
+                super::client_actions::validate_result(&v)?;
+            },
             "tool_search_call"=>{
                 keys(&v,&["type","id","call_id","status","execution","arguments"])?;
                 if !matches!(v["execution"].as_str(),Some("client"|"server")) || !v["arguments"].is_object(){return Err(invalid("tool_search_call 无效。"));}
@@ -532,7 +572,15 @@ pub(super) fn normalize_input(input: &Value) -> Result<Vec<Value>> {
                 keys(&v,&["type","id","role","content","status","phase"])?;
                 let role=nonempty(&v,"role")?.to_owned();
                 if !["user","assistant","system","developer"].contains(&role.as_str()){return Err(invalid("消息 role 无效。"));}
-                let content=if let Some(s)=v["content"].as_str(){vec![json!({"type":if role=="assistant"{"output_text"}else{"input_text"},"text":s})]}else{v["content"].as_array().cloned().ok_or_else(||invalid("消息 content 必须是文本或内容数组。"))?};
+                let content=match v["content"].take() {
+                    Value::String(text)=>{
+                        let mut part=json!({"type":if role=="assistant"{"output_text"}else{"input_text"}});
+                        part["text"]=Value::String(text);
+                        vec![part]
+                    }
+                    Value::Array(parts)=>parts,
+                    _=>return Err(invalid("消息 content 必须是文本或内容数组。")),
+                };
                 for p in &content{
                     if p.get("prompt_cache_breakpoint").is_some() {
                         return Err(invalid("当前原生 app-server 线路不支持 prompt_cache_breakpoint。请使用支持显式缓存断点的 Responses API Key 直连线路。"));
@@ -549,7 +597,7 @@ pub(super) fn normalize_input(input: &Value) -> Result<Vec<Value>> {
                 }
                 // Native history drops system messages; caller instructions use developer.
                 if role=="system" {v["role"]=json!("developer");}
-                v["type"]=json!("message");v["content"]=content.into();
+                v["type"]=json!("message");v["content"]=Value::Array(content);
             },
             // Native FunctionCall keeps arguments as raw text. A client may be
             // replaying malformed model arguments together with its error result.
@@ -565,6 +613,30 @@ pub(super) fn normalize_input(input: &Value) -> Result<Vec<Value>> {
         Ok(v)
     }).collect()
 }
+// Some SDKs return the local_shell_call item ID instead of call_id.
+// Resolve it only against this key's already combined transcript.
+pub(super) fn resolve_local_ids(history: &mut [Value]) -> Result<()> {
+    if !history
+        .iter()
+        .any(|v| v["type"] == "local_shell_call_output" && v["call_id"].is_null())
+    {
+        return Ok(());
+    }
+    let mut ids = HashMap::new();
+    for v in history {
+        if v["type"] == "local_shell_call"
+            && let Some(id) = v["id"].as_str()
+        {
+            if ids.insert(id.to_owned(), v["call_id"].clone()).is_some() {
+                return Err(invalid("local_shell_call.id 重复。"));
+            }
+        } else if v["type"] == "local_shell_call_output" && v["call_id"].is_null() {
+            let id = nonempty(v, "id")?;
+            v["call_id"] = ids.get(id).cloned().unwrap_or_else(|| json!(id));
+        }
+    }
+    Ok(())
+}
 pub(super) fn validate_history(history: &[Value]) -> Result<()> {
     if history.len() > crate::media::HISTORY_COUNT {
         return Err(invalid("合并历史最多包含 16384 个条目。"));
@@ -572,26 +644,44 @@ pub(super) fn validate_history(history: &[Value]) -> Result<()> {
     let mut calls: HashMap<&str, (&Value, bool)> = HashMap::new();
     for v in history {
         match v["type"].as_str() {
-            Some("function_call" | "custom_tool_call" | "tool_search_call")
-                if v["execution"] != "server" =>
-            {
+            Some(
+                "function_call" | "custom_tool_call" | "tool_search_call" | "computer_call"
+                | "shell_call" | "local_shell_call" | "apply_patch_call",
+            ) if v["execution"] != "server" => {
                 let id = nonempty(v, "call_id")?;
                 if calls.insert(id, (v, false)).is_some() {
                     return Err(invalid("工具调用 call_id 重复。"));
                 }
             }
-            Some("function_call_output" | "custom_tool_call_output" | "tool_search_output")
-                if v["execution"] != "server" =>
-            {
+            Some(
+                "function_call_output"
+                | "custom_tool_call_output"
+                | "tool_search_output"
+                | "computer_call_output"
+                | "shell_call_output"
+                | "local_shell_call_output"
+                | "apply_patch_call_output",
+            ) if v["execution"] != "server" => {
                 let (call, completed) = calls.get_mut(nonempty(v, "call_id")?).ok_or_else(|| invalid(
                     "工具结果缺少匹配类型的工具调用；请使用 previous_response_id 或回传完整历史。"))?;
-                let kind = if v["type"] == "custom_tool_call_output" {
-                    "custom_tool_call"
-                } else if v["type"] == "tool_search_output" {
-                    "tool_search_call"
-                } else {
-                    "function_call"
-                };
+                let kind = v["type"].as_str().unwrap().strip_suffix("_output").unwrap();
+                if kind == "computer_call" {
+                    let acknowledged: std::collections::HashSet<_> =
+                        v["acknowledged_safety_checks"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|a| a["id"].as_str())
+                            .collect();
+                    if call["pending_safety_checks"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|c| !c["id"].as_str().is_some_and(|s| acknowledged.contains(s)))
+                    {
+                        return Err(invalid("电脑操作缺少对应的安全确认。"));
+                    }
+                }
                 if call["type"] != kind {
                     return Err(invalid("工具结果与调用类型不匹配。"));
                 }

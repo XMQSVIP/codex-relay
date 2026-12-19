@@ -10,7 +10,7 @@ type KeyBackup = { version: number; keys: unknown[] };
 const maxBytes = 8 * 1024 * 1024;
 
 export function ApiKeyTransfer({ token, groups, disabled, busyChanged, imported }: {
-  token: string; groups: Group[]; disabled: boolean;
+  token: string; groups: Pick<Group, 'id' | 'name' | 'enabled'>[]; disabled: boolean;
   busyChanged: (busy: boolean) => void; imported: () => void;
 }) {
   const notify = useToast();

@@ -1,4 +1,7 @@
 import type {
+  AccessConfig,
+  ClientKey,
+  ConsoleSnapshot,
   NativeCapabilities,
   NativeAffinitySettings,
   AccountMembership,
@@ -15,10 +18,18 @@ import type {
   InstallationCheckedAt,
   ManagedCodex,
 } from '../contracts/admin';
-export type { AccountBackup, AccountBatchResult, ModelCatalog } from '../contracts/admin';
+export type {
+  AccountBackup,
+  AccountBatchResult,
+  GroupKeys,
+  ModelCatalog,
+} from '../contracts/admin';
+export type { CopiedGroupKey } from '../contracts/admin';
 export type { Installation, InstallationPaths } from '../contracts/admin';
 export type { ManagedCodex } from '../contracts/admin';
 export type {
+  AccessConfig,
+  ClientKey,
   NativeCapabilities,
   AccountSubscriptionInfo,
   Account,
@@ -85,6 +96,20 @@ export interface Overview {
   reports: Record<string, Report>;
   operations: Operations;
 }
+export type ConsoleView = ConsoleSnapshot['view'];
+type Snapshot<V extends ConsoleView> = Extract<ConsoleSnapshot, { view: V }>;
+export type AccountOverview = Omit<Snapshot<'accounts'>, 'operations'> & { operations: Operations };
+export type DiagnosticOverview = Omit<Snapshot<'diagnostics'>, 'desktop' | 'jobs' | 'reports'> &
+  Pick<Overview, 'desktop' | 'jobs' | 'reports'>;
+export type SettingsOverview = DiagnosticOverview | Snapshot<'connection' | 'security'>;
+export type ConsoleOverview =
+  AccountOverview | SettingsOverview | Snapshot<'queue' | 'history' | 'groups' | 'keys' | 'guide'>;
+export type KeyOperations = Snapshot<'keys'>['operations'];
+export type GroupOperations = Snapshot<'groups'>['operations'];
+export type QueueOperations = Snapshot<'queue'>['operations'];
+export type ConnectionOperations = Snapshot<'connection'>['operations'];
+export type HistoryOperations = Snapshot<'history'>['operations'];
+
 export interface Group {
   id: string;
   name: string;
@@ -141,6 +166,7 @@ export interface ProxyStatus {
   error?: { code: string; message: string } | null;
 }
 export interface Operations extends NativeAffinitySettings {
+  modelMappings: ConnectionOperations['modelMappings'];
   responseBindings?: { persistent: true; bodiesStored: false } & (
     { count: number; bytes: number; maxBytes: number; ttlSeconds: number } | { error: string }
   );
@@ -220,21 +246,6 @@ export interface Login {
   error?: { code: string; message: string } | null;
   warning?: string;
 }
-export interface ClientKey {
-  fastMode?: boolean;
-  secret?: string | null;
-  id: string;
-  name: string;
-  prefix: string;
-  groupId: string;
-  models: string[];
-  state: 'active' | 'paused' | 'expired' | 'revoked';
-  createdAt: number;
-  expiresAt: number | null;
-  lastAuthenticatedAt: number | null;
-  revision: number;
-  maxConcurrency: number;
-}
 export interface NetworkEndpoint {
   listen: string;
   baseUrl: string;
@@ -252,11 +263,7 @@ export interface CreatedClientKey {
   key: ClientKey;
   secret: string;
 }
-export interface AccessConfig {
-  passwordEnabled: boolean;
-  allowPublicAccess: boolean;
-}
-export interface AdminSession extends AccessConfig {
+export interface AdminSession extends Pick<AccessConfig, 'passwordEnabled' | 'allowPublicAccess'> {
   requiresToken: boolean;
   authenticated: boolean;
 }

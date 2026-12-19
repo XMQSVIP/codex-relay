@@ -119,8 +119,8 @@ pub async fn shared(installation: &Installation) -> Result<Report> {
         let rejected=wrong.is_err();if let Ok(rpc)=wrong{rpc.close();}
         report.checks.push(Check::new("reject_wrong_token",rejected,"错误令牌在初始化之前被拒绝。"));
         let observer=Rpc::connect(backend.endpoint.as_ref().unwrap(),backend.token.as_ref().unwrap()).await?;
-        let initialized = observer.initialize(installation.client_info()?).await?;
-        report.results.push(json!({"clientInfo":installation.client_info()?,"userAgent":backend.user_agent,"observerUserAgent":initialized["userAgent"]}));
+        let initialized = observer.initialize(&backend.client_info).await?;
+        report.results.push(json!({"clientInfo":backend.client_info,"userAgent":backend.user_agent,"observerUserAgent":initialized["userAgent"]}));
         let started=backend.rpc.request("thread/start",json!({"cwd":cwd,"ephemeral":true,"approvalPolicy":"never","sandbox":"read-only","dynamicTools":[],"environments":[],"runtimeWorkspaceRoots":[],"selectedCapabilityRoots":[]})).await?;
         let loaded=observer.request("thread/loaded/list",json!({"limit":100})).await?;observer.close();
         report.checks.push(Check::new("two_clients_share_thread",loaded["data"].as_array().is_some_and(|a|a.contains(&started["thread"]["id"])),"两个认证连接可以看到同一内存会话。"));
@@ -714,7 +714,7 @@ pub async fn guard(installation: &Installation) -> Result<Report> {
             ordinary.status == "completed" && original,
             "同进程普通会话保留原路由与工具。",
         ));
-        let client_info = installation.client_info()?;
+        let client_info = &backend.client_info;
         let seen = state.seen.lock().unwrap().clone();
         let native = seen.iter().find(|v| v["scenario"] == "ordinary");
         let identity_preserved = native.is_some_and(|native| {

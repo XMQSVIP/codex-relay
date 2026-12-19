@@ -129,7 +129,7 @@ async fn prewarm_lanes_replay_errors_and_key_isolation_without_native_or_desktop
             fast_mode: false,
             name: "ordinary API client".into(),
             group_id: DEFAULT_GROUP,
-            models: vec!["m".into()],
+            models: vec!["m".into(), "alias".into()],
             expires_in_days: None,
             max_concurrency: 2,
         })
@@ -163,11 +163,22 @@ async fn prewarm_lanes_replay_errors_and_key_isolation_without_native_or_desktop
             .unwrap();
         serde_json::from_str(message.to_text().unwrap()).unwrap()
     }
-    socket.send(Message::Text(json!({"type":"response.create","model":"m","stream_id":"warm","generate":false,"store":true,"input":"warm history","event_id":"once"}).to_string().into())).await.unwrap();
+    state
+        .operations
+        .set_model_mappings(
+            state.operations.snapshot()["revision"].as_u64().unwrap(),
+            serde_json::from_value(json!([
+                {"source":"alias","target":"m"}, {"source":"m","target":"alias"}
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+    socket.send(Message::Text(json!({"type":"response.create","model":"alias","stream_id":"warm","generate":false,"store":true,"input":"warm history","event_id":"once"}).to_string().into())).await.unwrap();
     assert_eq!(receive(&mut socket).await["type"], "response.created");
     let warm = receive(&mut socket).await;
     assert_eq!(warm["stream_id"], "warm");
     assert_eq!(warm["response"]["status"], "completed");
+    assert_eq!(warm["response"]["model"], "m");
     assert_eq!(warm["response"]["store"], false);
     let id = warm["response"]["id"].as_str().unwrap();
     assert!(
@@ -204,6 +215,7 @@ async fn prewarm_lanes_replay_errors_and_key_isolation_without_native_or_desktop
     let continued = receive(&mut socket).await;
     assert_eq!(continued["type"], "response.completed");
     assert_eq!(continued["response"]["store"], false);
+    assert_eq!(continued["response"]["model"], "m");
     socket
         .send(Message::Text(
             json!({"type":"response.create","event_id":"once","model":"m","input":"duplicate"})

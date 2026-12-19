@@ -92,7 +92,70 @@ fn invalid(message: &str) -> Error {
     Error::new("INVALID_INPUT", message)
 }
 
+// Only rebuild a multipart upload when its model actually changes. Use the
+// same field parser as admission so identical text in a file or prompt is safe.
+pub(crate) async fn map_multipart(body: Bytes, content_type: &str, target: &str) -> Result<Bytes> {
+    let malformed = |_| invalid("图片编辑 multipart 格式无效。");
+    let boundary = multer::parse_boundary(content_type).map_err(malformed)?;
+    let mut output = Vec::with_capacity(body.len());
+    let stream =
+        futures_util::stream::once(std::future::ready(Ok::<_, std::convert::Infallible>(body)));
+    let mut multipart = multer::Multipart::new(stream, &boundary);
+    let delimiter = format!("--{boundary}");
+    while let Some(mut field) = multipart.next_field().await.map_err(malformed)? {
+        let model = field.name() == Some("model");
+        output.extend_from_slice(delimiter.as_bytes());
+        output.extend_from_slice(b"\r\n");
+        for (name, value) in field.headers() {
+            if model && name == header::CONTENT_LENGTH {
+                continue;
+            }
+            output.extend_from_slice(name.as_str().as_bytes());
+            output.extend_from_slice(b": ");
+            output.extend_from_slice(value.as_bytes());
+            output.extend_from_slice(b"\r\n");
+        }
+        output.extend_from_slice(b"\r\n");
+        if model {
+            output.extend_from_slice(target.as_bytes());
+        } else {
+            while let Some(chunk) = field.chunk().await.map_err(malformed)? {
+                output.extend_from_slice(&chunk);
+            }
+        }
+        output.extend_from_slice(b"\r\n");
+    }
+    output.extend_from_slice(delimiter.as_bytes());
+    output.extend_from_slice(b"--\r\n");
+    if output.len() > LIMIT {
+        return Err(Error::new(
+            "PAYLOAD_TOO_LARGE",
+            "映射后的图片请求超过 32 MiB。",
+        ));
+    }
+    Ok(output.into())
+}
+
 impl ImageRequest {
+    async fn map_model(
+        &mut self,
+        state: &AdminState,
+        access: &ClientAccess,
+        context: &mut RequestContext,
+    ) -> Result<()> {
+        if let Some(target) = state.operations.mapped_model(access, &self.model)? {
+            self.body = if crate::http_media::is_json(&self.content_type) {
+                let mut value: Value = serde_json::from_slice(&self.body)?;
+                value["model"] = json!(target);
+                serde_json::to_vec(&value)?.into()
+            } else {
+                map_multipart(self.body.clone(), &self.content_type, &target).await?
+            };
+            context.original_model = Some(std::mem::replace(&mut self.model, target));
+        }
+        Ok(())
+    }
+
     async fn parse(request: Request, operation: Operation) -> Result<Self> {
         let encoding = crate::http_media::content_encoding(request.headers())?.trim();
         if !encoding.is_empty() && !encoding.eq_ignore_ascii_case("identity") {
@@ -238,28 +301,45 @@ pub(crate) async fn edit(
 ) -> Response {
     handle(state, access, context, request, Operation::Edit).await
 }
+pub(crate) fn reject(
+    state: &AdminState,
+    access: &ClientAccess,
+    context: &RequestContext,
+    operation: Operation,
+    model: Option<&str>,
+    error: Error,
+) -> Response {
+    let error = state
+        .operations
+        .record_client_rejection(context, access, operation.action(), model, &error)
+        .err()
+        .unwrap_or(error);
+    crate::client_api::client_error(error)
+}
+
 async fn handle(
     state: Arc<AdminState>,
     access: ClientAccess,
-    context: RequestContext,
+    mut context: RequestContext,
     request: Request,
     operation: Operation,
 ) -> Response {
-    let request = match ImageRequest::parse(request, operation).await {
+    let mut request = match ImageRequest::parse(request, operation).await {
         Ok(request) => request,
-        Err(error) => {
-            if let Err(storage) = state.operations.record_client_rejection(
-                &context,
-                &access,
-                operation.action(),
-                None,
-                &error,
-            ) {
-                return crate::client_api::client_error(storage);
-            }
-            return crate::client_api::client_error(error);
-        }
+        Err(error) => return reject(&state, &access, &context, operation, None, error),
     };
+    if context.admission.is_none()
+        && let Err(error) = request.map_model(&state, &access, &mut context).await
+    {
+        return reject(
+            &state,
+            &access,
+            &context,
+            operation,
+            Some(&request.model),
+            error,
+        );
+    }
     let model = request.model.clone();
     let lease = match if let Some(lease) = context.take_admission() {
         Ok(lease)
@@ -273,6 +353,7 @@ async fn handle(
                     endpoint: context.endpoint.clone(),
                     client_transport: Some("http".into()),
                     model: model.clone(),
+                    original_model: context.original_model.clone(),
                     user_agent: context.user_agent.clone(),
                     subagent_kind: context.subagent_kind.clone(),
                     class: operation.class(),

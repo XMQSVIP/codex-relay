@@ -29,7 +29,7 @@ impl QuotaEvent {
 pub(super) struct Inner {
     pub(super) location: Mutex<Option<crate::account_location::Location>>,
     pub(super) pending: Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>,
-    pub(super) outgoing: mpsc::Sender<Value>,
+    pub(super) outgoing: mpsc::Sender<String>,
     pub(super) events: broadcast::Sender<Value>,
     quota_events: broadcast::Sender<Arc<QuotaEvent>>,
     pub(super) thread_events: Mutex<HashMap<String, broadcast::Sender<Value>>>,
@@ -59,7 +59,7 @@ impl Drop for PendingRequest {
 }
 
 impl Rpc {
-    pub(super) fn new() -> (Self, mpsc::Receiver<Value>) {
+    pub(super) fn new() -> (Self, mpsc::Receiver<String>) {
         let (outgoing, receiver) = mpsc::channel(64);
         let (events, _) = broadcast::channel(512);
         (

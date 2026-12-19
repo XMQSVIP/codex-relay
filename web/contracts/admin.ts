@@ -1,5 +1,15 @@
 import { z } from 'zod';
 
+export const accessConfigSchema = z.strictObject({
+  passwordEnabled: z.boolean(),
+  allowPublicAccess: z.boolean(),
+  userAgentAllowlist: z.strictObject({
+    regex: z.boolean(),
+    rules: z.array(z.string().min(1).max(512)).max(32),
+  }),
+});
+export type AccessConfig = z.infer<typeof accessConfigSchema>;
+
 export const debugSettingsSchema = z.object({
   enabled: z.boolean(),
   revision: z.number().int().nonnegative(),
@@ -21,6 +31,44 @@ export const requestContentSchema = z.object({
     .nullable(),
 });
 export type RequestContent = z.infer<typeof requestContentSchema>;
+
+const modelId = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9._:/-]+$/);
+export const clientKeySchema = z.strictObject({
+  id: z.string().uuid(),
+  name: z.string(),
+  prefix: z.string(),
+  secret: z.string().nullable().optional(),
+  groupId: z.string().uuid(),
+  models: z.array(modelId).max(32),
+  state: z.enum(['active', 'paused', 'expired', 'revoked']),
+  createdAt: z.number(),
+  expiresAt: z.number().nullable(),
+  lastAuthenticatedAt: z.number().nullable(),
+  revision: z.number().int().positive(),
+  maxConcurrency: z.number().int().min(0).max(256),
+  fastMode: z.boolean(),
+});
+export type ClientKey = z.infer<typeof clientKeySchema>;
+export const copiedGroupKeySchema = z.strictObject({ secret: z.string().min(1) });
+export type CopiedGroupKey = z.infer<typeof copiedGroupKeySchema>;
+export const groupKeysSchema = z.strictObject({
+  keys: z.array(clientKeySchema.omit({ secret: true })),
+});
+export type GroupKeys = z.infer<typeof groupKeysSchema>;
+export const groupMembersUpdatedSchema = z.strictObject({ ok: z.literal(true) });
+
+export const modelMappingsSchema = z
+  .array(
+    z
+      .strictObject({ source: modelId, target: modelId })
+      .refine((rule) => rule.source !== rule.target),
+  )
+  .max(64)
+  .refine((rules) => new Set(rules.map((rule) => rule.source)).size === rules.length);
 
 export const nativeAffinitySettingsSchema = z.object({
   nativeAffinityTtlHours: z.number().int().min(1).max(720),
@@ -239,6 +287,7 @@ export const requestRecordSchema = z.object({
   firstResponseMs: z.number().nullable().optional(),
   keyId: z.string().nullable().optional(),
   model: z.string().nullable().optional(),
+  originalModel: modelId.nullable(),
   responseModel: z.string().nullable().optional(),
   inputTokens: z.number().nullable().optional(),
   outputTokens: z.number().nullable().optional(),
@@ -439,3 +488,125 @@ export const managedCodexSchema = z.object({
   error: z.object({ code: z.string(), message: z.string() }).nullable(),
 });
 export type ManagedCodex = z.infer<typeof managedCodexSchema>;
+
+// Each menu receives its own projection, plus the same service status fields.
+const label = z.strictObject({ id: z.string(), name: z.string() });
+const group = label.extend({ enabled: z.boolean() });
+const members = group.extend({ active: z.number(), queued: z.number(), memberCount: z.number() });
+const status = z.strictObject({
+  revision: z.number(),
+  queued: z.number(),
+  storageHealthy: z.boolean(),
+  draining: z.boolean(),
+});
+const capacity = status.extend({
+  globalLimit: z.number(),
+  globalLimitAuto: z.boolean(),
+  manualGlobalLimit: z.number(),
+  accountCapacity: z.number(),
+  queueLimit: z.number(),
+  queueTimeoutSeconds: z.number(),
+  nativeAffinityTtlHours: nativeAffinitySettingsSchema.shape.nativeAffinityTtlHours,
+  active: z.number(),
+  retentionDays: z.number(),
+});
+const base = z.strictObject({ version: z.string(), accountCount: z.number().int().nonnegative() });
+const membership = { groupIds: accountMembershipSchema.shape.groupIds };
+export const consoleOverviewSchema = z.discriminatedUnion('view', [
+  base.extend({
+    view: z.literal('accounts'),
+    accounts: z.array(accountSchema),
+    installationReady: z.boolean(),
+    automaticProxy: z.object({
+      state: z.enum(['proxy', 'direct', 'error']),
+      http: z.string().nullable(),
+      https: z.string().nullable(),
+    }),
+    operations: capacity.extend({
+      modelMappings: modelMappingsSchema,
+      groups: z.array(members),
+      accounts: z.array(
+        accountMembershipSchema.extend({
+          id: z.string(),
+          name: z.string(),
+          active: z.number(),
+          queued: z.number(),
+          enabled: z.boolean(),
+          maxConcurrency: z.number(),
+        }),
+      ),
+    }),
+  }),
+  base.extend({
+    view: z.literal('groups'),
+    operations: status.extend({
+      groups: z.array(members),
+      accounts: z.array(
+        label.extend({
+          ...membership,
+          enabled: z.boolean(),
+          configured: z.boolean(),
+          queued: z.number(),
+          deleting: z.boolean(),
+          active: z.number(),
+          maxConcurrency: z.number(),
+        }),
+      ),
+    }),
+  }),
+  base.extend({
+    view: z.literal('keys'),
+    operations: status.extend({
+      groups: z.array(group),
+      accounts: z.array(
+        z.strictObject({
+          ...membership,
+          enabled: z.boolean(),
+          deleting: z.boolean(),
+          model: z.string().nullable(),
+        }),
+      ),
+    }),
+  }),
+  base.extend({ view: z.literal('queue'), operations: status.extend({ groups: z.array(label) }) }),
+  base.extend({
+    view: z.literal('history'),
+    operations: capacity.extend({
+      groups: z.array(label),
+      accounts: z.array(label.extend(membership)),
+      responseBindings: z
+        .object({ persistent: z.literal(true), bodiesStored: z.literal(false) })
+        .and(
+          z.union([
+            z.object({ error: z.string() }),
+            z.object({
+              count: z.number(),
+              bytes: z.number(),
+              maxBytes: z.number(),
+              ttlSeconds: z.number(),
+            }),
+          ]),
+        ),
+    }),
+  }),
+  base.extend({
+    view: z.literal('connection'),
+    operations: capacity.extend({ modelMappings: modelMappingsSchema }),
+  }),
+  base.extend({ view: z.literal('guide'), operations: status }),
+  base.extend({ view: z.literal('security'), operations: status }),
+  base.extend({
+    view: z.literal('diagnostics'),
+    operations: status,
+    clients: z.array(runtimeClientSchema),
+    busy: z.boolean(),
+    installation: installationSchema.nullable(),
+    installationCheckedAt: installationCheckedAtSchema,
+    installationError: installationErrorSchema,
+    managedCodex: managedCodexSchema,
+    desktop: z.object({ state: z.string() }),
+    reports: z.record(z.string(), z.unknown()),
+    jobs: z.array(z.object({ id: z.string(), kind: z.string(), state: z.string() })),
+  }),
+]);
+export type ConsoleSnapshot = z.infer<typeof consoleOverviewSchema>;

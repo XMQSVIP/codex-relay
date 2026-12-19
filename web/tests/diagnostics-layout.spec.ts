@@ -9,6 +9,10 @@ test('installation controls stay fully in view above long saved paths', async ({
     await page.goto('/?view=settings&tab=diagnostics');
     const runtime = page.getByRole('region', { name: '原生运行环境', exact: true });
     await expect(runtime.getByRole('button', { name: '重新检测安装' })).toBeInViewport({ ratio: 1 });
+    const label = await runtime.getByText('运行模式', { exact: true }).boundingBox();
+    const mode = await runtime.getByLabel('运行模式').boundingBox();
+    expect(label!.x + label!.width).toBeLessThan(mode!.x);
+    expect(label!.y + label!.height / 2).toBeCloseTo(mode!.y + mode!.height / 2, 0);
     await runtime.getByLabel('运行模式').selectOption('standalone');
     await expect(runtime.getByLabel('Codex 路径', { exact: true })).toBeInViewport({ ratio: 1 });
     await expect(runtime.getByRole('button', { name: '校验并保存路径' })).toBeInViewport({ ratio: 1 });
@@ -144,7 +148,9 @@ for (const theme of ['light', 'dark'] as const) {
       await expect(desktop.getByText('无法读取进程路径', { exact: true })).toBeVisible();
       await expect(desktop.getByText('26.1209.22210', { exact: true })).toBeVisible();
       await expect(desktop.getByText('1.0.0', { exact: true })).toBeVisible();
-      const main = await runtime.boundingBox();
+      const panel = page.locator('.panel').filter({ has: runtime });
+      await expect(panel.getByRole('heading', { name: '环境与诊断', exact: true })).toBeVisible();
+      const main = await panel.boundingBox();
       const tools = await page
         .getByRole('region', { name: '请求原文调试', exact: true })
         .boundingBox();

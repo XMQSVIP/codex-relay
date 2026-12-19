@@ -3,7 +3,7 @@ import { accountGroupIds } from './accountMembership';
 import { useToast } from './Toast';
 import { useId, useMemo, useRef, useState } from 'react';
 import { Activity, ArrowRight, RefreshCw, Settings2 } from 'lucide-react';
-import type { Operations, RequestRecord } from './api';
+import type { HistoryOperations, RequestRecord } from './api';
 import { goTo, useQueryState, useQueryNumber } from './navigation';
 import { dateBounds, localDate } from './dateRange';
 import { ClearRequestRecords } from './ClearRequestRecords';
@@ -36,7 +36,7 @@ export function StatisticsPage({
 }: {
   mode?: 'summary' | 'records';
   token: string;
-  operations: Operations;
+  operations: HistoryOperations;
   refreshVersion: number;
 }) {
   const [selected, setSelected] = useState<RequestRecord | null>(null);

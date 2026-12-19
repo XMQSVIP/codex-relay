@@ -10,6 +10,102 @@ function quota(): AccountQuota {
   ] };
 }
 
+test('quota reset countdown switches units at day and hour boundaries and updates every minute', async ({ page }) => {
+  const now = Date.now();
+  await page.clock.install({ time: now });
+  await page.clock.pauseAt(now);
+  const state = await mockConsole(page);
+  const data = quota();
+  state.data.operations.accounts[0].quota = data;
+  await page.goto('/?view=accounts');
+  const cell = page.locator(`#account-${nativeId} .account-quota-cell`);
+  const countdown = cell.locator('.quota-reset-countdown');
+  for (const [remaining, label] of [
+    [3 * 86_400_000, '3 天后重置'],
+    [86_400_000, '1 天后重置'],
+    [86_400_000 - 1, '23 小时后重置'],
+    [3_600_000, '1 小时后重置'],
+    [3_600_000 - 1, '60 分钟后重置'],
+    [90_000, '2 分钟后重置'],
+    [1, '1 分钟后重置'],
+  ] as const) {
+    data.windows[1].resetsAt = now + remaining;
+    await page.getByRole('button', { name: '刷新账号数据', exact: true }).click();
+    await expect(countdown).toHaveText(label);
+    await expect(countdown).toHaveAttribute('data-unit', remaining >= 86_400_000 ? 'days' : remaining >= 3_600_000 ? 'hours' : 'minutes');
+    await expect(countdown).toHaveAttribute('title', /^重置时间：/);
+  }
+  data.windows[0].resetsAt = null;
+  data.windows[1].resetsAt = now + 90_000;
+  await page.getByRole('button', { name: '刷新账号数据', exact: true }).click();
+  await expect(countdown).toHaveText('2 分钟后重置');
+  await cell.getByRole('button', { name: '查看当前周期用量详情' }).focus();
+  await expect(page.getByRole('tooltip').locator('.quota-reset-countdown')).toHaveText('2 分钟后重置');
+  await page.clock.fastForward(60_000);
+  await expect(countdown).toHaveText('1 分钟后重置');
+  await page.clock.fastForward(60_000);
+  await expect(countdown).toHaveCount(0);
+  await expect(page.getByRole('tooltip')).toContainText('窗口已结束，等待刷新');
+  data.windows[1].resetsAt = null;
+  await page.getByRole('button', { name: '刷新账号数据', exact: true }).click();
+  await expect(countdown).toHaveCount(0);
+});
+
+test('visible quota cells share one minute timer, pause together and expire on time', async ({ page }) => {
+  const now = Date.now();
+  await page.clock.install({ time: now - 1000 });
+  await page.clock.pauseAt(now);
+  await page.addInitScript(() => {
+    const schedule = window.setTimeout;
+    const cancel = window.clearTimeout;
+    const timers = new Set<number>();
+    window.setTimeout = ((callback: TimerHandler, delay?: number, ...args: unknown[]) => {
+      if (delay !== 60_000 || typeof callback !== 'function') return schedule(callback, delay, ...args);
+      const id = schedule(() => { timers.delete(id); callback(...args); }, delay);
+      timers.add(id);
+      return id;
+    }) as typeof window.setTimeout;
+    window.clearTimeout = id => {
+      if (typeof id === 'number') timers.delete(id);
+      cancel(id);
+    };
+    Object.defineProperty(window, 'minuteTimers', { get: () => timers.size });
+  });
+  const state = await mockConsole(page, { count: 20 });
+  for (const policy of state.data.operations.accounts) {
+    policy.quota = quota();
+    policy.quota.windows[0].resetsAt = now + 90_000;
+    policy.quota.windows[1].resetsAt = now + 150_000;
+  }
+  const timers = () => page.evaluate(() => Reflect.get(window, 'minuteTimers'));
+  const visibility = (hidden: boolean) => page.evaluate(value => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, hidden);
+  await page.goto('/?view=accounts');
+  const labels = page.locator('.account-quota-cell .quota-reset-countdown');
+  await expect(labels).toHaveCount(20);
+  await expect.poll(timers).toBe(1);
+  await page.locator('#account-' + nativeId + ' .quota-summary-trigger').focus();
+  const tooltip = page.getByRole('tooltip');
+  await expect(tooltip.locator('.quota-reset-countdown')).toHaveText(['2 分钟后重置', '3 分钟后重置']);
+  // Keep the overview from rendering new data during the countdown.
+  await page.route('**/api/overview?view=accounts', () => {});
+  await visibility(true);
+  await expect.poll(timers).toBe(0);
+  await page.clock.fastForward(60_000);
+  await expect(labels.first()).toHaveText('3 分钟后重置');
+  await visibility(false);
+  await expect(labels).toHaveText(Array(20).fill('2 分钟后重置'));
+  await expect(tooltip.locator('.quota-reset-countdown')).toHaveText(['1 分钟后重置', '2 分钟后重置']);
+  await page.clock.fastForward(30_000);
+  await expect(tooltip).toContainText('窗口已结束，等待刷新');
+  await expect.poll(timers).toBe(1);
+  await page.clock.fastForward(60_000);
+  await expect(labels).toHaveCount(0);
+  await expect.poll(timers).toBe(0);
+});
+
 test('API accounts without usable quota show only unsupported while supported data stays visible', async ({ page }) => {
   const state = await mockConsole(page);
   state.data.operations.accounts[0].route!.auth = 'native-api-key';

@@ -12,7 +12,7 @@ for (const mode of ['login', 'import'] as const) {
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     let refreshing = false;
-    await page.route('**/api/overview', async route => { refreshing = true; await gate; await route.fallback(); });
+    await page.route('**/api/overview?view=accounts', async route => { refreshing = true; await gate; await route.fallback(); });
     await page.getByRole('button', { name: mode === 'login' ? '创建并继续登录' : '创建并导入凭据', exact: true }).click();
     await expect.poll(() => refreshing).toBe(true);
     await expect(page.getByRole('dialog')).toBeVisible();

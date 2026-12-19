@@ -79,6 +79,7 @@ async fn key_editor_updates_name_group_and_limit_atomically_without_replacing_th
         json!({"revision":1,"name":"renamed","groupId":uuid::Uuid::new_v4(),"maxConcurrency":5}),
         json!({"revision":1,"name":"  ","groupId":group_id,"maxConcurrency":5}),
         json!({"revision":1,"name":"renamed","groupId":group_id,"maxConcurrency":257}),
+        json!({"revision":1,"name":"renamed","groupId":group_id,"models":["bad*"]}),
     ] {
         assert_eq!(
             call(&app, "POST", &path, &token, invalid).await.0,
@@ -86,6 +87,7 @@ async fn key_editor_updates_name_group_and_limit_atomically_without_replacing_th
         );
         let keys = state.operations.list_api_keys().unwrap();
         assert_eq!(keys[0].name, "original");
+        assert_eq!(keys[0].models, ["model-a"]);
         assert_eq!(keys[0].group_id, DEFAULT_GROUP);
         assert_eq!(keys[0].max_concurrency, 2);
         assert_eq!(keys[0].revision, 1);

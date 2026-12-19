@@ -6,6 +6,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ConsoleView {
+    Accounts,
+    Groups,
+    Keys,
+    Guide,
+    History,
+    Queue,
+    Connection,
+    Security,
+    Diagnostics,
+}
+
 fn default_queue_limit() -> u32 {
     64
 }
@@ -81,6 +95,43 @@ impl AccountPolicy {
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelMapping {
+    pub source: String,
+    pub target: String,
+}
+
+fn validate_mappings(rules: &[ModelMapping]) -> Result<()> {
+    let mut sources = std::collections::HashSet::new();
+    if rules.len() > 64 {
+        return Err(Error::new("INVALID_INPUT", "最多可设置 64 条模型映射。"));
+    }
+    for rule in rules {
+        if !api_keys::model_name(&rule.source) || !api_keys::model_name(&rule.target) {
+            return Err(Error::new(
+                "INVALID_INPUT",
+                "模型 ID 只能包含英文字母、数字和 -_.:/，长度为 1–128 个字符。",
+            ));
+        }
+        if rule.source == rule.target || !sources.insert(&rule.source) {
+            return Err(Error::new(
+                "INVALID_INPUT",
+                "请求模型不能重复，且必须与目标模型不同。",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn model_mappings<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<ModelMapping>, D::Error> {
+    let rules = Vec::deserialize(deserializer)?;
+    validate_mappings(&rules).map_err(serde::de::Error::custom)?;
+    Ok(rules)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
     pub revision: u64,
     /// Remember the manual limit even while automatic capacity is selected.
@@ -90,6 +141,12 @@ pub struct Settings {
     pub queue_timeout_seconds: u32,
     pub native_affinity_ttl_hours: u32,
     pub retention_days: u32,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "model_mappings"
+    )]
+    pub model_mappings: Vec<ModelMapping>,
     pub groups: Vec<Group>,
     pub accounts: Vec<AccountPolicy>,
 }
@@ -103,6 +160,7 @@ impl Default for Settings {
             queue_timeout_seconds: default_queue_timeout(),
             native_affinity_ttl_hours: default_native_affinity_ttl_hours(),
             retention_days: default_retention_days(),
+            model_mappings: vec![],
             groups: vec![Group {
                 id: DEFAULT_GROUP,
                 name: "默认分组".into(),
@@ -476,6 +534,13 @@ impl Operations {
         next.queue_timeout_seconds = timeout_seconds;
         Self::save(&mut inner, next, revision)
     }
+    pub fn set_model_mappings(&self, revision: u64, rules: Vec<ModelMapping>) -> Result<()> {
+        validate_mappings(&rules)?;
+        let mut inner = self.inner.lock().unwrap();
+        let mut next = inner.settings.clone();
+        next.model_mappings = rules;
+        Self::save(&mut inner, next, revision)
+    }
     pub fn set_native_affinity_ttl(&self, revision: u64, hours: u32) -> Result<()> {
         if !(1..=720).contains(&hours) {
             return Err(Error::new(
@@ -548,6 +613,79 @@ impl Operations {
         next.groups.retain(|g| g.id != id);
         Self::save(&mut inner, next, revision)
     }
+    pub(crate) fn update_group_members(
+        &self,
+        group: Uuid,
+        revision: u64,
+        add: &[Uuid],
+        remove: &[Uuid],
+    ) -> Result<()> {
+        if !(1..=32).contains(&(add.len() + remove.len())) {
+            return Err(Error::new("INVALID_INPUT", "每次请选择 1–32 个账户。"));
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if inner.settings.revision != revision {
+            return Err(Error::new(
+                "CONFIG_CONFLICT",
+                "配置已更新，请重新打开成员管理。",
+            ));
+        }
+        let mut next = inner.settings.clone();
+        if !next.groups.iter().any(|g| g.id == group) {
+            return Err(Error::new("NOT_FOUND", "分组不存在。"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for &id in add.iter().chain(remove) {
+            if id == DESKTOP_ACCOUNT || !seen.insert(id) {
+                return Err(Error::new(
+                    "INVALID_INPUT",
+                    "不能选择桌面调试连接或重复的账户。",
+                ));
+            }
+            let account = next
+                .accounts
+                .iter_mut()
+                .find(|a| a.id == id)
+                .ok_or_else(|| Error::new("NOT_FOUND", "账户不存在。"))?;
+            let adding = add.contains(&id);
+            if account.belongs_to(group) == adding {
+                return Err(Error::new(
+                    "CONFIG_CONFLICT",
+                    "账户归属已变化，请重新打开成员管理。",
+                ));
+            }
+            Self::check_membership_change(&inner, account)?;
+            if adding {
+                account.group_ids.push(group);
+            } else {
+                if account.group_ids.len() == 1 {
+                    return Err(Error::new(
+                        "INVALID_INPUT",
+                        "账户至少要保留一个分组，请先加入其他分组。",
+                    ));
+                }
+                account.group_ids.retain(|g| *g != group);
+            }
+        }
+        Self::save(&mut inner, next, revision)
+    }
+
+    fn check_membership_change(inner: &Inner, account: &AccountPolicy) -> Result<()> {
+        if account.deleting
+            || inner.active.values().any(|a| a.account == Some(account.id))
+            || inner.pending.iter().any(|p| p.account == Some(account.id))
+        {
+            return Err(Error::new(
+                "BUSY",
+                &format!(
+                    "账户“{}”正在删除、执行或排队，请稍后再调整分组。",
+                    account.name
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn set_account(&self, id: Uuid, input: AccountInput) -> Result<()> {
         let groups = vec![input.group_id];
         self.set_account_groups(id, input, groups)
@@ -591,27 +729,165 @@ impl Operations {
                 "桌面共享调试连接的并发固定为 1；客户端账户可单独设置。",
             ));
         }
-        if (account.groups().len() != groups.len()
-            || groups.iter().any(|id| !account.belongs_to(*id)))
-            && (inner.active.values().any(|a| a.account == Some(id))
-                || inner.pending.iter().any(|p| p.account == Some(id)))
+        if account.groups().len() != groups.len()
+            || groups.iter().any(|id| !account.belongs_to(*id))
         {
-            return Err(Error::new(
-                "BUSY",
-                "账户仍有执行或排队中的请求，请完成后再移动分组。",
-            ));
+            Self::check_membership_change(&inner, account)?;
         }
         account.group_ids = groups;
         account.enabled = input.enabled;
         account.max_concurrency = input.max_concurrency;
         Self::save(&mut inner, next, input.revision)
     }
+    // Project under the same consistency lock as the full snapshot. Avoid
+    // computing per-account health, capabilities and quota for unrelated menus.
+    pub(crate) fn console_snapshot(&self, view: ConsoleView) -> Value {
+        if view == ConsoleView::Accounts {
+            return self.snapshot();
+        }
+        let inner = self.inner.lock().unwrap();
+        let mut snapshot = Self::status_snapshot(&inner);
+        match view {
+            ConsoleView::Connection => {
+                Self::add_capacity(&inner, &mut snapshot);
+                snapshot["modelMappings"] = json!(inner.settings.model_mappings);
+            }
+            ConsoleView::Groups => {
+                snapshot["groups"] = Self::group_snapshot(&inner);
+                snapshot["accounts"] = Value::Array(
+                    inner
+                        .settings
+                        .accounts
+                        .iter()
+                        .map(|a| {
+                            json!({
+                                "id":a.id,"name":a.name,"groupIds":a.group_ids,"enabled":a.enabled,
+                                "configured":a.route.is_some(),"maxConcurrency":a.max_concurrency,
+                                "deleting":a.deleting,"queued":Self::queued_count(&inner,Some(a.id),None),
+                                "active":Self::active_count(&inner,Some(a.id),None)
+                            })
+                        })
+                        .collect(),
+                );
+            }
+            ConsoleView::Keys => {
+                snapshot["groups"] = json!(inner.settings.groups);
+                snapshot["accounts"] = Value::Array(
+                    inner
+                        .settings
+                        .accounts
+                        .iter()
+                        .map(|a| {
+                            json!({
+                                "groupIds":a.group_ids,"enabled":a.enabled,"deleting":a.deleting,
+                                "model":a.route.as_ref().map(|route| &route.model)
+                            })
+                        })
+                        .collect(),
+                );
+            }
+            ConsoleView::History | ConsoleView::Queue => {
+                snapshot["groups"] = Value::Array(
+                    inner
+                        .settings
+                        .groups
+                        .iter()
+                        .map(|g| json!({"id":g.id,"name":g.name}))
+                        .collect(),
+                );
+                if view == ConsoleView::History {
+                    Self::add_capacity(&inner, &mut snapshot);
+                    snapshot["accounts"] = Value::Array(
+                        inner
+                            .settings
+                            .accounts
+                            .iter()
+                            .map(|a| {
+                                json!({
+                                    "id":a.id,"name":a.name,"groupIds":a.group_ids
+                                })
+                            })
+                            .collect(),
+                    );
+                }
+            }
+            ConsoleView::Guide | ConsoleView::Diagnostics | ConsoleView::Security => {}
+            ConsoleView::Accounts => unreachable!(),
+        }
+        snapshot
+    }
+
+    fn status_snapshot(inner: &Inner) -> Value {
+        json!({"revision":inner.settings.revision,"queued":inner.pending.len(),
+            "storageHealthy":inner.storage_healthy,"draining":inner.draining})
+    }
+
+    fn add_capacity(inner: &Inner, snapshot: &mut Value) {
+        let settings = &inner.settings;
+        snapshot["globalLimit"] = settings.effective_global_limit().into();
+        snapshot["globalLimitAuto"] = settings.global_limit_auto.into();
+        snapshot["manualGlobalLimit"] = settings.global_limit.into();
+        snapshot["accountCapacity"] = settings.account_capacity().into();
+        snapshot["queueLimit"] = settings.queue_limit.into();
+        snapshot["queueTimeoutSeconds"] = settings.queue_timeout_seconds.into();
+        snapshot["nativeAffinityTtlHours"] = settings.native_affinity_ttl_hours.into();
+        snapshot["active"] = Self::active_count(inner, None, None).into();
+        snapshot["retentionDays"] = settings.retention_days.into();
+    }
+
+    fn group_snapshot(inner: &Inner) -> Value {
+        Value::Array(
+            inner
+                .settings
+                .groups
+                .iter()
+                .map(|g| {
+                    let mut value = serde_json::to_value(g).unwrap();
+                    value["active"] = Self::active_count(inner, None, Some(g.id)).into();
+                    value["queued"] = Self::queued_count(inner, None, Some(g.id)).into();
+                    value["memberCount"] = inner
+                        .settings
+                        .accounts
+                        .iter()
+                        .filter(|a| a.belongs_to(g.id))
+                        .count()
+                        .into();
+                    value
+                })
+                .collect(),
+        )
+    }
+
     pub fn snapshot(&self) -> Value {
         let inner = self.inner.lock().unwrap();
         let mut batch = super::quota::UsageBatch::default();
-        let mut snapshot = json!({"revision":inner.settings.revision,"globalLimit":inner.settings.effective_global_limit(),"globalLimitAuto":inner.settings.global_limit_auto,"manualGlobalLimit":inner.settings.global_limit,"accountCapacity":inner.settings.account_capacity(),"queueLimit":inner.settings.queue_limit,"queueTimeoutSeconds":inner.settings.queue_timeout_seconds,"nativeAffinityTtlHours":inner.settings.native_affinity_ttl_hours,"queued":inner.pending.len(),"active":Self::active_count(&inner,None,None),"storageHealthy":inner.storage_healthy,"draining":inner.draining,"retentionDays":inner.settings.retention_days,
-            "groups":inner.settings.groups.iter().map(|g|{let mut value=serde_json::to_value(g).unwrap();value["active"]=Self::active_count(&inner,None,Some(g.id)).into();value["queued"]=Self::queued_count(&inner,None,Some(g.id)).into();value["memberCount"]=inner.settings.accounts.iter().filter(|a|a.belongs_to(g.id)).count().into();value}).collect::<Vec<_>>(),
-            "accounts":inner.settings.accounts.iter().map(|a|{let mut value=serde_json::to_value(a).unwrap();value["features"]=json!(a.allowed_features());value["locationStatus"]=self.locations.view(a.id,&a.location);value["proxyStatus"]=inner.proxy_changes.get(&a.id).map(|c|c.view()).unwrap_or_else(||json!({"state":"applied"}));value["active"]=Self::active_count(&inner,Some(a.id),None).into();value["queued"]=Self::queued_count(&inner,Some(a.id),None).into();value["health"]=runtime::health_view(&inner,a);value["quota"]=super::quota::view(&inner,a,&mut batch);value["capabilities"]=runtime::catalog_view(&inner,a.id);value}).collect::<Vec<_>>()});
+        let mut snapshot = Self::status_snapshot(&inner);
+        Self::add_capacity(&inner, &mut snapshot);
+        snapshot["modelMappings"] = json!(inner.settings.model_mappings);
+        snapshot["groups"] = Self::group_snapshot(&inner);
+        snapshot["accounts"] = Value::Array(
+            inner
+                .settings
+                .accounts
+                .iter()
+                .map(|a| {
+                    let mut value = serde_json::to_value(a).unwrap();
+                    value["features"] = json!(a.allowed_features());
+                    value["locationStatus"] = self.locations.view(a.id, &a.location);
+                    value["proxyStatus"] = inner
+                        .proxy_changes
+                        .get(&a.id)
+                        .map(|c| c.view())
+                        .unwrap_or_else(|| json!({"state":"applied"}));
+                    value["active"] = Self::active_count(&inner, Some(a.id), None).into();
+                    value["queued"] = Self::queued_count(&inner, Some(a.id), None).into();
+                    value["health"] = runtime::health_view(&inner, a);
+                    value["quota"] = super::quota::view(&inner, a, &mut batch);
+                    value["capabilities"] = runtime::catalog_view(&inner, a.id);
+                    value
+                })
+                .collect(),
+        );
         drop(inner);
         batch.fill(
             self,
@@ -628,6 +904,79 @@ impl Operations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn group_member_changes_are_atomic_and_preserve_other_memberships() {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = Operations::open(dir.path()).unwrap();
+        let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        ops.register_accounts(&[(a, "a".into()), (b, "b".into()), (c, "c".into())])
+            .unwrap();
+        let revision = || ops.snapshot()["revision"].as_u64().unwrap();
+        let group = ops
+            .save_group(
+                None,
+                GroupInput {
+                    revision: revision(),
+                    name: "team".into(),
+                    enabled: true,
+                },
+            )
+            .unwrap();
+        let base = revision();
+        for (add, remove, code) in [
+            (vec![a, a], vec![], "INVALID_INPUT"),
+            (vec![a], vec![a], "INVALID_INPUT"),
+            (vec![a, Uuid::new_v4()], vec![], "NOT_FOUND"),
+            (vec![a, DESKTOP_ACCOUNT], vec![], "INVALID_INPUT"),
+            (vec![], vec![], "INVALID_INPUT"),
+        ] {
+            assert_eq!(
+                ops.update_group_members(group, base, &add, &remove)
+                    .unwrap_err()
+                    .code,
+                code
+            );
+            assert_eq!(revision(), base);
+        }
+        let busy = ops
+            .acquire(Some(b), None, "management", "check")
+            .await
+            .unwrap();
+        assert_eq!(
+            ops.update_group_members(group, base, &[a, b], &[])
+                .unwrap_err()
+                .code,
+            "BUSY"
+        );
+        assert_eq!(ops.snapshot()["groups"][1]["memberCount"], 0);
+        drop(busy);
+        ops.update_group_members(group, base, &[a, b], &[]).unwrap();
+        assert_eq!(revision(), base + 1);
+        assert_eq!(
+            ops.update_group_members(group, base, &[], &[a])
+                .unwrap_err()
+                .code,
+            "CONFIG_CONFLICT"
+        );
+        assert_eq!(
+            ops.update_group_members(DEFAULT_GROUP, revision(), &[], &[a, c])
+                .unwrap_err()
+                .code,
+            "INVALID_INPUT"
+        );
+        assert_eq!(ops.snapshot()["groups"][0]["memberCount"], 3);
+        ops.update_group_members(group, revision(), &[c], &[a, b])
+            .unwrap();
+        drop(ops);
+        let saved = Operations::open(dir.path()).unwrap().snapshot();
+        assert_eq!(saved["accounts"][0]["groupIds"], json!([DEFAULT_GROUP]));
+        assert_eq!(saved["accounts"][1]["groupIds"], json!([DEFAULT_GROUP]));
+        assert_eq!(
+            saved["accounts"][2]["groupIds"],
+            json!([DEFAULT_GROUP, group])
+        );
+    }
 
     #[test]
     fn failed_account_cleanup_keeps_the_deletion_pending_for_retry() {

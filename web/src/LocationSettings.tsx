@@ -79,8 +79,10 @@ export function LocationSettings({ id: accountId, token, value, status, restart,
     <form aria-label="时区与搜索位置设置" onSubmit={event => { event.preventDefault(); void save(); }}>
       <label className="location-enable" htmlFor={`${id}-enabled`}><input id={`${id}-enabled`} type="checkbox" checked={config.enabled} disabled={locked} onChange={event => update({ enabled: event.target.checked })} />启用时区与搜索位置覆盖</label>
       {config.enabled ? <>
-        <label htmlFor={`${id}-source`}>位置来源</label>
-        <select id={`${id}-source`} value={config.source} disabled={locked} onChange={event => update({ source: event.target.value as AccountLocation['source'] })}><option value="proxy">跟随账号代理</option><option value="custom">自定义</option></select>
+        <div className="compact-select">
+          <label htmlFor={`${id}-source`}>位置来源</label>
+          <select id={`${id}-source`} value={config.source} disabled={locked} onChange={event => update({ source: event.target.value as AccountLocation['source'] })}><option value="proxy">跟随账号代理</option><option value="custom">自定义</option></select>
+        </div>
         {config.source === 'custom' ? <div className="location-fields">
           <div><label htmlFor={`${id}-timezone`}>时区</label><input id={`${id}-timezone`} list={`${id}-timezones`} value={config.custom.timezone} required maxLength={128} placeholder="搜索，例如 Asia/Shanghai" disabled={locked} aria-describedby={`${id}-error`} onBlur={() => setError(validation())} onChange={event => custom('timezone', event.target.value)} /><datalist id={`${id}-timezones`}>{options.timezones.map(tz => <option key={tz} value={tz} />)}</datalist></div>
           <div><label htmlFor={`${id}-country`}>国家或地区（选填）</label><select id={`${id}-country`} value={config.custom.country} disabled={locked} onChange={event => custom('country', event.target.value)}><option value="">不指定</option>{options.countries.map(code => <option key={code} value={code}>{countryNames.of(code)}（{code}）</option>)}</select></div>

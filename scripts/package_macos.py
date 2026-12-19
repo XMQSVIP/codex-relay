@@ -15,7 +15,7 @@ import tempfile
 from datetime import datetime, timezone
 import zipfile
 
-from portable_contents import SHARED_FILES, collect_notices, prune_previous_packages
+from portable_contents import SHARED_FILES, prune_previous_packages, verify_payload
 
 ROOT = Path(__file__).resolve().parent.parent
 PLATFORM_FILES = ("启动中转站.command",)
@@ -96,7 +96,7 @@ def main():
     binary = ROOT / "target/release/codex-relay"
     if not binary.is_file() or not (ROOT / "web/dist/index.html").is_file():
         raise RuntimeError("缺少 release 程序或前端构建，请重新运行打包器，不加 --skip-build。")
-    architecture, target, minimum, libraries = binary_details(binary)
+    architecture, _, minimum, _ = binary_details(binary)
     version = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     name = f"CodexRelay-{version}-macos-{architecture}-{stamp}"
@@ -118,17 +118,7 @@ def main():
                     raise RuntimeError(f"管理界面不能包含符号链接：{source}")
                 if source.is_file():
                     copy_file(source, stage / "web/dist" / source.relative_to(web))
-            print("正在整理第三方许可和文件校验清单…", flush=True)
-            dependencies = collect_notices(ROOT, stage, target)
-            files = sorted(p for p in stage.rglob("*") if p.is_file())
-            manifest = {"format": 1, "version": version, "target": target,
-                        "architecture": architecture, "minimumMacOS": minimum,
-                        "buildUtc": stamp, "configuration": "release", "systemLibraries": libraries,
-                        "developerIdSigned": False, "notarized": False,
-                        "files": [{"path": p.relative_to(stage).as_posix(), "sha256": sha(p),
-                                   "size": p.stat().st_size, "mode": oct(stat.S_IMODE(p.stat().st_mode))}
-                                  for p in files]}
-            (stage / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+            print("正在打包并校验文件…", flush=True)
             with zipfile.ZipFile(pending, "x", zipfile.ZIP_DEFLATED, compresslevel=9) as output:
                 for path in sorted(stage.rglob("*")):
                     if path.is_file():
@@ -139,6 +129,7 @@ def main():
                         info.external_attr = (stat.S_IFREG | stat.S_IMODE(path.stat().st_mode)) << 16
                         with path.open("rb") as stream, output.open(info, "w", force_zip64=True) as target_stream:
                             shutil.copyfileobj(stream, target_stream)
+            verify_payload(stage, pending)
         print("正在解压验证便携包（不登录、不调用模型）…", flush=True)
         from test_macos_portable import verify_archive
         validation = verify_archive(pending)
@@ -152,7 +143,7 @@ def main():
     prune_previous_packages(destination, archive, f'macos-{architecture}')
     print(f"\n便携包已生成：{archive}\n大小：{archive.stat().st_size / 1024 / 1024:.1f} MB"
           f"\n架构：{architecture}；二进制最低 macOS：{minimum}"
-          f"\n文件验证和启动验证通过；第三方依赖清单：{dependencies} 项。"
+          f"\n文件验证和启动验证通过。"
           "\n只需分享 ZIP；对方使用自己的 Codex 登录。", flush=True)
     if not args.no_reveal:
         subprocess.run(["/usr/bin/open", "-R", str(archive)], check=False)

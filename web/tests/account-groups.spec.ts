@@ -25,8 +25,10 @@ test('account membership editor saves multiple groups and filters match every me
   await page.getByRole('searchbox', { name: '搜索账户' }).fill('开发测试');
   await expect(page.locator('.account-console-row')).toHaveCount(1);
   await page.goto('/?view=groups');
+  await page.getByRole('button', { name: '开发测试', exact: true }).click();
   const group = page.getByRole('article', { name: '开发测试', exact: true });
   await expect(group).toContainText('1 个账户');
+  await group.getByRole('button', { name: '组内账户' }).click();
   await expect(group).toContainText('本机 Codex');
   await expect(group.getByRole('button', { name: '删除开发测试' })).toBeDisabled();
 });

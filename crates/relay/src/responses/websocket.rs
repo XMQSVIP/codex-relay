@@ -102,6 +102,7 @@ pub async fn endpoint(
     if let Err(error) = state.responses.connect_cache(&cache) {
         return crate::client_api::client_error(error);
     }
+    let client_agent = crate::client_api::client_user_agent(&headers).map(str::to_owned);
     let key = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -118,6 +119,7 @@ pub async fn endpoint(
                     state,
                     access,
                     key,
+                    client_agent,
                     context.user_agent,
                     context.subagent_kind,
                     context.identity_headers,
@@ -156,7 +158,9 @@ pub(super) fn error_event(error: Error) -> Value {
     };
     let kind = match error.code.as_str() {
         "INVALID_API_KEY" => "authentication_error",
-        "MODEL_NOT_ALLOWED" | "API_KEY_GROUP_DISABLED" => "permission_error",
+        "MODEL_NOT_ALLOWED" | "API_KEY_GROUP_DISABLED" | "USER_AGENT_REJECTED" => {
+            "permission_error"
+        }
         "QUEUE_FULL" | "CONCURRENCY_LIMIT" | "RESPONSE_STORAGE_FULL" | "UPSTREAM_RATE_LIMITED" => {
             "rate_limit_error"
         }
@@ -286,6 +290,13 @@ async fn execute_inner(
         && !frame["previous_response_id"]
             .as_str()
             .is_some_and(|id| cache.continuation(&access, id).is_ok());
+    let original = Arc::new(crate::operations::request_content::request_snapshot(&frame));
+    if !direct_candidate {
+        inherit_warmup(&cache, &state.responses, &access, &mut frame);
+    }
+    // Store the caller's model in warmup defaults. Every frame resolves it
+    // afresh, exactly once, including when a mixed group selects native.
+    let original_model = state.operations.apply_model_mapping(&access, &mut frame)?;
     let native_prewarm = if !generate && direct_candidate {
         crate::upstream::dispatch::native_prewarm_route(&state, &access, &frame)?
             .map(|(account, provider)| {
@@ -303,6 +314,7 @@ async fn execute_inner(
     if native_prewarm.is_none() && direct_candidate {
         let mut context = crate::execution::RequestContext {
             id: debug_id,
+            original_model: original_model.clone(),
             endpoint: Some("/v1/responses".into()),
             websocket: true,
             identity_headers,
@@ -385,8 +397,6 @@ async fn execute_inner(
         context.admit(lease);
         admission = context.admission;
     }
-    let original = Arc::new(crate::operations::request_content::request_snapshot(&frame));
-    inherit_warmup(&cache, &state.responses, &access, &mut frame);
     if frame.get("input").is_none() {
         frame["input"] = json!([]);
     }
@@ -427,10 +437,14 @@ async fn execute_inner(
             .binding_for_history(&access, &request.model, &history)?
             .or(prior.binding)
             .or(native_prewarm);
+        super::request::resolve_local_ids(&mut history)?;
         super::request::validate_history(&history)?;
         let resolved = request.with_history(&history)?;
         resolved.required_features(&history)?;
         let mut defaults = frame.as_object().unwrap().clone();
+        if let Some(model) = original_model {
+            defaults.insert("model".into(), Value::String(model));
+        }
         for key in [
             "type",
             "generate",
@@ -465,6 +479,7 @@ async fn execute_inner(
     request.control = Some(control);
     let context = crate::execution::RequestContext {
         id: debug_id,
+        original_model,
         endpoint: Some("/v1/responses".into()),
         websocket: true,
         identity_headers,
@@ -509,6 +524,7 @@ async fn session(
     state: Arc<AdminState>,
     owner: ClientAccess,
     key: String,
+    client_agent: Option<String>,
     user_agent: Option<String>,
     subagent_kind: Option<String>,
     identity_headers: super::affinity::identity::Headers,
@@ -625,6 +641,8 @@ async fn session(
                         return Ok(None);
                     }
                     let id=lane_id(&frame)?;
+                    // Recheck new work on existing sockets. Interrupts remain available.
+                    state.access.check_user_agent(client_agent.as_deref())?;
                     match frame["type"].as_str() {
                         Some("response.create")=>{
                             if !lanes.contains_key(&id) && id.is_some() && lanes.keys().filter(|id|id.is_some()).count()>=32 {return Err(super::invalid("单连接最多 32 个命名 stream_id。"));}

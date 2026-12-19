@@ -10,6 +10,47 @@ fn revision(ops: &Operations) -> u64 {
 }
 
 #[test]
+fn model_mappings_validate_before_saving_and_survive_restart() {
+    use codex_relay::operations::ModelMapping;
+    let dir = tempfile::tempdir().unwrap();
+    let ops = Operations::open(dir.path()).unwrap();
+    let original = revision(&ops);
+    let mapping = |source: &str, target: &str| ModelMapping {
+        source: source.into(),
+        target: target.into(),
+    };
+    assert_eq!(ops.snapshot()["modelMappings"], json!([]));
+    for invalid in [
+        vec![mapping("A", "A")],
+        vec![mapping("A", "B"), mapping("A", "C")],
+        vec![mapping("", "A")],
+        vec![mapping("A", "a b")],
+        vec![mapping("A", &"x".repeat(129))],
+        (0..65).map(|i| mapping(&format!("a{i}"), "B")).collect(),
+    ] {
+        assert_eq!(
+            ops.set_model_mappings(original, invalid).unwrap_err().code,
+            "INVALID_INPUT"
+        );
+        assert_eq!(revision(&ops), original);
+    }
+    ops.set_model_mappings(original, vec![mapping("A", "vendor/b:1")])
+        .unwrap();
+    assert_eq!(
+        ops.set_model_mappings(original, vec![]).unwrap_err().code,
+        "CONFIG_CONFLICT"
+    );
+    drop(ops);
+    let ops = Operations::open(dir.path()).unwrap();
+    assert_eq!(
+        ops.snapshot()["modelMappings"],
+        json!([{"source":"A","target":"vendor/b:1"}])
+    );
+    ops.set_model_mappings(revision(&ops), vec![]).unwrap();
+    assert_eq!(ops.snapshot()["modelMappings"], json!([]));
+}
+
+#[test]
 fn native_affinity_setting_validates_revisions_and_survives_restart() {
     let dir = tempfile::tempdir().unwrap();
     let ops = Operations::open(dir.path()).unwrap();

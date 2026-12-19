@@ -573,6 +573,10 @@ fn reply_batches_validate_all_calls_and_preserve_error_text() {
     }
     assert!(replies(&session, &[a.clone(), a.clone(), control], 0).is_none());
     let mut detailed = b;
-    detailed["output"][1]["detail"] = json!("high");
+    for detail in ["auto", "high", "low", "original"] {
+        detailed["output"][1]["detail"] = json!(detail);
+        assert!(replies(&session, &[a.clone(), detailed.clone()], 0).is_some());
+    }
+    detailed["output"][1]["detail"] = json!("invalid");
     assert!(replies(&session, &[a, detailed], 0).is_none());
 }

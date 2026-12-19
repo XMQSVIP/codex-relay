@@ -10,6 +10,8 @@ Responses 原生工作进程使用派生的模型目录，将模型自带的 `to
 
 | 场景 | 当前处理与排查方向 |
 | --- | --- |
+| 顶层函数 `exec_command`、`shell_command` 或 `browser.open` 等带点函数名 | 原生注册和历史使用稳定别名，客户端收到原名。命名空间函数与同名裸函数分别匹配。 |
+| 专用客户端操作 | 电脑、本地终端和补丁的专用调用及结果与动态函数双向转换。执行、截图和确认均由客户端完成，见[客户端操作与托管工具](RESPONSES.md#客户端操作与托管工具)。 |
 | 顶层工具或聊天分支历史携带超过 1024 字符的工具命名空间描述 | 原生 `dynamicTools` 注册副本按 Unicode 字符截取前 1024 字符，避免 `thread/start` 拒绝；模型仍收到完整描述。历史声明保留原位置及版本；仅顶层提供的超长命名空间，在新建线程时补充完整 `additional_tools`，续聊不重复补充，`tool_choice=none` 不补充。工具名称、参数 Schema 和回调身份不变，不裁剪成员函数说明。完整目录参与缓存匹配，描述尾部变化或移除工具均不能复用旧目录线程；补充项纳入原有容量及 RPC 帧大小检查。 |
 | 声明 `web_search` 后原生模型调用 `web.run` | 该调用由官方程序执行，不是客户端函数。中转站等待 `webSearch` 完成通知和对应原生工具结果，再输出标准 `web_search_call`，保留搜索动作、来源 URL 和回答中的引用；不把内部函数调用或结果交给客户端执行。未声明搜索或 `tool_choice=none` 时仍拒绝。 |
 | 声明 `image_generation` 后原生模型调用 `image_gen.imagegen` | 等待 `imageGeneration` 成功事件和对应工具结果，再输出标准 `image_generation_call`；校验内联图片、保留 revised_prompt，不读取或返回原生 `savedPath`。生图失败、结果缺失或非法图片均不算成功。 |
@@ -26,7 +28,7 @@ Responses 原生工作进程使用派生的模型目录，将模型自带的 `to
 | 桌面显示“原生请求未完成” | 结合 request ID 检查具体错误原因及有界工具标识；`UPSTREAM_REQUEST_FAILED` 需结合对应原生日志定位。工具校验诊断不含参数、代码或会话正文，不能仅凭通用错误码猜测失败工具。 |
 | 裸工具历史中的默认 `functions` | 统一识别默认命名空间，历史调用与工具目录使用同一映射。 |
 | 只提供 namespace 的工具结果 | 按 call_id 找到调用身份，转换 namespace；无 name 的最终结果继续保持无 name，避免误当作 notify。 |
-| 模型返回格式错误的参数后，客户端报告错误并续聊 | arguments 按原始字符串保存和回放，解析及业务执行归客户端；非字符串仍拒绝。 |
+| 模型返回格式错误的参数后，客户端报告错误并续聊 | 非严格函数的 arguments 按原始字符串保存和回放，解析及业务执行归客户端；非字符串仍拒绝。 |
 | 重复、空或过长 call_id | 在输出调用前校验，跨 function/custom/client tool_search 共用本轮调用 ID 集合。 |
 | tool_choice=none 时返回工具调用 | 包括原生 tool_search 在内，均在输出前拒绝。 |
 

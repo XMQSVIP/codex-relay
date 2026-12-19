@@ -76,3 +76,29 @@ for (const action of ['filter', 'clear'] as const) {
     );
   });
 }
+
+test('hidden tabs skip overview and history polls and catch up once on return', async ({
+  page,
+}) => {
+  await page.clock.install();
+  const state = await mockConsole(page);
+  await page.goto('/?view=requests');
+  await expect(page.locator('.records-table tbody tr')).toHaveCount(1);
+  const counts = () => [state.overviewCalls, state.statisticsQueries.length];
+  const [overview, history] = counts();
+  const visibility = (hidden: boolean) =>
+    page.evaluate((value) => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }, hidden);
+
+  await visibility(true);
+  await page.clock.fastForward(95_000);
+  expect(counts()).toEqual([overview, history]);
+  await visibility(false);
+  await visibility(false);
+  await expect.poll(counts).toEqual([overview + 1, history + 1]);
+  await expect(page.locator('.records-table tbody tr')).toHaveCount(1);
+  await page.clock.fastForward(4_100);
+  await expect.poll(counts).toEqual([overview + 2, history + 1]);
+});

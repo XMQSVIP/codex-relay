@@ -35,25 +35,17 @@ with tempfile.TemporaryDirectory(prefix='portable smoke 空格 ', dir=ROOT/'.cac
             assert not {'.cache', 'data', 'node_modules', 'target'} & set(relative.parts)
         bundle.extractall(folder)
     package, = folder.iterdir()
-    manifest = json.loads((package/'manifest.json').read_text(encoding='utf-8'))
+    assert not (package/'manifest.json').exists()
     assert (package/'使用说明.md').is_file()
     assert (package/'relay.config.json').is_file()
     assert not (package/'docs').exists()
     assert not (package/'examples').exists()
     assert {p.name for p in (package/'scripts').iterdir()} == {'Open-Relay.ps1'}
-    for entry in manifest['files']:
-        file = package/entry['path']
-        assert file.stat().st_size == entry['size']
-        assert hashlib.sha256(file.read_bytes()).hexdigest() == entry['sha256']
-    packages = json.loads((package/'third-party/dependencies.json').read_text(encoding='utf-8'))
-    assert packages
-    assert {p.name for p in (package/'third-party').iterdir()} == {'dependencies.json', 'LICENSES.txt'}
-    notices = (package/'third-party/LICENSES.txt').read_bytes()
-    for dependency in packages:
-        for original in dependency['licenseFiles']:
-            data = notices[original['offset']:original['offset'] + original['size']]
-            assert len(data) == original['size']
-            assert hashlib.sha256(data).hexdigest() == original['sha256']
+    assert not (package/'LICENSES.txt').exists()
+    assert not (package/'third-party').exists()
+    assert not (package/'dependencies.json').exists()
+    with archive.open('rb') as stream:
+        assert hashlib.file_digest(stream, 'sha256').hexdigest() == archive.with_suffix('.zip.sha256').read_text().split()[0]
     (package/'relay.config.json').write_text(json.dumps({'port': port}), encoding='utf-8')
     command = ['powershell.exe', '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(package/'scripts/Open-Relay.ps1'), '-NoBrowser']
     def launch(timeout):
@@ -194,7 +186,7 @@ with tempfile.TemporaryDirectory(prefix='portable smoke 空格 ', dir=ROOT/'.cac
             pass
         else:
             raise AssertionError('Listener remained available after shutdown')
-        report = {'archive': archive.name, 'verifiedFiles': len(manifest['files']), 'emptyAccounts': True, 'emptyKeysOnFirstStart': True, 'optionalModelsAndPermanentKey': True, 'anonymousLocalConsole': True, 'clientKeyRequired': True, 'repeatLaunchReusedPid': True, 'pathWithSpacesAndUnicode': True, 'modelRequests': 0, 'desktopControlsReportMissingInstallation': True, 'gracefulServiceStop': True, 'keyGroupMoveRevokeAndDelete': True, 'accountDeleteBothSources': True, 'responsesEndpointAuthAndValidation': True, 'minimalPackageLayout': True, 'portFromConfig': True, 'maxOutputTokensIgnored': True}
+        report = {'archive': archive.name, 'verifiedFiles': len(bundle.namelist()), 'emptyAccounts': True, 'emptyKeysOnFirstStart': True, 'optionalModelsAndPermanentKey': True, 'anonymousLocalConsole': True, 'clientKeyRequired': True, 'repeatLaunchReusedPid': True, 'pathWithSpacesAndUnicode': True, 'modelRequests': 0, 'desktopControlsReportMissingInstallation': True, 'gracefulServiceStop': True, 'keyGroupMoveRevokeAndDelete': True, 'accountDeleteBothSources': True, 'responsesEndpointAuthAndValidation': True, 'minimalPackageLayout': True, 'portFromConfig': True, 'maxOutputTokensIgnored': True}
         (ROOT/'.cache/portable-validation.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
         print(json.dumps(report, indent=2))
     finally:

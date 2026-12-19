@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 账户管理 | `?view=accounts`，或直接打开根路径 | 搜索、状态筛选、分页、所属分组、接入开关、实例操作 |
 | 账户详情 | `?view=accounts&account=<id>&section=login` | 登录与凭据；`section=access` 为接入与调度；`section=advanced` 为高级能力 |
-| 分组管理 | `?view=groups` | 成员、容量、分组编辑、启用状态、调度检查 |
+| 分组管理 | `?view=groups&group=<id>` | 左侧菜单切换分组，默认展示关联密钥，每个密钥一行。`panel=members` 查看组内账户并批量调整成员 |
 | 客户端接入 | `?view=keys` | API 密钥；`tab=guide` 为接入地址、cURL/Python 示例和 WebSocket 说明 |
 | 请求监控 | `?view=requests` | 筛选请求记录和查看详情；`tab=queue` 为等待队列和取消等待 |
 | 用量统计 | `?view=statistics` | 模型请求与 Token 概览、缓存命中率、趋势、账户／密钥／模型排行、实时调度容量、带筛选跳转请求记录 |

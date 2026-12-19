@@ -39,3 +39,36 @@ test('same, missing and historical response models are displayed honestly', asyn
   await expect(cells.nth(2).locator('.record-response-model')).toHaveCount(0);
   await expect(cells.nth(3).locator('.record-response-model')).toHaveCount(0);
 });
+
+for (const width of [1440, 390]) {
+  test(`request history shows the saved mapping separately from upstream model changes at ${width}px`, async ({ page }, info) => {
+    await page.setViewportSize({width, height: 1000});
+    const state = await mockConsole(page);
+    const first = state.records[0];
+    Object.assign(first, {originalModel: 'A', model: 'B', responseModel: 'B'});
+    state.records.push(
+      { ...first, id: 'rerouted', originalModel: 'client-alias', model: 'vendor/target', responseModel: 'vendor/actual', serviceTier: 'priority' },
+      { ...first, id: 'direct', originalModel: null, responseModel: 'actual' },
+      { ...first, id: 'pending', status: 'queued', responseModel: null },
+    );
+    state.data.operations.modelMappings = [{source:'A', target:'different'}];
+    await page.goto('/?view=requests');
+    const cells = page.locator('.record-model');
+    await expect(cells.nth(0).locator('strong')).toHaveText('A → B');
+    await expect(cells.nth(0).locator('.record-response-model')).toHaveCount(0);
+    await expect(cells.nth(1).locator('strong')).toHaveText('client-alias → vendor/target');
+    await expect(cells.nth(1).locator('.record-fast-mode')).toBeVisible();
+    await expect(cells.nth(1).locator('.record-response-model')).toHaveText('实际响应模型：vendor/actual');
+    await expect(cells.nth(2).locator('strong')).toHaveText('B');
+    await expect(cells.nth(3).locator('strong')).toHaveText('A → B');
+    await cells.nth(1).screenshot({path: info.outputPath('mapping-cell.png')});
+    await page.getByRole('button', {name: '查看请求详情 rerouted', exact: true}).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.locator('.request-detail-heading')).toContainText('client-alias → vendor/target');
+    const field = (label: string) => dialog.locator('.request-fields > div').filter({has: page.getByText(label,{exact:true})}).locator('dd');
+    await expect(field('原始请求模型')).toHaveText('client-alias');
+    await expect(field('映射后模型')).toHaveText('vendor/target');
+    await expect(field('实际响应模型')).toHaveText('vendor/actual');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  });
+}

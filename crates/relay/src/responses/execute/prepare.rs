@@ -1,7 +1,7 @@
 //! Validate the owned history and settings before starting or resuming a turn.
 use super::super::{
     Request, compaction, continuation, invalid, native_compaction_requires_transport, reuse,
-    service_tier, tool_catalog,
+    service_tier,
 };
 use super::PreparedTurn;
 use crate::{
@@ -119,26 +119,31 @@ pub(super) async fn prepare_turn(
         }
     };
     let cwd = directory.as_deref().unwrap_or(cwd);
-    let mut params =
-        crate::native_session::thread_params(provider, cwd, request.dynamic_tools(), None)?;
-    request.apply_thread(&mut params);
-    if tracker.is_some() {
-        params["config"]["thread_unload_delay_secs"] = json!(0);
-    }
-    if request.tool_choice != "none"
-        && request
-            .tools
-            .iter()
-            .any(|t| t["type"] == "image_generation")
-    {
-        params["config"]["features.image_generation"] = json!(true);
-    }
+    // Validate provider policy on every route. Only new threads register tools.
+    let dynamic = if retained_thread.is_none() {
+        request.dynamic_tools()
+    } else {
+        Vec::new()
+    };
+    let mut params = crate::native_session::thread_params(provider, cwd, dynamic, None)?;
     let thread = if let Some(thread) = retained_thread {
         if let Some(timing) = &mut timing {
             timing.reused_thread = true;
         }
         thread
     } else {
+        request.apply_thread(&mut params);
+        if tracker.is_some() {
+            params["config"]["thread_unload_delay_secs"] = json!(0);
+        }
+        if request.tool_choice != "none"
+            && request
+                .tools
+                .iter()
+                .any(|t| t["type"] == "image_generation")
+        {
+            params["config"]["features.image_generation"] = json!(true);
+        }
         let started = rpc.start_responses_thread(params).await?;
         crate::native_session::verify_policy(&started, provider)?;
         default_effort = started["reasoningEffort"].as_str().map(str::to_owned);
@@ -162,18 +167,15 @@ pub(super) async fn prepare_turn(
     if let Some(timing) = &mut timing {
         timing.mark("thread_start");
     }
-    let mut items = tool_catalog::native_input(
-        history,
-        request.tool_choice == "none",
-        &request.tools,
-        offset,
-    );
-    items.extend(rpc.location_search_item(&request.tools, request.tool_choice == "none"));
-    if resumed_waiting.is_none() {
-        compaction::inject(rpc, &thread, items).await?;
-    }
+    let injection = if resumed_waiting.is_none() {
+        let mut items = request.native_input(history, offset);
+        items.extend(rpc.location_search_item(&request.tools, request.tool_choice == "none"));
+        compaction::inject(rpc, &thread, items).await?
+    } else {
+        Default::default()
+    };
     if let Some(timing) = &mut timing {
-        timing.mark("history_injection");
+        timing.mark_history(injection.items, injection.batches, injection.rpc_time);
     }
     turn_params["threadId"] = json!(thread);
     if let Some(timing) = &mut timing {

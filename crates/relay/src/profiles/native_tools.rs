@@ -62,7 +62,7 @@ impl Profiles {
                 "此 Key 还需授权执行官方工具的文本模型。",
             ));
         }
-        let installation = crate::installation::read_with_refresh().await?;
+        let installation = crate::installation::read_for_reuse().await?;
         let proxy = self.account_proxy(job.account);
         let key = warm::digest(
             &json!({"kind":"native-standalone-tools-v1","key":job.access.key_id,"group":job.access.group_id,
@@ -92,7 +92,7 @@ impl Profiles {
         let _session = tokio::select! {_=cancel.cancelled()=>return Err(cancelled()),guard=gate.lock_owned()=>guard};
         let (slot, mut worker) = tokio::select! {
             _=cancel.cancelled()=>return Err(cancelled()),
-            selected=self.shared_response_slot(job.account,ops.account_concurrency(job.account)?,&key,bytes,|backend| {
+            selected=self.shared_response_slot(job.account,ops.account_concurrency(job.account)?,&key,bytes,None,&installation,|backend| {
                 Ok(backend.response_worker.lock().unwrap().as_ref().and_then(|s|s.tool_session.as_ref())
                     .is_some_and(|s|request::context_continues(&s.context,&request.context)))
             })=>selected?,
@@ -110,6 +110,11 @@ impl Profiles {
                         })
                 })
         });
+        let reuse = reuse && worker.as_ref().unwrap().alive().await;
+        crate::installation::check_worker(
+            &installation,
+            worker.as_ref().filter(|_| reuse).map(|b| &b.installation),
+        )?;
         let bound_native = request
             .binding
             .as_ref()
@@ -122,6 +127,7 @@ impl Profiles {
         }
         if !reuse {
             if let Some(old) = worker.as_ref() {
+                crate::installation::check_replacement(&installation).await?;
                 old.stop().await?;
             }
             *worker = None;

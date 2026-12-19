@@ -251,7 +251,7 @@ for (const source of ['cell', 'expanded'] as const) {
     await expect(cell).toContainText('使用率 100.0%');
     await expect(panel).toContainText('已用 100.0%');
     // No overview response after the initial load can update the shared quota.
-    await page.route('**/api/overview', async () => {});
+    await page.route('**/api/overview?view=accounts', async () => {});
     await (source === 'cell' ? cell : panel).getByRole('button', { name: '重置卡：2 张', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: '重置卡', exact: true });
     await dialog.getByRole('button', { name: '使用', exact: true }).click();

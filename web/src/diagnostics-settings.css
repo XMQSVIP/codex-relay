@@ -6,28 +6,9 @@
   --environment-gap: 24px;
 }
 
-.environment-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 24px;
-}
-
-.environment-heading h2 {
-  font-size: 22px;
-  letter-spacing: -0.4px;
-}
-
-.environment-heading p {
-  margin-top: 5px;
-  color: var(--muted);
-  font-size: 13px;
-}
-
-.environment-heading .text-button {
-  flex-shrink: 0;
-  min-height: 44px;
+.runtime-settings {
+  container-type: inline-size;
+  border-top: 1px solid var(--line);
 }
 
 .environment-layout {
@@ -55,6 +36,51 @@
 .environment-section-heading > div {
   flex: 1;
   min-width: 0;
+}
+
+.environment-section-heading > .runtime-check-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex: 0 0 auto;
+  gap: 12px;
+}
+
+.runtime-check-time {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 2px 6px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+@container (max-width: 740px) {
+  .runtime-check-time {
+    flex-direction: column;
+    text-align: right;
+  }
+}
+
+@container (max-width: 580px) {
+  .runtime-settings .environment-section-heading {
+    flex-wrap: wrap;
+  }
+
+  .environment-section-heading > .runtime-check-actions {
+    flex-basis: 100%;
+    flex-wrap: wrap;
+    justify-content: space-between;
+  }
+
+  .runtime-check-time {
+    text-align: left;
+  }
+
+  .runtime-check-actions .button:only-child {
+    width: 100%;
+  }
 }
 
 .environment-section-heading h2 {
@@ -153,19 +179,20 @@
 }
 
 .runtime-mode-row {
-  display: grid;
-  grid-template-columns: 160px minmax(0, 1fr);
-  align-items: end;
-  gap: 20px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
 }
 
-.runtime-mode-row select {
-  width: 100%;
+.runtime-mode-row .compact-select {
+  flex: 0 1 218px;
+  align-self: center;
 }
 
 .runtime-mode-row > .helper {
+  flex: 1 1 240px;
   margin: 0;
-  padding-block: 5px;
 }
 
 .runtime-path-field {
@@ -662,15 +689,6 @@
     gap: 4px;
   }
 
-  .runtime-mode-row {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 8px;
-  }
-
-  .runtime-mode-row select {
-    max-width: 220px;
-  }
-
   .desktop-debug-actions {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -690,25 +708,9 @@
   .diagnostic-history {
     grid-column: 1 / -1;
   }
-
-  .runtime-mode-row {
-    grid-template-columns: 180px minmax(0, 1fr);
-    gap: 20px;
-  }
 }
 
 @media (max-width: 600px) {
-  .environment-heading {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 4px;
-    margin-bottom: 20px;
-  }
-
-  .environment-heading h2 {
-    font-size: 20px;
-  }
-
   .environment-section-heading {
     padding: 20px;
   }
@@ -722,29 +724,16 @@
     padding: 12px;
   }
 
-  .runtime-settings .environment-section-heading {
-    flex-wrap: wrap;
-  }
-
-  .runtime-settings .environment-section-heading .button {
-    width: 100%;
-  }
-
   .runtime-form {
     padding: 0 20px 16px;
   }
 
-  .runtime-mode-row,
   .environment-tools {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .runtime-mode-row {
-    gap: 8px;
-  }
-
-  .runtime-mode-row select {
-    max-width: none;
+  .runtime-mode-row .compact-select {
+    flex-basis: 100%;
   }
 
   .runtime-path-field input,

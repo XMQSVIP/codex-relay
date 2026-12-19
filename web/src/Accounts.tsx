@@ -4,7 +4,7 @@ import { useToast } from './Toast';
 import { useEffect, useId, useRef, useState } from 'react';
 import { ArrowRight, ChevronDown, LoaderCircle, Search, Settings2, ShieldCheck, Users } from 'lucide-react';
 import { api } from './api';
-import type { Account, AccountPolicy, AccountQuota, Group, Overview } from './api';
+import type { Account, AccountPolicy, AccountQuota, Group, AccountOverview } from './api';
 import { nativeAuthLabel } from './nativeAuth';
 import { CreateAccount } from './CreateAccount';
 import { DeleteAccount } from './DeleteAccount';
@@ -14,7 +14,7 @@ import { accountStatus } from './accountStatus';
 import { AccountInsights, useAccountMetrics, timestamp } from './AccountInsights';
 import { TokenCount } from './TokenCount';
 import './account-management.css';
-import { AccountQuotaCell } from './AccountQuota';
+import { AccountQuotaCell, useQuotaClock } from './AccountQuota';
 import { AccountSubscription, isApiAccount } from './AccountSubscription';
 import { AccountBatch } from './AccountBatch';
 import { AccountImport } from './AccountImport';
@@ -26,7 +26,7 @@ type Tone = 'neutral' | 'success' | 'warning' | 'blue';
 type Status = { label: string; detail: string; tone: Tone };
 type AccountAction = 'enable' | 'disable' | 'group';
 
-export function accountProxyLabel(policy: AccountPolicy, automatic: Overview['automaticProxy']) {
+export function accountProxyLabel(policy: AccountPolicy, automatic: AccountOverview['automaticProxy']) {
   const mode = policy.proxy?.mode ?? 'auto';
   if (mode === 'direct') return proxyModeLabel.direct;
   if (mode === 'custom') return `${proxyModeLabel.custom} · ${policy.proxy?.url ?? ''}`;
@@ -107,7 +107,7 @@ export function AccountSummary({ account, policy, group }: { account: Account; p
   </div>;
 }
 
-export function Accounts({ data, token, disabled, reload, onQuotaChange }: { data: Overview; token: string; disabled: boolean; reload: () => Promise<void>; onQuotaChange: (id: string, quota: AccountQuota) => void }) {
+export function Accounts({ data, token, disabled, reload, onQuotaChange }: { data: AccountOverview; token: string; disabled: boolean; reload: () => Promise<void>; onQuotaChange: (id: string, quota: AccountQuota) => void }) {
   const prefix = useId();
   const [query, setQuery] = useQueryState('q', '');
   const [filter, setFilter] = useQueryState('state', 'all');
@@ -140,6 +140,7 @@ export function Accounts({ data, token, disabled, reload, onQuotaChange }: { dat
   const pages = Math.max(1, Math.ceil(visible.length / 20));
   const currentPage = Math.min(page, pages);
   const pageAccounts = visible.slice((currentPage - 1) * 20, currentPage * 20);
+  const quotaNow = useQuotaClock(pageAccounts.map(account => policies.get(account.id)?.quota));
   const selectedOnPage = pageAccounts.filter(account => selected.includes(account.id)).length;
   const selectPage = useRef<HTMLInputElement>(null);
   useEffect(() => {
@@ -239,7 +240,7 @@ export function Accounts({ data, token, disabled, reload, onQuotaChange }: { dat
 
               </div>
             </div>
-            <div className="account-control-cell account-quota-cell" aria-label={`${account.name}的周期用量`}><span className="account-column-label">周期用量</span><AccountQuotaCell id={account.id} token={token} configured={!!policy?.route} quota={policy?.quota} apiAccount={isApiAccount(account, policy)} onQuotaChange={quota => onQuotaChange(account.id, quota)} /></div>
+            <div className="account-control-cell account-quota-cell" aria-label={`${account.name}的周期用量`}><span className="account-column-label">周期用量</span><AccountQuotaCell now={quotaNow} id={account.id} token={token} configured={!!policy?.route} quota={policy?.quota} apiAccount={isApiAccount(account, policy)} onQuotaChange={quota => onQuotaChange(account.id, quota)} /></div>
             <div className="account-control-cell account-subscription-cell" aria-label={`${account.name}的订阅类型`}><span className="account-column-label">订阅</span><AccountSubscription key={`${account.id}:${policy?.route?.auth}:${policy?.route?.baseUrl}`} account={account} policy={policy} token={token} reload={reload} /></div>
             <div className="account-group-cell"><span className="account-column-label">所属分组</span>
                 {!desktop && policy ? <div className="account-group-control">
@@ -253,9 +254,9 @@ export function Accounts({ data, token, disabled, reload, onQuotaChange }: { dat
               <span className="account-column-label">接入状态</span>
               <StatusBadge status={access} />
               {!desktop ? <AccountActivationSwitch name={account.name} enabled={accountEnabled} pending={accessPending} disabled={unavailable || !policy || !data.operations.storageHealthy || !accountEnabled && !canEnable} describedBy={access.label !== '可调度' ? `${prefix}-${account.id}-activation-hint` : undefined} onChange={value => void run(account, value ? 'enable' : 'disable')} /> : null}
-              <AccountActivationHelp account={account} configured={!!policy?.route} installationReady={!!data.installation} />
+              <AccountActivationHelp account={account} configured={!!policy?.route} installationReady={data.installationReady} />
               {access.label !== '可调度' ? <p id={`${prefix}-${account.id}-activation-hint`}>{access.detail}</p> : null}{!desktop && policy ? <a className="account-action-hint account-proxy-summary" href={`${accountSettingsUrl(account, 'access')}#account-proxy`} aria-label={`${account.name}的代理设置`} title={accountProxyLabel(policy, data.automaticProxy)}>代理：{accountProxyLabel(policy, data.automaticProxy)}{policy.proxyStatus && policy.proxyStatus.state !== 'applied' ? ` · ${proxyStatusLabel[policy.proxyStatus.state]}` : ''}</a> : null}
-              {!desktop && account.source !== 'api-key' && !!policy?.route && !live && !data.installation ? <a href="?view=settings&tab=diagnostics" className="account-action-hint">先检测原生安装</a> : null}
+              {!desktop && account.source !== 'api-key' && !!policy?.route && !live && !data.installationReady ? <a href="?view=settings&tab=diagnostics" className="account-action-hint">先检测原生安装</a> : null}
             </div>
             <div className="account-control-cell account-concurrency-cell">
               <span className="account-column-label">账户并发</span>
