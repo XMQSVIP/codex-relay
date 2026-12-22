@@ -27,6 +27,8 @@ Rust 构建、Clippy 和测试通过 `node scripts/cargo-with-memory.mjs <cargo 
 
 默认可用内存低于 3 GiB 或检测失败时使用一个构建任务，3–6 GiB 最多两个，高于 6 GiB 沿用原并发设置。限制生效时还会取 CPU 数和用户指定的更低并发值，命令行优先于 `CARGO_BUILD_JOBS`。Windows 同时检查物理内存和虚拟内存余量。`BRIDGE_BUILD_MIN_FREE_GIB` 可调整双任务起点，超过该值的两倍后不再限制。构建并发限制不改变测试二进制内部的线程数。
 
+macOS 构建检查使用 Node.js 的 `process.availableMemory()`，包含空闲、非活跃和可清理内存（见 [libuv 的 macOS 实现](https://github.com/libuv/libuv/blob/v1.52.1/src/unix/darwin.c)），并取系统报告的进程内存上限作为约束。不再用仅包含完全空闲页的 `os.freemem()` 压低结果；检测异常仍按单任务处理。
+
 ## 日常检查与构建复用
 
 日常开发以本次任务实际改动为范围，运行对应快速入口和相关回归；工作区其他任务遗留的修改不自动纳入。快速检查不代替业务回归：

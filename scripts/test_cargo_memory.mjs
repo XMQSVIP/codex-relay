@@ -105,3 +105,37 @@ test('Unix considers process limits and failed memory detection is conservative'
     assert.equal(readAvailableMemory({ system: 'win32', free: () => 16 * GIB, available: () => 16 * GIB, execute }), null);
   }
 });
+
+test('macOS counts reclaimable memory instead of capping it at completely free RAM', () => {
+  const memory = readAvailableMemory({ system: 'darwin', free: () => {
+    throw new Error('macOS must not use the free-only reading');
+  }, available: () => 4 * GIB, constrained: () => 0 });
+  assert.equal(memory, 4 * GIB);
+  assert.equal(cargoPlan(['build'], memory).jobs, 2);
+  assert.equal(readAvailableMemory({ system: 'darwin', free: () => 0.1 * GIB,
+    available: () => 8 * GIB, constrained: () => 0 }), 8 * GIB);
+});
+
+test('macOS respects smaller available readings and OS process constraints', () => {
+  for (const [available, constrained, expected] of [
+    [8 * GIB, 2 * GIB, 2 * GIB], [2 * GIB, 8 * GIB, 2 * GIB],
+    [2 * GIB, 0, 2 * GIB],
+  ]) {
+    const memory = readAvailableMemory({ system: 'darwin', available: () => available,
+      constrained: () => constrained });
+    assert.equal(memory, expected);
+    assert.equal(cargoPlan(['build'], memory).jobs, 1);
+  }
+});
+
+test('invalid or unavailable macOS readings retain the single-job fallback', () => {
+  const fail = () => { throw new Error('unavailable'); };
+  for (const available of [() => 0, () => -1, () => NaN, () => Infinity, fail]) {
+    const memory = readAvailableMemory({ system: 'darwin', available, constrained: () => 0 });
+    assert.equal(memory, null);
+    assert.equal(cargoPlan(['build'], memory).jobs, 1);
+  }
+  for (const constrained of [() => -1, () => NaN, () => Infinity, fail]) {
+    assert.equal(readAvailableMemory({ system: 'darwin', available: () => 8 * GIB, constrained }), null);
+  }
+});

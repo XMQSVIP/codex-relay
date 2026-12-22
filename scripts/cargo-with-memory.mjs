@@ -19,9 +19,18 @@ export function cargoCommand(args) {
 
 export function readAvailableMemory({
   system = platform(), free = freemem, available = () => process.availableMemory(), execute = execFileSync,
+  constrained = () => process.constrainedMemory(),
 } = {}) {
   try {
-    const values = [free(), available()];
+    // On macOS libuv's available memory includes inactive and purgeable pages.
+    // Capping it with freemem() would discard that reclaimable memory.
+    const values = system === 'darwin' ? [available()] : [free(), available()];
+    if (system === 'darwin') {
+      const limit = constrained();
+      if (!Number.isFinite(limit) || limit < 0) return null;
+      // Zero means the OS does not report a process constraint.
+      if (limit > 0) values.push(limit);
+    }
     if (system === 'win32') {
       // Include virtual-memory headroom: free RAM alone can miss Windows allocation failures.
       const output = execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
