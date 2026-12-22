@@ -26,6 +26,31 @@ const planNames: Record<string, string> = {
   enterprisecbpusagebased: 'Enterprise CBP Usage Based',
 };
 
+const subscriptionErrors: Record<string, string> = {
+  SUBSCRIPTION_TIMEOUT: '订阅查询超时（当前限时 20 秒）。',
+  SUBSCRIPTION_NETWORK: '订阅接口连接或传输失败，请检查网络和账户代理。',
+  SUBSCRIPTION_TOO_LARGE: '订阅接口返回的数据超过 64 KiB。',
+  SUBSCRIPTION_INVALID_JSON: '订阅接口返回的数据不是有效的 JSON。',
+  SUBSCRIPTION_INVALID_DATE: '订阅周期日期缺失或无效。',
+  SUBSCRIPTION_PERIOD_UNCONFIRMED: '上游仅返回了已结束的订阅周期。',
+  SUBSCRIPTION_UNAVAILABLE: '暂时无法获取有效的订阅信息。',
+  RPC_TIMEOUT: '本机 Codex 响应超时。',
+  RPC_CLOSED: '与本机 Codex 的连接已断开。',
+  BACKEND_START: '本机 Codex 启动失败。',
+  BACKEND_SPAWN: '无法创建本机 Codex 进程。',
+  IO_ERROR: '本地读写或进程操作失败。',
+  OAUTH_NOT_SIGNED_IN: '账户尚未登录。',
+  LOCATION_PROXY: '账户代理配置不可用。',
+};
+
+function subscriptionFailure(code: string) {
+  const status = /^SUBSCRIPTION_HTTP_(\d{3})$/.exec(code)?.[1];
+  if (status) return `订阅接口返回 HTTP ${status}。`;
+  return Object.hasOwn(subscriptionErrors, code)
+    ? subscriptionErrors[code]
+    : `订阅查询失败（${code}）。`;
+}
+
 export function isApiAccount(account: Account, policy?: AccountPolicy) {
   const auth = policy?.route?.auth;
   return (
@@ -176,7 +201,11 @@ export function AccountSubscription({
           ) : null}
           {stale && !awaitingInitial ? (
             <p role="status" className="helper">
-              暂时无法确认最新订阅信息，已有结果仍保留；{retryHint}
+              {subscription?.errorCode
+                ? subscriptionFailure(subscription.errorCode)
+                : '暂时无法确认最新订阅信息。'}
+              {expires ? '已保留上次查询结果。' : null}
+              {retryHint}
             </p>
           ) : null}
           {error ? (

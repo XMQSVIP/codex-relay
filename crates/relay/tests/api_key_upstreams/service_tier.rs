@@ -63,7 +63,7 @@ async fn actual_service_tier_is_reported_independently_of_forced_fast_mode() {
                     .iter()
                     .find(|row| row["id"] == request_id)
                     .unwrap();
-                assert_eq!(row["serviceTier"], "priority");
+                assert_eq!(row["serviceTier"], "fast");
                 assert_eq!(
                     row["responseServiceTier"], expected,
                     "{transport} {path} streaming={streaming}"
@@ -92,7 +92,14 @@ async fn fast_key_overrides_tiers_on_http_and_websocket_upstreams() {
                 .await;
             assert_eq!(status, StatusCode::OK, "{body}");
             for path in ["/v1/responses", "/v1/responses/compact"] {
-                for tier in [None, Some("auto"), Some("default"), Some("flex")] {
+                for tier in [
+                    None,
+                    Some("auto"),
+                    Some("default"),
+                    Some("flex"),
+                    Some("priority"),
+                    Some("fast"),
+                ] {
                     let mut request = json!({"model":"test-model","input":"hello","metadata":{"service_tier":"nested"}});
                     if let Some(tier) = tier {
                         request["service_tier"] = json!(tier);
@@ -104,11 +111,7 @@ async fn fast_key_overrides_tiers_on_http_and_websocket_upstreams() {
                             .unwrap();
                     assert_eq!(
                         captured["service_tier"],
-                        if enabled {
-                            json!("priority")
-                        } else {
-                            json!(tier)
-                        }
+                        if enabled { json!("fast") } else { json!(tier) }
                     );
                     assert_eq!(captured["metadata"]["service_tier"], "nested");
                     let records = f.state.operations.statistics(Default::default()).unwrap();
@@ -177,7 +180,7 @@ async fn downstream_websocket_uses_latest_fast_key_setting_per_turn() {
             serde_json::from_slice(&f.upstream.calls.lock().unwrap().last().unwrap().2).unwrap();
         assert_eq!(
             captured["service_tier"],
-            if enabled { "priority" } else { "default" }
+            if enabled { "fast" } else { "default" }
         );
         let records = f.state.operations.statistics(Default::default()).unwrap();
         assert_eq!(

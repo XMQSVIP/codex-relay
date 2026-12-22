@@ -153,13 +153,23 @@ fn parse(value: &Value) -> Result<Reading> {
     })
 }
 
+const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+fn transport_error(error: reqwest::Error) -> Error {
+    if error.is_timeout() {
+        Error::new("SUBSCRIPTION_TIMEOUT", "订阅查询超时。")
+    } else {
+        Error::new("SUBSCRIPTION_NETWORK", "订阅接口连接或传输失败。")
+    }
+}
+
 async fn fetch_subscription(
     client: &reqwest::Client,
     base: &str,
     token: &str,
     account: &str,
 ) -> Result<Reading> {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(QUERY_TIMEOUT, async {
         let mut url = url::Url::parse(base).map_err(|_| invalid())?;
         if !matches!(url.scheme(), "http" | "https")
             || !url.username().is_empty()
@@ -182,6 +192,8 @@ async fn fetch_subscription(
         let origin = url.origin().ascii_serialization();
         let mut response = client
             .get(url)
+            // Override the shared proxy client’s shorter request deadline.
+            .timeout(QUERY_TIMEOUT)
             .bearer_auth(token)
             .header("ChatGPT-Account-Id", account)
             .header("Accept", "application/json")
@@ -189,22 +201,29 @@ async fn fetch_subscription(
             .header("Referer", format!("{origin}/"))
             .send()
             .await
-            .map_err(|_| invalid())?;
+            .map_err(transport_error)?;
         if !response.status().is_success() {
-            return Err(invalid());
+            return Err(Error::new(
+                &format!("SUBSCRIPTION_HTTP_{}", response.status().as_u16()),
+                "订阅接口返回非成功状态。",
+            ));
         }
         const LIMIT: usize = 64 * 1024;
+        let too_large = || Error::new("SUBSCRIPTION_TOO_LARGE", "订阅响应超过 64 KiB。");
         if response.content_length().is_some_and(|n| n > LIMIT as u64) {
-            return Err(invalid());
+            return Err(too_large());
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| invalid())? {
+        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
             if bytes.len().saturating_add(chunk.len()) > LIMIT {
-                return Err(invalid());
+                return Err(too_large());
             }
             bytes.extend_from_slice(&chunk);
         }
-        parse(&serde_json::from_slice(&bytes).map_err(|_| invalid())?)
+        let value = serde_json::from_slice(&bytes)
+            .map_err(|_| Error::new("SUBSCRIPTION_INVALID_JSON", "订阅响应不是有效的 JSON。"))?;
+        parse(&value)
+            .map_err(|_| Error::new("SUBSCRIPTION_INVALID_DATE", "订阅周期日期缺失或无效。"))
     })
     .await
     .map_err(|_| Error::new("SUBSCRIPTION_TIMEOUT", "订阅查询超时。"))?
@@ -263,7 +282,7 @@ mod tests {
                 )
                     .into_response(),
                 "/slow/backend-api/subscriptions" => {
-                    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(25)).await;
                     "{}".into_response()
                 }
                 _ => (StatusCode::UNAUTHORIZED, "SYNTHETIC_SECRET").into_response(),
@@ -314,7 +333,14 @@ mod tests {
             .await
             .is_ok()
         );
-        for path in ["large", "chunked", "redirect", "error", "slow"] {
+        for (path, expected) in [
+            ("large", "SUBSCRIPTION_TOO_LARGE"),
+            ("chunked", "SUBSCRIPTION_TOO_LARGE"),
+            ("redirect", "SUBSCRIPTION_HTTP_302"),
+            ("error", "SUBSCRIPTION_HTTP_401"),
+            ("slow", "SUBSCRIPTION_TIMEOUT"),
+        ] {
+            let started = tokio::time::Instant::now();
             let error = fetch_subscription(
                 &client,
                 &format!("{base}/{path}/backend-api"),
@@ -323,6 +349,10 @@ mod tests {
             )
             .await
             .unwrap_err();
+            assert_eq!(error.code, expected);
+            if path == "slow" {
+                assert!(started.elapsed() >= std::time::Duration::from_secs(20));
+            }
             assert!(
                 !serde_json::to_string(&error)
                     .unwrap()

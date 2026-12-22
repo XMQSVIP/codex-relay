@@ -19,6 +19,7 @@ test('newly authenticated accounts show subscription progress and dates arrive t
   await page.clock.fastForward(4_000);
   await expect(cell).toContainText('稍后重试');
   await cell.getByRole('button').click();
+  await expect(page.getByRole('dialog')).toContainText('订阅查询超时（当前限时 20 秒）');
   await expect(page.getByRole('dialog', { name: '订阅详情' })).toContainText('自动重试');
   await expect(page.getByRole('dialog', { name: '订阅详情' })).not.toContainText('一天后');
   await page.keyboard.press('Escape');
@@ -86,12 +87,12 @@ test('subscription column fits desktop and card layouts in both themes', async (
 test('subscription dates are cached, accessible and refreshed only on demand', async ({ page }, testInfo) => {
   const { data } = await mockConsole(page, { count: 3 });
   const account = data.accounts[0];
-  account.subscription = { status: 'stale', planType: 'pro', expiresAt: Date.UTC(2030, 10, 20, 12), willRenew: true, lastAttemptAt: Date.now() };
+  account.subscription = { status: 'stale', errorCode: 'SUBSCRIPTION_HTTP_403', planType: 'pro', expiresAt: Date.UTC(2030, 10, 20, 12), willRenew: true, lastAttemptAt: Date.now() };
   data.operations.accounts[1].route!.auth = 'native-api-key';
   let refreshes = 0;
   await page.route(`**/api/accounts/${account.id}/subscription/refresh`, async route => {
     refreshes++;
-    account.subscription = { ...account.subscription!, status: 'current', expiresAt: Date.UTC(2030, 11, 20, 12) };
+    account.subscription = { ...account.subscription!, status: 'current', errorCode: null, expiresAt: Date.UTC(2030, 11, 20, 12) };
     await route.fulfill({ json: account.subscription });
   });
   await page.goto('/?view=accounts');
@@ -105,9 +106,11 @@ test('subscription dates are cached, accessible and refreshed only on demand', a
   await trigger.focus(); await page.keyboard.press('Enter');
   await expect(page.getByRole('dialog', { name: '订阅详情' })).toBeVisible();
   await expect(page.getByRole('dialog')).toContainText('自动续费');
+  await expect(page.getByRole('dialog')).toContainText('订阅接口返回 HTTP 403');
   await page.screenshot({ path: testInfo.outputPath('subscription-details.png'), fullPage: true });
   await page.getByRole('button', { name: '刷新订阅', exact: true }).click();
   await expect(cell.locator('.subscription-date > span')).toHaveText(['到期', '2030-12-20']);
+  await expect(page.getByRole('dialog')).not.toContainText('HTTP 403');
   expect(refreshes).toBe(1);
   await page.keyboard.press('Escape');
   await expect(trigger).toBeFocused();

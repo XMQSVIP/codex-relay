@@ -34,7 +34,7 @@ with client.responses.stream(model="<模型名>", input="写一段介绍", store
 
 ### API Key 直连行为
 
-直连路径保留 `context_management`、`include`、`parallel_tool_calls`、`prompt_cache_key`、`max_output_tokens`、`client_metadata` 和工具定义等字段，不应用下文的原生忽略或 custom 函数转换规则。参数是否被接受以及具体效果由上游决定；调用方 Key 的明确策略仍可能覆盖参数，例如开启快速模式时将 `service_tier` 设为 `priority`。保留字段语义不代表 HTTP 字节级透传：入口会解压和重新序列化 JSON，认证使用选中账户的上游密钥，浏览器 Cookie 不转发。
+直连路径保留 `context_management`、`include`、`parallel_tool_calls`、`prompt_cache_key`、`max_output_tokens`、`client_metadata` 和工具定义等字段，不应用下文的原生忽略或 custom 函数转换规则。参数是否被接受以及具体效果由上游决定；调用方 Key 的明确策略仍可能覆盖参数，例如开启快速模式时将 `service_tier` 设为 `fast`。保留字段语义不代表 HTTP 字节级透传：入口会解压和重新序列化 JSON，认证使用选中账户的上游密钥，浏览器 Cookie 不转发。
 
 默认 HTTP/SSE；WS 优先模式只用于 Responses 生成，`background=true` 使用 HTTP。WS 请求会去除传输控制字段 stream/background 并封装为 response.create；下游 WebSocket 的 type/stream_id/event_id 由桥接层处理。上游明确不支持 WS 握手时可在发送生成请求前回退 HTTP，认证失败、限流或发送后断线不会自动重放。独立 compact 和响应查询/删除始终使用 HTTP。
 
@@ -70,7 +70,7 @@ API Key 直连将上游 SSE 转给 WebSocket 客户端时，收到完成、未�
 
 SDK 调用 `responses.create(...)` 时可省略 `stream`，默认读取完整 JSON；需要流式响应时显式传 `stream=True`，或使用 `responses.stream(...)`。流式开关不改变 `reasoning.effort`；`high` 仍原样传给原生后端。请求记录中的“响应类型”保存实际采用的流式/非流式设置，原生 WebSocket 会话记为流式；没有该字段时显示“未知”。
 
-`text.format` 是对象，例如 `{"text":{"format":{"type":"json_object"},"verbosity":"low"}}`。省略 `format` 或传 `null` 时使用普通文本。`text.verbosity` 支持 `low/medium/high`，映射到原生 `model_verbosity`；`service_tier` 支持 `auto/default/flex/priority`，`auto` 沿用原生配置，其余在缓存优化开启时映射到原生 `serviceTierForTurn`，只作用于当前轮，避免改变后续独立请求的默认等级。关闭优化时使用原有 `serviceTier` 映射。这些设置真实传给原生后端，模型及提供方是否支持仍由上游决定；中转站不伪造实际计费等级。
+`text.format` 是对象，例如 `{"text":{"format":{"type":"json_object"},"verbosity":"low"}}`。省略 `format` 或传 `null` 时使用普通文本。`text.verbosity` 支持 `low/medium/high`，映射到原生 `model_verbosity`；`service_tier` 支持 `auto/default/flex/fast/priority`，`auto` 沿用原生配置，其余在缓存优化开启时映射到原生 `serviceTierForTurn`，只作用于当前轮，避免改变后续独立请求的默认等级。关闭优化时使用原有 `serviceTier` 映射。这些设置真实传给原生后端，模型及提供方是否支持仍由上游决定；中转站不伪造实际计费等级。
 
 `json_object` 是适配层模式：保留调用方 instructions，追加 JSON 对象输出指令，在收到完整原生消息后用 JSON 解析器校验。它不等于原生 JSON 解码模式，也不使用上游不接受的宽松 strict Schema。只返回合法 JSON 对象，不剥 Markdown、不改写答案；无效结果返回 `UPSTREAM_INVALID_RESPONSE`。SSE 保留事件协议，但正文在校验通过后整段发送，原生 commentary 不作为 JSON 正文发送；真实函数调用照常返回，调用方提交工具结果后再继续。普通文本和 `json_schema` 的流式行为不变。
 
@@ -216,7 +216,7 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 | `reasoning.context: "all_turns"` | 推理强度采用完整历史中最后一条 `configuration_update.reasoning.effort`，没有更新则使用顶层 `effort`；请求记录与原生轮次参数采用相同解析规则。普通请求仍优先使用显式顶层 `effort` |
 | `text.format.type=text/json_schema` | 普通输出 / 原生 `outputSchema`；Schema 最终由上游校验 |
 | `text.format.type=json_object` | 适配层指令与 JSON 对象校验；不提供逐 token 正文，不伪造原生 JSON mode |
-| `service_tier` | 支持 auto/default/flex/priority/ultrafast；default 使用标准速度、auto 继承原生配置。显式 ultrafast 在发送 turn 或回答工具回调前检查当前原生进程的模型目录；未声明时返回 SERVICE_TIER_UNAVAILABLE，不静默降速。目录声明不代替上游账户授权或实际计费等级 |
+| `service_tier` | 支持 auto/default/flex/fast/priority/ultrafast；default 使用标准速度、auto 继承原生配置。显式 ultrafast 在发送 turn 或回答工具回调前检查当前原生进程的模型目录；未声明时返回 SERVICE_TIER_UNAVAILABLE，不静默降速。目录声明不代替上游账户授权或实际计费等级 |
 | `stream`、`store`、`previous_response_id`、`metadata` | 中转站实现 SSE 和同一 WebSocket 内的历史续接；store=true 被忽略，响应返回 store=false；metadata 仅随响应返回 |
 | `tools`、`tool_choice` | 支持函数、命名空间、custom、客户端操作、搜索、生图和 input.additional_tools。auto/none 保持原语义。required 校验至少一次调用，指定工具时只注册唯一匹配项，未声明或有歧义时拒绝。未知选择仍回退 auto |
 | `web_search.search_context_size/filters/user_location/external_web_access` | 映射到独立原生线程：搜索上下文 low/medium/high、最多 100 个域名、approximate 位置及实时访问布尔值；false 使用 cached，默认 live。账户位置策略优先；参数改变会重建线程，避免继承旧限制。生图工具选项仍未映射 |
@@ -244,7 +244,7 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 
 `python scripts/probe_native_search_tiers.py` 使用隔离的官方 app-server、合成凭据和 localhost 上游，核对实际搜索请求中的域名、位置、上下文大小及实时访问设置，并检查下一个独立线程恢复默认值。测试目录专门声明 Ultrafast，以验证等级传递；不证明真实账户拥有权限或速度提升。成功运行产生 4 次合成模型请求和 2 次合成搜索请求，报告位于 `.cache/native-search-tiers.json`。
 
-管理 API 的账户能力目录保留模型 `serviceTiers` 和 `defaultServiceTier`，未知元数据返回 null，不虚构默认等级。前端类型由 `web/contracts/admin.ts` 推导，并由 `pnpm test:contracts` 验证真实 Rust 响应。调用方 Key 的强制快速模式仍按既有策略覆盖为 priority。
+管理 API 的账户能力目录保留模型 `serviceTiers` 和 `defaultServiceTier`，未知元数据返回 null，不虚构默认等级。前端类型由 `web/contracts/admin.ts` 推导，并由 `pnpm test:contracts` 验证真实 Rust 响应。调用方 Key 的强制快速模式仍按既有策略覆盖为 `fast`。直连原样发送，原生 turn 将 `fast` 转为 `priority`。本地模拟上游验证了 Codex 0.179.0 的 `serviceTierForTurn` 传入 `fast` 时会丢失等级，传入 `priority` 时可正确转发。
 
 工具结果支持可选 name/namespace，并校验其与对应 call_id 的身份一致。官方 code-mode 的具名 functions.exec notify() 补充输出按顺序保留，既不提前完成调用，也不重新打开已经完成的调用；普通最终结果仍须唯一匹配。
 

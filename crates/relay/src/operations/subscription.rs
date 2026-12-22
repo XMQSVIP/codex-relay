@@ -36,16 +36,21 @@ pub(crate) struct Snapshot {
 impl Snapshot {
     fn failed(&mut self, now: u64, code: &str) {
         let delay = if self.checked_at == 0
-            && matches!(
-                code,
-                "SUBSCRIPTION_TIMEOUT"
-                    | "SUBSCRIPTION_UNAVAILABLE"
-                    | "RPC_TIMEOUT"
-                    | "RPC_CLOSED"
-                    | "BACKEND_START"
-                    | "BACKEND_SPAWN"
-                    | "IO_ERROR"
-            ) {
+            && (code.starts_with("SUBSCRIPTION_HTTP_")
+                || matches!(
+                    code,
+                    "SUBSCRIPTION_TIMEOUT"
+                        | "SUBSCRIPTION_UNAVAILABLE"
+                        | "SUBSCRIPTION_NETWORK"
+                        | "SUBSCRIPTION_TOO_LARGE"
+                        | "SUBSCRIPTION_INVALID_JSON"
+                        | "SUBSCRIPTION_INVALID_DATE"
+                        | "RPC_TIMEOUT"
+                        | "RPC_CLOSED"
+                        | "BACKEND_START"
+                        | "BACKEND_SPAWN"
+                        | "IO_ERROR"
+                )) {
             let delay = [MANUAL_INTERVAL_MS, 5 * 60_000, 15 * 60_000]
                 .get(usize::from(self.initial_failures))
                 .copied()

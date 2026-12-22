@@ -730,6 +730,46 @@ async fn initializes_with_native_metadata_and_notifies_only_after_acknowledgment
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn startup_allows_slow_auth_refresh_without_replaying_initialize() {
+    let (rpc, mut frames) = test_rpc();
+    let info = NativeClientInfo {
+        name: "codex_desktop".into(),
+        title: "Codex Desktop".into(),
+        version: "0.179.0".into(),
+    };
+    let mut startup = Box::pin(rpc.initialize_on_start(&info));
+    assert!(futures_util::poll!(&mut startup).is_pending());
+    let request = frames.try_recv().unwrap();
+    assert_eq!(request["method"], "initialize");
+    tokio::time::advance(Duration::from_secs(35)).await;
+    assert!(futures_util::poll!(&mut startup).is_pending());
+    assert!(frames.try_recv().is_err());
+    rpc.receive(&json!({"id":request["id"],"result":{}}).to_string())
+        .unwrap();
+    startup.await.unwrap();
+    assert_eq!(frames.try_recv().unwrap()["method"], "initialized");
+
+    for (startup, seconds) in [(true, 60), (false, 15)] {
+        let (rpc, mut frames) = test_rpc();
+        let start = tokio::time::Instant::now();
+        let result = if startup {
+            rpc.initialize_on_start(&info).await
+        } else {
+            rpc.initialize(&info).await
+        };
+        let error = result.unwrap_err();
+        assert_eq!(error.code, "RPC_TIMEOUT");
+        assert_eq!(start.elapsed(), Duration::from_secs(seconds));
+        if startup {
+            assert!(error.message.contains("账户代理"));
+        }
+        assert_eq!(frames.try_recv().unwrap()["method"], "initialize");
+        assert!(frames.try_recv().is_err());
+        assert!(rpc.inner.pending.lock().unwrap().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn attestation_proof_is_private_and_preserves_callback_id() {
     let (rpc, mut messages) = test_rpc();

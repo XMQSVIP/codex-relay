@@ -497,7 +497,7 @@ async fn direct_json_reuses_original_wire_bytes_and_preserves_large_images_on_co
         assert_eq!(v["input"], input, "{mode}");
         assert_eq!(v["vendor"], 1.23);
         if mode == "fast" {
-            assert_eq!(v["service_tier"], "priority");
+            assert_eq!(v["service_tier"], "fast");
         }
         if mode == "websocket" {
             assert_eq!(target, "ws");

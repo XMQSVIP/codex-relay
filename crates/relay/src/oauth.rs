@@ -311,10 +311,21 @@ pub async fn native_credential(backend: &Backend) -> Result<Credential> {
             json!({"includeToken":true,"refreshToken":false}),
         )
         .await?;
+    credential_from_status(&status)
+}
+
+fn credential_from_status(status: &Value) -> Result<Credential> {
     if ![Some("chatgpt"), Some("chatgptAuthTokens")].contains(&status["authMethod"].as_str()) {
         return Err(Error::new(
             "OAUTH_NOT_SIGNED_IN",
             "该实例尚未完成原生 ChatGPT 登录。",
+        ));
+    }
+    // Codex may still report chatgpt after an unsuccessful refresh.
+    if status["authToken"].as_str().is_none_or(str::is_empty) {
+        return Err(Error::new(
+            "OAUTH_NOT_SIGNED_IN",
+            "原生 Codex 未返回可用的 ChatGPT 访问令牌。请检查账户代理和网络连接，若仍无法续期，请重新登录或导入最新凭据。",
         ));
     }
     parse(&json!({"accessToken":status["authToken"]}))
@@ -430,6 +441,21 @@ pub(crate) async fn provider_with_config(
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[test]
+    fn login_without_a_token_after_refresh_reports_an_auth_problem() {
+        for token in [Value::Null, json!("")] {
+            let status = json!({"authMethod":"chatgpt","authToken":token});
+            let error = credential_from_status(&status).err().unwrap();
+            assert_eq!(error.code, "OAUTH_NOT_SIGNED_IN");
+            assert!(error.message.contains("重新登录"));
+        }
+        let malformed = json!({"authMethod":"chatgpt","authToken":"malformed"});
+        assert_eq!(
+            credential_from_status(&malformed).err().unwrap().code,
+            "OAUTH_CREDENTIAL_INVALID"
+        );
+    }
 
     #[tokio::test]
     async fn external_login_requires_native_ack_without_a_status_query() {

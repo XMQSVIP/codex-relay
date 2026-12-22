@@ -246,11 +246,40 @@ impl Rpc {
     }
 
     pub async fn initialize(&self, client_info: &NativeClientInfo) -> Result<Value> {
+        self.initialize_with_timeout(client_info, Duration::from_secs(15))
+            .await
+    }
+
+    pub(crate) async fn initialize_on_start(
+        &self,
+        client_info: &NativeClientInfo,
+    ) -> Result<Value> {
+        // A new app-server may refresh credentials before reading its first stdio frame.
+        const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+        self.initialize_with_timeout(client_info, STARTUP_TIMEOUT)
+            .await
+            .map_err(|mut error| {
+                if error.code == "RPC_TIMEOUT" {
+                    error.message = format!(
+                        "原生后端启动超时，{} 秒内未收到 initialize 响应，未重发请求。请检查账户代理和网络连接，确认登录状态后再试。",
+                        STARTUP_TIMEOUT.as_secs()
+                    );
+                }
+                error
+            })
+    }
+
+    async fn initialize_with_timeout(
+        &self,
+        client_info: &NativeClientInfo,
+        timeout: Duration,
+    ) -> Result<Value> {
         let request_attestation = self.inner.attestation.lock().unwrap().is_some();
         let response = self
-            .request(
+            .request_timeout(
                 "initialize",
                 json!({"clientInfo":client_info,"capabilities":{"experimentalApi":true,"requestAttestation":request_attestation}}),
+                timeout,
             )
             .await?;
         self.inner

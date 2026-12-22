@@ -549,7 +549,7 @@ fn persistent_is_preserved_on_an_explicit_turn() {
 #[test]
 fn response_verbosity_and_service_tier_reach_native_parameters() {
     for verbosity in ["low", "medium", "high"] {
-        for tier in ["auto", "default", "flex", "priority", "ultrafast"] {
+        for tier in ["auto", "default", "flex", "fast", "priority", "ultrafast"] {
             let r = responses::Request::parse(json!({
                 "model":"m", "input":"hello", "text":{"verbosity":verbosity},
                 "service_tier":tier
@@ -571,7 +571,7 @@ fn response_verbosity_and_service_tier_reach_native_parameters() {
                 } else {
                     "serviceTierForTurn"
                 };
-                assert_eq!(turn[field], tier);
+                assert_eq!(turn[field], if tier == "fast" { "priority" } else { tier });
             }
         }
     }

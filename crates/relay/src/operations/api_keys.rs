@@ -100,7 +100,7 @@ impl ClientAccess {
         if self.fast_mode
             && let Some(object) = body.as_object_mut()
         {
-            object.insert("service_tier".into(), serde_json::json!("priority"));
+            object.insert("service_tier".into(), serde_json::json!("fast"));
             return true;
         }
         false
@@ -667,6 +667,7 @@ mod fast_mode_tests {
             Some(json!("auto")),
             Some(json!("flex")),
             Some(json!("priority")),
+            Some(json!("fast")),
         ] {
             let mut body = json!({"model":"m","input":"hello","metadata":{"service_tier":"flex"},"reasoning":{"effort":"high"}});
             if let Some(tier) = tier {
@@ -678,7 +679,7 @@ mod fast_mode_tests {
             assert_eq!(body, original);
             access.fast_mode = true;
             assert!(access.apply_fast_mode(&mut body));
-            assert_eq!(body["service_tier"], "priority");
+            assert_eq!(body["service_tier"], "fast");
             assert_eq!(body["metadata"], original["metadata"]);
             let request = crate::responses::Request::parse(body).unwrap();
             let mut turn = json!({});

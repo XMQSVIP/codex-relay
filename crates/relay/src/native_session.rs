@@ -222,6 +222,11 @@ async fn socket_session(
                                 }
                                 continue;
                             }
+                            for field in ["serviceTier", "serviceTierForTurn"] {
+                                if v["params"][field] == "fast" {
+                                    v["params"][field] = json!("priority");
+                                }
+                            }
                             if caller.fast_mode {
                                 v["params"]["serviceTier"] = json!("priority");
                                 if v["method"] == "turn/start" {

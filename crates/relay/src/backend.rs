@@ -441,7 +441,12 @@ impl Backend {
                 Rpc::from_io_with_limit(reader, writer, crate::rpc::MAX_BYTES)
             }
         };
-        let initialized = match rpc.initialize(&client_info).await {
+        let handshake = if endpoint.is_some() {
+            rpc.initialize(&client_info).await
+        } else {
+            rpc.initialize_on_start(&client_info).await
+        };
+        let initialized = match handshake {
             Ok(value) => value,
             Err(error) => {
                 rpc.close();

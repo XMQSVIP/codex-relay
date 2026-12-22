@@ -212,13 +212,18 @@ impl Request {
         // Accept the public option, but never persist response bodies.
         boolean(&v, "store", false)?;
         let model = nonempty(&v, "model")?.to_owned();
-        let service_tier = optional_string(&v, "service_tier")?;
+        // Codex 0.179 drops "fast" in serviceTierForTurn. Both native
+        // tier fields reliably forward "priority" to the model provider.
+        let service_tier = match optional_string(&v, "service_tier")?.as_deref() {
+            Some("fast") => Some("priority".to_owned()),
+            tier => tier.map(str::to_owned),
+        };
         if service_tier
             .as_deref()
             .is_some_and(|s| !["auto", "default", "flex", "priority", "ultrafast"].contains(&s))
         {
             return Err(invalid(
-                "service_tier 仅支持 auto/default/flex/priority/ultrafast。",
+                "service_tier 仅支持 auto/default/flex/fast/priority/ultrafast。",
             ));
         }
         let tool_choice = if v["tool_choice"].is_null() {

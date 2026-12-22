@@ -389,6 +389,9 @@ async fn real_http_and_https_listeners_share_auth_and_stop_cleanly() {
     let root = reqwest::Certificate::from_pem(certified.cert.pem().as_bytes()).unwrap();
     let client = reqwest::Client::builder()
         .no_proxy()
+        // The fixture overrides Host to omit the ephemeral port. HTTP/2 uses
+        // the URL authority instead, covered by http2_authority_uses_the_same_host_boundary.
+        .http1_only()
         .add_root_certificate(root)
         .timeout(Duration::from_secs(5))
         .build()

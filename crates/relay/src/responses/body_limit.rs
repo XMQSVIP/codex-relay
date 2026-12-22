@@ -136,11 +136,11 @@ impl RequestLimit {
 fn available_memory() -> Option<u64> {
     use std::sync::OnceLock;
     static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
-    // Keep one send right for the process. The kernel fills a fixed-size
-    // vm_statistics64 record, measured in natural_t units.
+    // Keep one send right for the process. Older kernels may return only
+    // a prefix of the SDK record, measured in natural_t units.
     #[allow(deprecated)] // libc still provides this Mach binding on macOS.
     let host = *HOST.get_or_init(|| unsafe { libc::mach_host_self() });
-    let mut stats = std::mem::MaybeUninit::<libc::vm_statistics64>::uninit();
+    let mut stats = std::mem::MaybeUninit::<libc::vm_statistics64>::zeroed();
     let mut count = libc::HOST_VM_INFO64_COUNT;
     let status = unsafe {
         libc::host_statistics64(
@@ -150,9 +150,12 @@ fn available_memory() -> Option<u64> {
             &mut count,
         )
     };
-    if status != libc::KERN_SUCCESS || count < libc::HOST_VM_INFO64_COUNT {
+    let required = std::mem::offset_of!(libc::vm_statistics64, external_page_count)
+        + size_of::<libc::natural_t>();
+    if status != libc::KERN_SUCCESS || (count as usize) * size_of::<libc::natural_t>() < required {
         return None;
     }
+    // All fields are integers and the unwritten tail remains zeroed.
     let stats = unsafe { stats.assume_init() };
     let page_size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
     // Only count the reclaimable part of inactive pages.
