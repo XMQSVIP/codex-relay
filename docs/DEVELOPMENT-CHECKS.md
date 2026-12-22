@@ -6,6 +6,8 @@
 
 需要 Node.js 24、项目指定的 pnpm、Rust 工具链及 `rustfmt`、`clippy` 组件。先运行 `pnpm install --frozen-lockfile`。浏览器测试默认使用本机 Chrome；未安装时可在安装 Chrome 后重试。默认检查不需要官方 Codex、真实登录或模型请求。
 
+macOS 上若 Rolldown 报 `ERR_DLOPEN_FAILED`，并提示 `different Team IDs`，检查 `node -p 'process.execPath'` 是否指向桌面应用内置的 Node。这表示当前 Node 无法加载该原生模块；将可正常加载原生模块的 Node.js 24 的 `bin` 目录放到当前命令的 `PATH` 首位，再运行 pnpm，确保 Vite 等子进程也使用同一运行时。无需删除锁文件、重装全部依赖或修改系统安全设置。
+
 | 命令 | 检查内容 |
 | --- | --- |
 | `pnpm check:quick:rust` | 后端日常入口：内存策略测试与 Rust 格式；不编译 Rust、不运行业务回归 |
@@ -13,7 +15,8 @@
 | `pnpm check:quick` | 依次执行上述两个快速入口，适合前后端同时修改 |
 | `pnpm check` | 完整检查入口，依次运行后端、真实接口契约和前端完整检查，任一步失败即退出；不作为日常收尾的默认命令 |
 | `pnpm quality:review` | [八维质量审查](QUALITY-REVIEW.md)，独立收集三套完整检查与六项本地合成测量的日志，核对关键用例并生成 JSON 报告 |
-| `pnpm check:rust` | 内存检查入口的 Node 测试、`cargo fmt --check`、所有 target 的严格 Clippy、默认 Rust 单元/集成/文档测试 |
+| `pnpm check:rust` | 内存检查入口的 Node 测试、`cargo fmt --check`、所有 target 的严格 Clippy、默认 Rust 单元/集成/文档测试及 `pnpm check:guard` |
+| `pnpm check:guard` | 单独启用 `guard-diagnostics`，运行定向 Clippy、过滤、流式传输及受控推理回归 |
 | `pnpm test:contracts` | 在隔离数据目录中通过真实 Rust 管理路由生成响应，按前端契约校验 |
 | `pnpm check:web` | 已纳入文件的格式、前端源码和测试的 TypeScript 检查、Vite 生产构建、完整 Playwright 测试 |
 | `pnpm format:web` / `pnpm check:format:web` | 格式化或只检查[前端源码、样式、契约和指定测试](#前端格式与接口契约) |
@@ -87,7 +90,7 @@ node scripts/cargo-with-memory.mjs run --locked --profile debugging -- serve
 | API Key 直连 | `--test api_key_upstreams`，场景包括 `accounts`、`history`、`http`、`model_mapping`、`search`、`service_tier`、`streaming`、`websocket` |
 | 管理入口与访问控制 | `--test admin_access`，场景包括 `network_access`、`sessions`、`user_agent` |
 | 账户与分组配置 | `--lib operations::settings::`，按需加跑 `--test account_groups --test account_management --test operations` |
-| Responses 事件与工具 | `--lib -- responses::events:: responses::tool_catalog::`，按传输选择 `--test responses_api --test responses_tools --test responses_websocket --test streaming` |
+| Responses 事件与工具 | `--lib -- responses::events:: responses::tool_catalog::`，按传输选择 `--test responses_api --test responses_tools --test responses_websocket` |
 
 以下命令按需选用。
 
@@ -134,8 +137,16 @@ node scripts/cargo-with-memory.mjs test --locked --lib request_encoding
 node scripts/cargo-with-memory.mjs test --locked --lib sse::
 node scripts/cargo-with-memory.mjs test --locked --lib upstream::
 node scripts/cargo-with-memory.mjs test --locked --lib profiles::compaction::
-node scripts/cargo-with-memory.mjs test --locked --test guard --test api_key_upstreams --test client_api --test images --test responses_api --test responses_websocket --test account_test_chat
+node scripts/cargo-with-memory.mjs test --locked --test api_key_upstreams --test client_api --test images --test responses_api --test responses_websocket --test account_test_chat
 ```
+
+**Guard 诊断**
+
+日常服务和便携版不带 Guard。默认构建下，`node scripts/cargo-with-memory.mjs test --locked --test admin` 覆盖禁用的诊断入口，`node scripts/cargo-with-memory.mjs test --locked --lib -- debug_capture:: operations::debug_content::` 验证请求原文调试。
+
+- `pnpm check:guard` 无需安装 Codex。单独运行集成测试时使用 `node scripts/cargo-with-memory.mjs test --locked --features guard-diagnostics --test guard --test client_tools --test streaming --test inference`。
+- 已检测到本机 Codex 后，`pnpm probe:guard`、`pnpm probe:provider` 和 `pnpm probe:stream` 按需编译该特性，使用本机模拟上游。管理接口 `POST /api/jobs` 的 `guard`、`provider`、`stream` 任务也需要启用该特性的服务。
+- `pnpm start:shared --verify-lan` 在桌面连接后向配置的真实局域网上游发起文本和中断验证，可能消耗用量。Windows 源码目录也可用 `scripts/Start-DesktopWithRelay.ps1 -VerifyLan`。直接运行时使用 `node scripts/cargo-with-memory.mjs run --locked --features guard-diagnostics -- launch --verify-lan`。
 
 默认 Rust 检查不会运行标为 ignored 的原生安装、登录和容量测试。改动涉及原生协议、进程生命周期或容量时，按 [Windows 开发](WINDOWS-DEVELOPMENT.md)、[macOS 验证](MACOS-DEVELOPMENT.md#验证命令)、[Linux 原生初始化](LINUX-SERVER.md#源码构建和检查) 的环境要求补充相应测试，并在交付中列明实际执行结果。
 

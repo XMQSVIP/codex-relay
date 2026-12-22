@@ -110,10 +110,26 @@ export function ApiKeys({
   };
   const busy = Boolean(pending) || operations.draining;
 
+  const applyKeyUpdate = (next: ClientKey) => {
+    setData((current) =>
+      current
+        ? {
+            ...current,
+            keys: current.keys.map((item) =>
+              item.id === next.id ? { ...next, secret: item.secret } : item,
+            ),
+          }
+        : current,
+    );
+  };
   const change = async (key: ClientKey, state: 'active' | 'paused') => {
-    setPending(key.id);
+    setPending(`switch:${key.id}`);
     try {
-      await api<ClientKey>(token, `/api-keys/${key.id}`, { revision: key.revision, state });
+      const next = await api<ClientKey>(token, `/api-keys/${key.id}`, {
+        revision: key.revision,
+        state,
+      });
+      applyKeyUpdate(next);
       setConfirm(null);
       notify(`“${key.name}”${labels[state]}，下次请求即生效。`);
       refreshList();
@@ -131,16 +147,7 @@ export function ApiKeys({
         revision: key.revision,
         ...values,
       });
-      setData((current) =>
-        current
-          ? {
-              ...current,
-              keys: current.keys.map((item) =>
-                item.id === key.id ? { ...next, secret: item.secret } : item,
-              ),
-            }
-          : current,
-      );
+      applyKeyUpdate(next);
       notify(`“${next.name}”的设置已保存。`);
       onChange();
     } catch (cause) {
@@ -361,6 +368,7 @@ export function ApiKeys({
                   <ApiKeyRow
                     key={key.id}
                     value={key}
+                    switching={pending === `switch:${key.id}`}
                     group={groupsById.get(key.groupId)}
                     busy={busy}
                     confirmedRevision={confirm?.id === key.id ? confirm.revision : undefined}

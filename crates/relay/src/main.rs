@@ -41,6 +41,7 @@ enum Action {
     Inspect,
     InspectProvider,
     Probe {
+        /// guard, stream and provider require the guard-diagnostics feature.
         #[arg(value_parser=["shared","guard","stream","provider"])]
         kind: String,
     },
@@ -49,6 +50,7 @@ enum Action {
         backend_port: u16,
         #[arg(long, default_value_t = 4501)]
         desktop_port: u16,
+        /// Verify the real LAN provider (requires guard-diagnostics).
         #[arg(long)]
         verify_lan: bool,
     },

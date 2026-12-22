@@ -1,4 +1,4 @@
-import { LoaderCircle } from 'lucide-react';
+import { ActivationSwitch } from './ActivationSwitch';
 import type { Account } from './api';
 import { hasCredentials } from './accountStatus';
 
@@ -66,25 +66,17 @@ export function AccountActivationSwitch({
   onChange: (enabled: boolean) => void;
 }) {
   return (
-    <button
-      type="button"
-      role="switch"
-      aria-label={`启用账户：${name}`}
-      aria-checked={enabled}
-      aria-busy={!!pending}
-      aria-describedby={describedBy}
-      className="account-activation-switch"
-      disabled={disabled || !!pending}
-      onClick={() => onChange(!enabled)}
+    <ActivationSwitch
+      label={`启用账户：${name}`}
+      enabled={enabled}
+      pending={!!pending}
+      disabled={disabled}
+      describedBy={describedBy}
+      onChange={onChange}
     >
-      <span className="account-switch-track" aria-hidden="true">
-        <span className="account-switch-thumb">
-          {pending ? <LoaderCircle size={12} className="spin" /> : null}
-        </span>
-      </span>
       <span>
         {pending === 'enable' ? '启用中…' : pending === 'disable' ? '停用中…' : '启用账户'}
       </span>
-    </button>
+    </ActivationSwitch>
   );
 }

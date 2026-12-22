@@ -176,6 +176,11 @@ export function UsageRankings({
                   </td>
                   <td>
                     <TokenCount value={row.outputTokens} />
+                    <small
+                      title={`已报告推理用量的请求数 ${number.format(row.reasoningKnownRequests)}`}
+                    >
+                      其中推理 <TokenCount value={row.reasoningOutputTokens} />
+                    </small>
                   </td>
                   <td
                     className={
@@ -230,7 +235,7 @@ export function UsageRankings({
       <details className="usage-ranking-help">
         <summary>统计口径与说明</summary>
         <p className="usage-ranking-note" id={noteId}>
-          按{sortLabel}降序排列。总 Token = 输入 + 输出（含缓存）；未知用量不计为零。
+          按{sortLabel}降序排列。总 Token = 输入（含缓存）+ 输出（含推理）；未知用量不计为零。
           响应与缓存仅统计模型请求的已知样本，命中率按输入 Token 加权。点击名称查看请求记录。
         </p>
       </details>

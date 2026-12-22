@@ -259,7 +259,7 @@ async fn management_responses_cover_console_contract_variants() {
         ).unwrap();
     }
     db.execute(
-        "UPDATE requests SET first_delta_ms=200,first_response_ms=250,wait_ms=50,scheduling=?1 WHERE input_tokens=100",
+        "UPDATE requests SET reasoning_output_tokens=8,first_delta_ms=200,first_response_ms=250,wait_ms=50,scheduling=?1 WHERE input_tokens=100",
         [json!({"originalModel":"client-alias"}).to_string()],
     )
     .unwrap();
@@ -311,6 +311,19 @@ async fn management_responses_cover_console_contract_variants() {
         .iter()
         .find(|bucket| bucket["inferenceRequests"] == 3)
         .unwrap();
+    for item in [
+        bucket,
+        &populated["summary"],
+        &populated["keyUsage"][0],
+        &populated["modelUsage"][0],
+        &populated["accountUsage"][0],
+        &metrics["accounts"][0],
+        &metrics["models"][0],
+    ] {
+        assert_eq!(item["reasoningOutputTokens"], 8);
+        assert_eq!(item["reasoningKnownRequests"], 1);
+        assert_eq!(item["totalTokens"], 120);
+    }
     assert_eq!(bucket["cacheKnownRequests"], 2);
     assert_eq!(bucket["cacheKnownInputTokens"], 100);
     assert_eq!(bucket["cachedInputTokens"], 0);

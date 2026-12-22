@@ -219,6 +219,5 @@ pub(crate) fn summary(value: &Value, first: Option<u64>) -> crate::streaming::St
             .flatten(),
         interrupt_acknowledged: false,
         cleanup_confirmed: true,
-        guard: Default::default(),
     }
 }

@@ -96,6 +96,12 @@ export function UsageOverview({ data, loading }: { data: Statistics | null; load
                 <TokenCount value={summary?.outputTokens} unknown={unavailable} />
               </b>
             </span>
+            <span title="推理 Token 已包含在输出中">
+              其中推理{' '}
+              <b>
+                <TokenCount value={summary?.reasoningOutputTokens} unknown={unavailable} />
+              </b>
+            </span>
           </div>
         </div>
         <div className="usage-metric-card trend-cache">
@@ -148,10 +154,11 @@ export function UsageOverview({ data, loading }: { data: Statistics | null; load
                 {number.format(summary.usageKnownRequests)} /{' '}
                 {number.format(summary.inferenceRequests)}
               </strong>{' '}
-              次模型请求的完整用量
+              次模型请求的输入和输出用量
               {unknownRequests
                 ? `，${number.format(unknownRequests)} 次未知。Token 仅汇总已知数据。`
-                : '，用量数据完整。'}
+                : '。'}
+              {number.format(summary.reasoningKnownRequests)} 次请求报告了推理 Token。
             </>
           )}
           {summary && summary.total > summary.inferenceRequests

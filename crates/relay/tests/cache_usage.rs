@@ -30,7 +30,6 @@ fn summary(input: u64, cached: Option<u64>) -> StreamSummary {
         }),
         interrupt_acknowledged: false,
         cleanup_confirmed: true,
-        guard: Default::default(),
     }
 }
 fn stats(ops: &Operations) -> Value {
@@ -59,7 +58,8 @@ fn cache_usage_is_weighted_persisted_and_does_not_treat_missing_data_as_zero() {
             .begin(None, None, "inference", "responses", true)
             .unwrap();
         lease.bind_client(key.key.id).unwrap();
-        let summary = summary(input, cached);
+        let mut summary = summary(input, cached);
+        summary.usage.as_mut().unwrap().reasoning_output_tokens = [Some(2), Some(0), None][index];
         if index == 0 {
             lease.finish_inference(&Ok(summary)).unwrap();
         } else {
@@ -77,6 +77,18 @@ fn cache_usage_is_weighted_persisted_and_does_not_treat_missing_data_as_zero() {
     let value = stats(&ops);
     let s = &value["summary"];
     assert_eq!(s["inputTokens"], 1500);
+    assert_eq!(s["outputTokens"], 12);
+    assert_eq!(s["totalTokens"], 1512);
+    assert_eq!(s["reasoningOutputTokens"], 2);
+    assert_eq!(s["reasoningKnownRequests"], 2);
+    for row in value["records"].as_array().unwrap() {
+        let expected = match row["inputTokens"].as_u64().unwrap() {
+            100 => json!(2),
+            900 => json!(0),
+            _ => Value::Null,
+        };
+        assert_eq!(row["reasoningOutputTokens"], expected);
+    }
     assert_eq!(s["cachedInputTokens"], 100);
     assert_eq!(s["cacheKnownInputTokens"], 1000);
     assert_eq!(s["cacheKnownRequests"], 2);
@@ -92,10 +104,10 @@ fn cache_usage_is_weighted_persisted_and_does_not_treat_missing_data_as_zero() {
         2
     );
     let access = ops.authenticate_api_key(&key.secret).unwrap();
-    assert_eq!(
-        ops.client_usage(&access).unwrap()["summary"]["cacheHitRate"],
-        0.1
-    );
+    let client = ops.client_usage(&access).unwrap();
+    assert_eq!(client["summary"]["cacheHitRate"], 0.1);
+    assert_eq!(client["summary"]["reasoningOutputTokens"], 2);
+    assert_eq!(client["summary"]["reasoningKnownRequests"], 2);
     let other = ops
         .create_api_key(
             serde_json::from_value::<ApiKeyCreate>(json!({"name":"other","groupId":DEFAULT_GROUP}))
@@ -110,6 +122,7 @@ fn cache_usage_is_weighted_persisted_and_does_not_treat_missing_data_as_zero() {
     assert!(filtered["summary"]["cacheHitRate"].is_null());
     drop(ops);
     let ops = Operations::open(temp.path()).unwrap();
+    assert_eq!(stats(&ops)["summary"]["reasoningOutputTokens"], 2);
     assert_eq!(stats(&ops)["summary"]["cachedInputTokens"], 100);
     assert_eq!(stats(&ops)["summary"]["cacheHitRate"], 0.1);
     ops.clear_request_history().unwrap();
@@ -126,6 +139,7 @@ fn a_reported_zero_is_a_real_cache_miss_and_zero_input_has_no_hit_rate() {
         .finish_inference(&Ok(summary(0, Some(0))))
         .unwrap();
     let value = stats(&ops);
+    assert!(value["summary"]["reasoningOutputTokens"].is_null());
     assert_eq!(value["summary"]["cachedInputTokens"], 0);
     assert!(value["summary"]["cacheHitRate"].is_null());
     ops.begin(None, None, "inference", "responses", true)
@@ -139,6 +153,7 @@ fn a_reported_zero_is_a_real_cache_miss_and_zero_input_has_no_hit_rate() {
         )
         .unwrap();
     let value = stats(&ops);
+    assert!(value["summary"]["reasoningOutputTokens"].is_null());
     assert_eq!(value["summary"]["cachedInputTokens"], 0);
     assert_eq!(value["summary"]["cacheHitRate"], 0.0);
 }

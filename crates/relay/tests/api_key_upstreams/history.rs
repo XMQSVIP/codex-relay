@@ -566,7 +566,7 @@ async fn background_terminal_updates_only_the_original_once_without_cooling_on_h
         );
         read_saved(&f, "GET", "resp_job").await;
         assert_eq!(stats()["records"][0]["modelOutcome"], initial);
-        let mut result = json!({"id":"resp_job","object":"response","status":terminal,"usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6}});
+        let mut result = json!({"id":"resp_job","object":"response","status":terminal,"usage":{"input_tokens":4,"output_tokens":2,"output_tokens_details":{"reasoning_tokens":1},"total_tokens":6}});
         if terminal == "failed" {
             result["error"] = json!({"code":"rate_limit_exceeded"});
         }
@@ -594,6 +594,8 @@ async fn background_terminal_updates_only_the_original_once_without_cooling_on_h
         let after = stats();
         assert_eq!(after["summary"]["total"], 1);
         assert_eq!(after["summary"]["totalTokens"], 6);
+        assert_eq!(after["summary"]["reasoningOutputTokens"], 1);
+        assert_eq!(after["records"][0]["reasoningOutputTokens"], 1);
         assert_eq!(after["records"][0]["modelOutcome"], terminal);
         assert_eq!(after["records"][0]["id"], before["records"][0]["id"]);
         assert_eq!(

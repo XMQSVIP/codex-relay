@@ -1,4 +1,5 @@
-import { Copy, Pencil, Pause, Play, Trash2, Terminal, Zap } from 'lucide-react';
+import { Copy, Pencil, Trash2, Terminal, Zap } from 'lucide-react';
+import { ActivationSwitch } from './ActivationSwitch';
 import type { ClientKey, KeyOperations } from './api';
 import { modelSummary } from './KeyModels';
 import { keyUsageBlock } from './codexConfig';
@@ -26,6 +27,7 @@ export function ApiKeyRow({
   value: key,
   group,
   busy,
+  switching,
   confirmedRevision,
   onUse,
   onEdit,
@@ -37,6 +39,7 @@ export function ApiKeyRow({
   value: ClientKey;
   group?: KeyOperations['groups'][number];
   busy: boolean;
+  switching: boolean;
   confirmedRevision?: number;
   onUse: (button: HTMLButtonElement) => void;
   onEdit: (button: HTMLButtonElement) => void;
@@ -47,7 +50,13 @@ export function ApiKeyRow({
 }) {
   const scope = modelSummary(key, group);
   const stale = confirmedRevision !== undefined && confirmedRevision !== key.revision;
-  const block = keyUsageBlock(key);
+  const now = Date.now();
+  const block = keyUsageBlock(key, now);
+  const state =
+    key.state !== 'revoked' && key.expiresAt !== null && key.expiresAt <= now
+      ? 'expired'
+      : key.state;
+  const editable = state === 'active' || state === 'paused';
   const usageUnavailable = block?.message;
   return (
     <>
@@ -85,7 +94,18 @@ export function ApiKeyRow({
           {!key.secret ? <small>密钥内容不可用</small> : null}
         </td>
         <td data-label="状态" className="key-state-cell">
-          <span className={`key-state ${key.state}`}>{keyStateLabels[key.state]}</span>
+          {editable ? (
+            <ActivationSwitch
+              label={`启用密钥：${key.name}`}
+              title={state === 'active' ? '暂停密钥' : '启用密钥'}
+              enabled={state === 'active'}
+              disabled={busy}
+              pending={switching}
+              onChange={(enabled) => void change(key, enabled ? 'active' : 'paused')}
+            />
+          ) : (
+            <span className={`key-state ${state}`}>{keyStateLabels[state]}</span>
+          )}
         </td>
         <td data-label="分组">
           <span className="key-group-badge">{group?.name ?? '分组已删除'}</span>
@@ -117,30 +137,19 @@ export function ApiKeyRow({
             >
               <Terminal size={16} aria-hidden="true" />
             </button>
-            {['active', 'paused'].includes(key.state) ? (
-              <>
-                <button
-                  className="icon-action"
-                  title="编辑密钥"
-                  aria-label={`编辑${key.name}`}
-                  aria-haspopup="dialog"
-                  disabled={busy}
-                  onClick={(event) => {
-                    onEdit(event.currentTarget);
-                  }}
-                >
-                  <Pencil size={16} aria-hidden="true" />
-                </button>
-                <button
-                  className="icon-action"
-                  title={key.state === 'active' ? '暂停密钥' : '启用密钥'}
-                  aria-label={`${key.state === 'active' ? '暂停' : '启用'}${key.name}`}
-                  disabled={busy}
-                  onClick={() => void change(key, key.state === 'active' ? 'paused' : 'active')}
-                >
-                  {key.state === 'active' ? <Pause size={16} /> : <Play size={16} />}
-                </button>
-              </>
+            {editable ? (
+              <button
+                className="icon-action"
+                title="编辑密钥"
+                aria-label={`编辑${key.name}`}
+                aria-haspopup="dialog"
+                disabled={busy}
+                onClick={(event) => {
+                  onEdit(event.currentTarget);
+                }}
+              >
+                <Pencil size={16} aria-hidden="true" />
+              </button>
             ) : null}
             <button
               className="icon-action destructive"

@@ -29,6 +29,7 @@ struct Sample {
     failed: bool,
     input: Option<i64>,
     output: Option<i64>,
+    reasoning: Option<i64>,
     total: Option<i64>,
     cached: Option<i64>,
     first: Option<i64>,
@@ -53,8 +54,10 @@ fn add(sum: &mut Option<i64>, value: Option<i64>) -> Result<()> {
 struct Tokens {
     input: Option<i64>,
     output: Option<i64>,
+    reasoning: Option<i64>,
     total: Option<i64>,
     known: u64,
+    reasoning_known: u64,
     cached: Option<i64>,
     cache_input: Option<i64>,
     cache_known: u64,
@@ -66,6 +69,10 @@ impl Tokens {
         add(&mut self.output, sample.output)?;
         add(&mut self.total, sample.total)?;
         self.known += u64::from(sample.total.is_some());
+        if sample.inference && sample.reasoning.is_some() {
+            add(&mut self.reasoning, sample.reasoning)?;
+            self.reasoning_known += 1;
+        }
         if sample.inference && sample.cached.is_some() {
             add(&mut self.cached, sample.cached)?;
             add(&mut self.cache_input, sample.input)?;
@@ -82,6 +89,7 @@ impl Tokens {
             .map(|(cache, input)| cache as f64 / input as f64);
         json!({
             "inputTokens":self.input, "outputTokens":self.output, "totalTokens":self.total,
+            "reasoningOutputTokens":self.reasoning, "reasoningKnownRequests":self.reasoning_known,
             "usageKnownRequests":self.known, "cachedInputTokens":self.cached,
             "cacheKnownInputTokens":self.cache_input, "cacheKnownRequests":self.cache_known,
             "cacheHitRate":rate
@@ -264,6 +272,7 @@ impl Usage {
             failed: status == "failed",
             input: row.get(4)?,
             output: row.get(5)?,
+            reasoning: row.get(20)?,
             total: row.get(6)?,
             cached: row.get(7)?,
             first: row.get(8)?,
@@ -305,7 +314,7 @@ impl Usage {
         let mut statement = db.prepare(&format!(
             "SELECT started_at,id,status,kind,input_tokens,output_tokens,input_tokens+output_tokens,
              cached_input_tokens,first_response_ms,first_delta_ms,MAX(0,finished_at-started_at),
-             account_id,account_name,key_id,key_name,model,duration_ms,wait_ms,error_code,model_outcome FROM retained_requests WHERE {filter}"
+             account_id,account_name,key_id,key_name,model,duration_ms,wait_ms,error_code,model_outcome,reasoning_output_tokens FROM retained_requests WHERE {filter}"
         ))?;
         let mut rows = statement.query(bind)?;
         let mut usage = Self::default();

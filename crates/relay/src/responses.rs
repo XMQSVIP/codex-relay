@@ -576,8 +576,6 @@ async fn start_inner(
         access: access.clone(),
         provider,
         model: request.model.clone(),
-        prompt: String::new(),
-        client_payload: None,
     };
     let (tx, rx) = mpsc::channel(16);
     state.tasks.clone().spawn(async move {

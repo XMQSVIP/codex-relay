@@ -53,6 +53,7 @@ impl Frames {
         Ok(frames)
     }
 
+    #[cfg(any(test, feature = "guard-diagnostics"))]
     pub(crate) fn pending_is_whitespace(&self) -> bool {
         self.line
             .iter()

@@ -59,11 +59,15 @@ function usageRankings(records: RequestRecord[], dimension: 'account' | 'key' | 
     const id = dimension === 'model' ? (record.model ?? '') : dimension === 'account' ? record.accountId : record.keyId;
     if (id == null) continue;
     const name = dimension === 'model' ? record.model : dimension === 'account' ? record.accountName : record.keyName;
-    const row = rows.get(id) ?? { id, name: null, requestCount: 0, inputTokens: null, outputTokens: null, totalTokens: null, usageKnownRequests: 0,
+    const row = rows.get(id) ?? { id, name: null, requestCount: 0, inputTokens: null, outputTokens: null, reasoningOutputTokens: null, reasoningKnownRequests: 0, totalTokens: null, usageKnownRequests: 0,
       failedRequests: 0, averageFirstResponseMs: null, averageModelFirstResponseMs: null, averageTotalMs: null, cachedInputTokens: null, cacheKnownInputTokens: null, cacheKnownRequests: 0, cacheHitRate: null };
     if (name != null) row.name = name;
     row.requestCount++;
     if (record.status === 'failed') row.failedRequests++;
+    if (record.kind === 'inference' && record.reasoningOutputTokens != null) {
+      row.reasoningOutputTokens = (row.reasoningOutputTokens ?? 0) + record.reasoningOutputTokens;
+      row.reasoningKnownRequests++;
+    }
     if (record.kind === 'inference' && record.cachedInputTokens != null) {
       row.cachedInputTokens = (row.cachedInputTokens ?? 0) + record.cachedInputTokens;
       if (record.inputTokens != null) row.cacheKnownInputTokens = (row.cacheKnownInputTokens ?? 0) + record.inputTokens;
@@ -94,7 +98,7 @@ function statisticsSummary(records: RequestRecord[]): Statistics['summary'] {
   const models = records.filter(r => r.kind === 'inference');
   const known = models.filter(r => r.inputTokens != null && r.outputTokens != null);
   const cacheKnown = models.filter(r => r.cachedInputTokens != null);
-  const sum = (items: RequestRecord[], field: 'inputTokens' | 'outputTokens' | 'cachedInputTokens') =>
+  const sum = (items: RequestRecord[], field: 'inputTokens' | 'outputTokens' | 'reasoningOutputTokens' | 'cachedInputTokens') =>
     items.some(r => r[field] != null) ? items.reduce((n, r) => n + (r[field] ?? 0), 0) : null;
   const average = (values: (number | null | undefined)[]) => {
     const known = values.filter((v): v is number => v != null);
@@ -112,6 +116,7 @@ function statisticsSummary(records: RequestRecord[]): Statistics['summary'] {
     inferenceSucceeded: models.filter(modelSucceeded).length, inferenceFailed: models.filter(r => r.status === 'failed').length,
     inputTokens: sum(models, 'inputTokens'), outputTokens: sum(models, 'outputTokens'), usageKnownRequests: known.length,
     totalTokens: known.length ? known.reduce((n, r) => n + r.inputTokens! + r.outputTokens!, 0) : null,
+    reasoningOutputTokens: sum(models, 'reasoningOutputTokens'), reasoningKnownRequests: models.filter(r => r.reasoningOutputTokens != null).length,
     cachedInputTokens, cacheKnownInputTokens, cacheKnownRequests: cacheKnown.length,
     cacheHitRate: cachedInputTokens != null && cacheKnownInputTokens ? cachedInputTokens / cacheKnownInputTokens : null };
 }
@@ -153,7 +158,7 @@ export async function mockConsole(page: Page, options: { count?: number; emptyRe
   const key: ClientKey = { id: '30000000-0000-0000-0000-000000000001', name: '开发客户端', prefix: 'cr_fixture', secret: 'cr_test_secret_only_for_fixture', groupId, models: [], deniedModels: [], state: 'active', createdAt: Date.now(), expiresAt: null, lastAuthenticatedAt: null, revision: 1, maxConcurrency: 0, fastMode: false };
   const keys = options.emptyKeys ? [] : [key];
   const resetAutomation = new Map<string, { enabled: boolean; revision: number; pendingRequest: null }>();
-  const records: RequestRecord[] = options.emptyRecords ? [] : [{ id: '40000000-0000-0000-0000-000000000001', startedAt: Date.now(), kind: 'inference', action: 'responses', accountId: nativeId, accountName: '本机 Codex', groupId, groupName: '默认分组', status: 'succeeded', durationMs: 1500, totalMs: 1500, waitMs: 50, errorCode: null, responseServiceTier: null, endpoint: '/v1/responses', clientTransport: 'sse', upstreamTransport: 'native', model: 'test-model', inputTokens: 100, outputTokens: 25, cachedInputTokens: 50, firstResponseMs: 250, firstDeltaMs: 200, streaming: true, keyId: key.id, keyName: key.name, reasoningEffort: 'default', userAgent: 'fixture-sdk/1.0', originalModel: null }];
+  const records: RequestRecord[] = options.emptyRecords ? [] : [{ id: '40000000-0000-0000-0000-000000000001', startedAt: Date.now(), kind: 'inference', action: 'responses', accountId: nativeId, accountName: '本机 Codex', groupId, groupName: '默认分组', status: 'succeeded', durationMs: 1500, totalMs: 1500, waitMs: 50, errorCode: null, responseServiceTier: null, endpoint: '/v1/responses', clientTransport: 'sse', upstreamTransport: 'native', model: 'test-model', inputTokens: 100, outputTokens: 25, reasoningOutputTokens: null, cachedInputTokens: 50, firstResponseMs: 250, firstDeltaMs: 200, streaming: true, keyId: key.id, keyName: key.name, reasoningEffort: 'default', userAgent: 'fixture-sdk/1.0', originalModel: null }];
   const access: AccessConfig = { passwordEnabled: false, allowPublicAccess: true, userAgentAllowlist: { regex: false, rules: [] } };
   const state = { access, debug: { enabled: false, revision: 0 }, data, keys, records, queue: true, writes: [] as { path: string; body: any }[], offline: false, overviewCalls: 0, statisticsQueries: [] as URLSearchParams[], expired: false, conflict: false };
   await page.route('**/api/**', async route => {
@@ -184,9 +189,9 @@ export async function mockConsole(page: Page, options: { count?: number; emptyRe
       const list = inference.filter(r => r.startedAt >= from && r.startedAt <= to);
       const aggregate = (items: RequestRecord[], id: string | null) => {
         const succeeded = items.filter(modelSucceeded).length, failed = items.filter(r => r.status === 'failed').length;
-        const sum = (key: 'inputTokens' | 'outputTokens' | 'cachedInputTokens') => items.some(r => r[key] != null) ? items.reduce((n, r) => n + (r[key] ?? 0), 0) : null;
+        const sum = (key: 'inputTokens' | 'outputTokens' | 'reasoningOutputTokens' | 'cachedInputTokens') => items.some(r => r[key] != null) ? items.reduce((n, r) => n + (r[key] ?? 0), 0) : null;
         const known = items.filter(r => r.inputTokens != null && r.outputTokens != null);
-        return { id, requestCount: items.length, succeeded, failed, successRate: succeeded + failed ? succeeded / (succeeded + failed) : null, inputTokens: sum('inputTokens'), outputTokens: sum('outputTokens'), cachedInputTokens: sum('cachedInputTokens'), totalTokens: known.length ? known.reduce((n, r) => n + r.inputTokens! + r.outputTokens!, 0) : null, usageKnownRequests: known.length };
+        return { id, requestCount: items.length, succeeded, failed, successRate: succeeded + failed ? succeeded / (succeeded + failed) : null, inputTokens: sum('inputTokens'), outputTokens: sum('outputTokens'), reasoningOutputTokens: sum('reasoningOutputTokens'), reasoningKnownRequests: items.filter(r => r.reasoningOutputTokens != null).length, cachedInputTokens: sum('cachedInputTokens'), totalTokens: known.length ? known.reduce((n, r) => n + r.inputTokens! + r.outputTokens!, 0) : null, usageKnownRequests: known.length };
       };
       const accounts = [...new Set(inference.map(r => r.accountId))].map(id => ({ ...aggregate(list.filter(r => r.accountId === id), id), lastUsedAt: Math.max(...inference.filter(r => r.accountId === id).map(r => r.startedAt)) }));
       const models = id ? [...new Set(list.map(r => r.model ?? null))].map(id => aggregate(list.filter(r => (r.model ?? null) === id), id)) : [];
@@ -234,6 +239,7 @@ export async function mockConsole(page: Page, options: { count?: number; emptyRe
         return { startedAt: Math.min(to, from + bucketMs * i), count: items.length, succeeded: bucket.succeeded, rejected: bucket.rejected,
           inferenceRequests: bucket.inferenceRequests, inputTokens: bucket.inputTokens, outputTokens: bucket.outputTokens,
           totalTokens: bucket.totalTokens, usageKnownRequests: bucket.usageKnownRequests,
+          reasoningOutputTokens: bucket.reasoningOutputTokens, reasoningKnownRequests: bucket.reasoningKnownRequests,
           cachedInputTokens: bucket.cachedInputTokens, cacheKnownInputTokens: bucket.cacheKnownInputTokens,
           cacheKnownRequests: bucket.cacheKnownRequests, cacheHitRate: bucket.cacheHitRate };
       });

@@ -6,12 +6,14 @@ mod attachments;
 pub mod backend;
 mod capability_probe;
 pub mod client_api;
+#[cfg(feature = "guard-diagnostics")]
 pub mod client_tools;
 mod debug_capture;
 pub mod desktop;
 mod desktop_process;
 pub mod error;
 pub mod execution;
+#[cfg(feature = "guard-diagnostics")]
 pub mod guard;
 mod http_media;
 pub(crate) mod images;
@@ -20,6 +22,7 @@ pub mod installation;
 pub mod media;
 mod native_cache;
 mod native_catalog;
+#[cfg(feature = "guard-diagnostics")]
 pub mod native_metadata;
 pub mod native_session;
 pub mod network;

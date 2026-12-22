@@ -214,7 +214,7 @@ API Key 直连的传输位于 `upstream/transport.rs`。转发使用按账户隔
 | `profiles/workers.rs` | Worker 槽位、启停、状态查询、推理注册/取消和整体关闭 |
 | `profiles/login.rs` | 交互式原生登录、进程内令牌导入、取消登录 |
 | `profiles/oauth.rs` | 持久凭据绑定、桌面登录复用、身份校验、认证后读取提供方 |
-| `profiles/direct.rs` | Responses/原生会话执行、Worker 复用、受控 LAN 流式执行 |
+| `profiles/direct.rs` | Responses/原生会话执行、Worker 复用 |
 | `profiles/compaction.rs` | 显式远程压缩 HTTP 传输、内存条目收集与用量；认证及清理由 `standalone.rs` 共用 |
 | `profiles/inspection.rs` | 路由接入检查、连接测试、原生配置与模型能力验证 |
 | `profiles/warm.rs` | 已有的 Worker 生存期、会话复用状态和空闲回收 |
@@ -230,7 +230,11 @@ API Key 直连的传输位于 `upstream/transport.rs`。转发使用按账户隔
 
 ## Guard：受控上游过滤
 
-`guard.rs` 负责本地 HTTP 服务、一次性路由、上游转发和交付统计；`guard/request.rs` 净化原生请求；`guard/events.rs` 校验事件身份和工具范围；其子模块 `events/sse.rs` 处理字节分帧，并将完成事件保留到完整流校验结束。公共导入仍从 `codex_relay::guard` 获取，内部校验方法不对外开放。
+默认服务和便携版不编译 `guard-diagnostics`。普通 Responses、API Key 直连、原生 WebSocket 会话和请求原文调试独立运行。原文由 `debug_capture.rs` 在客户端接口采集。管理台的读取提供方、桌面检查与桌面连接协议验证也无需 Guard。
+
+开启该特性后，`guard.rs` 提供本地 HTTP 服务、一次性路由、上游转发和交付统计。`guard/request.rs` 过滤原生请求，`guard/events.rs` 校验事件身份和工具范围，`guard/events/sse.rs` 在完整流校验结束后交付完成事件。受控 LAN 请求通过 `inference/guarded.rs` 调用 `profiles/guarded.rs` 或 `shared_api/guarded.rs`，诊断探测位于 `probe/guarded.rs`。
+
+普通执行只使用 `RequestJob` 和 `StreamSummary`。受控文本请求由 `TextJob` 携带提示词和客户端载荷。`streaming/guarded.rs` 的 `GuardedSummary` 把执行摘要和路由统计组合成诊断报告，序列化时保留 `summary.usage` 和 `summary.guard` 的原有层级。租约只结算执行摘要。原生会话的 `TurnGuard` 继续负责中断和清理，不依赖此特性。
 
 ## 验证
 

@@ -1,8 +1,7 @@
 use crate::{
     backend::Backend,
     error::{Error, Result},
-    guard::Guard,
-    installation, platform, probe, provider,
+    installation, platform, probe,
 };
 use axum::{
     Router,
@@ -18,7 +17,7 @@ use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU32, AtomicUsize, Ordering},
@@ -239,12 +238,13 @@ impl Controller {
         })
         .await
     }
+    #[cfg(feature = "guard-diagnostics")]
     pub async fn stream(
         &self,
-        job: &crate::inference::RequestJob,
+        job: &crate::inference::TextJob,
         sender: tokio::sync::mpsc::Sender<Value>,
         cancel: CancellationToken,
-    ) -> Result<crate::streaming::StreamSummary> {
+    ) -> Result<crate::streaming::GuardedSummary> {
         let api = self
             .api
             .lock()
@@ -331,6 +331,9 @@ async fn launch_controlled(
     updates: Option<tokio::sync::watch::Sender<Value>>,
     api: Option<Arc<crate::shared_api::SharedApi>>,
 ) -> Result<()> {
+    if verify_lan {
+        probe::require_guard()?;
+    }
     if backend_port == desktop_port || backend_port < 1024 || desktop_port < 1024 {
         return Err(Error::new("PORT_CONFLICT", "共享端口必须不同且大于 1023。"));
     }
@@ -416,7 +419,9 @@ async fn launch_controlled(
         let mut desktop=crate::desktop_process::DesktopProcess::start(desktop_executable, desktop_port).await?;
         let desktop_pid=desktop.pid()?;pid.store(desktop_pid,Ordering::SeqCst);
         println!("{}",json!({"event":"shared-runtime-started","backendPid":backend.pid,"desktopPid":desktop_pid,"inferenceEnabled":false}));
-        let mut verification:Option<AbortOnDropHandle<bool>>=None;let mut verification_state=if verify_lan{"waiting-for-desktop"}else{"not-requested"}.to_owned();let mut attempted=false;
+        let mut verification:Option<AbortOnDropHandle<bool>>=None;let mut verification_state=if verify_lan{"waiting-for-desktop"}else{"not-requested"}.to_owned();
+        #[cfg(feature = "guard-diagnostics")]
+        let mut attempted=false;
         let mut tick=tokio::time::interval(Duration::from_secs(1));let interrupted=tokio::signal::ctrl_c();tokio::pin!(interrupted);
         let loop_result=loop{tokio::select!{
             _=&mut interrupted=>break Ok(()),
@@ -425,6 +430,7 @@ async fn launch_controlled(
                 if desktop.exited()?{break Ok(());}
                 if !backend.alive().await{break Err(Error::new("BACKEND_EXIT","共享原生后端已退出。"));}
                 let initialized=state.initialized.load(Ordering::SeqCst);
+                #[cfg(feature = "guard-diagnostics")]
                 if verify_lan&&!attempted&&initialized>0{
                     attempted=true;verification_state="running".into();let backend=backend.clone();let exe=installation.app_server_executable.clone();let connection=state.clone();
                     verification=Some(AbortOnDropHandle::new(tokio::spawn(async move{
@@ -469,11 +475,13 @@ async fn launch_controlled(
     // Preserve the initial launch failure if the final status write also fails.
     result.and(saved_result)
 }
+#[cfg(feature = "guard-diagnostics")]
 async fn verify_real_lan(
     backend: &Backend,
-    exe: &Path,
+    exe: &std::path::Path,
     state: Arc<ProxyState>,
 ) -> Result<probe::Report> {
+    use crate::{guard::Guard, provider};
     let connected = || state.initialized.load(Ordering::SeqCst) > 0 && !state.cancel.is_cancelled();
     if !connected() {
         return Err(Error::new(

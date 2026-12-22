@@ -205,20 +205,21 @@ test('usage overview distinguishes model requests, partial coverage and cached i
 
 test('all trends are visible together, cover all records and support keyboard inspection', async ({ page }) => {
   const state = await mockConsole(page);
+  state.records[0].reasoningOutputTokens = 8;
   for (let i = 0; i < 24; i++) state.records.push({ ...state.records[0], id: `request-${i}` });
   await page.goto('/?view=statistics&trendMetric=requests');
-  const chart = page.getByRole('group', { name: '用量趋势，输入、输出和缓存 Token。使用左右方向键查看各时段。', exact: true });
+  const chart = page.getByRole('group', { name: '用量趋势，输入、输出、推理和缓存 Token。使用左右方向键查看各时段。', exact: true });
   await expect(chart.getByRole('button', { name: /25 次模型请求，3,125 Token/ })).toHaveCount(1);
   await expect(page.getByRole('group', { name: '趋势指标', exact: true })).toHaveCount(0);
   for (const label of ['模型请求', '总 Token', '缓存命中率']) await expect(page.getByRole('img', { name: `${label}趋势`, exact: true })).toBeVisible();
-  await expect(page.locator('.usage-series-line')).toHaveCount(3);
+  await expect(page.locator('.usage-series-line')).toHaveCount(4);
   const queries = state.statisticsQueries.length;
   await chart.getByRole('button').first().focus();
   await page.keyboard.press('End');
   await expect(chart.getByRole('button').last()).toBeFocused();
   await expect(page.locator('.usage-trend-readout')).toContainText('次模型请求');
   await chart.getByRole('button', { name: /25 次模型请求，3,125 Token/ }).focus();
-  await expect(page.locator('.usage-trend-readout dd')).toHaveText(['2,500', '625', '1,250', '50%']);
+  await expect(page.locator('.usage-trend-readout dd')).toHaveText(['2,500', '625', '200', '1,250', '50%']);
   expect(state.statisticsQueries.length).toBe(queries);
   await page.getByText('查看时段数据', { exact: true }).click();
   const table = page.getByRole('region', { name: '时段用量数据，可横向滚动', exact: true });
@@ -234,13 +235,13 @@ test('unknown token periods are distinct from known zero and empty periods', asy
   await expect(total).toHaveText('未知');
   await expect(page.locator('.usage-trend-targets .is-unknown')).toHaveCount(1);
   await page.locator('.usage-trend-targets .is-unknown').click();
-  await expect(page.locator('.usage-trend-readout dd')).toHaveText(['未知', '未知', '未知', '未知']);
+  await expect(page.locator('.usage-trend-readout dd')).toHaveText(['未知', '未知', '未知', '未知', '未知']);
   expect(await page.locator('.usage-series-line').evaluateAll(paths => paths.every(path => !path.getAttribute('d')?.trim()))).toBe(true);
-  Object.assign(state.records[0], { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 });
+  Object.assign(state.records[0], { inputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, cachedInputTokens: 0 });
   await page.getByRole('button', { name: '刷新用量统计', exact: true }).click();
   await expect(total).toHaveText('0');
   await expect(page.locator('.usage-trend-targets .is-unknown')).toHaveCount(0);
-  await expect(page.locator('.usage-trend-readout dd')).toHaveText(['0', '0', '0', '未知']);
+  await expect(page.locator('.usage-trend-readout dd')).toHaveText(['0', '0', '0', '0', '未知']);
 });
 
 test('model rankings drill into records while retaining date and account filters', async ({ page }) => {
@@ -305,7 +306,7 @@ for (const width of [375, 1440]) for (const theme of ['light', 'dark'] as const)
     const cachePath = await page.locator('.usage-trend-canvas .trend-cache path').getAttribute('d');
     expect(cachePath!.match(/M/g)).toHaveLength(2);
     await page.locator('.usage-trend-targets button').nth(8).focus();
-    await expect(page.locator('.usage-trend-readout dd')).toHaveText([/^[\d,]+$/, /^[\d,]+$/, '未知', '未知']);
+    await expect(page.locator('.usage-trend-readout dd')).toHaveText([/^[\d,]+$/, /^[\d,]+$/, '未知', '未知', '未知']);
     await page.locator('.usage-trend-targets button').nth(15).focus();
     await page.evaluate(() => window.scrollTo(0, 0));
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

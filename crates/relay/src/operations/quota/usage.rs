@@ -173,6 +173,13 @@ mod tests {
             inner.db.execute("INSERT INTO requests(id,account_id,kind,action,started_at,status,input_tokens,output_tokens,cached_input_tokens) VALUES(?1,?2,?3,'test',?4,'succeeded',?5,?6,50)",
                 rusqlite::params![id, owner.to_string(), kind, at, input, output]).unwrap();
         }
+        inner
+            .db
+            .execute(
+                "UPDATE requests SET reasoning_output_tokens=12 WHERE id='inside'",
+                [],
+            )
+            .unwrap();
         for action in ["images.generations", "images.edits"] {
             inner.db.execute("INSERT INTO requests(id,account_id,kind,action,started_at,status,input_tokens,output_tokens) VALUES(?1,?2,'inference',?1,90000,'succeeded',5000,5000)", rusqlite::params![action, account.to_string()]).unwrap();
         }

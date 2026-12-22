@@ -204,7 +204,7 @@ pub(super) fn reconcile_background(
         // A later lookup may fill missing usage for that exact outcome only.
         let updated = tx.execute(
             "UPDATE requests SET status=?1,model_outcome=?2,error_code=?3,failure_stage=?4,
-             input_tokens=?5,output_tokens=?6,cached_input_tokens=?7,
+             input_tokens=?5,output_tokens=?6,cached_input_tokens=?7,reasoning_output_tokens=?15,
              response_model=COALESCE(?8,response_model),response_service_tier=COALESCE(?9,response_service_tier)
              WHERE id=?10 AND key_id=?11 AND account_id=?12 AND group_id=?13 AND model=?14
              AND kind='inference' AND (model_outcome IN ('queued','in_progress')
@@ -216,6 +216,7 @@ pub(super) fn reconcile_background(
                 usage.and_then(|u| u.cached_input_tokens).map(|n| n as i64),
                 summary.response_model, summary.response_service_tier,
                 original.to_string(), owner, account, group, route.model,
+                usage.and_then(|u| u.reasoning_output_tokens).map(|n| n as i64),
             ],
         ).map_err(storage)?;
         if updated == 1 && usage.is_some() {

@@ -4,7 +4,7 @@ CREATE TABLE requests (
     kind TEXT NOT NULL, action TEXT NOT NULL, account_id TEXT, account_name TEXT,
     group_id TEXT, group_name TEXT, status TEXT NOT NULL, duration_ms INTEGER,
     error_code TEXT, wait_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER,
-    cached_input_tokens INTEGER, key_id TEXT, native_thread_id TEXT, native_turn_id TEXT,
+    cached_input_tokens INTEGER, reasoning_output_tokens INTEGER, key_id TEXT, native_thread_id TEXT, native_turn_id TEXT,
     model TEXT, response_model TEXT, response_service_tier TEXT, model_outcome TEXT, failure_stage TEXT,
     cleanup_error_code TEXT, first_delta_ms INTEGER, first_response_ms INTEGER, delivery_status TEXT, key_name TEXT,
     endpoint TEXT, client_transport TEXT, upstream_transport TEXT,

@@ -636,16 +636,22 @@ impl Lease {
         }
         Ok(())
     }
-    pub fn finish_inference(mut self, result: &Result<StreamSummary>) -> Result<()> {
+    pub fn finish_inference(self, result: &Result<StreamSummary>) -> Result<()> {
+        self.finish_inference_ref(result.as_ref())
+    }
+
+    pub(crate) fn finish_inference_ref(
+        mut self,
+        result: std::result::Result<&StreamSummary, &Error>,
+    ) -> Result<()> {
         {
             let mut inner = self.owner.inner.lock().unwrap();
-            let summary = result.as_ref().ok();
+            let summary = result.ok();
             super::scheduler::finished(
                 &mut inner,
                 self.id,
                 summary.is_some_and(|s| s.outcome == "completed"),
                 result
-                    .as_ref()
                     .err()
                     .map(|e| e.code.as_str())
                     .or_else(|| summary.and_then(|s| s.error_code.as_deref())),
@@ -654,8 +660,8 @@ impl Lease {
         }
         if let Ok(summary) = result {
             let mut inner = self.owner.inner.lock().unwrap();
-            let saved = inner.db.execute("UPDATE requests SET input_tokens=?1,output_tokens=?2,native_thread_id=?3,native_turn_id=?4,cached_input_tokens=?6,first_response_ms=CASE WHEN ?7 IS NULL THEN NULL ELSE MAX(0,?7-started_at) END,first_delta_ms=?10,response_model=?8,response_service_tier=?9 WHERE id=?5",
-                params![summary.usage.as_ref().map(|u|u.input_tokens as i64),summary.usage.as_ref().map(|u|u.output_tokens as i64),summary.thread_id,summary.turn_id,self.id.to_string(),summary.usage.as_ref().and_then(|u|u.cached_input_tokens).map(|n|n as i64),summary.first_delta_at.map(|at|at as i64),summary.response_model,summary.response_service_tier,summary.model_first_response_ms()]);
+            let saved = inner.db.execute("UPDATE requests SET input_tokens=?1,output_tokens=?2,native_thread_id=?3,native_turn_id=?4,cached_input_tokens=?6,first_response_ms=CASE WHEN ?7 IS NULL THEN NULL ELSE MAX(0,?7-started_at) END,first_delta_ms=?10,response_model=?8,response_service_tier=?9,reasoning_output_tokens=?11 WHERE id=?5",
+                params![summary.usage.as_ref().map(|u|u.input_tokens as i64),summary.usage.as_ref().map(|u|u.output_tokens as i64),summary.thread_id,summary.turn_id,self.id.to_string(),summary.usage.as_ref().and_then(|u|u.cached_input_tokens).map(|n|n as i64),summary.first_delta_at.map(|at|at as i64),summary.response_model,summary.response_service_tier,summary.model_first_response_ms(),summary.usage.as_ref().and_then(|u|u.reasoning_output_tokens).map(|n|n as i64)]);
             if let Err(error) = saved {
                 inner.storage_healthy = false;
                 return Err(storage(error));
@@ -675,11 +681,11 @@ impl Lease {
 }
 
 pub(super) fn usage(db: &Connection, filter: &str, bind: &[&dyn rusqlite::ToSql]) -> Result<Value> {
-    db.query_row(&format!("SELECT SUM(input_tokens),SUM(output_tokens),COUNT(input_tokens),SUM(cached_input_tokens),SUM(CASE WHEN cached_input_tokens IS NOT NULL THEN input_tokens END),COUNT(cached_input_tokens) FROM retained_requests WHERE {filter}"),bind,|row| {
+    db.query_row(&format!("SELECT SUM(input_tokens),SUM(output_tokens),COUNT(input_tokens),SUM(cached_input_tokens),SUM(CASE WHEN cached_input_tokens IS NOT NULL THEN input_tokens END),COUNT(cached_input_tokens),SUM(reasoning_output_tokens),COUNT(reasoning_output_tokens) FROM retained_requests WHERE {filter}"),bind,|row| {
         let cached = row.get::<_,Option<i64>>(3)?;
         let known_input = row.get::<_,Option<i64>>(4)?;
         let rate = cached.zip(known_input).filter(|(_,input)|*input>0).map(|(cache,input)|cache as f64/input as f64);
-        Ok(json!({"inputTokens":row.get::<_,Option<i64>>(0)?,"outputTokens":row.get::<_,Option<i64>>(1)?,"usageKnownRequests":row.get::<_,i64>(2)?,"cachedInputTokens":cached,"cacheKnownInputTokens":known_input,"cacheKnownRequests":row.get::<_,i64>(5)?,"cacheHitRate":rate}))
+        Ok(json!({"inputTokens":row.get::<_,Option<i64>>(0)?,"outputTokens":row.get::<_,Option<i64>>(1)?,"usageKnownRequests":row.get::<_,i64>(2)?,"cachedInputTokens":cached,"cacheKnownInputTokens":known_input,"cacheKnownRequests":row.get::<_,i64>(5)?,"cacheHitRate":rate,"reasoningOutputTokens":row.get::<_,Option<i64>>(6)?,"reasoningKnownRequests":row.get::<_,i64>(7)?}))
     }).map_err(storage)
 }
 
@@ -799,8 +805,6 @@ mod retained_route_tests {
             access: access.clone(),
             provider: provider.clone(),
             model: "m".into(),
-            prompt: String::new(),
-            client_payload: None,
         };
         ops.update_group_members(DEFAULT_GROUP, revision(), &[], &[account])
             .unwrap();

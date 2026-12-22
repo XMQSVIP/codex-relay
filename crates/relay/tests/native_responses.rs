@@ -219,7 +219,12 @@ async fn responses_preserve_native_transport_and_stateless_tool_history() {
         let summary = result
             .unwrap_or_else(|error| panic!("{error:?}; synthetic tools: {:?}", request.tools));
         assert_eq!(summary.outcome, "completed", "summary: {:?}", summary);
-        assert_eq!(summary.guard.state, "not-used-native-direct");
+        assert!(
+            serde_json::to_value(&summary)
+                .unwrap()
+                .get("guard")
+                .is_none()
+        );
         for (i, e) in events.iter().enumerate() {
             assert_eq!(e["sequence_number"], i);
         }

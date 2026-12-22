@@ -58,7 +58,6 @@ fn summary() -> StreamSummary {
         }),
         interrupt_acknowledged: false,
         cleanup_confirmed: true,
-        guard: Default::default(),
     }
 }
 fn key(ops: &Operations, name: &str) -> codex_relay::operations::ClientAccess {

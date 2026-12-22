@@ -252,8 +252,6 @@ mod tests {
                 mcp_servers: vec![],
             },
             model: "m".into(),
-            prompt: String::new(),
-            client_payload: None,
         }
     }
 

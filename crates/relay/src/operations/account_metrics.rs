@@ -23,7 +23,8 @@ fn aggregate(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "successRate":if succeeded+failed>0 {Some(succeeded as f64/(succeeded+failed) as f64)}else{None},
         "inputTokens":row.get::<_,Option<i64>>(4)?,"outputTokens":row.get::<_,Option<i64>>(5)?,
         "cachedInputTokens":row.get::<_,Option<i64>>(6)?,"totalTokens":row.get::<_,Option<i64>>(7)?,
-        "usageKnownRequests":row.get::<_,i64>(8)?}),
+        "usageKnownRequests":row.get::<_,i64>(8)?,
+        "reasoningOutputTokens":row.get::<_,Option<i64>>(9)?,"reasoningKnownRequests":row.get::<_,i64>(10)?}),
     )
 }
 
@@ -53,7 +54,7 @@ impl Operations {
         }
         let db = reader.unchecked_transaction().map_err(storage)?;
         let account = query.account_id.map(|id| id.to_string());
-        let fields = "COUNT(*),SUM(status='succeeded' AND COALESCE(model_outcome,'') NOT IN ('queued','in_progress')),SUM(status='failed'),SUM(input_tokens),SUM(output_tokens),SUM(cached_input_tokens),SUM(input_tokens+output_tokens),COUNT(input_tokens+output_tokens)";
+        let fields = "COUNT(*),SUM(status='succeeded' AND COALESCE(model_outcome,'') NOT IN ('queued','in_progress')),SUM(status='failed'),SUM(input_tokens),SUM(output_tokens),SUM(cached_input_tokens),SUM(input_tokens+output_tokens),COUNT(input_tokens+output_tokens),SUM(reasoning_output_tokens),COUNT(reasoning_output_tokens)";
         let mut filter =
             "kind='inference' AND account_id IS NOT NULL AND started_at>=?1 AND started_at<=?2"
                 .to_owned();
@@ -99,7 +100,7 @@ impl Operations {
             if let Some(&index) = positions.get(&id) {
                 accounts[index]["lastUsedAt"] = at.into();
             } else {
-                accounts.push(json!({"id":id,"requestCount":0,"succeeded":0,"failed":0,"successRate":null,"inputTokens":null,"outputTokens":null,"cachedInputTokens":null,"totalTokens":null,"usageKnownRequests":0,"lastUsedAt":at}));
+                accounts.push(json!({"id":id,"requestCount":0,"succeeded":0,"failed":0,"successRate":null,"inputTokens":null,"outputTokens":null,"reasoningOutputTokens":null,"reasoningKnownRequests":0,"cachedInputTokens":null,"totalTokens":null,"usageKnownRequests":0,"lastUsedAt":at}));
             }
         }
         let models = if account.is_some() {

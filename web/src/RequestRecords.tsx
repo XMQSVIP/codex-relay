@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef } from 'react';
-import { ArrowDown, ArrowUp, Bot, CornerDownRight, Database, Eye, X, Zap } from 'lucide-react';
+import { ArrowDown, ArrowUp, Bot, CornerDownRight, Eye, X, Zap } from 'lucide-react';
 import type { RequestRecord } from './api';
 import { TokenCount } from './TokenCount';
 import { exactTokens } from './tokenFormat';
@@ -230,27 +230,25 @@ export function RequestRows({
           </td>
           <td className="record-tokens">
             {r.kind === 'inference' ? (
-              <>
-                <div className="token-flow">
-                  <span className="token-input" title="输入 Token">
-                    <ArrowDown size={12} aria-hidden="true" />
-                    <span className="visually-hidden">输入 </span>
-                    <TokenCount value={r.inputTokens} unknown="—" />
-                  </span>
-                  <span className="token-output" title="输出 Token">
-                    <ArrowUp size={12} aria-hidden="true" />
-                    <span className="visually-hidden">输出 </span>
-                    <TokenCount value={r.outputTokens} unknown="—" />
-                  </span>
-                </div>
-                <div className="token-cache" title={`缓存输入 Token · 命中率 ${cacheRate(r)}`}>
-                  <Database size={12} aria-hidden="true" />
-                  <span>
-                    缓存 <TokenCount value={r.cachedInputTokens} unknown="—" />
-                  </span>
-                </div>
-                <div className="token-cache-rate">命中 {cacheRate(r)}</div>
-              </>
+              <div className="token-flow">
+                <span className="token-input" title="输入 Token">
+                  <ArrowDown size={12} aria-hidden="true" />
+                  <span className="visually-hidden">输入 </span>
+                  <TokenCount value={r.inputTokens} unknown="—" />
+                </span>
+                <span className="token-output" title="输出 Token">
+                  <ArrowUp size={12} aria-hidden="true" />
+                  <span className="visually-hidden">输出 </span>
+                  <TokenCount value={r.outputTokens} unknown="—" />
+                </span>
+                <span className="token-cache" title={`缓存输入 Token · 命中率 ${cacheRate(r)}`}>
+                  缓存 <TokenCount value={r.cachedInputTokens} unknown="—" />
+                </span>
+                <span className="token-reasoning" title="推理 Token 已包含在输出中">
+                  推理 <TokenCount value={r.reasoningOutputTokens} unknown="—" />
+                </span>
+                <span className="token-cache-rate">命中 {cacheRate(r)}</span>
+              </div>
             ) : (
               <span className="record-muted">—</span>
             )}
@@ -397,6 +395,7 @@ export function RequestDetailsDialog({
     ['账户调度', r.scheduling ? (schedulingModes[r.scheduling.mode] ?? r.scheduling.mode) : '未知'],
     ['输入 Token', exactTokens(r.inputTokens)],
     ['输出 Token', exactTokens(r.outputTokens)],
+    ['推理 Token（含在输出中）', exactTokens(r.reasoningOutputTokens)],
     ['缓存 Token', exactTokens(r.cachedInputTokens)],
     ['缓存命中率', cacheRate(r)],
     ['原生线程', r.nativeThreadId],

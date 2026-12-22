@@ -477,10 +477,6 @@ impl Output {
             usage: self.usage.clone(),
             interrupt_acknowledged: self.interrupted,
             cleanup_confirmed: true,
-            guard: crate::guard::Stats {
-                state: "not-used-native-direct".into(),
-                ..Default::default()
-            },
         })
     }
 }

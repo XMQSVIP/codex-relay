@@ -1,8 +1,23 @@
 [package]
 name = "codex-relay"
-version = "0.2.17"
+version = "0.2.18"
 edition = "2024"
 rust-version = "1.85"
+
+[features]
+guard-diagnostics = []
+
+[[test]]
+name = "guard"
+required-features = ["guard-diagnostics"]
+
+[[test]]
+name = "client_tools"
+required-features = ["guard-diagnostics"]
+
+[[test]]
+name = "streaming"
+required-features = ["guard-diagnostics"]
 
 [dependencies]
 axum = { version = "0.8", features = ["ws", "json"] }

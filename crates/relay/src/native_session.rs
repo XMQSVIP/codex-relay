@@ -288,7 +288,7 @@ async fn socket_session(
         let provider=lease.provider.clone().ok_or_else(invalid)?;
         if let Err(e)=state.operations.check_active_inference_route(lease.request_id(),account,&access,&provider,&s.model){return lease.complete(Err(e));}
         let _registration = state.profiles.register_inference(account,cancel.clone())?;
-        let job=crate::inference::RequestJob{request_id:lease.request_id(),account,access,provider,model:s.model,prompt:String::new(),client_payload:None};
+        let job=crate::inference::RequestJob{request_id:lease.request_id(),account,access,provider,model:s.model};
         let result=state.profiles.direct_session(&job,&state.operations,start,&mut incoming,tx.clone(),cancel.clone()).await;
         let error=result.error();
         lease.finish_execution(&result,None)?;
@@ -618,10 +618,6 @@ pub(crate) async fn run_with_turn_check(
         usage,
         interrupt_acknowledged: false,
         cleanup_confirmed: true,
-        guard: crate::guard::Stats {
-            state: "not-used-native-direct".into(),
-            ..Default::default()
-        },
     })
 }
 

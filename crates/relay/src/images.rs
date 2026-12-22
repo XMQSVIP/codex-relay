@@ -387,8 +387,6 @@ async fn handle(
         access,
         provider,
         model,
-        prompt: String::new(),
-        client_payload: None,
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     state.tasks.clone().spawn(async move {

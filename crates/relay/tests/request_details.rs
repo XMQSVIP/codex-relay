@@ -325,7 +325,6 @@ fn both_model_settlement_paths_exclude_preparation_but_preserve_total_first_resp
             usage: None,
             interrupt_acknowledged: false,
             cleanup_confirmed: true,
-            guard: Default::default(),
         };
         if legacy {
             lease.finish_inference(&Ok(summary)).unwrap();
@@ -517,7 +516,6 @@ fn model_latency_never_falls_back_to_admission_and_survives_failed_results() {
                     usage: None,
                     interrupt_acknowledged: false,
                     cleanup_confirmed: true,
-                    guard: Default::default(),
                 };
                 if legacy {
                     lease.finish_inference(&Ok(summary)).unwrap();

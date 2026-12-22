@@ -184,6 +184,7 @@ export function AccountInsights({
               ['输入 Token', <TokenCount value={metric?.inputTokens} />],
               ['输出 Token', <TokenCount value={metric?.outputTokens} />],
               ['缓存 Token', <TokenCount value={metric?.cachedInputTokens} />],
+              ['推理 Token', <TokenCount value={metric?.reasoningOutputTokens} />],
               ['推理请求', data ? String(metric?.requestCount ?? 0) : '—'],
               [
                 '完成成功率',
@@ -198,8 +199,8 @@ export function AccountInsights({
           ))}
         </dl>
         <p className="helper">
-          {metric?.usageKnownRequests ?? 0} 次用量已知；缓存已包含在输入中。记录保留 {retentionDays}{' '}
-          天。
+          {metric?.usageKnownRequests ?? 0} 次用量已知，{metric?.reasoningKnownRequests ?? 0}{' '}
+          次报告推理用量。输入含缓存，输出含推理。记录保留 {retentionDays} 天。
         </p>
         <p className="helper">更新于 {timestamp(data?.updatedAt)}</p>
         <div className="account-insight-links">

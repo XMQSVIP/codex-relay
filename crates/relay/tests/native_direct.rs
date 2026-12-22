@@ -249,5 +249,10 @@ async fn check_native(namespace: bool, oauth_mode: Option<&str>) {
             .to_string()
             .contains("CLIENT_EXECUTED_RESULT")
     );
-    assert_eq!(summary.guard.state, "not-used-native-direct");
+    assert!(
+        serde_json::to_value(&summary)
+            .unwrap()
+            .get("guard")
+            .is_none()
+    );
 }

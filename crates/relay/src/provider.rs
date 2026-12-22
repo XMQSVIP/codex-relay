@@ -94,6 +94,7 @@ pub(crate) async fn read_with_credential(
     native::read_with_credential(rpc, cwd).await
 }
 
+#[cfg(feature = "guard-diagnostics")]
 pub fn lan_url(value: &str) -> Result<url::Url> {
     let url =
         url::Url::parse(value).map_err(|_| Error::new("PROVIDER_ENDPOINT", "提供方地址无效。"))?;
@@ -229,6 +230,7 @@ pub fn text_policy(servers: &[String]) -> Result<Map<String, Value>> {
     }
     Ok(config)
 }
+#[cfg(feature = "guard-diagnostics")]
 pub fn overrides(provider: &Provider, route: &str) -> Result<Map<String, Value>> {
     if !config_key(&provider.id) {
         return Err(Error::new("PROVIDER_CONFIG", "提供方名称无效。"));

@@ -7,6 +7,11 @@ for (const width of [390, 1440]) {
     await page.emulateMedia({ colorScheme: 'dark' });
     const state = await mockConsole(page);
     await page.goto('/?view=keys');
+    const initialRow = page.locator('.key-table tbody tr').first();
+    await expect(initialRow).toBeVisible();
+    if (width > 760) expect((await initialRow.boundingBox())!.height).toBeLessThanOrEqual(65);
+    const action = initialRow.getByRole('button', { name: '编辑开发客户端' });
+    expect((await action.boundingBox())!.height).toBeGreaterThanOrEqual(width > 760 ? 34 : 44);
     await expect(page.getByRole('img', { name: '已开启强制快速模式', exact: true })).toHaveCount(0);
     await page.getByRole('button', { name: '创建 API Key', exact: true }).click();
     const create = page.getByRole('dialog', { name: '创建 API Key', exact: true });

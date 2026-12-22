@@ -69,7 +69,8 @@ export function UsageSparkline({
 
 const seriesFields = [
   { field: 'inputTokens', label: '输入（含缓存）', name: '输入', style: 'input' },
-  { field: 'outputTokens', label: '输出', name: '输出', style: 'output' },
+  { field: 'outputTokens', label: '输出（含推理）', name: '输出', style: 'output' },
+  { field: 'reasoningOutputTokens', label: '推理输出', name: '推理', style: 'reasoning' },
   { field: 'cachedInputTokens', label: '缓存输入', name: '缓存', style: 'cache' },
 ] as const;
 
@@ -130,7 +131,7 @@ export function UsageTrend({
       <div className="section-heading usage-trend-heading">
         <div>
           <h2 id={headingId}>用量趋势</h2>
-          <p>缓存已包含在输入中，各曲线独立展示</p>
+          <p>输入含缓存，输出含推理。总量只计输入和输出。</p>
         </div>
         <div className="usage-trend-legend" aria-label="趋势图例">
           {seriesFields.map((series) => (
@@ -144,7 +145,7 @@ export function UsageTrend({
       <div
         className="usage-trend-plot"
         role="group"
-        aria-label="用量趋势，输入、输出和缓存 Token。使用左右方向键查看各时段。"
+        aria-label="用量趋势，输入、输出、推理和缓存 Token。使用左右方向键查看各时段。"
       >
         <div className="usage-trend-axis" aria-hidden="true">
           <span>{formatTokens(max)}</span>
@@ -195,7 +196,7 @@ export function UsageTrend({
                   }}
                   className={`${selectedIndex === index ? 'is-active' : ''} ${unknown ? 'is-unknown' : ''}`}
                   tabIndex={index === (selectedIndex ?? 0) ? 0 : -1}
-                  aria-label={`${interval(index)}，${bucket.inferenceRequests} 次模型请求，${bucket.totalTokens === null ? (bucket.inferenceRequests ? 'Token 未知' : '无模型请求') : `${number.format(bucket.totalTokens)} Token`}，输入 ${tokenValue(bucket, 'inputTokens')}，输出 ${tokenValue(bucket, 'outputTokens')}，缓存 ${tokenValue(bucket, 'cachedInputTokens')}，缓存命中率 ${cacheRate(bucket.cacheHitRate)}，${bucket.usageKnownRequests} 次用量已知`}
+                  aria-label={`${interval(index)}，${bucket.inferenceRequests} 次模型请求，${bucket.totalTokens === null ? (bucket.inferenceRequests ? 'Token 未知' : '无模型请求') : `${number.format(bucket.totalTokens)} Token`}，输入 ${tokenValue(bucket, 'inputTokens')}，输出 ${tokenValue(bucket, 'outputTokens')}，推理 ${tokenValue(bucket, 'reasoningOutputTokens')}，缓存 ${tokenValue(bucket, 'cachedInputTokens')}，缓存命中率 ${cacheRate(bucket.cacheHitRate)}，${bucket.usageKnownRequests} 次用量已知`}
                   onPointerEnter={() => setActiveBucket(index)}
                   onFocus={() => setActiveBucket(index)}
                   onClick={() => setActiveBucket(index)}
@@ -260,7 +261,8 @@ export function UsageTrend({
               </div>
             </dl>
             <p>
-              {selected.usageKnownRequests} / {selected.inferenceRequests} 次完整用量已知；
+              {selected.usageKnownRequests} / {selected.inferenceRequests} 次输入和输出已知，
+              {selected.reasoningKnownRequests} / {selected.inferenceRequests} 次推理用量已知，
               {selected.cacheKnownRequests} / {selected.inferenceRequests} 次缓存用量已知
             </p>
           </>

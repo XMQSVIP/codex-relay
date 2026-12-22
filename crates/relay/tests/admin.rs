@@ -837,3 +837,43 @@ async fn service_stop_requires_admin_is_idempotent_and_blocks_new_mutations() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
+
+#[cfg(not(feature = "guard-diagnostics"))]
+#[tokio::test]
+async fn disabled_guard_diagnostics_fail_before_admission_or_desktop_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = AdminState::new_with_network(4317, temp.path().join("accounts"), None, vec![])
+        .await
+        .unwrap();
+    let app = router(state.clone(), temp.path().join("web"));
+    for kind in ["guard", "provider", "stream"] {
+        let error = codex_relay::admin::run_job(kind).await.unwrap_err();
+        assert_eq!(error.code, "INVALID_INPUT");
+        assert!(error.message.contains("guard-diagnostics"));
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/jobs")
+                    .header("host", "127.0.0.1:4317")
+                    .header("origin", "http://127.0.0.1:4317")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"kind": kind}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["message"], error.message);
+    }
+    assert!(state.jobs.lock().await.is_empty());
+    assert_eq!(state.operations.snapshot()["active"], 0);
+    // Invalid ports would otherwise fail validation before starting the desktop.
+    let error = codex_relay::desktop::launch(0, 0, true).await.unwrap_err();
+    assert!(error.message.contains("guard-diagnostics"));
+    let error = codex_relay::desktop::launch(0, 0, false).await.unwrap_err();
+    assert_eq!(error.code, "PORT_CONFLICT");
+}

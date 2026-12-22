@@ -4,18 +4,23 @@
   --trend-input: #3768aa;
   --trend-output: #187558;
   --trend-cache: #875b16;
+  --trend-reasoning: #8050a5;
 }
 :root[data-theme='dark'] .usage-summary,
 :root[data-theme='dark'] .usage-trend {
   --trend-input: #8cafed;
   --trend-output: #76d2b0;
   --trend-cache: #edc785;
+  --trend-reasoning: #d8acfa;
 }
 .trend-input {
   color: var(--trend-input);
 }
 .trend-output {
   color: var(--trend-output);
+}
+.trend-reasoning {
+  color: var(--trend-reasoning);
 }
 .trend-cache {
   color: var(--trend-cache);
@@ -205,6 +210,9 @@
 .trend-output .usage-series-line {
   stroke-dasharray: 7 4;
 }
+.trend-reasoning .usage-series-line {
+  stroke-dasharray: 8 3 2 3;
+}
 .trend-cache .usage-series-line {
   stroke-dasharray: 2 4;
 }
@@ -290,7 +298,7 @@
 }
 .usage-trend-readout dl {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 10px;
   margin: 10px 0;
 }

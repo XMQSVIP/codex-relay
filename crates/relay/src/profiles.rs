@@ -18,6 +18,8 @@ mod chat_test;
 mod compaction;
 pub(crate) mod continuations;
 mod direct;
+#[cfg(feature = "guard-diagnostics")]
+mod guarded;
 mod images;
 mod inspection;
 mod login;

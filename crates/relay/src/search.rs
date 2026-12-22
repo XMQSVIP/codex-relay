@@ -229,8 +229,6 @@ pub(crate) async fn create(
             .clone()
             .expect("inference selects a provider"),
         model: request.model.clone(),
-        prompt: String::new(),
-        client_payload: None,
     };
     let cancel = state.shutdown.child_token();
     let guard = CancelOnDrop(cancel.clone());

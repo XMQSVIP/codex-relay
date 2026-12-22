@@ -26,22 +26,42 @@
 .request-fields .request-error-reason {
   grid-column: 1/-1;
 }
-.record-latency > div,
-.token-flow,
-.token-cache {
+.record-latency > div {
   display: flex;
   align-items: center;
-  gap: 7px;
+  justify-content: space-between;
+  gap: 12px;
   font-size: 12px;
   white-space: nowrap;
 }
-.record-latency > div {
-  justify-content: space-between;
-  gap: 12px;
+.token-flow {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  column-gap: 8px;
+  width: min(100%, 152px);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.token-input,
+.token-output {
+  display: flex;
+  align-items: center;
+  gap: 2px;
 }
 .record-latency > div > span,
-.token-cache {
+.token-reasoning,
+.token-cache,
+.token-cache-rate {
   color: var(--muted);
+}
+.token-reasoning,
+.token-cache,
+.token-cache-rate {
+  font-size: 11px;
+}
+.token-cache-rate {
+  grid-column: 1 / -1;
 }
 .connection-methods > label {
   display: flex;
@@ -1068,6 +1088,15 @@
   max-width: 260px;
   overflow-wrap: anywhere;
 }
+@media (min-width: 761px) {
+  .key-table td:not([colspan]) {
+    padding-block: 10px;
+    vertical-align: middle;
+  }
+  .key-table td > small {
+    margin-top: 2px;
+  }
+}
 .key-table th button {
   display: flex;
   gap: 6px;
@@ -1131,9 +1160,8 @@
 .key-group-badge {
   font-size: 12px;
 }
-.key-state.paused {
-  color: var(--muted);
-  background: var(--surface-subtle);
+.key-state-cell .activation-switch {
+  min-width: 44px;
 }
 .key-table-footer .key-page-button {
   min-width: 30px;
@@ -1488,8 +1516,8 @@
   }
 }
 
-/* The account switch is the primary service control; worker actions are secondary. */
-.account-activation-switch {
+/* Shared account and API key activation controls. */
+.activation-switch {
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -1500,7 +1528,7 @@
   color: var(--secondary);
   white-space: nowrap;
 }
-.account-switch-track {
+.activation-switch-track {
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
@@ -1511,7 +1539,7 @@
   background: var(--surface-subtle);
   padding: 2px;
 }
-.account-switch-thumb {
+.activation-switch-thumb {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1522,20 +1550,20 @@
   color: var(--surface);
   transition: transform 0.15s ease;
 }
-.account-activation-switch[aria-checked='true'] .account-switch-track {
+.activation-switch[aria-checked='true'] .activation-switch-track {
   background: var(--accent);
   border-color: var(--accent);
 }
-.account-activation-switch[aria-checked='true'] .account-switch-thumb {
+.activation-switch[aria-checked='true'] .activation-switch-thumb {
   transform: translateX(14px);
   background: var(--on-accent);
   color: var(--accent);
 }
-.account-activation-switch:hover:not(:disabled) {
+.activation-switch:hover:not(:disabled) {
   color: var(--link);
 }
 @media (prefers-reduced-motion: reduce) {
-  .account-switch-thumb {
+  .activation-switch-thumb {
     transition: none;
   }
 }
@@ -1911,14 +1939,11 @@ main#main.requests-page {
   .records-table th:nth-child(4) {
     width: 7%;
   }
-  .records-table th:nth-child(5) {
-    width: 23%;
-  }
   .records-table th:nth-child(6) {
-    width: 10%;
+    width: max(164px, 11.5%);
   }
   .records-table th:nth-child(7) {
-    width: 12%;
+    width: 10.5%;
   }
   .records-table th:nth-child(8) {
     width: 8%;
@@ -1929,14 +1954,14 @@ main#main.requests-page {
   .records-table th:nth-child(10) {
     width: 5%;
   }
+  .records-table th:nth-child(7),
+  .records-table td.record-latency {
+    padding-inline: 3px;
+  }
   .records-table .record-latency > div {
     flex-wrap: wrap;
-    gap: 0 4px;
+    gap: 0 3px;
     white-space: normal;
-  }
-  .records-table .token-flow {
-    flex-wrap: wrap;
-    gap: 3px 7px;
   }
   .records-table .record-effort {
     white-space: normal;
@@ -1944,12 +1969,6 @@ main#main.requests-page {
   .records-table .record-time {
     white-space: nowrap;
   }
-}
-
-.token-cache-rate {
-  font-size: 11px;
-  color: var(--muted);
-  margin-top: 3px;
 }
 
 .records-table .record-endpoint {

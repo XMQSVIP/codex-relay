@@ -6,6 +6,7 @@ for (const width of [375, 1024, 1280, 1440, 1920]) {
     await page.setViewportSize({ width, height: 1000 });
     const state = await mockConsole(page);
     const original = state.records[0];
+    Object.assign(original, { inputTokens: 999_994, outputTokens: 999_994, cachedInputTokens: 999_994, reasoningOutputTokens: 999_994 });
     state.records.splice(0, state.records.length,
       { ...original, upstreamTransport: 'ws', clientTransport: 'sse' },
       { ...original, id: 'http', endpoint: '/v1/responses/compact', upstreamTransport: 'http', clientTransport: 'http' },
@@ -21,6 +22,23 @@ for (const width of [375, 1024, 1280, 1440, 1920]) {
     await expect(table.locator('.record-endpoint')).toHaveText(['/v1/responses', '/v1/responses/compact', '/v1/responses', '未知']);
     await expect(table.locator('.record-upstream')).toHaveText(['WS', 'HTTP', '原生', '未知']);
     await expect(table.locator('.record-client')).toHaveText(['SSE', 'HTTP', 'WS', '未知']);
+    const tokens = rows.first().locator('.record-tokens');
+    const layout = await tokens.locator('.token-flow').evaluate(grid => {
+      const [input, output, cache, reasoning, rate] = Array.from(grid.children, el => el.getBoundingClientRect());
+      return {
+        aligned: input.left === cache.left && output.left === reasoning.left && rate.left === input.left,
+        threeRows: input.top === output.top && cache.top === reasoning.top && input.bottom <= cache.top && cache.bottom <= rate.top,
+        fits: grid.scrollWidth <= grid.clientWidth + 1 && cache.right <= reasoning.left,
+      };
+    });
+    expect(layout).toEqual({ aligned: true, threeRows: true, fits: true });
+    if (width > 760) {
+      const latency = rows.first().locator('.record-latency');
+      expect((await tokens.boundingBox())!.width).toBeGreaterThan((await latency.boundingBox())!.width);
+      expect(await latency.locator('div').evaluateAll(items => items.every(item =>
+        item.children[0].getBoundingClientRect().bottom > item.children[1].getBoundingClientRect().top
+      ))).toBe(true);
+    }
     const scroll = page.locator('.records-scroll');
     if (width >= 1280 || width <= 760) {
       expect(await scroll.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);

@@ -30,6 +30,8 @@ async fn deepseek_responses_http_keeps_root_path_instructions_and_automatic_cach
     }
     let stats = f.state.operations.statistics(Default::default()).unwrap();
     let row = &stats["records"][0];
+    assert_eq!(row["reasoningOutputTokens"], 8);
+    assert_eq!(stats["summary"]["totalTokens"], 1820);
     assert_eq!(row["cachedInputTokens"], 1200);
     assert_eq!(row["inputTokens"], 1800);
 }

@@ -331,23 +331,19 @@ pub(super) async fn model_catalog(
         .map_err(|_| Error::new("MODEL_CATALOG_UNAVAILABLE", "导出模型目录失败。"))?
 }
 
+fn validate_job(kind: &str) -> Result<()> {
+    match kind {
+        "guard" | "provider" | "stream" => probe::require_guard(),
+        "shared" | "inspect-provider" | "doctor" | "prepare" => Ok(()),
+        _ => Err(Error::new("INVALID_INPUT", "不支持的诊断操作。")),
+    }
+}
+
 pub(super) async fn start_job(
     State(state): State<Arc<AdminState>>,
     Json(input): Json<NewJob>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    if ![
-        "shared",
-        "guard",
-        "stream",
-        "provider",
-        "inspect-provider",
-        "doctor",
-        "prepare",
-    ]
-    .contains(&input.kind.as_str())
-    {
-        return Err(Error::new("INVALID_INPUT", "不支持的诊断操作。"));
-    }
+    validate_job(&input.kind)?;
     if let Some(paths) = &input.paths {
         if input.kind != "prepare" {
             return Err(Error::new("INVALID_INPUT", "仅检测安装支持指定路径。"));
@@ -429,6 +425,7 @@ pub(super) async fn start_job(
     Ok((StatusCode::ACCEPTED, Json(json!({"id":id}))))
 }
 pub async fn run_job(kind: &str) -> Result<Value> {
+    validate_job(kind)?;
     run_job_with_paths(kind, None).await
 }
 
@@ -444,7 +441,9 @@ async fn run_job_with_paths(kind: &str, paths: Option<installation::CodexPath>) 
             installation::validate(&install).await?;
             match kind {
                 "shared" => serde_json::to_value(probe::shared(&install).await?)?,
+                #[cfg(feature = "guard-diagnostics")]
                 "guard" | "provider" => serde_json::to_value(probe::guard(&install).await?)?,
+                #[cfg(feature = "guard-diagnostics")]
                 "stream" => serde_json::to_value(probe::stream(&install).await?)?,
                 "inspect-provider" => probe::inspect_provider(&install).await?,
                 _ => return Err(Error::new("INVALID_INPUT", "诊断类型无效。")),

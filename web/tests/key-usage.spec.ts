@@ -224,6 +224,45 @@ for (const [agent, platform, path] of [
   });
 }
 
+for (const width of [390, 1440]) {
+  test(`key state switch pauses and resumes from the status cell at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const state = await mockConsole(page);
+    await page.goto('/?view=keys');
+    const toggle = page.locator('.key-state-cell').getByRole('switch', { name: '启用密钥：开发客户端' });
+    await expect(toggle).toBeChecked();
+    await expect(page.locator('.key-actions-cell button')).toHaveCount(3);
+    await toggle.click();
+    await expect(toggle).not.toBeChecked();
+    await expect(useKey(page)).toBeDisabled();
+    expect(state.writes.at(-1)?.body).toMatchObject({ state: 'paused', revision: 1 });
+    await toggle.press('Space');
+    await expect(toggle).toBeChecked();
+    await expect(useKey(page)).toBeEnabled();
+    expect(state.writes.at(-1)?.body).toMatchObject({ state: 'active', revision: 2 });
+    await expect(page.locator('.key-table-secret code')).toHaveText(state.keys[0].secret!);
+  });
+}
+
+test('pending key switch stays disabled and preserves its state on failure', async ({ page }) => {
+  const state = await mockConsole(page);
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  await page.route(`**/api/api-keys/${state.keys[0].id}`, async route => {
+    await wait;
+    await route.fulfill({ status: 409, json: { error: { code: 'CONFIG_CONFLICT', message: '密钥设置已变化。' } } });
+  });
+  await page.goto('/?view=keys');
+  const toggle = page.getByRole('switch', { name: '启用密钥：开发客户端' });
+  await toggle.click();
+  await expect(toggle).toBeDisabled();
+  await expect(toggle).toHaveAttribute('aria-busy', 'true');
+  release();
+  await expect(page.getByRole('alert')).toContainText('密钥设置已变化');
+  await expect(toggle).toBeEnabled();
+  await expect(toggle).toBeChecked();
+});
+
 test('paused keys stay disabled without a redundant warning', async ({ page }) => {
   const state = await mockConsole(page);
   state.keys[0].state = 'paused';
@@ -232,7 +271,8 @@ test('paused keys stay disabled without a redundant warning', async ({ page }) =
   state.keys.push({ ...state.keys[0], id: 'past', name: '已到期密钥', state: 'active', expiresAt: Date.now() - 1 });
   await page.goto('/?view=keys');
   for (const key of state.keys) await expect(useKey(page, key.name)).toBeDisabled();
-  await expect(page.locator('.key-state.paused')).toHaveText('已暂停');
+  await expect(page.getByRole('switch', { name: '启用密钥：开发客户端' })).not.toBeChecked();
+  await expect(page.locator('.key-state-cell .expired')).toHaveCount(2);
   await expect(page.getByText('密钥已暂停，请先启用密钥。', { exact: true })).toHaveCount(0);
   await expect(useKey(page)).toHaveAttribute('title', '使用密钥');
   await expect(page.getByText('未取得完整密钥，无法生成配置，请刷新密钥列表。', { exact: true })).toBeVisible();
