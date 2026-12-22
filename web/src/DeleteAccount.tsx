@@ -25,13 +25,22 @@ export function DeleteAccount({
   const cancelButton = useRef<HTMLButtonElement>(null);
   const heading = useId();
   const [pending, setPending] = useState(false);
+  const [confirmation, setConfirmation] = useState<{ id: string; revision: number } | null>(null);
+  const stale =
+    confirmation !== null && (confirmation.id !== account.id || confirmation.revision !== revision);
   const notify = useToast();
   const busy = account.active > 0 || account.queued > 0;
   const remove = async () => {
-    if (pending) return;
+    if (!confirmation || stale || pending || busy || disabled) return;
     setPending(true);
     try {
-      await api(token, `/accounts/${account.id}`, { revision }, undefined, 'DELETE');
+      await api(
+        token,
+        `/accounts/${confirmation.id}`,
+        { revision: confirmation.revision },
+        undefined,
+        'DELETE',
+      );
       dialog.current?.close();
       notify(`“${account.name}”已删除，历史统计保留。`);
       onChange();
@@ -56,6 +65,7 @@ export function DeleteAccount({
         aria-label={`删除账户 ${account.name} ${account.id.slice(0, 8)}`}
         title={account.deleting ? '重试删除账户' : '删除账户'}
         onClick={() => {
+          setConfirmation({ id: account.id, revision });
           dialog.current?.showModal();
           cancelButton.current?.focus();
         }}
@@ -68,7 +78,10 @@ export function DeleteAccount({
           ref={dialog}
           className="stop-service-dialog"
           aria-labelledby={heading}
-          onClose={() => button.current?.focus()}
+          onClose={() => {
+            setConfirmation(null);
+            button.current?.focus();
+          }}
           onCancel={(event) => {
             if (pending) event.preventDefault();
           }}
@@ -95,6 +108,7 @@ export function DeleteAccount({
             {account.route ? (
               <p>此账户已启用接入。删除后，同组密钥需要其他可用账户才能继续转发请求。</p>
             ) : null}
+            {stale && <p role="alert">账户配置已变化，请关闭弹窗并重新确认。</p>}
             {busy ? (
               <p role="status">
                 此账户还有 {account.active} 个执行中、{account.queued}{' '}
@@ -116,7 +130,7 @@ export function DeleteAccount({
               <button
                 type="button"
                 className="button danger"
-                disabled={pending || busy || disabled}
+                disabled={!confirmation || stale || pending || busy || disabled}
                 onClick={() => void remove()}
               >
                 {pending ? '正在删除…' : '确认删除'}

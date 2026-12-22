@@ -273,6 +273,8 @@ async fn omitted_scope_and_expiry_create_a_permanent_group_scoped_key() {
         .save_group(
             None,
             codex_relay::operations::GroupInput {
+                models: None,
+                denied_models: None,
                 revision: rev(),
                 name: "other".into(),
                 enabled: true,
@@ -363,6 +365,7 @@ async fn duplicate_headers_query_tokens_and_foreign_origin_never_authenticate() 
     let created = state
         .operations
         .create_api_key(codex_relay::operations::ApiKeyCreate {
+            denied_models: vec![],
             fast_mode: false,
             name: "test".into(),
             group_id: DEFAULT_GROUP,
@@ -461,6 +464,7 @@ async fn catalog_intersects_live_routes_with_key_scope() {
     let key = state
         .operations
         .create_api_key(ApiKeyCreate {
+            denied_models: vec![],
             fast_mode: false,
             name: "catalog".into(),
             group_id: DEFAULT_GROUP,
@@ -472,6 +476,7 @@ async fn catalog_intersects_live_routes_with_key_scope() {
     let other = state
         .operations
         .create_api_key(ApiKeyCreate {
+            denied_models: vec![],
             fast_mode: false,
             name: "other".into(),
             group_id: DEFAULT_GROUP,

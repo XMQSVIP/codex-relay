@@ -6,78 +6,39 @@ use rusqlite::Connection;
 
 const BATCH_SIZE: usize = 1000;
 
-pub(super) fn prune(db: &Connection, days: u32) -> Result<usize> {
-    let cutoff = crate::now_ms().saturating_sub(u64::from(days) * 86_400_000) as i64;
-    db.execute(
-        "DELETE FROM requests WHERE id IN (SELECT id FROM requests WHERE started_at < ?1 AND status NOT IN ('running','queued') ORDER BY started_at LIMIT ?2)",
-        rusqlite::params![cutoff, BATCH_SIZE as i64],
-    ).map_err(storage)
+fn cutoff(days: u32) -> i64 {
+    crate::now_ms().saturating_sub(u64::from(days) * 86_400_000) as i64
 }
 
-fn prune_all(db: &Connection, days: u32) -> Result<usize> {
-    let cutoff = crate::now_ms().saturating_sub(u64::from(days) * 86_400_000) as i64;
-    // When virtually the entire journal expires, SQLite can clear its
-    // b-trees in bulk. Only use this for a bounded set of small survivors
-    // and no running/queued work or triggers. Keep original rowids and the
-    // same transaction as the settings write, including rollback on error.
-    let large: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM requests WHERE started_at<?1 LIMIT 1 OFFSET 4095)
-        AND NOT EXISTS(SELECT 1 FROM requests WHERE started_at>=?1 LIMIT 1 OFFSET 256)
-        AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name='requests')",
-            [cutoff],
-            |r| r.get(0),
-        )
-        .map_err(storage)?;
-    if large {
-        let safe:bool=db.query_row("SELECT NOT EXISTS(SELECT 1 FROM requests WHERE status IN ('running','queued'))
-          AND NOT EXISTS(SELECT 1 FROM requests WHERE started_at>=?1 AND (request_content IS NOT NULL OR response_content IS NOT NULL))",
-            [cutoff],|r|r.get(0)).map_err(storage)?;
-        if safe {
-            let mut statement = db
-                .prepare("SELECT rowid,* FROM requests WHERE started_at>=?1")
-                .map_err(storage)?;
-            let columns = statement.column_count();
-            let rows = statement
-                .query_map([cutoff], |row| {
-                    (0..columns)
-                        .map(|i| row.get::<_, rusqlite::types::Value>(i))
-                        .collect::<rusqlite::Result<Vec<_>>>()
-                })
-                .map_err(storage)?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(storage)?;
-            drop(statement);
-            let deleted = db.execute("DELETE FROM requests", []).map_err(storage)?;
-            if !rows.is_empty() {
-                let names = db
-                    .prepare("SELECT * FROM requests")
-                    .map_err(storage)?
-                    .column_names()
-                    .iter()
-                    .map(|name| format!("\"{}\"", name.replace('"', "\"\"")))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let values = vec!["?"; columns].join(",");
-                let mut insert = db
-                    .prepare(&format!(
-                        "INSERT INTO requests(rowid,{names}) VALUES({values})"
-                    ))
-                    .map_err(storage)?;
-                for row in &rows {
-                    insert
-                        .execute(rusqlite::params_from_iter(row))
-                        .map_err(storage)?;
-                }
-            }
-            return Ok(deleted - rows.len());
-        }
-    }
+pub(super) fn prune(db: &Connection, days: u32) -> Result<usize> {
+    delete_batch(db, cutoff(days))
+}
+
+fn delete_batch(db: &Connection, before: i64) -> Result<usize> {
     db.execute(
-        "DELETE FROM requests WHERE started_at < ?1 AND status NOT IN ('running','queued')",
-        [cutoff],
+        "DELETE FROM requests WHERE rowid IN
+         (SELECT rowid FROM requests WHERE started_at < ?1 AND status NOT IN ('running','queued')
+          ORDER BY started_at LIMIT ?2)",
+        rusqlite::params![before, BATCH_SIZE as i64],
     )
     .map_err(storage)
+}
+
+// Only clear the durable boundary with the last batch. Updating just the
+// marker preserves unrelated policy changes made between batches.
+fn reclaim_batch(tx: &rusqlite::Transaction<'_>, settings: &super::Settings) -> Result<usize> {
+    let pending = settings.pending_history_cutoff;
+    let deleted = delete_batch(
+        tx,
+        pending.unwrap_or_else(|| cutoff(settings.retention_days)),
+    )?;
+    if pending.is_some() && deleted < BATCH_SIZE {
+        tx.execute(
+            "UPDATE settings SET document=json_remove(document,'$.pendingHistoryCutoff') WHERE id=1",
+            [],
+        ).map_err(storage)?;
+    }
+    Ok(deleted)
 }
 
 impl Operations {
@@ -107,31 +68,40 @@ impl Operations {
     // tick. All actual writes stay inside the normal consistency boundary.
     pub(super) fn maintenance_batch(&self) -> Result<bool> {
         use rusqlite::{ErrorCode, Transaction, TransactionBehavior};
+        let Ok(_cleanup) = self.history_cleanup.try_lock() else {
+            return Ok(true);
+        };
         let mut inner = match self.inner.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::WouldBlock) => return Ok(true),
             Err(std::sync::TryLockError::Poisoned(e)) => panic!("{e}"),
         };
         let result = (|| {
-            let db = &inner.db;
-            db.busy_timeout(std::time::Duration::ZERO)
-                .map_err(storage)?;
-            let begin = Transaction::new_unchecked(db, TransactionBehavior::Immediate);
-            // Restore the foreground timeout even if BEGIN was rejected.
-            db.busy_timeout(super::storage::BUSY_TIMEOUT)
-                .map_err(storage)?;
-            let tx = match begin {
-                Ok(tx) => tx,
-                Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
-                    return Ok(true);
+            let tx = {
+                let db = &inner.db;
+                db.busy_timeout(std::time::Duration::ZERO)
+                    .map_err(storage)?;
+                let begin = Transaction::new_unchecked(db, TransactionBehavior::Immediate);
+                // Restore the foreground timeout even if BEGIN was rejected.
+                db.busy_timeout(super::storage::BUSY_TIMEOUT)
+                    .map_err(storage)?;
+                match begin {
+                    Ok(tx) => tx,
+                    Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
+                        return Ok(true);
+                    }
+                    Err(e) => return Err(storage(e)),
                 }
-                Err(e) => return Err(storage(e)),
             };
-            let deleted = prune(&tx, inner.settings.retention_days)?;
+            let pending = inner.settings.pending_history_cutoff;
+            let deleted = reclaim_batch(&tx, &inner.settings)?;
             let more =
                 super::response_state::prune_batch(&tx, crate::now_ms() as i64).map_err(storage)?;
             tx.commit().map_err(storage)?;
-            Ok(more || deleted == BATCH_SIZE)
+            if pending.is_some() && deleted < BATCH_SIZE {
+                inner.settings.pending_history_cutoff = None;
+            }
+            Ok(more || pending.is_some() || deleted == BATCH_SIZE)
         })();
         if result.is_err() {
             inner.storage_healthy = false;
@@ -140,6 +110,7 @@ impl Operations {
     }
 
     pub fn prune_request_history(&self) -> Result<usize> {
+        let _cleanup = self.history_cleanup.lock().unwrap();
         let mut inner = self.inner.lock().unwrap();
         let result = prune(&inner.db, inner.settings.retention_days);
         if result.is_err() {
@@ -149,6 +120,28 @@ impl Operations {
     }
 
     pub fn set_retention(&self, revision: u64, days: u32) -> Result<usize> {
+        // Serialize cleanup jobs only. Never wait for this gate with Inner held.
+        let _cleanup = self.history_cleanup.lock().unwrap();
+        let mut deleted = self.commit_retention(revision, days)?;
+        if deleted == BATCH_SIZE {
+            loop {
+                // Let waiting admissions, stream checks and settlements run.
+                std::thread::sleep(std::time::Duration::from_micros(250));
+                let mut inner = self.inner.lock().unwrap();
+                let tx = inner.db.unchecked_transaction().map_err(storage)?;
+                let batch = reclaim_batch(&tx, &inner.settings)?;
+                tx.commit().map_err(storage)?;
+                deleted += batch;
+                if batch < BATCH_SIZE {
+                    inner.settings.pending_history_cutoff = None;
+                    break;
+                }
+            }
+        }
+        Ok(deleted)
+    }
+
+    fn commit_retention(&self, revision: u64, days: u32) -> Result<usize> {
         if !(1..=365).contains(&days) {
             return Err(Error::new(
                 "INVALID_INPUT",
@@ -169,7 +162,11 @@ impl Operations {
         next.retention_days = days;
         next.revision += 1;
         let tx = inner.db.transaction().map_err(storage)?;
-        let deleted = prune_all(&tx, days)?;
+        // A longer retention period must never resurrect rows still on disk
+        // after an interrupted cleanup. Small deletions stay one transaction.
+        let before = cutoff(days).max(next.pending_history_cutoff.unwrap_or_default());
+        let deleted = delete_batch(&tx, before)?;
+        next.pending_history_cutoff = (deleted == BATCH_SIZE).then_some(before);
         tx.execute(
             "UPDATE settings SET document=?1 WHERE id=1",
             [serde_json::to_string(&next)?],
@@ -205,6 +202,71 @@ mod tests {
         drop(guard);
         db.execute_batch("ROLLBACK").unwrap();
         assert!(!ops.maintenance_batch().unwrap());
+    }
+
+    #[test]
+    fn committed_boundary_hides_unreclaimed_rows_and_survives_restart_and_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = Operations::open(dir.path()).unwrap();
+        let db = Connection::open(dir.path().join("operations.sqlite3")).unwrap();
+        let id = uuid::Uuid::new_v4();
+        let account = uuid::Uuid::new_v4();
+        let old = crate::now_ms() as i64 - 3 * 86_400_000;
+        db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<3200)
+            INSERT INTO requests(id,kind,action,status,started_at)
+            SELECT CAST(i AS TEXT),'inference','responses','failed',?1 FROM n",
+            [old],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO requests(id,account_id,kind,action,status,started_at,response_content)
+                    VALUES(?1,?2,'inference','responses','failed',?3,'{}')",
+            rusqlite::params![id.to_string(), account.to_string(), old + 1],
+        )
+        .unwrap();
+        let query = || super::super::StatsQuery {
+            from: Some(0),
+            to: Some(old + 10),
+            ..Default::default()
+        };
+        assert_eq!(ops.statistics(query()).unwrap()["summary"]["total"], 3201);
+        assert_eq!(ops.commit_retention(1, 1).unwrap(), BATCH_SIZE);
+        assert_eq!(ops.statistics(query()).unwrap()["summary"]["total"], 0);
+        assert_eq!(ops.request_content(id).unwrap_err().code, "NOT_FOUND");
+        assert_eq!(
+            ops.account_metrics(super::super::AccountMetricsQuery {
+                from: 0,
+                to: old + 10,
+                account_id: Some(account)
+            })
+            .unwrap()["accounts"],
+            serde_json::json!([])
+        );
+        let count = || {
+            db.query_row("SELECT COUNT(*) FROM requests", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(count(), 2201);
+        ops.begin(None, None, "diagnostic", "between", false)
+            .unwrap()
+            .complete(Ok(()))
+            .unwrap();
+        drop(ops);
+        let ops = Operations::open(dir.path()).unwrap();
+        assert_eq!(count(), 1202);
+        assert_eq!(ops.statistics(query()).unwrap()["summary"]["total"], 0);
+        assert_eq!(ops.set_retention(2, 30).unwrap(), 1201);
+        assert_eq!(count(), 1);
+        assert!(
+            ops.inner
+                .lock()
+                .unwrap()
+                .settings
+                .pending_history_cutoff
+                .is_none()
+        );
+        assert_eq!(ops.statistics(query()).unwrap()["summary"]["total"], 0);
     }
 
     #[test]

@@ -12,9 +12,6 @@ impl Output {
             return Ok(*i);
         }
         let i = self.items.len();
-        if i >= crate::media::HISTORY_COUNT {
-            return Err(protocol());
-        }
         self.positions.insert(id.into(), i);
         let item = json!({"id":id,"type":"message","role":"assistant","status":"in_progress","content":[]});
         out.push(
@@ -23,7 +20,7 @@ impl Output {
         out.push(self.event(json!({"type":"response.content_part.added","item_id":id,"output_index":i,"content_index":0,"part":part("")})));
         let mut item = item;
         item["content"] = json!([part("")]);
-        self.encoded_bytes += crate::media::json_size(&item)? + usize::from(i != 0);
+
         self.items.push(item);
         Ok(i)
     }
@@ -32,12 +29,6 @@ impl Output {
             return Ok(());
         }
         self.bytes += delta.len();
-        if self.bytes > crate::media::BODY_LIMIT {
-            return Err(Error::new(
-                "UPSTREAM_INVALID_RESPONSE",
-                "响应输出超过 32 MiB。",
-            ));
-        }
         let Some(Value::String(text)) = self.items[index]
             .get_mut("content")
             .and_then(|content| content.get_mut(0))
@@ -46,7 +37,7 @@ impl Output {
             return Err(protocol());
         };
         text.push_str(delta);
-        self.encoded_bytes += crate::media::json_size(delta)? - 2; // existing quotes
+
         self.deltas += 1;
         self.first.get_or_insert(crate::now_ms());
         out.push(self.event(json!({"type":"response.output_text.delta","item_id":self.items[index]["id"],"output_index":index,"content_index":0,"delta":delta,"logprobs":[]})));

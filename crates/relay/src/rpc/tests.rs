@@ -4,7 +4,16 @@ use serde_json::json;
 use std::{sync::atomic::Ordering, time::Duration};
 
 // Decode only when the test consumes the frame so queue backpressure is real.
-struct Frames(mpsc::Receiver<String>);
+struct Frames(mpsc::Receiver<Frame>);
+
+impl Frame {
+    fn text(self) -> String {
+        let Frame::Text(text) = self else {
+            panic!("expected a buffered frame")
+        };
+        text
+    }
+}
 
 fn test_rpc() -> (Rpc, Frames) {
     let (rpc, receiver) = Rpc::new();
@@ -16,14 +25,94 @@ impl Frames {
         self.0
             .recv()
             .await
-            .map(|frame| serde_json::from_str(&frame).unwrap())
+            .map(|frame| serde_json::from_str(&frame.text()).unwrap())
     }
 
     fn try_recv(&mut self) -> std::result::Result<Value, mpsc::error::TryRecvError> {
         self.0
             .try_recv()
-            .map(|frame| serde_json::from_str(&frame).unwrap())
+            .map(|frame| serde_json::from_str(&frame.text()).unwrap())
     }
+}
+
+#[tokio::test]
+async fn abandoned_chunks_cannot_merge_with_the_next_rpc_request() {
+    use tokio::io::AsyncReadExt;
+    let (client, mut server) = tokio::io::duplex(1024);
+    let (reader, writer) = tokio::io::split(client);
+    let rpc = Rpc::from_io(reader, writer);
+    let (tx, rx) = mpsc::channel(1);
+    rpc.inner.outgoing.try_send(Frame::Chunks(rx)).unwrap();
+    rpc.inner
+        .outgoing
+        .try_send(Frame::Text("next".to_owned()))
+        .unwrap();
+    tx.send(b"{".to_vec()).await.unwrap();
+    drop(tx);
+    let mut bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), server.read_to_end(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bytes, b"{");
+    assert!(rpc.is_closed());
+}
+
+#[tokio::test]
+async fn chunked_rpc_lines_preserve_split_unicode_crlf_and_following_responses() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (client, server) = tokio::io::duplex(8192);
+    let (reader, writer) = tokio::io::split(client);
+    let rpc = Rpc::from_io(reader, writer);
+    let (reader, mut writer) = tokio::io::split(server);
+    let mut reader = BufReader::new(reader).lines();
+    for bytes in [256usize * 1024, 768 * 1024, 1] {
+        let reply = async {
+            let request: Value =
+                serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+            let prefix = format!("{{\"id\":{},\"result\":\"", request["id"]);
+            let text = format!("{}界", "x".repeat(bytes.saturating_sub(prefix.len() + 1)));
+            let line = format!("{prefix}{text}\"}}\r\n");
+            writer.write_all(line.as_bytes()).await.unwrap();
+            text
+        };
+        let (result, text) = tokio::join!(rpc.request("test/line", json!({})), reply);
+        assert_eq!(result.unwrap(), text);
+    }
+    rpc.close();
+}
+
+#[tokio::test]
+async fn large_text_and_tool_definitions_survive_native_echoes() {
+    let (rpc, mut frames) = Rpc::with_limit(usize::MAX);
+    let mut events = rpc.subscribe_thread("t");
+    for (method, params, item_type) in [
+        (
+            "thread/start",
+            json!({"dynamicTools":[{"type":"function","name":"test","description":"d".repeat(MAX_BYTES),"inputSchema":{"type":"object"}}]}),
+            "additional_tools",
+        ),
+        (
+            "thread/inject_items",
+            json!({"threadId":"t","items":[{"type":"message","role":"user","content":[{"type":"input_text","text":"x".repeat(MAX_BYTES)}]}]}),
+            "message",
+        ),
+    ] {
+        let reply = async {
+            let wire = frames.recv().await.unwrap().text();
+            assert!(wire.len() > MAX_BYTES);
+            let frame: Value = serde_json::from_str(&wire).unwrap();
+            assert_eq!(frame["method"], method);
+            let echo = json!({"method":"rawResponseItem/completed","params":{"threadId":"t","turnId":"auto-compact-0","item":{"type":item_type,"data":"x".repeat(MAX_BYTES)}}});
+            rpc.receive(&echo.to_string()).unwrap();
+            rpc.receive(&json!({"id":frame["id"],"result":{}}).to_string())
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(rpc.request(method, params), reply);
+        result.unwrap();
+        assert!(events.try_recv().is_err());
+    }
+    assert!(rpc.inner.pending.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -41,7 +130,7 @@ async fn checked_frame_size_matches_escaped_wire_bytes_before_enqueue() {
     assert!(rpc.inner.pending.lock().unwrap().is_empty());
 
     let reply = async {
-        let wire = frames.recv().await.unwrap();
+        let wire = frames.recv().await.unwrap().text();
         assert_eq!(wire.len(), MAX_BYTES);
         let frame: Value = serde_json::from_str(&wire).unwrap();
         assert_eq!(frame["params"], params(room));
@@ -76,6 +165,8 @@ async fn reply_batch() -> ReplyBatch {
         json!({"type":"function_call","id":format!("fc_{id}"),"call_id":id,"name":"echo","arguments":"{}","status":"completed"})
     }).collect();
     let access = crate::operations::ClientAccess {
+        group_models: vec![],
+        denied_models: vec![],
         fast_mode: false,
         key_id: uuid::Uuid::new_v4(),
         group_id: uuid::Uuid::new_v4(),
@@ -127,7 +218,7 @@ async fn reply_batch() -> ReplyBatch {
     for _ in 1..rpc.inner.outgoing.max_capacity() {
         rpc.inner
             .outgoing
-            .try_send(json!({"fixture":true}).to_string())
+            .try_send(json!({"fixture":true}).to_string().into())
             .unwrap();
     }
     ReplyBatch {
@@ -358,7 +449,7 @@ async fn blocked_tool_reply_checks_validity_only_after_capacity_is_available() {
     for _ in 0..capacity {
         rpc.inner
             .outgoing
-            .try_send(json!({"fixture":true}).to_string())
+            .try_send(json!({"fixture":true}).to_string().into())
             .unwrap();
     }
     let valid = std::sync::atomic::AtomicBool::new(true);
@@ -877,4 +968,114 @@ async fn quota_subscribers_ignore_tokens_and_claim_each_update_only_once() {
         json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"usedPercent":60}}}),
     );
     assert!(second.recv().await.unwrap().claim());
+}
+
+#[tokio::test]
+async fn concurrent_config_reads_are_scoped_to_one_host_and_directory_without_caching() {
+    use std::path::Path;
+    let (rpc, mut frames) = test_rpc();
+    let (other, mut separate) = test_rpc();
+    let a = Path::new("a");
+    let mut first = Box::pin(rpc.provider_config(a));
+    let mut same = Box::pin(rpc.provider_config(a));
+    let mut different = Box::pin(rpc.provider_config(Path::new("b")));
+    let mut elsewhere = Box::pin(other.provider_config(a));
+    for read in [&mut first, &mut same, &mut different, &mut elsewhere] {
+        assert!(futures_util::poll!(read).is_pending());
+    }
+    let request_a = frames.try_recv().unwrap();
+    let request_b = frames.try_recv().unwrap();
+    let other_a = separate.try_recv().unwrap();
+    assert!(frames.try_recv().is_err());
+    assert_eq!(
+        request_a["params"],
+        json!({"cwd":"a","includeLayers":false})
+    );
+    assert_eq!(request_b["params"]["cwd"], "b");
+    for (host, request, name) in [
+        (&other, other_a, "other"),
+        (&rpc, request_b, "b"),
+        (&rpc, request_a, "first"),
+    ] {
+        assert_eq!(request["method"], "config/read");
+        host.receive(&json!({"id":request["id"],"result":{"model":name}}).to_string())
+            .unwrap();
+    }
+    assert_eq!(elsewhere.await.unwrap()["model"], "other");
+    assert_eq!(different.await.unwrap()["model"], "b");
+    assert_eq!(first.await.unwrap()["model"], "first");
+    // Even with the other reader suspended, do not return a completed read.
+    let mut fresh = Box::pin(rpc.provider_config(a));
+    assert!(futures_util::poll!(&mut fresh).is_pending());
+    let request = frames.try_recv().unwrap();
+    rpc.receive(&json!({"id":request["id"],"result":{"model":"new"}}).to_string())
+        .unwrap();
+    assert_eq!(same.await.unwrap()["model"], "first");
+    assert_eq!(fresh.await.unwrap()["model"], "new");
+}
+
+#[tokio::test]
+async fn abandoned_config_read_cannot_strand_followers_or_cache_failures() {
+    let (rpc, mut frames) = test_rpc();
+    let read = || Box::pin(rpc.provider_config(std::path::Path::new("worker")));
+    let (mut leader, mut follower) = (read(), read());
+    assert!(futures_util::poll!(&mut leader).is_pending());
+    assert!(futures_util::poll!(&mut follower).is_pending());
+    let old = frames.try_recv().unwrap();
+    assert!(frames.try_recv().is_err());
+    drop(leader);
+    assert!(futures_util::poll!(&mut follower).is_pending());
+    let new = frames.try_recv().unwrap();
+    assert_ne!(old["id"], new["id"]);
+    rpc.receive(&json!({"id":new["id"],"error":{"code":-32001,"message":"gone"}}).to_string())
+        .unwrap();
+    assert!(follower.await.is_err());
+    let mut retry = read();
+    assert!(futures_util::poll!(&mut retry).is_pending());
+    assert_eq!(frames.try_recv().unwrap()["method"], "config/read");
+    rpc.close();
+    assert_eq!(retry.await.unwrap_err().code, "RPC_CLOSED");
+    assert!(rpc.inner.pending.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_capacity_only_bounds_new_threads_and_releases_on_drop_timeout_and_close() {
+    let (rpc, mut frames) = test_rpc();
+    let (other, _) = test_rpc();
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(rpc.response_start().await.unwrap());
+    }
+    let mut waiter = Box::pin(rpc.response_start());
+    assert!(futures_util::poll!(&mut waiter).is_pending());
+    let _separate = other.response_start().await.unwrap();
+    // Unrelated callbacks and existing turns can still use the RPC queue.
+    let mut turn = Box::pin(rpc.request("turn/start", json!({"threadId":"existing"})));
+    assert!(futures_util::poll!(&mut turn).is_pending());
+    let req = frames.try_recv().unwrap();
+    assert_eq!(req["method"], "turn/start");
+    rpc.receive(&json!({"id":req["id"],"result":{}}).to_string())
+        .unwrap();
+    turn.await.unwrap();
+    drop(waiter);
+    assert_eq!(
+        rpc.response_start().await.err().unwrap().code,
+        "RPC_BACKPRESSURE"
+    );
+    assert!(frames.try_recv().is_err());
+    drop(held.pop());
+    let start = rpc.response_start().await.unwrap();
+    let mut sent = Box::pin(start.send(json!({})));
+    assert!(futures_util::poll!(&mut sent).is_pending());
+    assert_eq!(frames.try_recv().unwrap()["method"], "thread/start");
+    let mut queued = Box::pin(rpc.response_start());
+    assert!(futures_util::poll!(&mut queued).is_pending());
+    assert_eq!(sent.await.unwrap_err().code, "RPC_TIMEOUT");
+    let _recovered = queued.await.unwrap();
+    let mut disconnected = Box::pin(rpc.response_start());
+    assert!(futures_util::poll!(&mut disconnected).is_pending());
+    rpc.close();
+    assert_eq!(disconnected.await.err().unwrap().code, "RPC_CLOSED");
+    assert!(frames.try_recv().is_err());
+    assert!(rpc.inner.pending.lock().unwrap().is_empty());
 }

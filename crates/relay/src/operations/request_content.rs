@@ -103,6 +103,8 @@ fn snapshot(value: &Value, request: bool) -> Value {
                                     | "output"
                                     | "result"
                                     | "image_url"
+                                    | "audio_url"
+                                    | "video_url"
                                     | "file_data"
                                     | "audio"
                             ));
@@ -173,10 +175,12 @@ impl Operations {
         let mut response = snapshot(body, false);
         response["transport"] = json!(transport);
         response["statusCode"] = json!(status);
+        let request = request.map(Value::to_string);
+        let response = response.to_string();
         let mut inner = self.inner.lock().unwrap();
         let result = inner.db.execute(
             "UPDATE requests SET request_content=COALESCE(?1,request_content),response_content=?2 WHERE id=?3 AND COALESCE(json_extract(request_content,'$.debug'),0)!=1 AND COALESCE(json_extract(response_content,'$.debug'),0)!=1 AND action!='chat_test' AND status IN ('failed','rejected','timed_out','cancelled','interrupted')",
-            params![request.map(Value::to_string),response.to_string(),id.to_string()],
+            params![request,response,id.to_string()],
         );
         if result.is_err() {
             inner.storage_healthy = false;
@@ -187,23 +191,46 @@ impl Operations {
 
     pub fn request_content(&self, id: Uuid) -> Result<Value> {
         let inner = self.inner.lock().unwrap();
-        let content: Option<(Option<String>, Option<String>)> = inner
-            .db
+        let (request,response,raw) = inner.db
             .query_row(
-                "SELECT request_content,response_content FROM requests WHERE id=?1",
+                "SELECT r.request_content,r.response_content,d.rowid FROM retained_requests r LEFT JOIN temp.debug_bodies d ON d.request_id=r.id WHERE r.id=?1",
                 [id.to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get::<_,Option<String>>(0)?, r.get::<_,Option<String>>(1)?, r.get::<_,Option<i64>>(2)?)),
             )
             .optional()
-            .map_err(storage)?;
-        let (request, response) =
-            content.ok_or_else(|| Error::new("NOT_FOUND", "请求记录不存在或已清理。"))?;
+            .map_err(storage)?
+            .ok_or_else(|| Error::new("NOT_FOUND", "请求记录不存在或已清理。"))?;
+        let epoch = inner.debug_enabled.then_some(inner.debug_epoch);
+        let bodies = if let Some(rowid) = raw {
+            Some((
+                super::debug_content::read_body(&inner.db, rowid, "request")?,
+                super::debug_content::read_body(&inner.db, rowid, "response")?,
+            ))
+        } else {
+            None
+        };
+        drop(inner);
+        // Decode outside the scheduler lock, and only when the admin opens a record.
         let parse = |value: Option<String>| -> Result<Value> {
             value
-                .map(|value| serde_json::from_str(&value).map_err(Into::into))
+                .map(|s| serde_json::from_str(&s).map_err(Into::into))
                 .unwrap_or(Ok(Value::Null))
         };
-        Ok(json!({"id":id,"request":parse(request)?,"response":parse(response)?}))
+        let mut request = parse(request)?;
+        let mut response = parse(response)?;
+        if let Some((input, output)) = bodies {
+            crate::debug_capture::attach_body(&mut request, input);
+            crate::debug_capture::attach_body(&mut response, output);
+        }
+        let mut result = json!({"id":id,"request":null,"response":null});
+        if (request["debug"] == true || response["debug"] == true)
+            && (epoch.is_none() || self.debug_epoch() != epoch)
+        {
+            return Ok(result);
+        }
+        result["request"] = request;
+        result["response"] = response;
+        Ok(result)
     }
 }
 

@@ -21,12 +21,13 @@ fn refresh_due(quota: &Value, now: u64, recently_used: impl FnOnce() -> bool) ->
     let age = now.saturating_sub(last);
     // Retry only quota reads after transient failures; the shared refresh
     // limiter and credential-change serialization still apply to every attempt.
-    if quota["status"] == "error"
-        && matches!(
-            quota["errorCode"].as_str(),
-            Some("RPC_TIMEOUT" | "QUOTA_TIMEOUT" | "RPC_CLOSED")
-        )
-        && age >= TRANSIENT_RETRY_MS
+    if age >= TRANSIENT_RETRY_MS
+        && (quota["status"] == "retrying"
+            || (quota["status"] == "error"
+                && matches!(
+                    quota["errorCode"].as_str(),
+                    Some("RPC_TIMEOUT" | "QUOTA_TIMEOUT" | "RPC_CLOSED")
+                )))
     {
         return true;
     }
@@ -62,7 +63,14 @@ pub(super) async fn refresh(
     State(state): State<Arc<AdminState>>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>> {
-    refresh_one(&state, id).await?;
+    // A browser disconnect must not drop a running inspection and skip its
+    // backend cleanup. Keep the per-account guard until the worker returns.
+    let worker = state.clone();
+    state
+        .tasks
+        .spawn(async move { refresh_one(&worker, id).await })
+        .await
+        .map_err(|_| Error::new("SERVICE_SHUTDOWN", "额度刷新任务已结束。"))??;
     Ok(Json(state.operations.quota(id)?))
 }
 pub(super) async fn consume_reset(
@@ -210,16 +218,15 @@ pub(super) async fn refresh_one(state: &Arc<AdminState>, id: Uuid) -> Result<()>
         .or_default()
         .clone();
     let mut last = slot.lock().await;
-    if crate::now_ms().saturating_sub(*last) < 30_000 {
-        return Ok(());
-    }
-    if state
-        .operations
-        .quota(id)
-        .ok()
-        .and_then(|q| q["lastAttemptAt"].as_u64())
-        .is_some_and(|t| crate::now_ms().saturating_sub(t) < 30_000)
-    {
+    let recently_read = || {
+        let now = crate::now_ms();
+        now.saturating_sub(*last) < 30_000
+            || state
+                .operations
+                .last_quota_attempt(id)
+                .is_some_and(|t| now.saturating_sub(t) < 30_000)
+    };
+    if recently_read() {
         return Ok(());
     }
     let _permit = state
@@ -229,6 +236,11 @@ pub(super) async fn refresh_one(state: &Arc<AdminState>, id: Uuid) -> Result<()>
         .await
         .map_err(|_| Error::new("SERVICE_DRAINING", "服务正在退出。"))?;
     let _setup = state.inspection_guard(id).await?;
+    // Another route for the same identity may have delivered an update while
+    // we waited for a worker or for the credential guard.
+    if recently_read() {
+        return Ok(());
+    }
     let provider = state
         .operations
         .configured_provider(id)
@@ -241,10 +253,14 @@ pub(super) async fn refresh_one(state: &Arc<AdminState>, id: Uuid) -> Result<()>
         .profiles
         .read_quota(id, &state.operations, &provider)
         .await;
-    if let Err(error) = &result {
-        state
+    if let Err(error) = &result
+        && state
             .operations
-            .quota_read_failed(id, &provider, &error.code)?;
+            .quota_read_failed(id, &provider, &error.code)?
+    {
+        // Return the stale snapshot on the first transient setup failure, just
+        // as when the native quota request itself is awaiting a retry.
+        return lease.complete(Ok(()));
     }
     lease.complete(result)
 }
@@ -293,6 +309,72 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[tokio::test]
+    async fn disconnect_does_not_abandon_quota_work_or_duplicate_the_next_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AdminState::new_with_network(4317, dir.path().join("accounts"), None, vec![])
+            .await
+            .unwrap();
+        let account = state
+            .profiles
+            .create_native_config("fixture")
+            .await
+            .unwrap();
+        let id = account.id;
+        let ops = &state.operations;
+        ops.register_accounts(&[(id, account.name)]).unwrap();
+        // A non-ChatGPT route publishes an unsupported reading without network or a process.
+        let provider = serde_json::from_value(json!({"id":"test","model":"m","baseUrl":"http://127.0.0.1:9/v1","auth":"none","forwardHeaders":[],"requiredHeaders":[],"mcpServers":[]})).unwrap();
+        ops.set_inference_route(
+            id,
+            ops.snapshot()["revision"].as_u64().unwrap(),
+            Some(provider),
+        )
+        .unwrap();
+        let permits = state.quota_refreshes.permits.acquire_many(2).await.unwrap();
+        let request = tokio::spawn(refresh(State(state.clone()), Path(id)));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if state
+                    .quota_refreshes
+                    .slots
+                    .lock()
+                    .await
+                    .get(&id)
+                    .is_some_and(|slot| slot.try_lock().is_err())
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert!(ops.last_quota_attempt(id).is_none());
+        drop(permits);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while ops.last_quota_attempt(id).is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // Routine quota checks intentionally have no request journal entry.
+        // A follow-up during the cooldown must finish even with no free slots.
+        let permits = state.quota_refreshes.permits.acquire_many(2).await.unwrap();
+        let attempt = ops.last_quota_attempt(id).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), refresh_one(&state, id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ops.last_quota_attempt(id), Some(attempt));
+        assert_eq!(ops.quota(id).unwrap()["status"], "unsupported");
+        drop(permits);
+        assert_eq!(state.quota_refreshes.permits.available_permits(), 2);
+    }
+
     #[test]
     fn quota_refresh_uses_five_minutes_when_active_and_fifteen_when_idle() {
         let last = 10_000_000;
@@ -325,6 +407,13 @@ mod tests {
             }));
             assert!(refresh_due(&quota, last + TRANSIENT_RETRY_MS, || false));
         }
+        let pending = json!({"lastAttemptAt":last,"status":"retrying","errorCode":"RPC_REMOTE"});
+        assert!(!refresh_due(
+            &pending,
+            last + TRANSIENT_RETRY_MS - 1,
+            || true
+        ));
+        assert!(refresh_due(&pending, last + TRANSIENT_RETRY_MS, || false));
         for code in [
             "OAUTH_NOT_SIGNED_IN",
             "OAUTH_TOKEN_EXPIRED",

@@ -92,7 +92,7 @@ impl Operations {
         let status: Option<String> = inner
             .db
             .query_row(
-                "SELECT status FROM requests WHERE id=?1",
+                "SELECT status FROM retained_requests WHERE id=?1",
                 [id.to_string()],
                 |r| r.get(0),
             )
@@ -187,7 +187,8 @@ impl Waiter {
                     .rejection
                     .as_ref()
                     .filter(|e| e.code != "CONCURRENCY_LIMIT")
-                    .cloned(),
+                    .cloned()
+                    .or_else(|| s.cooldown_error(self.deadline)),
             }
         };
         if let Some(error) = error {
@@ -202,42 +203,83 @@ impl Waiter {
             )?;
             return Err(error);
         }
-        let selected = selected?;
+        let mut selected = selected?;
         // A capacity-blocked waiter cannot claim anything, regardless of queue
         // order. Avoid revalidating/routing the entire queue on every wakeup.
         // Errors and deadlines above must still be processed while saturated.
-        if selected.rejection.is_some() || Operations::first_eligible(&inner) != Some(self.id) {
+        let now = tokio::time::Instant::now();
+        if selected.rejection.is_some()
+            || selected.waiting_for_home(pending.affinity_until)
+            || Operations::first_eligible(&inner) != Some(self.id)
+        {
             // Capacity release, cancellation and policy changes wake waiters.
             // Keep a safety check for time-dependent changes, never sleeping
             // past the key expiry or the original queue deadline.
-            let fallback = if super::runtime::recovering(&inner) {
-                250
-            } else {
-                2000
-            };
-            let delay = selected.key_expiry.map_or(fallback, |at| {
-                at.saturating_sub(crate::now_ms()).min(fallback)
-            });
-            self.check_at = self
-                .deadline
-                .min(tokio::time::Instant::now() + Duration::from_millis(delay));
+            let next = selected
+                .cooldown
+                .map(|b| b.until)
+                .filter(|at| *at > now)
+                .unwrap_or_else(|| {
+                    let fallback = if super::runtime::recovering(&inner) {
+                        250
+                    } else {
+                        2000
+                    };
+                    now + Duration::from_millis(fallback)
+                });
+            self.check_at = self.deadline.min(next);
+            // Arm this even while all slots are full. If another account
+            // frees up first, the eligibility scan skips us until this timer.
+            if pending.affinity_until > now {
+                self.check_at = self.check_at.min(pending.affinity_until);
+            }
+            if let Some(expiry) = selected.key_expiry {
+                let delay = Duration::from_millis(expiry.saturating_sub(crate::now_ms()));
+                self.check_at = self.check_at.min(now + delay);
+            }
             return Ok(None);
+        }
+        if pending.display.kind == "response_access" {
+            selected.scheduling = None;
         }
         let provider = selected.account.as_ref().and_then(|a| a.route.clone());
         let account_id = selected.account.as_ref().map(|a| a.id);
         let group_id = selected.group.as_ref().map(|g| g.id);
-        let result = inner.write_request("UPDATE requests SET status='running',wait_ms=?1,account_id=?2,account_name=?3,scheduling=?5 WHERE id=?4 AND status='queued'", params![self.started.elapsed().as_millis().min(i64::MAX as u128) as i64,account_id.map(|id|id.to_string()),selected.account.map(|a|a.name),self.id.to_string(),super::admission::routing_snapshot(pending.routing.as_ref().and_then(|r|r.original_model.as_deref()), selected.scheduling.as_ref())]);
+        let probe =
+            account_id.filter(|_| pending.client.is_some() && pending.display.kind == "inference");
+        let result = super::quota::journal(
+            &mut inner,
+            probe,
+            self.id,
+            "UPDATE requests SET status='running',wait_ms=?1,account_id=?2,account_name=?3,scheduling=?5 WHERE id=?4 AND status='queued'",
+            params![
+                self.started.elapsed().as_millis().min(i64::MAX as u128) as i64,
+                account_id.map(|id| id.to_string()),
+                selected.account.map(|a| a.name),
+                self.id.to_string(),
+                super::admission::routing_snapshot(
+                    pending
+                        .routing
+                        .as_ref()
+                        .and_then(|r| r.original_model.as_deref()),
+                    selected.scheduling.as_ref()
+                )
+            ],
+        );
         if let Err(e) = result {
             inner.storage_healthy = false;
-            return Err(storage(e));
+            self.finish_locked(&mut inner, "rejected", &e.code)?;
+            return Err(e);
         }
         inner.pending.retain(|p| p.id != self.id);
-        if let (Some(a), Some(g)) = (account_id, group_id) {
+        if pending.display.kind != "response_access"
+            && let (Some(a), Some(g)) = (account_id, group_id)
+        {
             inner.cursor.insert(g, a);
         }
         if pending.client.is_some() {
-            super::quota::claim(&mut inner, account_id, self.id);
             super::rate_limit::claim(&mut inner, account_id, self.id);
+            super::isolation::claim(&mut inner, account_id, self.id);
         }
         if let (Some(access), Some(request), Some(account), Some(decision)) = (
             &pending.client,
@@ -255,11 +297,15 @@ impl Waiter {
                 limited: true,
                 key_id: pending.client.as_ref().map(|access| access.key_id),
                 exclusive: pending.client.is_none(),
+                stale_proxy: false,
             },
         );
         self.finished = true;
         owner.capacity_changed(&inner);
         Ok(Some(Lease {
+            journaled: true,
+            model: pending.routing.map(|r| r.model),
+            retry_after: None,
             provider,
             owner: owner.clone(),
             id: self.id,

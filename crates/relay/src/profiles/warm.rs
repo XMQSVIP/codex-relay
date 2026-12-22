@@ -13,7 +13,9 @@ pub(crate) const MAX_THREADS: usize = 32;
 pub(crate) const MAX_CONTEXT_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) fn digest(value: &impl serde::Serialize) -> Result<[u8; 32]> {
-    Ok(Sha256::digest(serde_json::to_vec(value)?).into())
+    let mut hasher = Sha256::new();
+    serde_json::to_writer(&mut hasher, value)?;
+    Ok(hasher.finalize().into())
 }
 
 pub(super) fn inference_config_digest(config: &serde_json::Value) -> Result<[u8; 32]> {

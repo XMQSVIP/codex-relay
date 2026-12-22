@@ -29,9 +29,9 @@
 .connection-setting-card {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
   min-width: 0;
-  padding: 18px 24px;
+  padding: 14px 20px;
   border-top: 1px solid var(--line);
 }
 
@@ -61,7 +61,6 @@
 
 .connection-setting-card.capacity-card {
   container-type: inline-size;
-  gap: 12px;
 }
 
 .capacity-card .connection-setting-description {
@@ -72,43 +71,38 @@
 }
 
 .capacity-card .connection-setting-description > .helper {
-  grid-area: 3 / 1 / auto / -1;
+  grid-column: 1 / -1;
   margin: 0;
   max-width: none;
 }
 
 .capacity-form {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) 130px;
   align-items: end;
-  gap: 8px 16px;
+  gap: 6px 16px;
   min-width: 0;
 }
 
 .capacity-form > div {
-  display: flex;
-  align-items: center;
-  gap: 10px;
   min-width: 0;
 }
 
 .capacity-form label {
-  margin: 0;
-  flex: none;
+  display: block;
+  margin: 0 0 5px;
 }
 
-.capacity-form .capacity-mode:only-of-type {
-  grid-column: span 2;
-}
-
-.capacity-form :is(select, input, .connection-number) {
-  flex: 1;
-  min-width: 0;
-  width: 100%;
+.capacity-form select {
+  width: 120px;
 }
 
 .capacity-form :is(select, input, button) {
-  min-height: 44px;
+  min-height: 42px;
+}
+
+.capacity-form > button {
+  justify-self: end;
 }
 
 .capacity-form > p {
@@ -116,34 +110,36 @@
   margin: 0;
 }
 
-@container (max-width: 560px) {
-  .capacity-form > div:not(:only-of-type) {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 6px;
-  }
+.capacity-form > div:only-of-type {
+  grid-column: span 2;
+}
+
+.connection-duration-field .connection-number span {
+  min-width: 2em;
 }
 
 @container (max-width: 410px) {
   .capacity-form {
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 12px;
   }
 
-  .capacity-form .capacity-mode:only-of-type {
+  .capacity-form > div:only-of-type {
     grid-column: auto;
   }
 
-  .capacity-form > div:not(:only-of-type) {
-    flex-direction: row;
-    align-items: center;
+  .capacity-form > div:not(:only-of-type) ~ button {
+    grid-column: 1 / -1;
+    justify-self: stretch;
   }
 
-  .capacity-form label {
-    min-width: 7em;
+  .capacity-form :is(select, input, button) {
+    min-height: 44px;
   }
 }
 
 .connection-setting-status {
+  grid-area: 1 / 2;
   display: flex;
   align-items: baseline;
   gap: 8px;
@@ -196,17 +192,6 @@
   flex: 1;
 }
 
-.connection-duration-field {
-  display: grid;
-  grid-template-columns: max-content minmax(0, 380px);
-  align-items: center;
-  gap: 10px;
-}
-
-.connection-duration-field label {
-  margin: 0;
-}
-
 .connection-settings-form input,
 .connection-settings-form select {
   width: 100%;
@@ -256,19 +241,28 @@
   margin-top: 8px;
 }
 
-@media (max-width: 1199px) {
+@media (min-width: 1000px) {
+  .connection-setting-card:is(.request-body-limit, .model-mappings) {
+    grid-column: 1 / -1;
+    border-left: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.4fr);
+    gap: 12px 24px;
+  }
+}
+
+@media (max-width: 999px) {
+  .connection-setting-card {
+    display: grid;
+    grid-template-columns: minmax(180px, 0.85fr) minmax(0, 1.4fr);
+    gap: 12px 24px;
+  }
   .connection-settings-sections {
     grid-template-columns: minmax(0, 1fr);
   }
 
   .connection-setting-card:nth-child(even) {
     border-left: 0;
-  }
-
-  .connection-setting-card {
-    display: grid;
-    grid-template-columns: minmax(180px, 0.85fr) minmax(0, 1.4fr);
-    gap: 12px 24px;
   }
 
   .connection-setting-card.capacity-card {
@@ -327,18 +321,60 @@
   }
 }
 
-.model-mappings {
-  grid-column: 1 / -1;
+.request-body-limit .connection-settings-form {
+  container-type: inline-size;
+}
+.request-body-fields {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 184px) max-content minmax(0, 192px);
+  gap: 8px 12px;
+  align-items: center;
+}
+.request-body-fields > label {
+  margin: 0;
+}
+.request-body-fields .connection-number,
+.request-body-fields select {
+  min-width: 0;
+}
+.request-body-fields input[type='number'] {
+  max-width: min(100%, 160px);
+}
+.request-body-fields select {
+  max-width: min(100%, 184px);
+}
+@container (min-width: 380px) and (max-width: 530px) {
+  .request-body-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .request-body-fields > label {
+    grid-row: 1;
+  }
+}
+@container (max-width: 379px) {
+  .request-body-fields {
+    grid-template-columns: max-content minmax(0, 1fr);
+  }
 }
 .model-mappings form {
   min-width: 0;
+}
+.mapping-list {
+  max-height: clamp(200px, 40vh, 400px);
+  overflow-y: auto;
+  padding: 6px;
+  margin: -6px;
+  scroll-padding: 6px;
 }
 .mapping-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) 44px;
   align-items: end;
   gap: 12px;
-  margin-bottom: 8px;
+}
+.mapping-row + .mapping-row {
+  margin-top: 8px;
 }
 .mapping-row label {
   min-width: 0;
@@ -374,13 +410,6 @@
 }
 .mapping-actions button:first-child {
   margin-right: auto;
-}
-@media (min-width: 1200px) {
-  .model-mappings {
-    display: grid;
-    grid-template-columns: minmax(240px, 1fr) minmax(0, 2fr);
-    gap: 12px 36px;
-  }
 }
 @media (max-width: 560px) {
   .mapping-row {

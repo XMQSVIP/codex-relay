@@ -221,6 +221,9 @@ impl Waiting {
 #[derive(Default)]
 pub(crate) struct Continuation {
     pub tracker: Option<crate::profiles::resources::Tracker>,
+    pub preconnect: Option<crate::profiles::resources::Template>,
+    /// Only set before the first thread/start write, never on an unknown RPC outcome.
+    pub cancelled_before_start: bool,
     /// Claimed waiting turn. Preparation must validate the whole result batch
     /// before changing live settings or answering any callback.
     pub incoming: Option<Waiting>,
@@ -359,12 +362,16 @@ pub(crate) fn eligible(output: &[Value]) -> bool {
 /// results and DynamicToolCallResponse carry only the image URL on this RPC.
 /// Keep detail in the caller ledger (and digest), never re-encode the image.
 pub(crate) fn replies(
+    request: &Request,
     session: &Session,
     history: &[Value],
     offset: usize,
 ) -> Option<Vec<(Value, Value)>> {
     let mut outputs = std::collections::HashMap::new();
     for item in history.get(offset..)? {
+        if request.repeated_catalog(item) {
+            continue;
+        }
         if crate::native_cache::enabled() && item["type"] == "configuration_update" {
             // The resolved effort is applied by turn/settings/update before any
             // callback is answered. Keep controls in history, not in the reply count.
@@ -398,7 +405,7 @@ pub(crate) fn replies(
             || item["name"].as_str().is_some_and(|n| n != call.name)
             || item["namespace"]
                 .as_str()
-                .is_some_and(|n| Some(n) != call.namespace.as_deref())
+                .is_some_and(|n| n != call.namespace.as_deref().unwrap_or("functions"))
         {
             return None;
         }
@@ -411,6 +418,8 @@ pub(crate) fn replies(
                     "input_text" => {
                         content.push(json!({"type":"inputText","text":part["text"].as_str()?}))
                     }
+                    "input_audio" => content
+                        .push(json!({"type":"inputAudio","audioUrl":part["audio_url"].as_str()?})),
                     "input_image"
                         if part["detail"].is_null()
                             || matches!(
@@ -428,11 +437,8 @@ pub(crate) fn replies(
             content
         };
         let id = serde_json::from_str::<Value>(&call.rpc_id).ok()?;
-        let result = json!({"contentItems":content,"success":true});
-        if crate::media::json_size(&json!({"id":id,"result":result})).ok()? > crate::rpc::MAX_BYTES
-        {
-            return None;
-        }
+        let mut result = json!({"success":true});
+        result["contentItems"] = Value::Array(content);
         replies.push((id, result));
     }
     Some(replies)

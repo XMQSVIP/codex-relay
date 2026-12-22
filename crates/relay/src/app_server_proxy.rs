@@ -201,7 +201,12 @@ impl ResolvedProxy {
             .map_err(|_| Error::new("LOCATION_PROXY", "无法创建出口位置检测连接。"))
     }
     pub(crate) fn client_builder(&self) -> Result<reqwest::ClientBuilder> {
+        // Other routes, including WebSocket upgrades, keep HTTP/1.1 and rustls.
+        Ok(self.negotiating_client_builder()?.http1_only())
+    }
+    pub(crate) fn negotiating_client_builder(&self) -> Result<reqwest::ClientBuilder> {
         let mut builder = reqwest::Client::builder()
+            .use_rustls_tls()
             .no_proxy()
             .timeout(std::time::Duration::from_secs(8))
             .redirect(reqwest::redirect::Policy::none());

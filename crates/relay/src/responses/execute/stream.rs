@@ -108,7 +108,7 @@ pub(super) async fn collect(
         {
             let digest = crate::profiles::warm::digest(&p["item"])?;
             if budget_items.insert(digest) {
-                tracker.output(serde_json::to_vec(&p["item"])?.len());
+                tracker.output(crate::media::json_size(&p["item"])?);
             }
         }
         if method == "item/tool/call"

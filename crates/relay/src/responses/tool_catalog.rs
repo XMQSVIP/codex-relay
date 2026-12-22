@@ -6,14 +6,18 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 mod history;
+mod isolated;
+pub(super) use isolated::Layout;
 mod registration;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+use registration::parse;
 
 pub(super) use history::native_input;
 #[cfg(test)]
 pub(super) use history::{native_history, native_history_with_catalog};
-pub(super) use registration::{functions, is_custom, parse, resolve};
+pub(super) use registration::{functions, is_custom, parse_owned, resolve};
 
 pub(super) const SEARCH_NAME: &str = "__relay_tool_search";
 const DEFERRED_NAMESPACE: &str = "relay_deferred";

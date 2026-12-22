@@ -228,9 +228,19 @@ impl Operations {
                 [id.to_string()],
             )
             .map_err(storage)?;
+            super::super::quota_reset::retire(db, id)?;
+            for sql in [
+                "DELETE FROM account_quotas WHERE account_id=?1",
+                "DELETE FROM native_capabilities WHERE account_id=?1",
+            ] {
+                db.execute(sql, [id.to_string()]).map_err(storage)?;
+            }
             Ok(())
         })?;
         inner.runtime.subscriptions.remove(&id);
+        inner.runtime.quotas.remove(&id);
+        inner.runtime.catalogs.remove(&id);
+        inner.runtime.verified.remove(&id);
         Ok(())
     }
 
@@ -276,11 +286,6 @@ impl Operations {
                 "INVALID_INPUT",
                 "桌面共享调试连接的并发固定为 1；客户端账户可单独设置。",
             ));
-        }
-        if account.groups().len() != groups.len()
-            || groups.iter().any(|id| !account.belongs_to(*id))
-        {
-            Self::check_membership_change(&inner, account)?;
         }
         account.group_ids = groups;
         account.enabled = input.enabled;

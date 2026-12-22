@@ -42,6 +42,7 @@ pub(super) fn setup() -> (tempfile::TempDir, Arc<Operations>, ClientAccess) {
     }
     let created = ops
         .create_api_key(ApiKeyCreate {
+            denied_models: vec![],
             fast_mode: false,
             name: "client".into(),
             group_id: DEFAULT_GROUP,
@@ -150,6 +151,7 @@ fn load_quota_and_unknown_expired_data_are_normalized() {
             limited: true,
             key_id: None,
             exclusive: false,
+            stale_proxy: false,
         },
     );
     assert_eq!(selected(&inner, &access, &r).0, Uuid::from_u128(20));
@@ -361,6 +363,9 @@ async fn affinity_is_scoped_expiring_and_preserves_the_available_home() {
     let home_expires = ops.inner.lock().unwrap().runtime.scheduling.affinities
         [&AffinityKey::new(&access, "m", digest)]
         .expires;
+    // With the wait disabled, busy accounts still spill over immediately.
+    ops.set_native_affinity(ops.snapshot()["revision"].as_u64().unwrap(), 24, 0)
+        .unwrap();
     let held = ops.acquire_client(a, &access).await.unwrap();
     let lease = tokio::time::timeout(
         Duration::from_millis(200),
@@ -374,6 +379,7 @@ async fn affinity_is_scoped_expiring_and_preserves_the_available_home() {
     drop(held);
     let created = ops
         .create_api_key(ApiKeyCreate {
+            denied_models: vec![],
             fast_mode: false,
             name: "other".into(),
             group_id: DEFAULT_GROUP,
@@ -632,4 +638,39 @@ async fn queued_requests_rescore_without_jumping_or_advancing_exploration() {
     drop(inner);
     drop(older);
     drop(newer);
+}
+
+#[test]
+fn reset_priority_is_bounded_and_cannot_override_weekly_quota() {
+    let (_dir, ops, access) = setup();
+    let mut inner = ops.inner.lock().unwrap();
+    quota(&mut inner, 0, 60.0);
+    quota(&mut inner, 1, 55.0);
+    let id = inner.settings.accounts[0].id;
+    let now = crate::now_ms();
+    let window = &mut inner.runtime.quotas.get_mut(&id).unwrap().windows[0];
+    window.duration_mins = Some(300);
+    window.resets_at = Some(now + 600_000);
+    assert_eq!(selected(&inner, &access, &request()).0, id);
+    close(
+        quota_score(&inner, &inner.settings.accounts[0], now),
+        0.4 + 0.2 * 2.0 / 3.0,
+    );
+    inner
+        .runtime
+        .quotas
+        .get_mut(&id)
+        .unwrap()
+        .windows
+        .push(quota::QuotaWindow {
+            bucket: "codex".into(),
+            used_percent: Some(90.0),
+            duration_mins: Some(10080),
+            resets_at: Some(now + 86_400_000),
+            ..Default::default()
+        });
+    close(quota_score(&inner, &inner.settings.accounts[0], now), 0.1);
+    assert_ne!(selected(&inner, &access, &request()).0, id);
+    inner.runtime.quotas.get_mut(&id).unwrap().windows[0].used_percent = Some(100.0);
+    close(quota_score(&inner, &inner.settings.accounts[0], now), 0.0);
 }

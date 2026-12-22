@@ -4,6 +4,7 @@ use uuid::Uuid;
 
 fn input(group_id: Uuid) -> ApiKeyCreate {
     ApiKeyCreate {
+        denied_models: vec![],
         fast_mode: false,
         name: "客户端 A".into(),
         group_id,
@@ -197,6 +198,8 @@ fn group_permissions_prevent_deletion_until_bound_keys_are_retired() {
         .save_group(
             None,
             GroupInput {
+                models: None,
+                denied_models: None,
                 revision: 1,
                 name: "测试组".into(),
                 enabled: true,
@@ -215,6 +218,8 @@ fn group_permissions_prevent_deletion_until_bound_keys_are_retired() {
     ops.save_group(
         Some(group),
         GroupInput {
+            models: None,
+            denied_models: None,
             revision: 2,
             name: "测试组".into(),
             enabled: false,
@@ -389,5 +394,56 @@ fn editing_model_scope_preserves_identity_and_only_changes_revision_for_new_perm
             .unwrap_err()
             .code,
         "CONFIG_CONFLICT"
+    );
+}
+
+#[test]
+fn model_lists_intersect_survive_reload_and_follow_current_group() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let ops = Operations::open(temp.path()).unwrap();
+    let mut config = input(DEFAULT_GROUP);
+    config.denied_models = vec!["model-b".into(), "model-b".into()];
+    let key = ops.create_api_key(config).unwrap();
+    assert_eq!(key.key.denied_models, ["model-b"]);
+    let old = ops.authenticate_api_key(&key.secret).unwrap();
+    assert!(old.allows("model-a") && !old.allows("model-b"));
+    let save = |body: serde_json::Value| {
+        let mut body = body;
+        body["revision"] = ops.snapshot()["revision"].clone();
+        ops.save_group(Some(DEFAULT_GROUP), serde_json::from_value(body).unwrap())
+    };
+    assert!(save(json!({"name":"test","enabled":true,"deniedModels":["bad*"]})).is_err());
+    save(json!({"name":"test","enabled":true,"models":["model-a","model-b","model-c"],"deniedModels":["model-a"]})).unwrap();
+    assert!(ops.revalidate_api_key(&old).is_err());
+    save(json!({"name":"renamed","enabled":true})).unwrap();
+    drop(ops);
+    let ops = Operations::open(temp.path()).unwrap();
+    let access = ops.authenticate_api_key(&key.secret).unwrap();
+    for model in ["model-a", "model-b", "model-c", "other"] {
+        assert!(!access.allows(model));
+    }
+    let update = |body| {
+        ops.update_api_key(key.key.id, serde_json::from_value(body).unwrap())
+            .unwrap()
+    };
+    update(json!({"revision":1,"models":[]}));
+    let open = ops.authenticate_api_key(&key.secret).unwrap();
+    assert!(!open.allows("model-a") && !open.allows("model-b") && open.allows("model-c"));
+    assert!(!open.allows("MODEL-C"));
+    let backup = serde_json::to_value(ops.export_api_keys().unwrap()).unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let imported = Operations::open(dest.path()).unwrap();
+    imported
+        .import_api_keys(serde_json::from_value(json!({"backup":backup})).unwrap())
+        .unwrap();
+    let restored = imported.authenticate_api_key(&key.secret).unwrap();
+    assert!(restored.allows("model-a") && !restored.allows("model-b"));
+    update(json!({"revision":2,"deniedModels":[]}));
+    assert!(ops.revalidate_api_key(&open).is_err());
+    assert!(
+        ops.authenticate_api_key(&key.secret)
+            .unwrap()
+            .allows("model-b")
     );
 }

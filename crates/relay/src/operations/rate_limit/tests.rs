@@ -48,6 +48,7 @@ impl Fixture {
         }
         let key = ops
             .create_api_key(ApiKeyCreate {
+                denied_models: vec![],
                 fast_mode: false,
                 name: "rate-limit".into(),
                 group_id: DEFAULT_GROUP,
@@ -72,15 +73,12 @@ impl Fixture {
             .unwrap()
     }
     fn expire(&self) {
-        self.ops
-            .inner
-            .lock()
-            .unwrap()
-            .runtime
-            .rate_limits
-            .get_mut(&self.a)
-            .unwrap()
-            .until = Instant::now() - Duration::from_secs(1);
+        let mut inner = self.ops.inner.lock().unwrap();
+        let state = inner.runtime.rate_limits.get_mut(&self.a).unwrap();
+        let Phase::Cooling { until, .. } = &mut state.phase else {
+            panic!("expected cooldown")
+        };
+        *until = Instant::now() - Duration::from_secs(1);
     }
     fn health(&self) -> Value {
         let inner = self.ops.inner.lock().unwrap();
@@ -156,23 +154,25 @@ async fn rate_limit_cools_only_the_login_account_and_routes_new_work_to_its_sibl
     assert_eq!(f.ops.snapshot()["active"], 0);
 }
 
-#[tokio::test]
-async fn api_accounts_and_native_api_key_profiles_do_not_receive_this_policy() {
+#[tokio::test(start_paused = true)]
+async fn api_credentials_receive_account_local_cooldown_and_recover() {
     for (execution, auth) in [
         (Execution::ApiKey, "api-key"),
-        (Execution::ApiKey, "chatgpt"),
         (Execution::Native, "native-api-key"),
-        (Execution::Native, "env:SYNTHETIC_KEY"),
-        (Execution::Native, "native-chatgpt-invalid"),
+        (Execution::Native, "native-bearer"),
     ] {
         let f = Fixture::new(execution, auth);
-        limited(f.acquire(f.a).await);
-        assert_eq!(f.health()["state"], "available", "{execution:?} {auth}");
-        let one = f.acquire(f.a).await;
-        let two = f.acquire(f.a).await;
-        one.complete(Ok(())).unwrap();
-        two.complete(Ok(())).unwrap();
-        assert!(f.ops.inner.lock().unwrap().runtime.rate_limits.is_empty());
+        let mut lease = f.acquire(f.a).await;
+        lease.retry_after = Some(7);
+        limited(lease);
+        assert_eq!(f.health()["state"], "cooling");
+        let other = f.ops.acquire_inference(&f.access, request()).await.unwrap();
+        assert_eq!(other.account_id, Some(f.b));
+        other.complete(Ok(())).unwrap();
+        tokio::time::advance(Duration::from_secs(7)).await;
+        assert_eq!(f.health()["state"], "halfOpen");
+        f.acquire(f.a).await.complete(Ok(())).unwrap();
+        assert_eq!(f.health()["recoveryConcurrency"], 1);
     }
 }
 
@@ -229,6 +229,13 @@ async fn recovery_backoff_is_capped_and_success_restores_parallel_capacity() {
     }
     f.acquire(f.a).await.complete(Ok(())).unwrap();
     assert_eq!(f.health()["state"], "available");
+    for limit in [1, 2] {
+        assert_eq!(f.health()["recoveryConcurrency"], limit);
+        for _ in 0..limit {
+            f.acquire(f.a).await.complete(Ok(())).unwrap();
+        }
+    }
+    assert_eq!(f.health()["recoveryConcurrency"], Value::Null);
     let one = f.acquire(f.a).await;
     let two = f.acquire(f.a).await;
     let three = f.acquire(f.a).await;
@@ -362,4 +369,266 @@ fn native_rate_limit_classification_uses_only_structured_evidence() {
             "UPSTREAM_RATE_LIMITED"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_caps_bound_and_group_work_and_counts_only_successful_client_requests() {
+    let f = Fixture::new(Execution::Native, "chatgpt");
+    f.ops
+        .set_account(
+            f.a,
+            AccountInput {
+                revision: revision(&f.ops),
+                group_id: DEFAULT_GROUP,
+                enabled: true,
+                max_concurrency: 8,
+            },
+        )
+        .unwrap();
+    let first = f.acquire(f.a).await;
+    let sibling = f.acquire(f.a).await;
+    limited(first);
+    limited(sibling);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    f.acquire(f.a).await.complete(Ok(())).unwrap();
+    assert_eq!(f.health()["recoveryConcurrency"], 4);
+    let mut leases = Vec::new();
+    for _ in 0..4 {
+        leases.push(f.acquire(f.a).await);
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), f.acquire(f.a))
+            .await
+            .is_err()
+    );
+    let other = f.ops.acquire_inference(&f.access, request()).await.unwrap();
+    assert_eq!(other.account_id, Some(f.b));
+    other.complete(Ok(())).unwrap();
+    drop(leases.pop().unwrap());
+    f.ops
+        .begin(Some(f.a), None, "management", "quota_refresh", false)
+        .unwrap()
+        .complete(Ok(()))
+        .unwrap();
+    for lease in leases {
+        lease.complete(Ok(())).unwrap();
+    }
+    assert_eq!(f.health()["recoveryConcurrency"], 4);
+    f.acquire(f.a).await.complete(Ok(())).unwrap();
+    assert_eq!(f.health()["recoveryConcurrency"], 5);
+    limited(f.acquire(f.a).await);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    f.acquire(f.a).await.complete(Ok(())).unwrap();
+    assert_eq!(f.health()["recoveryConcurrency"], 2);
+    assert_eq!(f.ops.account_policy(f.a).unwrap().max_concurrency, 8);
+    assert_eq!(f.ops.snapshot()["active"], 0);
+    assert_eq!(f.ops.snapshot()["queued"], 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cooldown_rejection_uses_earliest_eligible_deadline_and_preserves_binding() {
+    let f = Fixture::new(Execution::Native, "chatgpt");
+    f.ops.set_queue(revision(&f.ops), 64, 10).unwrap();
+    limited(f.acquire(f.a).await);
+    tokio::time::advance(Duration::from_millis(5_300)).await;
+    limited(f.acquire(f.b).await);
+    let start = Instant::now();
+    for (bound, seconds) in [(None, 25), (Some(f.b), 30)] {
+        let req = request();
+        let id = req.id;
+        let error = f
+            .ops
+            .acquire_inference_on(&f.access, req, bound)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, "ACCOUNT_COOLDOWN");
+        assert_eq!(error.retry_after, Some(seconds));
+        assert_eq!(Instant::now(), start);
+        let inner = f.ops.inner.lock().unwrap();
+        let row: (String, String, i64) = inner
+            .db
+            .query_row(
+                "SELECT status,error_code,wait_ms FROM requests WHERE id=?1",
+                [id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("rejected".into(), "ACCOUNT_COOLDOWN".into(), 0));
+    }
+    f.ops.set_queue(revision(&f.ops), 64, 26).unwrap();
+    let probe = f.ops.acquire_inference(&f.access, request()).await.unwrap();
+    assert_eq!(probe.account_id, Some(f.a));
+    assert!(start.elapsed() >= Duration::from_millis(24_700));
+    probe.complete(Ok(())).unwrap();
+    assert_eq!(f.ops.snapshot()["queued"], 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn busy_sibling_keeps_queue_eligible_until_it_also_cools() {
+    let f = Fixture::new(Execution::Native, "chatgpt");
+    f.ops.set_queue(revision(&f.ops), 64, 10).unwrap();
+    limited(f.acquire(f.a).await);
+    let one = f.acquire(f.b).await;
+    let two = f.acquire(f.b).await;
+    let three = f.acquire(f.b).await;
+    let req = request();
+    let id = req.id;
+    let pending = f.ops.acquire_inference(&f.access, req);
+    tokio::pin!(pending);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), &mut pending)
+            .await
+            .is_err()
+    );
+    assert_eq!(f.ops.snapshot()["queued"], 1);
+    // Changing the policy must not extend the deadline of an existing waiter.
+    f.ops.set_queue(revision(&f.ops), 64, 120).unwrap();
+    limited(one);
+    let error = pending.await.err().unwrap();
+    assert_eq!(error.code, "ACCOUNT_COOLDOWN");
+    assert_eq!(error.retry_after, Some(28));
+    assert_eq!(f.ops.snapshot()["queued"], 0);
+    assert_eq!(
+        f.ops
+            .inner
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT status FROM requests WHERE id=?1",
+                [id.to_string()],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        "rejected"
+    );
+    drop((two, three));
+    assert_eq!(f.ops.snapshot()["active"], 0);
+}
+
+async fn fail(f: &Fixture, code: &str) {
+    f.acquire(f.a)
+        .await
+        .complete::<()>(Err(Error::new(code, "test")))
+        .unwrap_err();
+}
+
+#[tokio::test(start_paused = true)]
+async fn credential_isolation_preserves_binding_and_excludes_stale_success() {
+    let f = Fixture::new(Execution::Native, "chatgpt");
+    let old = f.acquire(f.a).await;
+    fail(&f, "OAUTH_TOKEN_EXPIRED").await;
+    old.complete(Ok(())).unwrap();
+    assert_eq!(f.health()["reason"], "OAUTH_TOKEN_EXPIRED");
+    let error = f
+        .ops
+        .acquire_inference_on(&f.access, request(), Some(f.a))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code, "ACCOUNT_ISOLATED");
+    assert_eq!(error.retry_after, Some(300));
+    let other = f.ops.acquire_inference(&f.access, request()).await.unwrap();
+    assert_eq!(other.account_id, Some(f.b));
+    other.complete(Ok(())).unwrap();
+    tokio::time::advance(Duration::from_secs(300)).await;
+    let probe = f.acquire(f.a).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), f.acquire(f.a))
+            .await
+            .is_err()
+    );
+    drop(probe);
+    assert_eq!(f.health()["state"], "halfOpen");
+    f.acquire(f.a).await.complete(Ok(())).unwrap();
+    assert_eq!(f.health()["state"], "available");
+    fail(&f, "UPSTREAM_ACCOUNT_DISABLED").await;
+    assert_eq!(f.health()["reason"], "UPSTREAM_ACCOUNT_DISABLED");
+    let mut provider = f.ops.configured_provider(f.a).unwrap();
+    provider.auth = "native-chatgpt:changed".into();
+    f.ops
+        .set_inference_route(f.a, revision(&f.ops), Some(provider))
+        .unwrap();
+    assert_eq!(f.health()["state"], "available");
+}
+
+#[tokio::test(start_paused = true)]
+async fn transient_faults_need_three_failures_and_model_denial_is_scoped() {
+    let f = Fixture::new(Execution::ApiKey, "api-key");
+    fail(&f, "UPSTREAM_PERMISSION_DENIED").await;
+    assert_eq!(f.health()["state"], "available");
+    fail(&f, "UPSTREAM_MODEL_DENIED").await;
+    assert_eq!(f.health()["blockedModels"][0]["model"], "fixture");
+    let error = f
+        .ops
+        .acquire_inference_on(&f.access, request(), Some(f.a))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code, "ACCOUNT_ISOLATED");
+    let other = f.ops.acquire_inference(&f.access, request()).await.unwrap();
+    assert_eq!(other.account_id, Some(f.b));
+    drop(other);
+    f.ops
+        .acquire_inference_on(
+            &f.access,
+            RoutingRequest {
+                model: "permitted".into(),
+                ..request()
+            },
+            Some(f.a),
+        )
+        .await
+        .unwrap()
+        .complete(Ok(()))
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(600)).await;
+    assert_eq!(f.health()["blockedModels"], json!([]));
+    let before = f.health()["referenceScore"].as_f64().unwrap();
+    fail(&f, "UPSTREAM_TIMEOUT").await;
+    assert!(f.health()["referenceScore"].as_f64().unwrap() < before);
+    f.acquire(f.a).await.complete(Ok(())).unwrap();
+    fail(&f, "UPSTREAM_TIMEOUT").await;
+    fail(&f, "UPSTREAM_CONNECTION_FAILED").await;
+    assert_eq!(f.health()["state"], "available");
+    fail(&f, "UPSTREAM_UNAVAILABLE").await;
+    assert_eq!(f.health()["state"], "cooling");
+    tokio::time::advance(Duration::from_secs(30)).await;
+    fail(&f, "UPSTREAM_TIMEOUT").await;
+    assert_eq!(f.health()["reason"], "UPSTREAM_TIMEOUT");
+    tokio::time::advance(Duration::from_secs(30)).await;
+    f.acquire(f.a).await.complete(Ok(())).unwrap();
+    assert_eq!(f.health()["state"], "available");
+    assert_eq!(f.ops.snapshot()["active"], 0);
+}
+
+#[tokio::test]
+async fn late_results_from_a_previous_proxy_cannot_reisolate_the_account() {
+    use crate::app_server_proxy::{ProxyConfig, ProxyMode};
+    let f = Fixture::new(Execution::ApiKey, "key");
+    let denied = f.acquire(f.a).await;
+    let limited_request = f.acquire(f.a).await;
+    for config in [
+        ProxyConfig {
+            mode: ProxyMode::Direct,
+            url: String::new(),
+        },
+        ProxyConfig::default(),
+    ] {
+        let generation = f
+            .ops
+            .set_account_proxy(f.a, revision(&f.ops), config)
+            .unwrap()
+            .unwrap();
+        f.ops.finish_proxy_switch(f.a, generation, Ok(()));
+    }
+    denied
+        .complete::<()>(Err(Error::new("UPSTREAM_AUTH_FAILED", "old proxy")))
+        .unwrap_err();
+    limited(limited_request);
+    assert_eq!(f.health()["state"], "available");
+    assert_eq!(f.ops.snapshot()["active"], 0);
+    fail(&f, "UPSTREAM_AUTH_FAILED").await;
+    assert_eq!(f.health()["state"], "cooling");
 }

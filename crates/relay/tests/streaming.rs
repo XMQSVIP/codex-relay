@@ -7,7 +7,7 @@ fn upstream_errors_preserve_http_diagnosis_without_overriding_cancellation_or_pr
     for (status, code) in [
         (503, "UPSTREAM_UNAVAILABLE"),
         (401, "UPSTREAM_AUTH_FAILED"),
-        (403, "UPSTREAM_AUTH_FAILED"),
+        (403, "UPSTREAM_PERMISSION_DENIED"),
         (429, "UPSTREAM_RATE_LIMITED"),
         (504, "UPSTREAM_TIMEOUT"),
         (400, "UPSTREAM_REQUEST_REJECTED"),
@@ -149,6 +149,7 @@ fn usage_uses_latest_turn_value_without_accumulating_thread_total() {
     assert_eq!(usage["input_tokens"], 12);
     assert_eq!(usage["total_tokens"], 16);
     assert_eq!(usage["input_tokens_details"]["cached_tokens"], 2);
+    assert_eq!(usage["input_tokens_details"]["cache_write_tokens"], 0);
     assert_eq!(usage["output_tokens_details"]["reasoning_tokens"], 1);
     assert!(s.accept(&event("thread/tokenUsage/updated", json!({"tokenUsage":{"last":{"inputTokens":10,"outputTokens":4,"totalTokens":14,"cachedInputTokens":11}}}))).is_err());
 }

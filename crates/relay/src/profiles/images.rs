@@ -15,8 +15,10 @@ impl Profiles {
         ops: &Operations,
         request: &ImageRequest,
         cancel: CancellationToken,
+        output: &mut crate::images::ImageOutput,
     ) -> Result<ImageResponse> {
-        if !self.is_api_key(job.account).await?
+        if !request.stream
+            && !self.is_api_key(job.account).await?
             && job.access.allows(&job.provider.model)
             && let Ok(plan) = super::native_tools::Request::image(request).await
         {
@@ -68,6 +70,9 @@ impl Profiles {
                     .send()
                     .await
                     .map_err(crate::images::http_error)?;
+                if request.stream && response.status().is_success() {
+                    return output.forward(response, request.operation).await;
+                }
                 let mut response = crate::images::read_response(response).await?;
                 response.headers.insert(
                     "x-codex-relay-upstream-transport",

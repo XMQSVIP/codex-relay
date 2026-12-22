@@ -433,7 +433,13 @@ impl Backend {
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
         } else {
-            Rpc::from_io(child.stdout.take().unwrap(), child.stdin.take().unwrap())
+            let reader = child.stdout.take().unwrap();
+            let writer = child.stdin.take().unwrap();
+            if catalog.is_some() {
+                Rpc::from_io(reader, writer)
+            } else {
+                Rpc::from_io_with_limit(reader, writer, crate::rpc::MAX_BYTES)
+            }
         };
         let initialized = match rpc.initialize(&client_info).await {
             Ok(value) => value,

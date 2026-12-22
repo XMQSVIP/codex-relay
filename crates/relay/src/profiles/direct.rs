@@ -129,7 +129,7 @@ impl Profiles {
             };
             ops.check_capability_generation(job.account, &installation.app_server_sha256, &features)?;
             let http = matches!(&input, NativeInput::Response {..});
-            let images = matches!(&input, NativeInput::Response {request, ..} if request.tool_choice != "none" && request.tools.iter().any(|t| t["type"] == "image_generation"));
+            let images=features.contains(&crate::operations::Feature::ImageGeneration);
             let proxy = self.account_proxy(job.account);
             let location = if let Some(settings) = &self.proxy_settings {
                 tokio::select! {
@@ -187,7 +187,7 @@ impl Profiles {
                 let work = async {
                     let (mut provider, credential, config) = self.read_route_with_config(job.account, &backend, &cwd,
                         if oauth {Some(&job.provider.model)} else {None}).await?;
-                    ops.check_inference_route(job.account, &job.access, &provider, &job.model)?;
+                    job.check_route(ops, &provider, &job.model)?;
                     let quota_identity = if credential.is_some() {
                         Some(crate::operations::quota::identity(job.account,credential.as_ref()))
                     } else if provider.auth.starts_with(crate::oauth::AUTH) {
@@ -211,8 +211,17 @@ impl Profiles {
                         NativeInput::Response {request, history, outgoing} => crate::responses::run_profiled(
                             &backend.rpc, &provider, &cwd, request, history, outgoing, cancel.clone(), timing.as_mut(),
                             Some(crate::responses::reuse::Reuse {access:&job.access, session:&mut state.session, default_summary:crate::responses::reuse::default_summary(&config), continuation:None})).await,
-                        NativeInput::Session {start, incoming, outgoing} => crate::native_session::run(
-                            &backend.rpc, &provider, &cwd, start, incoming, outgoing, cancel.clone()).await,
+                        NativeInput::Session {start, incoming, outgoing} => crate::native_session::run_with_turn_check(
+                            &backend.rpc, &provider, &cwd, start, incoming, outgoing, cancel.clone(),
+                            |target| {
+                                if target!=job.model {
+                                    if !backend.supports_response_model(target){return Err(Error::new("MODEL_NOT_ALLOWED","新模型不在当前隔离进程的模型目录中。"));}
+                                    ops.check_switch_target(job.account,target)?;
+                                }
+                                ops.check_steering_media(&job.access,job.account,target,&features)?;
+                                ops.check_inference_route(job.account, &job.access, &job.provider,target)
+                            },
+                        ).await,
                     }};
                     tokio::pin!(work);
                     let mut checks = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -227,7 +236,7 @@ impl Profiles {
                                 _=>{},
                             }
                         },
-                        _ = checks.tick() => { if ops.check_inference_route(job.account, &job.access, &job.provider, &job.model).is_err() {cancel.cancel();} }
+                        _ = checks.tick() => { if job.revalidate(ops).is_err() {cancel.cancel();} }
                     }}
                 };
                 let work = tokio::select! {
@@ -317,7 +326,7 @@ impl Profiles {
                         "原生提供方配置已变化，请重新启用路由。",
                     ));
                 }
-                ops.check_inference_route(id, &job.access, &provider, &job.model)?;
+                job.check_route(ops, &provider, &job.model)?;
                 provider.model.clone_from(&job.model);
                 let guard = crate::guard::Guard::lan(
                     &provider,

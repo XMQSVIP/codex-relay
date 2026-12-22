@@ -25,6 +25,7 @@ export function CapabilityStatus({
   const [pending, setPending] = useState(false);
   const notify = useToast();
   const caps = policy.capabilities;
+  const audioModels = caps?.models.filter((m) => m.inputModalities?.includes('audio')) ?? [];
   const health = policy.health;
   const toggle = async (feature: NativeFeature, enabled: boolean) => {
     setPending(true);
@@ -69,9 +70,11 @@ export function CapabilityStatus({
           ? `冷却中，${time(health.retryAt)} 后尝试恢复`
           : health?.state === 'halfOpen'
             ? '等待一次请求验证恢复'
-            : health
-              ? '未触发上游冷却'
-              : '暂无上游健康记录'}
+            : health?.recoveryConcurrency != null
+              ? `限流后逐步恢复并发，当前上限 ${health.recoveryConcurrency}`
+              : health
+                ? '未触发上游冷却'
+                : '暂无上游健康记录'}
         {health?.reason ? ` · ${health.reason}` : ''}
         {health?.sharedUpstream ? ' · 同提供方共享冷却' : ''}
       </p>
@@ -99,6 +102,12 @@ export function CapabilityStatus({
           安装指纹：{caps?.installation?.slice(0, 16) ?? '未知'}；可直接使用 Key 已授权的模型。
         </p>
         <p>客户端 function、custom、namespace 和 MCP 工具默认可用，无需验证。</p>
+        <p>
+          {audioModels.length
+            ? `目录中支持音频输入的模型有 ${audioModels.map((m) => m.model).join('、')}。`
+            : '当前目录尚未列出支持音频输入的模型。'}
+          视频工具可将画面和音轨分别作为图片和音频传入。
+        </p>
         <p className="helper">
           以下能力默认自动接入；取消勾选后，使用该能力的请求将被此账户拒绝。目录过期、重启或更换模型不会自动关闭开关。
         </p>
@@ -106,6 +115,7 @@ export function CapabilityStatus({
           {(
             [
               ['imageInput', '内嵌图片输入'],
+              ['audioInput', '内嵌音频输入'],
               ['webSearch', '搜索'],
               ['imageGeneration', '生图'],
             ] as const

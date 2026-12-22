@@ -136,6 +136,8 @@ async fn blocked_group_does_not_block_others_and_pause_wakes_waiters() {
         .save_group(
             None,
             GroupInput {
+                models: None,
+                denied_models: None,
                 revision: revision(&ops),
                 name: "B group".into(),
                 enabled: true,
@@ -170,6 +172,8 @@ async fn blocked_group_does_not_block_others_and_pause_wakes_waiters() {
     ops.save_group(
         Some(DEFAULT_GROUP),
         GroupInput {
+            models: None,
+            denied_models: None,
             revision: revision(&ops),
             name: "Default".into(),
             enabled: false,
@@ -195,7 +199,7 @@ async fn blocked_group_does_not_block_others_and_pause_wakes_waiters() {
 }
 
 #[tokio::test]
-async fn live_limits_wake_queue_and_account_moves_wait_for_pending_work() {
+async fn account_moves_revalidate_waiters_before_capacity_is_available() {
     let dir = tempfile::tempdir().unwrap();
     let ops = Operations::open(dir.path()).unwrap();
     let a = Uuid::new_v4();
@@ -208,27 +212,34 @@ async fn live_limits_wake_queue_and_account_moves_wait_for_pending_work() {
         .save_group(
             None,
             GroupInput {
+                models: None,
+                denied_models: None,
                 revision: revision(&ops),
                 name: "target".into(),
                 enabled: true,
             },
         )
         .unwrap();
-    assert_eq!(
-        ops.set_account(
-            a,
-            AccountInput {
-                revision: revision(&ops),
-                group_id: group,
-                enabled: true,
-                max_concurrency: 1
-            }
-        )
-        .err()
+    ops.set_account(
+        a,
+        AccountInput {
+            revision: revision(&ops),
+            group_id: group,
+            enabled: true,
+            max_concurrency: 1,
+        },
+    )
+    .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(1), waiting)
+        .await
         .unwrap()
-        .code,
-        "BUSY"
-    );
+        .unwrap()
+        .err()
+        .unwrap();
+    assert_eq!(error.code, "ROUTE_CHANGED");
+    assert_eq!(ops.snapshot()["queued"], 0);
+    let waiting = request(&ops, Some(a), Some(group), "new-group");
+    queued(&ops, 1).await;
     ops.set_global(revision(&ops), 2).unwrap();
     let admitted = tokio::time::timeout(Duration::from_secs(1), waiting)
         .await

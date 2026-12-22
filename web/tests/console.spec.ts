@@ -211,17 +211,18 @@ test('OAuth account and credentials remain available', async ({ page }) => {
 test('group edit conflict, recovery and modal focus', async ({ page }) => {
   const state = await mockConsole(page);
   await page.goto('/?view=groups');
-  const edit = page.getByRole('button', { name: '编辑分组：默认分组', exact: true });
+  const edit = page.getByRole('button', { name: '分组操作：默认分组', exact: true });
   await edit.click();
+  await page.getByRole('menuitem', { name: '重命名', exact: true }).click();
   await page.getByLabel('分组名称', { exact: true }).fill('新分组名');
   state.conflict = true;
-  await page.getByRole('button', { name: '保存分组', exact: true }).click();
+  await page.getByRole('button', { name: '保存名称', exact: true }).click();
   await expect(page.getByRole('dialog').getByRole('alert')).toContainText('配置已更新');
   await expect(page.getByLabel('分组名称', { exact: true })).toHaveValue('新分组名');
-  await page.getByRole('button', { name: '保存分组', exact: true }).click();
+  await page.getByRole('button', { name: '保存名称', exact: true }).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(page.getByRole('heading', { name: '新分组名', exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: '编辑分组：新分组名', exact: true })).toBeFocused();
+  await expect(page.getByRole('button', { name: '分组操作：新分组名', exact: true })).toBeFocused();
 });
 
 test('key edits, pause, guide and URL filters', async ({ page }) => {

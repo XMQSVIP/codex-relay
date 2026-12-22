@@ -372,6 +372,8 @@ async fn handle(
         let mut ready = Some(ready_tx);
         let work = async {
             let client = reqwest::Client::builder()
+                .use_rustls_tls()
+                .http1_only()
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
                 .build()

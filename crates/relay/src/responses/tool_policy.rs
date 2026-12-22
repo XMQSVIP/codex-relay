@@ -19,6 +19,7 @@ pub(super) fn supported(choice: &Value) -> bool {
                     | "web_search"
                     | "image_generation"
                     | "tool_search"
+                    | "video_read"
             )
         )
 }

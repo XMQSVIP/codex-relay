@@ -190,18 +190,25 @@ impl TextEvents {
                                 usage[key].as_u64().ok_or_else(blocked)?.into(),
                             );
                         }
-                        for (group, key) in [
-                            ("input_tokens_details", "cached_tokens"),
-                            ("output_tokens_details", "reasoning_tokens"),
+                        for (group, keys) in [
+                            (
+                                "input_tokens_details",
+                                &["cached_tokens", "cache_write_tokens"][..],
+                            ),
+                            ("output_tokens_details", &["reasoning_tokens"][..]),
                         ] {
                             if let Some(details) = usage.get(group) {
                                 if !details.is_object() {
                                     return Err(blocked());
                                 }
                                 let mut fields = Map::new();
-                                if let Some(v) = details.get(key) {
-                                    fields
-                                        .insert(key.into(), v.as_u64().ok_or_else(blocked)?.into());
+                                for &key in keys {
+                                    if let Some(v) = details.get(key) {
+                                        fields.insert(
+                                            key.into(),
+                                            v.as_u64().ok_or_else(blocked)?.into(),
+                                        );
+                                    }
                                 }
                                 clean.insert(group.into(), fields.into());
                             }

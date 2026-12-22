@@ -16,6 +16,8 @@ fn group(ops: &Operations) -> Uuid {
     ops.save_group(
         None,
         GroupInput {
+            models: None,
+            denied_models: None,
             revision: revision(ops),
             name: "second".into(),
             enabled: true,
@@ -44,6 +46,7 @@ fn setup() -> (tempfile::TempDir, Arc<Operations>, Uuid, Uuid) {
 fn key(ops: &Operations, group_id: Uuid) -> ClientAccess {
     let key = ops
         .create_api_key(ApiKeyCreate {
+            denied_models: vec![],
             fast_mode: false,
             name: group_id.to_string(),
             group_id,
@@ -218,15 +221,25 @@ async fn groups_share_capacity_and_keep_request_attribution_and_authorization() 
     .unwrap();
     assert!(!waiting.is_finished());
     assert_eq!(ops.snapshot()["groups"][1]["queued"], 1);
+    ops.set_account_groups(id, input(&ops), vec![second])
+        .unwrap();
+    let snapshot = ops.snapshot();
+    assert_eq!(snapshot["groups"][0]["memberCount"], 0);
+    assert_eq!(snapshot["groups"][0]["active"], 1);
+    assert_eq!(snapshot["accounts"][0]["active"], 2);
     assert_eq!(
-        ops.set_account_groups(id, input(&ops), vec![second])
+        ops.check_inference_route(id, &first_access, &provider, "m")
             .unwrap_err()
             .code,
-        "BUSY"
+        "ROUTE_CHANGED"
     );
+    ops.check_inference_route(id, &second_access, &provider, "m")
+        .unwrap();
     ops.save_group(
         Some(DEFAULT_GROUP),
         GroupInput {
+            models: None,
+            denied_models: None,
             revision: revision(&ops),
             name: "default".into(),
             enabled: false,
@@ -259,14 +272,17 @@ async fn groups_share_capacity_and_keep_request_attribution_and_authorization() 
     ops.save_group(
         Some(DEFAULT_GROUP),
         GroupInput {
+            models: None,
+            denied_models: None,
             revision: revision(&ops),
             name: "default".into(),
             enabled: true,
         },
     )
     .unwrap();
-    ops.set_account_groups(id, input(&ops), vec![second])
-        .unwrap();
+    let stats: StatsQuery =
+        serde_json::from_value(json!({"groupId":DEFAULT_GROUP,"kind":"inference"})).unwrap();
+    assert_eq!(ops.statistics(stats).unwrap()["summary"]["succeeded"], 1);
     assert!(ops.acquire_client(id, &first_access).await.is_err());
     assert!(
         ops.check_inference_route(id, &first_access, &provider, "m")

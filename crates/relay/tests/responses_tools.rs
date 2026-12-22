@@ -109,6 +109,8 @@ fn incremental_namespaces_merge_and_latest_definition_wins() {
 fn stored_history_restores_embedded_tools_without_inheriting_top_level_tools() {
     let store = Store::default();
     let access = ClientAccess {
+        group_models: vec![],
+        denied_models: vec![],
         fast_mode: false,
         key_id: uuid::Uuid::new_v4(),
         group_id: DEFAULT_GROUP,
@@ -177,7 +179,7 @@ fn custom_tools_use_native_string_arguments_and_keep_public_definitions() {
 }
 
 #[test]
-fn malformed_declarations_and_combined_tool_overflow_fail() {
+fn malformed_declarations_fail() {
     for item in [
         json!({"type":"additional_tools","role":"user","tools":[]}),
         json!({"type":"additional_tools","role":"developer"}),
@@ -197,15 +199,19 @@ fn malformed_declarations_and_combined_tool_overflow_fail() {
             "{item}"
         );
     }
+}
+
+#[test]
+fn responses_accepts_large_combined_tool_catalogs() {
     let tools: Vec<_> = (0..codex_relay::media::TOOL_COUNT)
         .map(|i| function(&format!("tool_{i}")))
         .collect();
-    assert!(
-        Request::parse(json!({"model":"m","input":[
-            additional(json!(tools)),additional(json!([function("overflow")]))
-        ]}))
-        .is_err()
-    );
+    let request = Request::parse(json!({"model":"m","input":[
+        additional(json!(tools)),additional(json!([function("extra")]))
+    ]}))
+    .unwrap();
+    assert_eq!(request.tools.len(), codex_relay::media::TOOL_COUNT + 1);
+    assert_eq!(request.tools.last().unwrap()["name"], "extra");
 }
 #[test]
 fn deferred_definitions_reach_native_rpc_without_changing_schema_or_order() {

@@ -129,6 +129,7 @@ pub(super) async fn update_api_key(
     let result = state.operations.update_api_key(id, input)?;
     if invalidate {
         state.responses.invalidate_owner(id);
+        state.upstream_connections.invalidate_owner(id);
     }
     Ok(Json(result))
 }
@@ -147,6 +148,7 @@ pub(super) async fn delete_api_key(
 ) -> Result<Json<Value>> {
     state.operations.delete_api_key(id, input.revision)?;
     state.responses.invalidate_owner(id);
+    state.upstream_connections.invalidate_owner(id);
     Ok(Json(json!({"deleted":true})))
 }
 pub(super) async fn set_api_key_concurrency(

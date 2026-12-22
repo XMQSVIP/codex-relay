@@ -122,16 +122,36 @@ pub(super) async fn set_model_mappings(
 pub(super) struct NativeAffinityInput {
     revision: u64,
     native_affinity_ttl_hours: u32,
+    native_affinity_wait_seconds: u32,
 }
 pub(super) async fn set_native_affinity(
     State(state): State<Arc<AdminState>>,
     Json(input): Json<NativeAffinityInput>,
 ) -> Result<Json<Value>> {
-    state
-        .operations
-        .set_native_affinity_ttl(input.revision, input.native_affinity_ttl_hours)?;
+    state.operations.set_native_affinity(
+        input.revision,
+        input.native_affinity_ttl_hours,
+        input.native_affinity_wait_seconds,
+    )?;
     Ok(Json(state.operations_snapshot()))
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct BodyLimitInput {
+    revision: u64,
+    #[serde(rename = "requestBodyLimitMiB")]
+    request_body_limit_mib: u32,
+}
+pub(super) async fn set_request_body_limit(
+    State(state): State<Arc<AdminState>>,
+    Json(input): Json<BodyLimitInput>,
+) -> Result<Json<Value>> {
+    state
+        .operations
+        .set_request_body_limit(input.revision, input.request_body_limit_mib)?;
+    Ok(Json(state.operations_snapshot()))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct RetentionInput {

@@ -51,6 +51,19 @@ pub async fn run(
     let image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFUlEQVR4nGNgYPhPIhrVMKph2GoAAJLb/wFh5Z4RAAAAAElFTkSuQmCC";
     let mut value = json!({"model":provider.model,"input":"Reply with OK.","store":false});
     match feature {
+        Feature::AudioInput => {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            // Half a second of mono PCM at 16 kHz, 16 bits. Never use a user's recording.
+            let mut wav = b"RIFF\xa4\x3e\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\x80\x3e\0\0".to_vec();
+            for i in 0..8000 {
+                let sample = ((i as f32 * std::f32::consts::TAU / 32.).sin() * 8192.) as i16;
+                wav.extend_from_slice(&sample.to_le_bytes());
+            }
+            value["input"] = json!([{"role":"user","content":[
+                {"type":"input_text","text":"Describe the attached sound briefly."},
+                {"type":"input_audio","audio_url":format!("data:audio/wav;base64,{}", STANDARD.encode(wav))}
+            ]}]);
+        }
         Feature::ImageInput => {
             value["input"] = json!([{"role":"user","content":[{"type":"input_text","text":"Describe the attached image briefly."},{"type":"input_image","image_url":image}]}])
         }
@@ -127,7 +140,7 @@ pub async fn run(
         .as_array()
         .ok_or_else(|| Error::new("CAPABILITY_PROBE_FAILED", "验证没有输出。"))?;
     let valid = items.iter().any(|v| match feature {
-        Feature::ImageInput => v["type"] == "message",
+        Feature::ImageInput | Feature::AudioInput => v["type"] == "message",
         Feature::NamespacedTools => {
             v["type"] == "function_call"
                 && v["namespace"] == "client"

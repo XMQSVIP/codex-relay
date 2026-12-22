@@ -6,7 +6,10 @@ use crate::{
 use serde_json::{Value, json};
 
 pub(in crate::responses) fn parse(value: &Value) -> Result<Vec<Value>> {
-    let mut value = value.clone();
+    parse_owned(value.clone())
+}
+
+pub(in crate::responses) fn parse_owned(mut value: Value) -> Result<Vec<Value>> {
     compatibility::tools(&mut value)?;
     if value.is_null() {
         return Ok(vec![]);
@@ -45,7 +48,7 @@ pub(in crate::responses) fn parse(value: &Value) -> Result<Vec<Value>> {
         Ok(())
     }
     prepare(&mut registrations)?;
-    let normalized = crate::protocol_tools::parse(&Value::Array(registrations))?;
+    let normalized = crate::protocol_tools::parse_catalog(&Value::Array(registrations), None)?;
     Ok(restore_custom(normalized, tools))
 }
 
@@ -77,7 +80,9 @@ fn validate_custom(tools: &[Value]) -> Result<()> {
                         .iter()
                         .any(|m| client_actions::definition(m).is_some())
                     {
-                        return Err(invalid("电脑、终端和补丁工具应在工具目录顶层声明。"));
+                        return Err(invalid(
+                            "视频读取、电脑、终端和补丁工具应在工具目录顶层声明。",
+                        ));
                     }
                     validate_custom(members)?;
                 }
@@ -227,8 +232,8 @@ pub(in crate::responses) fn resolve(top_level: &[Value], history: &[Value]) -> R
     if !merged {
         return Ok(tools);
     }
-    // Enforce the combined count and schema constraints, not just each individual batch.
-    parse(&Value::Array(tools))
+    // Validate the combined schema as well as each individual batch.
+    parse_owned(Value::Array(tools))
 }
 
 pub(in crate::responses) fn is_custom(

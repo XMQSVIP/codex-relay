@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { SettingConflict, useSettingDraft } from './useSettingDraft';
 import { History, Save } from 'lucide-react';
 import './api-key-transfer.css';
 
@@ -11,12 +12,12 @@ export function RequestRetention({
   disabled: boolean;
   save: (path: string, body: object, message: string) => Promise<boolean>;
 }) {
-  const [draft, setDraft] = useState<number | null>(null);
-  const days = draft ?? value;
+  const draft = useSettingDraft({ days: value });
+  const { days } = draft.value;
   const valid = Number.isInteger(days) && days >= 1 && days <= 365;
   const [pending, setPending] = useState(false);
   const submit = async () => {
-    if (disabled || pending || !valid || days === value) return;
+    if (disabled || pending || !valid || !draft.dirty || draft.conflict) return;
     setPending(true);
     try {
       if (
@@ -26,24 +27,22 @@ export function RequestRetention({
           `请求记录保存时长已设为 ${days} 天，过期记录已清理。`,
         )
       )
-        setDraft(null);
+        draft.reset();
     } finally {
       setPending(false);
     }
   };
   return (
-    <section className="connection-setting-card" aria-labelledby="retention-title">
+    <section className="connection-setting-card capacity-card" aria-labelledby="retention-title">
       <div className="connection-setting-description">
         <h3 id="retention-title">
           <History size={17} aria-hidden="true" />
           请求记录
         </h3>
-        <p className="helper">
-          默认保存 30 天。到期记录会自动清理，对应的请求统计与失败诊断内容也会移除。
-        </p>
+        <p className="helper">记录、统计和失败诊断默认保留 30 天。</p>
       </div>
       <form
-        className="connection-settings-form"
+        className="capacity-form"
         aria-busy={pending}
         onSubmit={(event) => {
           event.preventDefault();
@@ -61,7 +60,7 @@ export function RequestRetention({
               max={365}
               step={1}
               value={Number.isNaN(days) ? '' : days}
-              onChange={(event) => setDraft(event.target.valueAsNumber)}
+              onChange={(event) => draft.edit({ days: event.target.valueAsNumber })}
               disabled={disabled || pending}
               aria-invalid={!valid}
               aria-describedby="retention-help"
@@ -69,19 +68,25 @@ export function RequestRetention({
             <span>天</span>
           </div>
         </div>
-        <div className="connection-settings-footer">
-          <p id="retention-help" className={valid ? 'helper' : 'field-error'}>
-            可设置 1–365 天。保存后立即清理超期记录，清理后无法恢复；执行中和排队中的请求会保留。
-          </p>
-          <button
-            type="submit"
-            className="button secondary"
-            disabled={disabled || pending || !valid || days === value}
-          >
-            <Save size={15} aria-hidden="true" />
-            {pending ? '正在保存…' : '保存时长'}
-          </button>
-        </div>
+        <button
+          type="submit"
+          className="button secondary"
+          disabled={disabled || pending || !valid || !draft.dirty || draft.conflict}
+        >
+          <Save size={15} aria-hidden="true" />
+          {pending ? '正在保存…' : '保存时长'}
+        </button>
+        <p id="retention-help" className={valid ? 'helper' : 'field-error'}>
+          {draft.conflict ? (
+            <SettingConflict
+              name="请求记录保存时长"
+              reset={draft.reset}
+              disabled={disabled || pending}
+            />
+          ) : (
+            '可设 1–365 天。保存即清理过期记录，无法恢复。'
+          )}
+        </p>
       </form>
     </section>
   );

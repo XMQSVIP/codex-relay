@@ -3,6 +3,7 @@ import { Copy, Pencil, UserMinus } from 'lucide-react';
 import { copyText } from './clipboard';
 import { useToast } from './Toast';
 import { api } from './api';
+import { modelSummary } from './KeyModels';
 import type { CopiedGroupKey, Group, GroupKeys, GroupOperations } from './api';
 import { Modal } from './ui';
 
@@ -12,7 +13,6 @@ type Changes = { revision: number; add: string[]; remove: string[] };
 function lockedReason(account: Member, member: boolean) {
   if (account.id === '00000000-0000-0000-0000-000000000001') return '桌面调试连接';
   if (account.deleting) return '正在删除';
-  if (account.active || account.queued) return '请求执行或排队中';
   if (member && account.groupIds.length === 1) return '仅属于此组，请先加入其他分组';
   return '';
 }
@@ -124,6 +124,7 @@ export function GroupMemberEditor({
           )}
         </div>
       </fieldset>
+      {remove.length > 0 && <p className="group-hint">移出账户不会中断正在执行的请求。</p>}
       {stale ? (
         <p className="field-error" role="alert">
           账户或分组设置已更新，请关闭后重新打开成员管理。
@@ -240,7 +241,7 @@ export function GroupKeyList({
       </p>
     );
   const filtered = data.keys.filter((key) =>
-    [key.name, key.prefix, ...key.models].some((value) =>
+    [key.name, key.prefix, ...key.models, ...key.deniedModels].some((value) =>
       value.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()),
     ),
   );
@@ -324,8 +325,8 @@ export function GroupKeyList({
                     <code>{key.prefix}</code>
                   </td>
                   <td>
-                    <span title={key.models.join('、')}>
-                      {key.models.length ? key.models.join('、') : '不限制'}
+                    <span title={modelSummary(key, group)}>
+                      {modelSummary(key, group) || '不限制'}
                     </span>
                   </td>
                   <td>{key.maxConcurrency || '不限制'}</td>

@@ -1,6 +1,6 @@
 //! Responses client-executed actions. Only register dynamic callbacks. Never give
 //! app-server a shell, patch handler, or access to a caller's desktop.
-use super::invalid;
+use super::{invalid, video};
 use crate::error::{Error, Result};
 use serde_json::{Value, json};
 
@@ -12,7 +12,14 @@ pub(super) struct Action {
     prefix: &'static str,
     field: &'static str,
 }
-const ACTIONS: [Action; 5] = [
+const ACTIONS: [Action; 6] = [
+    Action {
+        kind: "video_read",
+        name: "__relay_client_video_read",
+        call: "video_read_call",
+        prefix: "vrc",
+        field: "video_id",
+    },
     Action {
         kind: "computer",
         name: "__relay_client_computer",
@@ -54,7 +61,8 @@ pub(super) fn definition(tool: &Value) -> Option<Action> {
 }
 pub(super) fn from_call(item: &Value) -> Option<Action> {
     ACTIONS.into_iter().find(|a| {
-        item["type"] == a.call
+        (item["type"] == a.call
+            || (a.kind == "video_read" && item["type"] == "video_metadata_call"))
             && (a.call != "computer_call" || (a.field == "actions") == item["actions"].is_array())
     })
 }
@@ -63,6 +71,8 @@ pub(super) fn is_result(v: &Value) -> bool {
         v["type"].as_str(),
         Some(
             "computer_call_output"
+                | "video_metadata_call_output"
+                | "video_read_call_output"
                 | "shell_call_output"
                 | "local_shell_call_output"
                 | "apply_patch_call_output"
@@ -107,6 +117,9 @@ fn strings(v: &Value) -> bool {
 }
 impl Action {
     pub fn validate(self, t: &Value) -> Result<()> {
+        if self.kind == "video_read" {
+            return video::validate_tool(t);
+        }
         if t.get("name").is_some() {
             return Err(invalid("专用客户端工具不能指定自定义名称。"));
         }
@@ -126,6 +139,9 @@ impl Action {
         Ok(())
     }
     pub fn function(self, tool: &Value) -> Value {
+        if self.kind == "video_read" {
+            return video::function(self.name);
+        }
         let point = json!({"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"]});
         let screen = json!({"type":"object","properties":{
             "type":{"enum":["click","double_click","drag","keypress","move","screenshot","scroll","type","wait"]},
@@ -195,7 +211,7 @@ impl Action {
             }
         }
     }
-    pub fn output(self, call: &str, text: &str) -> Result<Value> {
+    pub fn output(self, call: &str, text: &str, request: &super::Request) -> Result<Value> {
         let err = || {
             Error::new(
                 "UPSTREAM_INVALID_RESPONSE",
@@ -203,6 +219,9 @@ impl Action {
             )
         };
         let mut args: Value = serde_json::from_str(text).map_err(|_| err())?;
+        if self.kind == "video_read" {
+            return video::call(request, call, args);
+        }
         if !self.valid(&args)
             || !args.as_object().is_some_and(|v| {
                 v.keys().all(|k| {
@@ -229,6 +248,9 @@ impl Action {
         Ok(item)
     }
     pub fn arguments(self, item: &Value) -> Value {
+        if self.kind == "video_read" {
+            return video::arguments(item);
+        }
         let mut args = json!({(self.field):item[self.field]});
         if self.call == "computer_call"
             && item["pending_safety_checks"]
@@ -269,7 +291,7 @@ pub(super) fn validate_result(item: &Value) -> Result<()> {
             {
                 return Err(invalid("电脑操作结果必须包含截图和有效的安全确认。"));
             }
-            crate::media::inline_image(
+            crate::media::response_image(
                 out["image_url"]
                     .as_str()
                     .ok_or_else(|| invalid("电脑操作需回传内嵌截图。"))?,
@@ -303,6 +325,7 @@ pub(super) fn validate_result(item: &Value) -> Result<()> {
 pub(super) fn function_result(item: &Value) -> Value {
     let out = &item["output"];
     let content = match item["type"].as_str() {
+        Some("video_metadata_call_output" | "video_read_call_output") => video::content(out),
         Some("computer_call_output") => {
             let mut parts = vec![];
             if let Some(checks) = item["acknowledged_safety_checks"]

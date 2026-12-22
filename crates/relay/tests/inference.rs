@@ -35,6 +35,7 @@ fn non_default_models_keep_key_scope_and_provider_change_checks() {
         .unwrap();
     let key = ops
         .create_api_key(ApiKeyCreate {
+            denied_models: vec![],
             fast_mode: false,
             name: "test".into(),
             group_id: DEFAULT_GROUP,
@@ -56,7 +57,17 @@ fn non_default_models_keep_key_scope_and_provider_change_checks() {
             .is_err()
     );
     assert_eq!(ops.inference_models(Some(&access)), ["model-b"]);
-    assert!(ops.inference_route(DEFAULT_GROUP, "bad\nmodel").is_err());
+    for valid in ["vendor/M_1.2:beta-3", &"a".repeat(128)] {
+        assert_eq!(ops.inference_route(DEFAULT_GROUP, valid).unwrap().0, id);
+    }
+    for invalid in ["", "bad\nmodel", "模型", &"a".repeat(129)] {
+        assert_eq!(
+            ops.inference_route(DEFAULT_GROUP, invalid)
+                .unwrap_err()
+                .code,
+            "INVALID_INPUT"
+        );
+    }
     let mut changed = provider();
     changed.base_url = "http://192.168.1.11/v1".into();
     ops.set_inference_route(id, revision(&ops), Some(changed))
@@ -81,6 +92,7 @@ fn default_model_changes_do_not_revoke_explicit_model_requests() {
         .unwrap();
     let key = ops
         .create_api_key(ApiKeyCreate {
+            denied_models: vec![],
             fast_mode: false,
             name: "explicit model".into(),
             group_id: DEFAULT_GROUP,
@@ -166,6 +178,8 @@ async fn internal_shared_route_preferences_do_not_survive_as_client_accounts() {
         .save_group(
             None,
             GroupInput {
+                models: None,
+                denied_models: None,
                 revision: revision(ops),
                 name: "shared".into(),
                 enabled: true,
@@ -214,6 +228,7 @@ async fn desktop_shared_route_is_not_dispatched_for_api_requests() {
     let key = state
         .operations
         .create_api_key(ApiKeyCreate {
+            denied_models: vec![],
             fast_mode: false,
             name: "shared".into(),
             group_id: DEFAULT_GROUP,
@@ -257,6 +272,7 @@ async fn setup() -> (tempfile::TempDir, Arc<AdminState>, Uuid, String) {
     let key = state
         .operations
         .create_api_key(ApiKeyCreate {
+            denied_models: vec![],
             fast_mode: false,
             name: "test".into(),
             group_id: DEFAULT_GROUP,
@@ -465,6 +481,8 @@ fn model_routes_are_scoped_and_account_movement_never_crosses_authorized_group()
         .save_group(
             None,
             GroupInput {
+                models: None,
+                denied_models: None,
                 revision: revision(&ops),
                 name: "other".into(),
                 enabled: true,

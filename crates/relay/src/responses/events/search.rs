@@ -40,7 +40,6 @@ impl Output {
             },
         );
         self.bytes += arguments.len();
-        self.check_budget()?;
         self.first.get_or_insert(crate::now_ms());
         out.push(
             self.event(
@@ -95,7 +94,7 @@ impl Output {
                 .collect();
             action["sources"] = json!(sources);
         }
-        self.bytes += serde_json::to_vec(&action)?.len();
+        self.bytes += crate::media::json_size(&action)?;
         self.items[search.index]["action"] = action;
         search.completed = true;
         self.finish_native_search(call, out)
@@ -116,7 +115,7 @@ impl Output {
         search.output_received = true;
         // Account for internal output without exposing it as a client callback
         // or retaining the full search text in the public response.
-        self.bytes += serde_json::to_vec(&raw["output"])?.len();
+        self.bytes += crate::media::json_size(&raw["output"])?;
         self.finish_native_search(call, out)
     }
 
@@ -132,7 +131,7 @@ impl Output {
                 json!({"type":"response.output_item.done","output_index":index,"item":item}),
             ));
         }
-        self.check_budget()
+        Ok(())
     }
 }
 

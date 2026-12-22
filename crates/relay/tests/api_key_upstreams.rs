@@ -22,6 +22,8 @@ use tower::ServiceExt;
 
 #[path = "api_key_upstreams/accounts.rs"]
 mod accounts;
+#[path = "api_key_upstreams/delivery.rs"]
+mod delivery;
 #[path = "api_key_upstreams/history.rs"]
 mod history;
 #[path = "api_key_upstreams/http.rs"]
@@ -43,12 +45,18 @@ struct Upstream {
     retrievals: Mutex<Vec<Retrieval>>,
     response_tier: Mutex<Value>,
     response_content_type: Mutex<Option<String>>,
+    image_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    event_override: Mutex<Option<String>>,
     response_override: Mutex<Option<String>>,
+    limit_lookups: AtomicBool,
     sse_layout: Mutex<Option<(String, String)>>,
     sse_keep_open: AtomicBool,
+    cut_after_terminal: AtomicBool,
     sse_status: Mutex<Option<String>>,
     ws_handshake: Mutex<Option<Arc<HandshakeGate>>>,
     sockets: AtomicUsize,
+    closed_sockets: AtomicUsize,
+    idle_pong: tokio::sync::Notify,
     ids: AtomicUsize,
     ws_status: AtomicUsize,
 }
@@ -95,6 +103,14 @@ async fn http(State(state): State<Arc<Upstream>>, request: Request) -> Response 
     if matches!(*request.method(), Method::GET | Method::DELETE)
         && path.starts_with("/prefix/v1/responses/")
     {
+        if state.limit_lookups.load(Ordering::SeqCst) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("retry-after", "10")],
+                Json(json!({"error":{"code":"rate_limit_exceeded"}})),
+            )
+                .into_response();
+        }
         state.retrievals.lock().unwrap().push(Retrieval {
             method: request.method().clone(),
             target: request.uri().path_and_query().unwrap().to_string(),
@@ -127,6 +143,11 @@ async fn http(State(state): State<Arc<Upstream>>, request: Request) -> Response 
         return Json(json!({"data":[{"id":"test-model"}]})).into_response();
     }
     let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let barrier = state.image_barrier.lock().unwrap().clone();
+    if let Some(barrier) = barrier {
+        assert_eq!(value["input"][0]["content"].as_array().unwrap().len(), 10);
+        barrier.wait().await;
+    }
     if let Some(code) = value["model"]
         .as_str()
         .and_then(|s| s.strip_prefix("error-"))
@@ -147,6 +168,14 @@ async fn http(State(state): State<Arc<Upstream>>, request: Request) -> Response 
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }
         return Json(json!({"output":"search result","encrypted_output":"OPAQUE_SEARCH","results":[{"ref_id":"turn0search0","url":"https://example.com","future_field":true}],"unknown":{"kept":true}})).into_response();
+    }
+    if let Some(body) = state.event_override.lock().unwrap().clone() {
+        let status = if value["model"] == "sse-503" {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::OK
+        };
+        return (status, [("content-type", "text/event-stream")], body).into_response();
     }
     if let Some(body) = state.response_override.lock().unwrap().clone() {
         return ([("content-type", "application/json")], body).into_response();
@@ -198,7 +227,17 @@ async fn http(State(state): State<Arc<Upstream>>, request: Request) -> Response 
                     .collect::<String>()
             );
         }
-        let body = if state.sse_keep_open.load(Ordering::SeqCst) {
+        let body = if state.cut_after_terminal.load(Ordering::SeqCst) {
+            use futures_util::StreamExt;
+            Body::from_stream(
+                futures_util::stream::once(async move { Ok(Bytes::from(body)) }).chain(
+                    futures_util::stream::once(async {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        Err(std::io::Error::other("after completion"))
+                    }),
+                ),
+            )
+        } else if state.sse_keep_open.load(Ordering::SeqCst) {
             use futures_util::StreamExt;
             Body::from_stream(
                 futures_util::stream::once(async move {
@@ -232,14 +271,20 @@ async fn websocket(State(state): State<Arc<Upstream>>, ws: WebSocketUpgrade) -> 
     }
     state.sockets.fetch_add(1, Ordering::SeqCst);
     ws.on_upgrade(move|mut socket|async move {
+        let mut late = None;
         while let Some(Ok(Message::Text(text)))=socket.recv().await {
             let value:Value=serde_json::from_str(&text).unwrap();
             assert_eq!(value["type"],"response.create");assert!(value.get("stream").is_none());
             state.calls.lock().unwrap().push(("ws".into(),"Bearer upstream-test-secret".into(),Bytes::from(text.to_string())));
             if value["model"]=="disconnect" {break;}
             let id=format!("ws_{}",state.ids.fetch_add(1,Ordering::SeqCst));
-            let response=with_response_tier(&state,json!({"id":id,"status":"completed","model":"test-model","output":automatic_compaction_output(&value,&id),"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2},"vendor":7}));
+            let mut response=with_response_tier(&state,json!({"id":id,"status":"completed","model":"test-model","output":automatic_compaction_output(&value,&id),"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2},"vendor":7}));
+            if value["input"]=="next-answer" {
+                response["output"]=json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"second reply"}]}]);
+                response["usage"]=json!({"input_tokens":1,"output_tokens":5,"total_tokens":6});
+            }
             if socket.send(Message::Text(json!({"type":"response.created","response":response}).to_string().into())).await.is_err(){break;}
+            if let Some(extra)=late.take() && socket.send(extra).await.is_err(){break;}
             for item in response["output"].as_array().unwrap() {
                 if socket.send(Message::Text(json!({"type":"response.output_item.done","output_index":0,"item":item}).to_string().into())).await.is_err(){return;}
             }
@@ -247,8 +292,34 @@ async fn websocket(State(state): State<Arc<Upstream>>, ws: WebSocketUpgrade) -> 
                 tokio::time::sleep(std::time::Duration::from_millis(40)).await;
                 if socket.send(Message::Text(json!({"type":"response.output_text.delta","delta":"OK"}).to_string().into())).await.is_err(){break;}
             }
-            if socket.send(Message::Text(json!({"type":"response.completed","response":response}).to_string().into())).await.is_err(){break;}
+            let event = json!({"type":"response.completed","response":response});
+            let terminal = match value["input"].as_str() {
+                Some("pretty-lf") => serde_json::to_string_pretty(&event).unwrap(),
+                Some("pretty-crlf") => serde_json::to_string_pretty(&event).unwrap().replace('\n', "\r\n"),
+                _ => event.to_string(),
+            };
+            let frame = if value["input"] == "binary-json" {
+                Message::Binary(terminal.into_bytes().into())
+            } else {
+                Message::Text(terminal.into())
+            };
+            if socket.send(frame).await.is_err(){break;}
+            match value["input"].as_str() {
+                Some("ping-between-turns") => {
+                    let ping = Bytes::from_static(b"between-turns");
+                    if socket.send(Message::Ping(ping.clone())).await.is_err() { break; }
+                    if !matches!(socket.recv().await, Some(Ok(Message::Pong(p))) if p == ping) { break; }
+                    state.idle_pong.notify_one();
+                }
+                Some("duplicate-terminal") => {
+                    if socket.send(Message::Text(event.to_string().into())).await.is_err(){break;}
+                }
+                Some("late-terminal") => late=Some(Message::Binary(event.to_string().into_bytes().into())),
+                Some("late-error") => late=Some(Message::Text(json!({"type":"error","response_id":id,"error":{"code":"rate_limit_exceeded"}}).to_string().into())),
+                _ => {}
+            }
         }
+        state.closed_sockets.fetch_add(1, Ordering::SeqCst);
     })
 }
 struct Fixture {

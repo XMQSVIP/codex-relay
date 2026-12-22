@@ -29,35 +29,102 @@ fn load(inner: &Inner, id: Uuid) -> Result<ResetAutomation> {
     if !inner.settings.accounts.iter().any(|a| a.id == id) {
         return Err(Error::new("NOT_FOUND", "账户不存在。"));
     }
-    let doc: Option<String> = inner
-        .db
+    Ok(
+        read::<ResetAutomation>(&inner.db, &id.to_string())?.unwrap_or_else(|| ResetAutomation {
+            revision: 1,
+            ..Default::default()
+        }),
+    )
+}
+
+fn read<T: serde::de::DeserializeOwned>(db: &rusqlite::Connection, key: &str) -> Result<Option<T>> {
+    let doc: Option<String> = db
         .query_row(
             "SELECT document FROM account_reset_automation WHERE account_id=?1",
-            [id.to_string()],
+            [key],
             |r| r.get(0),
         )
         .optional()
         .map_err(storage)?;
     doc.map(|s| serde_json::from_str(&s).map_err(Error::from))
-        .unwrap_or_else(|| {
-            Ok(ResetAutomation {
-                revision: 1,
-                ..Default::default()
-            })
+        .transpose()
+}
+
+// UUID keys are ordinary account settings. The disjoint pending: namespace
+// contains only idempotency evidence, never an enabled automation or a quota.
+#[derive(Serialize, Deserialize)]
+struct Unconfirmed {
+    original_account: Uuid,
+    request: ResetRequest,
+    expires: Option<u64>,
+}
+
+impl Unconfirmed {
+    fn for_route(&self, id: Uuid, q: &quota::QuotaSnapshot) -> Option<ResetRequest> {
+        // Recheck the original route digest before issuing a new local context.
+        // The upstream idempotency key and credit id must stay unchanged.
+        (q.verified
+            && self.request.context
+                == quota::reset_context(self.original_account, &q.identity, &q.generation))
+        .then(|| ResetRequest {
+            context: quota::reset_context(id, &q.identity, &q.generation),
+            ..self.request.clone()
         })
+    }
+}
+
+fn unconfirmed(inner: &Inner, identity: &str, now: u64) -> Result<Option<Unconfirmed>> {
+    Ok(
+        read::<Unconfirmed>(&inner.db, &format!("pending:{identity}"))?
+            .filter(|p| p.expires.is_none_or(|at| at > now)),
+    )
+}
+
+pub(super) fn retire(db: &rusqlite::Connection, id: Uuid) -> Result<()> {
+    let Some(state) = read::<ResetAutomation>(db, &id.to_string())? else {
+        return Ok(());
+    };
+    if let (Some(identity), Some(request)) = (state.identity, state.pending_request)
+        && state
+            .pending_expires_at
+            .is_none_or(|at| at > crate::now_ms())
+    {
+        let pending = Unconfirmed {
+            original_account: id,
+            request,
+            expires: state.pending_expires_at,
+        };
+        db.execute(
+            "INSERT INTO account_reset_automation(account_id,document) VALUES(?1,?2)",
+            rusqlite::params![
+                format!("pending:{identity}"),
+                serde_json::to_string(&pending)?
+            ],
+        )
+        .map_err(storage)?;
+    }
+    db.execute(
+        "DELETE FROM account_reset_automation WHERE account_id=?1",
+        [id.to_string()],
+    )
+    .map_err(storage)?;
+    Ok(())
+}
+
+fn write(db: &rusqlite::Connection, id: Uuid, state: &ResetAutomation) -> Result<()> {
+    db.execute(
+        "INSERT OR REPLACE INTO account_reset_automation(account_id,document) VALUES(?1,?2)",
+        rusqlite::params![id.to_string(), serde_json::to_string(state)?],
+    )
+    .map_err(storage)?;
+    Ok(())
 }
 fn save(inner: &mut Inner, id: Uuid, state: &ResetAutomation) -> Result<()> {
-    let result = inner
-        .db
-        .execute(
-            "INSERT OR REPLACE INTO account_reset_automation(account_id,document) VALUES(?1,?2)",
-            rusqlite::params![id.to_string(), serde_json::to_string(state)?],
-        )
-        .map_err(storage);
+    let result = write(&inner.db, id, state);
     if result.is_err() {
         inner.storage_healthy = false;
     }
-    result.map(|_| ())
+    result
 }
 fn candidate(q: &quota::QuotaSnapshot, state: &ResetAutomation, now: u64) -> Option<ResetRequest> {
     if !q.verified
@@ -93,7 +160,18 @@ fn candidate(q: &quota::QuotaSnapshot, state: &ResetAutomation, now: u64) -> Opt
 }
 impl Operations {
     pub fn reset_automation(&self, id: Uuid) -> Result<ResetAutomation> {
-        load(&self.inner.lock().unwrap(), id)
+        let inner = self.inner.lock().unwrap();
+        let mut state = load(&inner, id)?;
+        // Only an explicit manual confirmation may adopt an unresolved request.
+        if state.pending_request.is_none()
+            && let Some(account) = inner.settings.accounts.iter().find(|a| a.id == id)
+            && let Some(q) = quota::current(&inner, account).filter(|q| q.verified)
+            && let Some(pending) = unconfirmed(&inner, &q.identity, crate::now_ms())?
+        {
+            state.pending_request = pending.for_route(id, q);
+            state.pending_expires_at = pending.expires;
+        }
+        Ok(state)
     }
     pub fn set_reset_automation(
         &self,
@@ -115,8 +193,7 @@ impl Operations {
         Ok(state)
     }
     pub(crate) fn reset_auto_due(&self, id: Uuid, now: u64) -> bool {
-        self.reset_automation(id)
-            .is_ok_and(|s| s.enabled && s.next_attempt_at <= now)
+        load(&self.inner.lock().unwrap(), id).is_ok_and(|s| s.enabled && s.next_attempt_at <= now)
     }
     pub(crate) fn plan_auto_reset(&self, id: Uuid, now: u64) -> Result<Option<ResetRequest>> {
         let mut inner = self.inner.lock().unwrap();
@@ -140,6 +217,9 @@ impl Operations {
         if let Some(request) = state.pending_request {
             // Never retarget an uncertain redemption after credentials or routes change.
             return Ok((request.context == context).then_some(request));
+        }
+        if unconfirmed(&inner, &q.identity, now)?.is_some() {
+            return Ok(None);
         }
         Ok(candidate(q, &state, now).map(|mut request| {
             request.context = context;
@@ -177,11 +257,21 @@ impl Operations {
                 ));
             }
         }
+        let retired = unconfirmed(&inner, &identity, crate::now_ms())?;
+        if retired
+            .as_ref()
+            .is_some_and(|p| p.for_route(id, q).as_ref() != Some(request))
+        {
+            return Err(Error::new(
+                "RESET_PENDING",
+                "此身份有未确认的重置，请使用原接入配置核验原请求。",
+            ));
+        }
         // Accounts with the same upstream identity share one reset inventory.
         let mut stmt = inner
             .db
             .prepare(
-                "SELECT account_id,document FROM account_reset_automation WHERE account_id<>?1",
+                "SELECT account_id,document FROM account_reset_automation WHERE account_id<>?1 AND account_id NOT LIKE 'pending:%'",
             )
             .map_err(storage)?;
         let rows = stmt
@@ -200,13 +290,26 @@ impl Operations {
         if state.identity.as_deref() != Some(&identity) {
             state.settled.clear();
         }
-        state.identity = Some(identity);
+        state.identity = Some(identity.clone());
         if state.pending_request.is_none() {
-            state.pending_expires_at = expiry;
+            state.pending_expires_at = retired.and_then(|p| p.expires).or(expiry);
         }
         state.pending_request = Some(request.clone());
         state.next_attempt_at = crate::now_ms() + 60_000;
-        save(&mut inner, id, &state)
+        let result = (|| {
+            let tx = inner.db.transaction().map_err(storage)?;
+            tx.execute(
+                "DELETE FROM account_reset_automation WHERE account_id=?1",
+                [format!("pending:{}", identity)],
+            )
+            .map_err(storage)?;
+            write(&tx, id, &state)?;
+            tx.commit().map_err(storage)
+        })();
+        if result.is_err() {
+            inner.storage_healthy = false;
+        }
+        result
     }
     pub(crate) fn finish_reset(&self, id: Uuid, outcome: &str, certain: bool) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
@@ -405,5 +508,56 @@ mod tests {
         reset.complete(Ok(())).unwrap();
         assert_eq!(ops.snapshot()["accounts"][0]["active"], 1);
         inference.complete(Ok(())).unwrap();
+    }
+
+    #[test]
+    fn deletion_keeps_only_manual_reconciliation_for_the_original_identity_and_route() {
+        let (temp, ops, id) = setup();
+        let route = ops.configured_provider(id).unwrap();
+        ops.set_reset_automation(id, true, 1).unwrap();
+        let request = ops.plan_auto_reset(id, crate::now_ms()).unwrap().unwrap();
+        ops.prepare_reset(id, &request).unwrap();
+        ops.finish_reset(id, "RESET_UNCERTAIN", false).unwrap();
+        ops.begin_account_delete(id, ops.settings_revision())
+            .unwrap();
+        ops.finish_account_delete(id).unwrap();
+        drop(ops);
+        let ops = Operations::open(temp.path()).unwrap();
+        let new = Uuid::new_v4();
+        ops.register_accounts(&[(new, "replacement".into())])
+            .unwrap();
+        let mut other = route.clone();
+        other.base_url = "https://other.test".into();
+        for (provider, identity) in [
+            (&route, "other"),
+            (&other, "test-identity"),
+            (&route, "test-identity"),
+        ] {
+            ops.set_inference_route(new, ops.settings_revision(), Some(provider.clone()))
+                .unwrap();
+            ops.publish_quota(new, provider, identity.into(), Ok(vec![]))
+                .unwrap();
+            let state = ops.reset_automation(new).unwrap();
+            assert!(!state.enabled);
+            if identity != "test-identity" || !route.same_route(provider) {
+                assert!(state.pending_request.is_none());
+                continue;
+            }
+            let retry = state.pending_request.unwrap();
+            assert_ne!(request.context, retry.context);
+            assert_eq!(request.idempotency_key, retry.idempotency_key);
+            assert_eq!(request.credit_id, retry.credit_id);
+            let mut wrong = retry.clone();
+            wrong.idempotency_key = Uuid::new_v4();
+            assert_eq!(
+                ops.prepare_reset(new, &wrong).unwrap_err().code,
+                "RESET_PENDING"
+            );
+            ops.set_reset_automation(new, true, 1).unwrap();
+            assert!(ops.plan_auto_reset(new, crate::now_ms()).unwrap().is_none());
+            ops.prepare_reset(new, &retry).unwrap();
+            ops.finish_reset(new, "alreadyRedeemed", true).unwrap();
+            assert!(ops.reset_automation(new).unwrap().pending_request.is_none());
+        }
     }
 }

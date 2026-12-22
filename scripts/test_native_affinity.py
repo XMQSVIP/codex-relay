@@ -27,11 +27,12 @@ def check_affinity(work, base, key, request, pool, wait, seen, unblock, wire, ac
         return [row for row in request("/api/statistics")["records"] if row["action"] == "responses"]
 
     def send(marker, thread, parent=None, history=None):
-        metadata = {"thread_id": thread}
+        turn = {"session_id": thread, "thread_id": thread, "window_id": thread + ":0"}
+        metadata = {"thread_id": thread, "x-codex-turn-metadata": json.dumps(turn)}
         if parent:
             metadata["parent_thread_id"] = parent
         return request("/v1/responses", {"model": "gpt-6.1-sol", "input": history or marker,
-                       "client_metadata": metadata, "stream": False}, key)
+                       "client_metadata": metadata, "prompt_cache_key": thread, "stream": False}, key)
 
     def latest_new(before):
         added = [row for row in records() if row["id"] not in before]
@@ -50,6 +51,15 @@ def check_affinity(work, base, key, request, pool, wait, seen, unblock, wire, ac
     spill.result(timeout=60)
     spill_record = latest_new(before)
     assert spill_record["accountId"] != home
+    assert spill_record["waitMs"] >= 4900, "default affinity wait was bypassed"
+    # Both requests name the same client thread. Each account must use its
+    # own app-server session and cache key, even during concurrent spillover.
+    assert len(wire) == 2
+    for field in ("session_id", "thread_id", "x-codex-window-id"):
+        values = {entry["body"]["client_metadata"][field] for entry in wire}
+        assert len(values) == 2 and not values.intersection({"root", "root:0", None}), field
+    assert wire[0]["session"] != wire[1]["session"]
+    assert wire[0]["body"]["prompt_cache_key"] != wire[1]["body"]["prompt_cache_key"]
 
     before = {row["id"] for row in records()}
     child = pool.submit(send, "concurrency-C", "child", "root")
@@ -58,6 +68,7 @@ def check_affinity(work, base, key, request, pool, wait, seen, unblock, wire, ac
     child_answer = child.result(timeout=60)
     child_record = latest_new(before)
     assert child_record["accountId"] != home, "busy parent must not cause affinity waiting"
+    assert child_record["waitMs"] == 0, "a child without its own binding must not wait for the parent"
     unblock("concurrency-A")
     root_answer = first.result(timeout=60)
 
@@ -99,5 +110,6 @@ def check_affinity(work, base, key, request, pool, wait, seen, unblock, wire, ac
     assert result.returncode == 0, result.stdout + result.stderr
     assert len(wire) == 9
     return {"first_admission_and_spillover": "passed", "independent_child_home": "passed",
+            "spillover_wait_ms": spill_record["waitMs"],
             "parent_inheritance_and_thread_isolation": "passed", "websocket_frame_identity": "passed",
             "model_requests": len(wire), "real_model_calls": 0}

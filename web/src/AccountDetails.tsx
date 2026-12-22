@@ -7,7 +7,7 @@ import { api } from './api';
 import { AccountMetadata } from './AccountMetadata';
 import { AccountLogin } from './AccountLogin';
 import type { Account, AccountProxy, Operations, AccountOverview } from './api';
-import { AccountSummary, accountProxyLabel } from './AccountSummary';
+import { AccountSummary, accountProxyLabel, StatusBadge } from './AccountSummary';
 import { AccountTestChatButton } from './AccountTestChat';
 import { NativeAccount } from './NativeAccount';
 import { OAuthAccount } from './OAuthAccount';
@@ -123,14 +123,7 @@ export function AccountDetails({
       <div className="detail-heading">
         <div className="detail-title-row">
           <h2>{account.name}</h2>
-          <span
-            className={`badge ${status.tone}`}
-            aria-label={`账户状态：${status.label}`}
-            title={status.detail}
-          >
-            <span className="status-dot" aria-hidden="true" />
-            {status.label}
-          </span>
+          <StatusBadge status={status} ariaLabel={`账户状态：${status.label}`} />
           {account.source !== 'shared-desktop' ? (
             <AccountMetadata
               key={account.id}
@@ -162,7 +155,7 @@ export function AccountDetails({
         ].map(([key, label]) => ({ label, href: href(key), active: currentSection === key }))}
       />
       {currentSection === 'runtime' ? (
-        <div className={`account-runtime-layout${native ? ' account-runtime-layout-native' : ''}`}>
+        <div className={`account-runtime-layout${!direct ? ' account-runtime-layout-client' : ''}`}>
           <section
             className={`panel identity-summary${native ? ' identity-summary-native' : ''}`}
             aria-label="账户运行状态"
@@ -324,14 +317,7 @@ export function AccountDetails({
                         groups={data.operations.groups}
                         value={groupIds}
                         onChange={setGroupIds}
-                        disabled={
-                          disabled ||
-                          pending === 'policy' ||
-                          !!policy.active ||
-                          !!policy.queued ||
-                          !data.operations.storageHealthy ||
-                          !!policy.deleting
-                        }
+                        disabled={disabled || !data.operations.storageHealthy || !!policy.deleting}
                       />
                     </div>
                     <AccountScheduling

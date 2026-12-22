@@ -4,15 +4,15 @@ import json
 import uuid
 
 CASES = (
-    "text", "message_null_cipher", "message_empty_metadata", "message_parts", "compact_replay",
+    "text", "long_text", "repeated_catalog", "repeated_tool_catalog", "message_null_cipher", "message_empty_metadata", "message_parts", "compact_replay",
     "reasoning_missing", "reasoning_null", "reasoning_empty", "reasoning_summary",
     "reasoning_plain", "reasoning_text", "message_cipher", "function", "parallel", "serial_violation",
     "namespace", "image_result", "error_result", "custom", "settings_null", "settings_auto",
     "turn_effort", "turn_tier", "turn_model", "settings_reset", "tool_turn_settings", "tool_settings_changed",
-    "identity_header_rotation", "identity_thread_change", "identity_conflict", "identity_anonymous_child",
+    "identity_header_rotation", "identity_thread_change", "identity_conflict", "identity_anonymous_child", "scoped_fork",
 )
 FALLBACK_CASES = {"message_cipher", "identity_thread_change"}
-TOOL_CASES = {"function", "compact_replay", "parallel", "serial_violation", "namespace", "image_result", "error_result", "custom", "tool_turn_settings", "tool_settings_changed"}
+TOOL_CASES = {"repeated_tool_catalog", "function", "compact_replay", "parallel", "serial_violation", "namespace", "image_result", "media", "error_result", "custom", "tool_turn_settings", "tool_settings_changed"}
 
 
 def response_items(case, call_index, message, model_body):
@@ -55,7 +55,7 @@ def response_items(case, call_index, message, model_body):
                 found.extend((tool["name"], member) for member in tool["tools"])
             else:
                 found.append((None, tool))
-        tool_name = "exec" if case == "custom" else "unused_fixture_tool"
+        tool_name = {"custom": "exec", "namespace": "audit_ns__unused_fixture_tool"}.get(case, "unused_fixture_tool")
         namespace, tool = next((namespace, tool) for namespace, tool in found
                                if tool.get("name") == tool_name)
         arguments = {"case": case} if case != "custom" else {

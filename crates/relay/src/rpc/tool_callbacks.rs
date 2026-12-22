@@ -8,9 +8,16 @@ impl Rpc {
         self.inner.client_tools.store(true, Ordering::SeqCst);
     }
 
+    pub(crate) fn enable_user_questions(&self) {
+        self.inner.user_questions.store(true, Ordering::SeqCst);
+    }
     pub(super) fn handle_tool_callback(&self, id: &Value, message: &Value) -> Result<bool> {
-        if message["method"] != "item/tool/call" || !self.inner.client_tools.load(Ordering::SeqCst)
-        {
+        let enabled = match message["method"].as_str() {
+            Some("item/tool/call") => self.inner.client_tools.load(Ordering::SeqCst),
+            Some("item/tool/requestUserInput") => self.inner.user_questions.load(Ordering::SeqCst),
+            _ => false,
+        };
+        if !enabled {
             return Ok(false);
         }
         let mut calls = self.inner.tool_calls.lock().unwrap();
@@ -42,7 +49,8 @@ impl Rpc {
             .outgoing
             .try_send(
                 json!({"id":id,"error":{"code":-32601,"message":"Client callbacks are disabled."}})
-                    .to_string(),
+                    .to_string()
+                    .into(),
             )
             .map_err(|_| Error::new("RPC_BACKPRESSURE", "原生发送队列已满。"))?;
         self.publish(json!({"method":"bridge/callbackRejected","params":{"method":method,"threadId":thread}}));
@@ -92,7 +100,7 @@ impl Rpc {
         }
         let mut reply = json!({"id":id});
         reply["result"] = result;
-        permit.send(reply.to_string());
+        permit.send(reply.to_string().into());
         Ok(())
     }
 }

@@ -32,7 +32,11 @@ def main():
     parser.add_argument("--capacity", action="store_true", help="also exercise 10 native accounts with 100 simultaneous synthetic requests")
     parser.add_argument("--check-cache-expiry", action="store_true", help="wait the real five-minute tool TTL and verify full-history rebuilding")
     parser.add_argument("--upgrade-only", action="store_true", help="POSIX same-path replacement with active and parked turns")
-    parser.add_argument("--desktop-cache-only", action="store_true", help="check three turns from an installed native client through the relay")
+    parser.add_argument("--native-session-only", action="store_true", help="test native controls and key-scoped media with local synthetic accounts")
+    parser.add_argument("--desktop-cache-only", action="store_true", help="check turns from an installed native client through the relay")
+    parser.add_argument("--client-startup-only", action="store_true", help="verify generated client login settings on HTTP and WebSocket")
+    parser.add_argument("--mapped-media-only", action="store_true", help="verify native model aliases, media capabilities and key permissions")
+    parser.add_argument("--video-read-only", action="store_true", help="exercise client video_read through the installed app-server")
     parser.add_argument("--affinity-only", action="store_true", help="check two native accounts and per-frame thread isolation")
     parser.add_argument("--thread-reclamation-only", action="store_true")
     parser.add_argument("--explicit-compact-only", action="store_true")
@@ -44,7 +48,7 @@ def main():
     parser.add_argument("--group-continuation-only", action="store_true", help="check authorized group moves preserve HTTP and WebSocket native continuations")
     parser.add_argument("--desktop-first-reasoning", action="store_true", help="include a reasoning item only in the first desktop reply")
     from native_cache_audit_cases import CASES, response_items
-    parser.add_argument("--desktop-case", choices=(*CASES, "persistent"), default="text", help="installed client response roundtrip variant; persistent requires GPT-6.3 Astra in the native catalog")
+    parser.add_argument("--desktop-case", choices=(*CASES, "persistent", "media"), default="text", help="installed client response roundtrip variant; persistent and media require GPT-6.3 Astra in the native catalog")
     args = parser.parse_args()
     binary = args.binary.resolve()
     assert binary.is_file()
@@ -108,6 +112,8 @@ def main():
                 started = arrived.setdefault(marker, threading.Event())
                 gate = release.setdefault(marker, threading.Event())
             started.set()
+            if args.native_session_only and len(calls) in (2, 4):
+                time.sleep(1)
             assert gate.wait(90), "synthetic response was never released"
             item = {"type": "message", "id": "msg_" + uuid.uuid4().hex, "role": "assistant", "status": "completed",
                     "content": [{"type": "output_text", "text": marker + "-answer", "annotations": []}]}
@@ -129,8 +135,23 @@ def main():
             if marker.startswith("concurrency-tool-"):
                 for value in items:
                     value["internal_chat_message_metadata_passthrough"] = {"turn_id": str(uuid.uuid4())}
+            if args.native_session_only:
+                for scenario in ("structured", "failure"):
+                    name = "callback-" + scenario
+                    if name in str(body["input"]) and not any(v.get("call_id") == name for v in outputs):
+                        items = [{"type":"function_call","id":"fc_"+scenario,"call_id":name,"namespace":"functions",
+                                  "name":"get_data","arguments":"{}"}]
+                        break
             if marker == "concurrency-desktop" and args.desktop_case != "text":
                 items = response_items(args.desktop_case, calls.count(marker), item, body)
+            if args.video_read_only and len(outputs) < 2:
+                arguments = {"video_id": "clip"}
+                if outputs:
+                    arguments.update(start_seconds=1, end_seconds=2, modalities=["frames", "audio"],
+                                     frames={"fps": 1, "size": {"width": 16, "height": 16}})
+                items = [{"type": "function_call", "id": f"fc_video_{len(outputs)}",
+                          "call_id": f"read_{len(outputs)}", "namespace": "functions",
+                          "name": "__relay_client_video_read", "arguments": json.dumps(arguments)}]
             if (args.desktop_first_reasoning or args.default_model_change_only) and marker == "concurrency-desktop" and calls.count(marker) == 1:
                 items.insert(0, {"type": "reasoning", "id": "rs_" + uuid.uuid4().hex,
                     "summary": [], "encrypted_content": "synthetic-reasoning-state"})
@@ -138,7 +159,7 @@ def main():
                       for index, value in enumerate(items)]
             events.append({"type": "response.completed", "response": {"id": "resp_" + uuid.uuid4().hex,
                        "status": "completed", "output": items, "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12,
-                       "input_tokens_details": {"cached_tokens": 8 if outputs else 0}}}})
+                       "input_tokens_details": {"cached_tokens": 8 if outputs else 0, "cache_write_tokens": 1}}}})
             try:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -386,6 +407,81 @@ def main():
             report["synthetic_upstream_requests"] = len(calls)
             print(json.dumps(report, ensure_ascii=False))
             return
+        if args.native_session_only:
+            unblock("concurrency-desktop")
+            limited = request("/api/api-keys", {"name":"limited", "groupId":GROUP, "models":["gpt-6.3-astra"]})["secret"]
+            subprocess.run(["node", str(ROOT / "scripts/test_native_session_features.mjs")],
+                           input=json.dumps([base, a, b, limited]), text=True, check=True, timeout=90)
+            wait(lambda: request("/api/operations")["active"] == 0)
+            assert tool_wire[-1]["body"]["model"] == "gpt-6.1-sol"
+            assert all(entry["body"]["model"] == "gpt-6.3-astra" for entry in tool_wire[:-1])
+            assert "input_audio" in json.dumps(tool_wire[0]["body"]["input"])
+            assert "file-relay-" not in json.dumps(tool_wire)
+            for entry in tool_wire:
+                items = entry["body"]["input"]
+                assert sum(item.get("type") == "additional_tools" for item in items) <= 1, "duplicate branch tools"
+            assert "steered-media" in str(tool_wire[-2]["body"]["input"]), "lost original turn on revert"
+            assert "synthetic-opaque" in str(tool_wire[-2]["body"]["input"])
+            assert "structured-accepted" in str(tool_wire[-2]["body"]["input"])
+            assert "synthetic-tool-error" in str(tool_wire[-2]["body"]["input"])
+            assert any("input_audio" in str(e["body"]["input"]) and "input_image" in str(e["body"]["input"]) for e in tool_wire)
+            assert any("steered-media" in str(e["body"]["input"]) for e in tool_wire)
+            report["synthetic_upstream_requests"] = len(calls)
+            print(json.dumps(report))
+            return
+        if args.client_startup_only:
+            from test_codex_client_startup import check
+            unblock("concurrency-desktop")
+            report["client_startup"] = check(work, base, a, tool_wire)
+            print(json.dumps(report, ensure_ascii=False))
+            return
+        if args.video_read_only:
+            from test_native_cache_desktop import audio_fixture
+            unblock("concurrency-desktop")
+            recording = work / "video.wav"
+            audio = audio_fixture(recording)
+            hosted = {"model": "gpt-6.3-astra", "tools": [{"type": "video_read", "execution": "server"}],
+                      "input": [{"role": "user", "content": [{"type": "input_video_reference",
+                                 "execution": "server", "file_id": "file-hosted"}]}]}
+            try:
+                request("/v1/responses", hosted, a)
+            except urllib.error.HTTPError as error:
+                assert error.code == 400 and json.load(error)["error"]["code"] == "INVALID_INPUT"
+            else:
+                raise AssertionError("native route accepted a hosted file")
+            assert not tool_wire, "hosted file must fail before contacting any model"
+            subprocess.run(["node", str(ROOT / "scripts/test_native_cache_websocket.mjs"),
+                            base, a, "video-read", str(recording)], check=True, timeout=180)
+            assert len(tool_wire) == 6, "unexpected extra native submission"
+            records = [row for row in request("/api/statistics")["records"]
+                       if row["action"] == "responses" and row["status"] == "succeeded"]
+            assert len(records) == 6 and all(row["upstreamTransport"] == "native" for row in records)
+            if report["native_cache_reuse"]:
+                assert len({row["nativeTurnId"] for row in records}) == 2
+            for batch in (tool_wire[:3], tool_wire[3:]):
+                if report["native_cache_reuse"]:
+                    assert len({entry["session"] for entry in batch}) == 1
+                for i, entry in enumerate(batch):
+                    body = entry["body"]
+                    assert body["model"] == "gpt-6.3-astra"
+                    assert "__relay_client_video_read" in json.dumps(body)
+                    assert 'input_video_reference' in json.dumps(body["input"])
+                    results = [v for v in body["input"] if v["type"] == "function_call_output"]
+                    assert [v["call_id"] for v in results] == [f"read_{j}" for j in range(i)]
+                    if i == 2:
+                        parts = results[1]["output"]
+                        assert [v["type"] for v in parts] == ["input_text", "input_image", "input_text", "input_audio"]
+                        assert parts[3]["audio_url"] == audio and "1" in parts[0]["text"]
+            report["video_read"] = "native HTTP/SSE and WebSocket passed"
+            print(json.dumps(report))
+            return
+        if args.mapped_media_only:
+            from test_native_cache_desktop import check_mapped_media
+            unblock("concurrency-desktop")
+            report["mapped_media"] = check_mapped_media(work, GROUP, a, request, tool_wire)
+            report["synthetic_upstream_requests"] = len(calls)
+            print(json.dumps(report))
+            return
         if args.desktop_cache_only:
             from test_native_cache_desktop import check_desktop
             unblock("concurrency-desktop")
@@ -539,7 +635,8 @@ def main():
         history = [{"role": "user", "content": "concurrency-tool-A"}, *first_tool["output"]]
         for item in first_tool["output"]:
             if item.get("type") == "function_call":
-                history.append({"type": "function_call_output", "call_id": item["call_id"], "output": "Error: actual tool result"})
+                history.append({"type": "function_call_output", "call_id": item["call_id"], "namespace": "functions",
+                                "output": "Error: actual tool result"})
         with lock:
             release["concurrency-tool-A"].clear()
         continuing = pool.submit(tool_request, "concurrency-tool-A", a, history)
@@ -675,19 +772,54 @@ def main():
                 request(f"/api/accounts/{identifier}/policy", {"revision": ops["revision"], "enabled": True,
                         "groupIds": [GROUP], "maxConcurrency": 10})
             markers = [f"concurrency-rotation-{1000 + index}" for index in range(100)]
-            with concurrent.futures.ThreadPoolExecutor(max_workers=100) as load_pool:
-                jobs = [load_pool.submit(infer, marker, a) for marker in markers]
+            # Hold every model response until all requests have reached the
+            # synthetic upstream. Report that wait separately from delivery.
+            barrier = threading.Barrier(len(markers), timeout=60)
+
+            def timed_inference(marker):
+                barrier.wait()
+                start = time.monotonic()
+                reply = infer(marker, a)
+                return reply, start, time.monotonic()
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(markers)) as load_pool:
+                jobs = [load_pool.submit(timed_inference, marker) for marker in markers]
                 try:
                     wait(lambda: all(seen(marker) for marker in markers), timeout=75)
                     snapshot = request("/api/operations")
                     assert snapshot["active"] == 100, snapshot["active"]
-                    assert all(account["active"] == 10 for account in snapshot["accounts"] if account["id"] in account_ids)
+                    active = [account["active"] for account in snapshot["accounts"] if account["id"] in account_ids]
+                    assert active == [10] * len(account_ids), active
+                    assert snapshot["queued"] == 0
                 finally:
+                    released = time.monotonic()
                     for marker in markers:
                         unblock(marker)
+                starts, ends = [], []
                 for marker, job in zip(markers, jobs):
-                    assert marker + "-answer" in json.dumps(job.result(timeout=45))
+                    result, start, end = job.result(timeout=45)
+                    assert result["status"] == "completed", result["status"]
+                    assert [part["text"] for item in result["output"] if item["type"] == "message"
+                            for part in item["content"] if part["type"] == "output_text"] == [marker + "-answer"]
+                    starts.append(start)
+                    ends.append(end)
             wait(lambda: request("/api/operations")["active"] == 0)
+            final = request("/api/operations")
+            assert final["queued"] == 0 and all(not account["active"] for account in final["accounts"])
+            with lock:
+                assert all(calls.count(marker) == 1 for marker in markers), "missing or repeated upstream request"
+
+            def distribution(intervals):
+                samples = sorted(round(seconds * 1000, 2) for seconds in intervals)
+                return {"p50": samples[49], "p95": samples[94], "p99": samples[98], "max": samples[-1]}
+
+            report["capacity"] = {
+                "completed": len(ends), "active_at_barrier": snapshot["active"], "active_by_account": active,
+                "final_active": final["active"], "final_queued": final["queued"], "upstream_per_request": 1,
+                "time_to_release_ms": round((released - min(starts)) * 1000, 2),
+                "delivery_after_release_ms": distribution(end - released for end in ends),
+                "total_including_barrier_ms": distribution(end - start for start, end in zip(starts, ends)),
+            }
             report["ten_native_accounts_100_simultaneous_requests"] = "passed"
         report["synthetic_upstream_requests"] = len(calls)
         print(json.dumps(report, ensure_ascii=False))

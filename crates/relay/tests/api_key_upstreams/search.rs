@@ -120,6 +120,14 @@ async fn standalone_search_preserves_protocol_credentials_and_records_every_outc
             "UPSTREAM_INVALID_RESPONSE",
         ),
     ] {
+        // The limit must not suspend the independent session checks below.
+        let limited;
+        let f = if status == 429 {
+            limited = Fixture::new("ws-first").await;
+            &limited
+        } else {
+            &f
+        };
         let response = f
             .request(method, path, input.to_string(), "application/json")
             .await;

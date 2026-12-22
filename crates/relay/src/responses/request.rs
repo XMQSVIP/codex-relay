@@ -1,4 +1,4 @@
-use super::invalid;
+use super::{invalid, tool_catalog::Layout};
 use crate::error::Result;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -9,8 +9,10 @@ pub struct Request {
     pub(super) original: std::sync::Arc<Value>,
     pub(super) routing_cache_key: Option<[u8; 32]>,
     pub(crate) client_session: Option<[u8; 32]>,
+    pub(crate) scoped_fork: bool,
     pub(super) identity: super::affinity::identity::Body,
     pub(crate) reuse_allowed: bool,
+    pub(crate) identity_issue: Option<super::affinity::identity::IdentityIssue>,
     pub(crate) native_observation: std::sync::Arc<crate::profiles::continuations::Observation>,
     pub model: String,
     pub input: Vec<Value>,
@@ -19,7 +21,9 @@ pub struct Request {
     pub previous: Option<String>,
     pub instructions: Option<String>,
     pub tools: Vec<Value>,
-    top_level_tools: Vec<Value>,
+    pub(super) video_ids: std::collections::HashSet<String>,
+    layout: Layout,
+    top_level_tools: std::sync::Arc<Vec<Value>>,
     full_catalog: Option<std::sync::Arc<Vec<Value>>>,
     pub tool_choice: Value,
     pub parallel_tool_calls: Option<bool>,
@@ -38,7 +42,18 @@ pub struct Request {
     pub(crate) compaction_body: Option<Value>,
     pub(super) control: Option<std::sync::Arc<super::control::Control>>,
 }
-fn keys(v: &Value, allowed: &[&str]) -> Result<()> {
+pub(super) fn compaction_options(v: &Value) -> Value {
+    Value::Object(
+        v.as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| key.as_str() != "input")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    )
+}
+
+pub(super) fn keys(v: &Value, allowed: &[&str]) -> Result<()> {
     let map = v
         .as_object()
         .ok_or_else(|| invalid("参数必须是 JSON 对象。"))?;
@@ -72,7 +87,16 @@ fn nonempty<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
         .filter(|s| !s.is_empty() && s.len() <= 256)
         .ok_or_else(|| invalid(&format!("{key} 缺失或无效。")))
 }
-fn tool_output(value: &Value) -> Result<()> {
+fn audio_part(part: &Value) -> Result<()> {
+    keys(part, &["type", "audio_url"])?;
+    crate::media::inline_audio(
+        part["audio_url"]
+            .as_str()
+            .ok_or_else(|| invalid("input_audio.audio_url 必须是内嵌音频。"))?,
+    )?;
+    Ok(())
+}
+pub(crate) fn tool_output(value: &Value) -> Result<()> {
     if value.is_string() {
         return Ok(());
     }
@@ -87,9 +111,19 @@ fn tool_output(value: &Value) -> Result<()> {
                     return Err(invalid("工具结果 input_text.text 必须是字符串。"));
                 }
             }
+            Some("encrypted_content") => {
+                keys(part, &["type", "encrypted_content"])?;
+                if !part["encrypted_content"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    return Err(invalid("工具结果 encrypted_content 必须为非空字符串。"));
+                }
+            }
+            Some("input_audio") => audio_part(part)?,
             Some("input_image") => {
                 keys(part, &["type", "image_url", "detail"])?;
-                crate::media::inline_image(
+                crate::media::response_image(
                     part["image_url"]
                         .as_str()
                         .ok_or_else(|| invalid("工具结果图片内容无效。"))?,
@@ -103,7 +137,7 @@ fn tool_output(value: &Value) -> Result<()> {
             }
             _ => {
                 return Err(invalid(
-                    "工具结果内容数组目前支持 input_text 和内嵌 input_image。",
+                    "工具结果支持 input_text、内嵌 input_image、input_audio 和 encrypted_content。视频请提供画面和音轨。",
                 ));
             }
         }
@@ -135,6 +169,10 @@ pub(super) fn validate_reasoning_content(value: &Value) -> Result<()> {
 }
 
 impl Request {
+    pub(crate) fn session_cache_hint(&self) -> bool {
+        self.client_session.is_some() && self.client_session == self.routing_cache_key
+    }
+
     pub fn parse(v: Value) -> Result<Self> {
         if !v["prompt_cache_options"].is_null() {
             return Err(invalid(
@@ -151,7 +189,7 @@ impl Request {
                     .iter()
                     .any(|item| item["type"] == "compaction_trigger")
             })
-            .then(|| v.clone());
+            .then(|| compaction_options(&v));
         let identity = super::affinity::identity::Body::parse(&v);
         let routing_cache_key = v["prompt_cache_key"]
             .as_str()
@@ -188,8 +226,8 @@ impl Request {
         } else {
             v["tool_choice"].clone()
         };
-        let top_level_tools = super::tool_catalog::parse(&v["tools"])?;
-        let (_, body_bytes) = crate::media::budget_with_size(&v, crate::media::BODY_LIMIT)?;
+        let body_bytes = crate::media::json_size(&v)?;
+        let top_level_tools = super::tool_catalog::parse_owned(v["tools"].take())?;
         let input = normalize_input(v["input"].take())?;
         let compact = input
             .iter()
@@ -207,6 +245,8 @@ impl Request {
             return Err(invalid("compaction_trigger 必须是最后且唯一的压缩控制项。"));
         }
         let tools = super::tool_catalog::resolve(&top_level_tools, &input)?;
+        let video_ids =
+            super::video::sources(&input, &tools, v["previous_response_id"].is_string())?;
         let reasoning = if v["reasoning"].is_null() {
             json!({})
         } else {
@@ -277,17 +317,21 @@ impl Request {
             original,
             routing_cache_key,
             client_session: None,
+            scoped_fork: false,
             identity,
             reuse_allowed: true,
+            identity_issue: None,
             native_observation: Default::default(),
             model,
+            video_ids,
+            layout: Layout::select(&tools, &top_level_tools, &input, &tool_choice),
             input,
             stream: boolean(&v, "stream", false)?,
             store: false,
             previous: optional_string(&v, "previous_response_id")?,
             instructions: optional_string(&v, "instructions")?,
             tools,
-            top_level_tools,
+            top_level_tools: std::sync::Arc::new(top_level_tools),
             full_catalog: None,
             tool_choice,
             parallel_tool_calls: v["parallel_tool_calls"].as_bool(),
@@ -325,7 +369,31 @@ impl Request {
         if self.tool_choice == "none" {
             return None;
         }
+        if let Layout::Desktop(layout) = &self.layout {
+            return layout.client_identity(namespace, name);
+        }
         super::tool_catalog::client_identity(&self.tools, namespace, name)
+    }
+    pub(super) fn isolated_tools(&self) -> bool {
+        !matches!(self.layout, Layout::Standard)
+    }
+    pub(super) fn repeated_catalog(&self, item: &Value) -> bool {
+        self.isolated_tools()
+            && item["type"] == "additional_tools"
+            && item["role"] == "developer"
+            && item["tools"].as_array().map(Vec::as_slice) == Some(self.declared_tools())
+    }
+    pub(super) fn output_tool_identity(
+        &self,
+        namespace: Option<&str>,
+        name: &str,
+    ) -> Option<(Option<String>, String)> {
+        if let Layout::Desktop(layout) = &self.layout
+            && let Some(identity) = layout.client_identity(namespace, name)
+        {
+            return Some(identity);
+        }
+        super::tool_catalog::output_identity(&self.tools, namespace, name)
     }
     pub fn with_history(&self, history: &[Value]) -> Result<Self> {
         let mut request = self.clone();
@@ -334,11 +402,18 @@ impl Request {
     }
     pub(super) fn resolve_history(&mut self, history: &[Value]) -> Result<()> {
         self.tools = super::tool_catalog::resolve(&self.top_level_tools, history)?;
+        self.video_ids = super::video::sources(history, &self.tools, false)?;
         self.full_catalog = self
             .tool_choice
             .is_object()
             .then(|| std::sync::Arc::new(self.tools.clone()));
         super::tool_policy::select(&mut self.tools, &self.tool_choice)?;
+        self.layout = Layout::select(
+            &self.tools,
+            &self.top_level_tools,
+            history,
+            &self.tool_choice,
+        );
         let effort = effective_effort(&self.reasoning, history, self.reasoning_context_all_turns);
         if !effort.is_null() {
             self.reasoning["effort"] = effort.clone();
@@ -348,19 +423,32 @@ impl Request {
     pub(super) fn declared_tools(&self) -> &[Value] {
         self.full_catalog.as_deref().unwrap_or(&self.tools)
     }
-    pub(super) fn native_input(&self, history: &[Value], offset: Option<usize>) -> Vec<Value> {
+    pub(super) fn native_input<'a>(
+        &self,
+        history: &'a [Value],
+        offset: Option<usize>,
+    ) -> Vec<std::borrow::Cow<'a, Value>> {
+        if let Layout::Desktop(layout) = &self.layout {
+            return layout.native_input(history, offset);
+        }
         // Named choices register just the selected tool. Do not reintroduce
         // other tools via historical additional_tools or tool_search_output.
-        super::tool_catalog::native_input(
+        let mut items = super::tool_catalog::native_input(
             history,
             self.tool_choice == "none" || self.tool_choice.is_object(),
             &self.tools,
             offset,
-        )
+        );
+        if matches!(self.layout, Layout::Standalone) {
+            items.retain(|item| item["type"] != "additional_tools");
+        }
+        items
     }
     pub fn dynamic_tools(&self) -> Vec<Value> {
         if self.tool_choice == "none" {
             vec![]
+        } else if let Layout::Desktop(layout) = &self.layout {
+            layout.native(&self.tools)
         } else {
             super::tool_catalog::native(&self.tools)
         }
@@ -368,8 +456,11 @@ impl Request {
     pub fn required_features(&self, history: &[Value]) -> Result<Vec<crate::operations::Feature>> {
         use crate::operations::Feature;
         let mut features = vec![];
-        if crate::media::history_budget(history)? {
+        if crate::media::history_has(history, "input_image") {
             features.push(Feature::ImageInput);
+        }
+        if crate::media::history_has(history, "input_audio") {
+            features.push(Feature::AudioInput);
         }
         if self.tools.iter().any(|t| t["type"] == "namespace") {
             features.push(Feature::NamespacedTools);
@@ -385,6 +476,9 @@ impl Request {
         Ok(features)
     }
     pub fn apply_thread(&self, params: &mut Value) {
+        if self.isolated_tools() {
+            params["isolatedDynamicTools"] = json!(true);
+        }
         if self.tool_choice != "none"
             && let Some(tool) = self.tools.iter().find(|tool| tool["type"] == "web_search")
         {
@@ -507,9 +601,6 @@ pub(super) fn normalize_input(input: Value) -> Result<Vec<Value>> {
         Value::Array(values) => values,
         _ => return Err(invalid("input 必须是字符串或消息数组。")),
     };
-    if values.len() > crate::media::HISTORY_COUNT {
-        return Err(invalid("input 最多包含 16384 个条目。"));
-    }
     values.into_iter().map(|mut v|{
         // Optional native provenance is carried through as opaque JSON. It never
         // selects a local account, workspace, execution policy or credential.
@@ -538,9 +629,15 @@ pub(super) fn normalize_input(input: Value) -> Result<Vec<Value>> {
                 nonempty(&v,"author")?;nonempty(&v,"recipient")?;
                 if !v["content"].as_array().is_some_and(|a|a.iter().all(|part|match part["type"].as_str(){Some("input_text")=>part["text"].is_string(),Some("encrypted_content")=>part["encrypted_content"].as_str().is_some_and(|s|!s.is_empty()),_=>false})){return Err(invalid("agent_message 内容须为 input_text 或 encrypted_content。"));}
             },
+            "video_metadata_call"|"video_read_call"|"video_metadata_call_output"|"video_read_call_output"=>{
+                nonempty(&v,"call_id")?;
+                super::video::validate_item(&v)?;
+            },
             "computer_call"|"local_shell_call"|"shell_call"|"apply_patch_call"=>{
                 keys(&v,&["type","id","call_id","status","action","actions","pending_safety_checks","operation","environment","caller"])?;
-                nonempty(&v,"call_id")?;
+                if kind=="local_shell_call" && v["call_id"].is_null() {
+                    nonempty(&v,"id")?;
+                } else {nonempty(&v,"call_id")?;}
                 if !super::client_actions::from_call(&v).is_some_and(|action|action.valid(&v)){
                     return Err(invalid("客户端操作历史格式无效。"));
                 }
@@ -559,14 +656,14 @@ pub(super) fn normalize_input(input: Value) -> Result<Vec<Value>> {
                 keys(&v,&["type","id","call_id","status","execution","tools"])?;
                 if !matches!(v["execution"].as_str(),Some("client"|"server")) || !v["tools"].is_array(){return Err(invalid("tool_search_output 无效。"));}
                 if v["execution"]=="client" { nonempty(&v,"call_id")?; }
-                v["tools"]=super::tool_catalog::parse(&v["tools"])?.into();
+                v["tools"]=super::tool_catalog::parse_owned(v["tools"].take())?.into();
                 if v["status"].is_null(){v["status"]=json!("completed");}
             },
             "additional_tools"=>{
                 keys(&v,&["type","id","role","tools"])?;
                 if v["role"]!="developer" || !v["tools"].is_array(){return Err(invalid("additional_tools 必须包含 developer role 和 tools 数组。"));}
                 optional_string(&v,"id")?;
-                v["tools"]=super::tool_catalog::parse(&v["tools"])?.into();
+                v["tools"]=super::tool_catalog::parse_owned(v["tools"].take())?.into();
             },
             "message"=>{
                 keys(&v,&["type","id","role","content","status","phase"])?;
@@ -585,14 +682,24 @@ pub(super) fn normalize_input(input: Value) -> Result<Vec<Value>> {
                     if p.get("prompt_cache_breakpoint").is_some() {
                         return Err(invalid("当前原生 app-server 线路不支持 prompt_cache_breakpoint。请使用支持显式缓存断点的 Responses API Key 直连线路。"));
                     }
+                    if p["type"]=="input_video_reference" {
+                        if role!="user"{return Err(invalid("视频引用只能用于 user 消息。"));}
+                        super::video::validate_reference(p)?;
+                        continue;
+                    }
+                    if p["type"]=="input_audio" {
+                        if role!="user"{return Err(invalid("音频只能作为 user 输入或工具结果。"));}
+                        audio_part(p)?;
+                        continue;
+                    }
                     if p["type"]=="input_image" {
                         if role!="user"{return Err(invalid("图片只能作为 user 输入。"));}
                         keys(p,&["type","image_url","detail"])?;
-                        crate::media::inline_image(p["image_url"].as_str().ok_or_else(||invalid("图片内容无效。"))?)?;
+                        crate::media::response_image(p["image_url"].as_str().ok_or_else(||invalid("图片内容无效。"))?)?;
                         if !p["detail"].is_null() && !["auto","low","high","original"].contains(&p["detail"].as_str().unwrap_or("")){return Err(invalid("图片 detail 无效。"));}
                         continue;
                     }
-                    if !["input_text","output_text"].contains(&p["type"].as_str().unwrap_or("")) || !p["text"].is_string(){return Err(invalid("当前只支持文本消息内容。"));}
+                    if !["input_text","output_text"].contains(&p["type"].as_str().unwrap_or("")) || !p["text"].is_string(){return Err(invalid("当前支持文本、内嵌图片和音频。视频请提供画面和音轨。"));}
                     keys(p,&["type","text","annotations","logprobs"])?;
                 }
                 // Native history drops system messages; caller instructions use developer.
@@ -603,9 +710,23 @@ pub(super) fn normalize_input(input: Value) -> Result<Vec<Value>> {
             // replaying malformed model arguments together with its error result.
             "function_call"=>{keys(&v,&["type","id","call_id","name","namespace","arguments","status"])?;nonempty(&v,"name")?;if !v["namespace"].is_null(){nonempty(&v,"namespace")?;}nonempty(&v,"call_id")?;if !v["arguments"].is_string(){return Err(invalid("function_call.arguments 必须是字符串。"));}},
             "custom_tool_call"=>{keys(&v,&["type","id","call_id","name","namespace","input","status"])?;nonempty(&v,"name")?;if !v["namespace"].is_null(){nonempty(&v,"namespace")?;}nonempty(&v,"call_id")?;if !v["input"].is_string(){return Err(invalid("custom_tool_call.input 必须是字符串。"));}},
-            "function_call_output"|"custom_tool_call_output"=>{keys(&v,&["type","id","call_id","name","namespace","output","status"])?;nonempty(&v,"call_id")?;optional_string(&v,"name")?;optional_string(&v,"namespace")?;tool_output(&v["output"])?;v.as_object_mut().unwrap().remove("status");},
-            "web_search_call"=>{keys(&v,&["type","id","status","action"])?;nonempty(&v,"id")?;if v["status"]!="completed"{return Err(invalid("搜索历史必须已完成。"));}},
-            "image_generation_call"=>{keys(&v,&["type","id","status","result","revised_prompt"])?;nonempty(&v,"id")?;if v["status"]!="completed"{return Err(invalid("生图历史必须已完成。"));}crate::media::generated_image(v["result"].as_str().ok_or_else(||invalid("生图结果无效。"))?)?;},
+            "function_call_output"|"custom_tool_call_output"=>{keys(&v,&["type","id","call_id","name","namespace","output","status"])?;
+                if kind=="function_call_output" && v["call_id"].is_null() {
+                    // A named standalone tool output is history, never a callback reply.
+                    nonempty(&v,"name")?;
+                } else {nonempty(&v,"call_id")?;}
+                optional_string(&v,"name")?;optional_string(&v,"namespace")?;tool_output(&v["output"])?;v.as_object_mut().unwrap().remove("status");},
+            "web_search_call" => {
+                keys(&v,&["type","id","status","action"])?;
+                if !v["id"].is_null() { nonempty(&v,"id")?; }
+                if v["status"]!="completed" { return Err(invalid("搜索历史必须已完成。")); }
+            },
+            "image_generation_call" => {
+                keys(&v,&["type","id","status","result","revised_prompt"])?;
+                if !v["id"].is_null() { nonempty(&v,"id")?; }
+                if v["status"]!="completed" { return Err(invalid("生图历史必须已完成。")); }
+                crate::media::generated_image(v["result"].as_str().ok_or_else(||invalid("生图结果无效。"))?)?;
+            },
             "reasoning"=>{keys(&v,&["type","id","summary","content","encrypted_content","status"])?;if !v["summary"].is_array() || (!v["encrypted_content"].is_null()&&!v["encrypted_content"].is_string()){return Err(invalid("reasoning 条目无效。"));}validate_reasoning_content(&v["content"])?;v.as_object_mut().unwrap().remove("status");v.as_object_mut().unwrap().entry("encrypted_content").or_insert(Value::Null);},
             _=>return Err(invalid(&format!("不支持的 input 条目类型：{kind}")))
         }
@@ -616,14 +737,29 @@ pub(super) fn normalize_input(input: Value) -> Result<Vec<Value>> {
 // Some SDKs return the local_shell_call item ID instead of call_id.
 // Resolve it only against this key's already combined transcript.
 pub(super) fn resolve_local_ids(history: &mut [Value]) -> Result<()> {
-    if !history
-        .iter()
-        .any(|v| v["type"] == "local_shell_call_output" && v["call_id"].is_null())
-    {
+    if !history.iter().any(|v| {
+        matches!(
+            v["type"].as_str(),
+            Some("local_shell_call_output" | "local_shell_call")
+        ) && v["call_id"].is_null()
+    }) {
         return Ok(());
     }
+    // Only synthesize the pair when an actual result uses the legacy item ID.
+    let results: std::collections::HashSet<String> = history
+        .iter()
+        .filter(|v| v["type"] == "local_shell_call_output")
+        .filter_map(|v| v["call_id"].as_str().or_else(|| v["id"].as_str()))
+        .map(str::to_owned)
+        .collect();
     let mut ids = HashMap::new();
     for v in history {
+        if v["type"] == "local_shell_call"
+            && v["call_id"].is_null()
+            && results.contains(nonempty(v, "id")?)
+        {
+            v["call_id"] = v["id"].clone();
+        }
         if v["type"] == "local_shell_call"
             && let Some(id) = v["id"].as_str()
         {
@@ -638,19 +774,36 @@ pub(super) fn resolve_local_ids(history: &mut [Value]) -> Result<()> {
     Ok(())
 }
 pub(super) fn validate_history(history: &[Value]) -> Result<()> {
-    if history.len() > crate::media::HISTORY_COUNT {
-        return Err(invalid("合并历史最多包含 16384 个条目。"));
-    }
     let mut calls: HashMap<&str, (&Value, bool)> = HashMap::new();
+    let mut videos = super::video::Reads::default();
     for v in history {
         match v["type"].as_str() {
+            Some("function_call_output") if v["call_id"].is_null() => {
+                nonempty(v, "name")?;
+            }
+            Some("local_shell_call") if v["call_id"].is_null() && v["status"] == "completed" => {
+                nonempty(v, "id")?;
+            }
             Some(
-                "function_call" | "custom_tool_call" | "tool_search_call" | "computer_call"
-                | "shell_call" | "local_shell_call" | "apply_patch_call",
+                "function_call"
+                | "custom_tool_call"
+                | "tool_search_call"
+                | "computer_call"
+                | "shell_call"
+                | "local_shell_call"
+                | "apply_patch_call"
+                | "video_metadata_call"
+                | "video_read_call",
             ) if v["execution"] != "server" => {
                 let id = nonempty(v, "call_id")?;
                 if calls.insert(id, (v, false)).is_some() {
                     return Err(invalid("工具调用 call_id 重复。"));
+                }
+                if matches!(
+                    v["type"].as_str(),
+                    Some("video_metadata_call" | "video_read_call")
+                ) {
+                    videos.push(id);
                 }
             }
             Some(
@@ -660,11 +813,16 @@ pub(super) fn validate_history(history: &[Value]) -> Result<()> {
                 | "computer_call_output"
                 | "shell_call_output"
                 | "local_shell_call_output"
-                | "apply_patch_call_output",
+                | "apply_patch_call_output"
+                | "video_metadata_call_output"
+                | "video_read_call_output",
             ) if v["execution"] != "server" => {
                 let (call, completed) = calls.get_mut(nonempty(v, "call_id")?).ok_or_else(|| invalid(
                     "工具结果缺少匹配类型的工具调用；请使用 previous_response_id 或回传完整历史。"))?;
-                let kind = v["type"].as_str().unwrap().strip_suffix("_output").unwrap();
+                let kind = match v["type"].as_str().unwrap() {
+                    "tool_search_output" => "tool_search_call",
+                    output => output.strip_suffix("_output").unwrap(),
+                };
                 if kind == "computer_call" {
                     let acknowledged: std::collections::HashSet<_> =
                         v["acknowledged_safety_checks"]
@@ -684,6 +842,9 @@ pub(super) fn validate_history(history: &[Value]) -> Result<()> {
                 }
                 if call["type"] != kind {
                     return Err(invalid("工具结果与调用类型不匹配。"));
+                }
+                if matches!(kind, "video_metadata_call" | "video_read_call") {
+                    videos.complete(call, v)?;
                 }
                 if v["name"].as_str().is_some_and(|name| call["name"] != name)
                     || v["namespace"]
@@ -717,6 +878,50 @@ pub(super) fn validate_history(history: &[Value]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn client_search_result_requires_one_matching_search_call() {
+        let call =
+            json!({"type":"tool_search_call","execution":"client","call_id":"s","arguments":{}});
+        let result =
+            json!({"type":"tool_search_output","execution":"client","call_id":"s","tools":[]});
+        assert!(validate_history(&[call.clone(), result.clone()]).is_ok());
+        assert!(validate_history(&[call.clone(), result.clone(), result.clone()]).is_err());
+        assert!(
+            validate_history(&[
+                call.clone(),
+                json!({"type":"function_call_output","call_id":"s","output":"x"})
+            ])
+            .is_err()
+        );
+        let mut other = result.clone();
+        other["call_id"] = json!("other");
+        assert!(validate_history(&[call.clone(), other]).is_err());
+        let mut server = result;
+        server["execution"] = json!("server");
+        assert!(validate_history(&[call, server]).is_err());
+    }
+
+    #[test]
+    fn standalone_history_never_answers_a_pending_call() {
+        let lone = json!({"type":"function_call_output","name":"clock","output":[{"type":"encrypted_content","encrypted_content":"fixture"}]});
+        let input = json!([lone,{"type":"web_search_call","status":"completed","action":{"type":"search","query":"synthetic"}},
+            {"type":"local_shell_call","id":"shell","status":"completed","action":{"type":"exec","command":["synthetic"]}},
+            {"type":"image_generation_call","status":"completed","result":"iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFUlEQVR4nGNgYPhPIhrVMKph2GoAAJLb/wFh5Z4RAAAAAElFTkSuQmCC"}]);
+        let request = Request::parse(json!({"model":"m","input":input})).unwrap();
+        validate_history(&request.input).unwrap();
+        let call = json!({"type":"function_call","name":"clock","call_id":"c","arguments":"{}"});
+        assert!(validate_history(&[call.clone(), lone.clone()]).is_err());
+        let mut paired = lone.clone();
+        paired["call_id"] = json!("c");
+        validate_history(&[call.clone(), lone, paired.clone()]).unwrap();
+        assert!(validate_history(&[call, paired.clone(), paired]).is_err());
+        for bad in [
+            json!({"type":"function_call_output","output":"x"}),
+            json!({"type":"function_call_output","name":"clock","output":[{"type":"encrypted_content","encrypted_content":""}]}),
+        ] {
+            assert!(Request::parse(json!({"model":"m","input":[bad]})).is_err());
+        }
+    }
     #[test]
     fn malformed_model_arguments_can_be_replayed_with_client_error() {
         let history = json!([

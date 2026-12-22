@@ -28,6 +28,10 @@ fn keys(v: &Value, allowed: &[&str]) -> Result<()> {
     Ok(())
 }
 pub fn parse(value: &Value) -> Result<Vec<Value>> {
+    parse_catalog(value, Some(crate::media::TOOL_COUNT))
+}
+
+pub(crate) fn parse_catalog(value: &Value, limit: Option<usize>) -> Result<Vec<Value>> {
     if value.is_null() {
         return Ok(vec![]);
     }
@@ -81,7 +85,7 @@ pub fn parse(value: &Value) -> Result<Vec<Value>> {
             _ => return Err(invalid()),
         }
     }
-    if count > crate::media::TOOL_COUNT {
+    if limit.is_some_and(|limit| count > limit) {
         return Err(Error::new(
             "PAYLOAD_TOO_LARGE",
             "合并工具目录超过 1024 个工具。",
@@ -99,6 +103,7 @@ fn function(tool: &Value) -> Result<Value> {
             "parameters",
             "strict",
             "defer_loading",
+            "output_schema",
         ],
     )?;
     if tool["type"] != "function" {
@@ -124,7 +129,14 @@ fn function(tool: &Value) -> Result<Value> {
     if !schema.is_object() {
         return Err(invalid());
     }
-    let mut result = json!({"type":"function","name":n,"description":description,"parameters":schema,"strict":false});
+    let mut result = json!({"type":"function","name":n,"description":description,"strict":false});
+    result["parameters"] = schema;
+    if !tool["output_schema"].is_null() {
+        if !tool["output_schema"].is_object() {
+            return Err(invalid());
+        }
+        result["output_schema"] = tool["output_schema"].clone();
+    }
     if !tool["defer_loading"].is_null() {
         if !tool["defer_loading"].is_boolean() {
             return Err(invalid());
@@ -146,15 +158,69 @@ pub fn allows(tools: &[Value], namespace: Option<&str>, name: &str) -> bool {
     })
 }
 pub fn native(tools: &[Value]) -> Vec<Value> {
-    tools.iter().filter_map(|t|match t["type"].as_str(){
-        Some("function")=>{let mut value=json!({"type":"function","name":t["name"],"description":t["description"],"inputSchema":t["parameters"]});if let Some(defer)=t["defer_loading"].as_bool(){value["deferLoading"]=json!(defer);}Some(value)},
-        Some("namespace")=>Some(json!({"type":"namespace","name":t["name"],"description":t["description"],"tools":native(t["tools"].as_array().unwrap())})),_=>None,
-    }).collect()
+    tools
+        .iter()
+        .filter_map(|t| match t["type"].as_str() {
+            Some("function") => {
+                let mut value = json!({
+                    "type":"function",
+                    "name":t["name"],
+                    "description":t["description"],
+                    "inputSchema":t["parameters"]
+                });
+                if t["output_schema"].is_object() {
+                    value["outputSchema"] = t["output_schema"].clone();
+                }
+                if let Some(defer) = t["defer_loading"].as_bool() {
+                    value["deferLoading"] = json!(defer);
+                }
+                Some(value)
+            }
+            Some("namespace") => Some(json!({
+                "type":"namespace",
+                "name":t["name"],
+                "description":t["description"],
+                "tools":native(t["tools"].as_array().unwrap())
+            })),
+            _ => None,
+        })
+        .collect()
 }
+
 pub fn from_native(tools: &[Value]) -> Result<Vec<Value>> {
-    let converted:Result<Vec<_>>=tools.iter().map(|t|{
-        if t["type"]=="namespace"{keys(t,&["type","name","description","tools"])?;Ok(json!({"type":"namespace","name":t["name"],"description":t["description"],"tools":from_native(t["tools"].as_array().ok_or_else(invalid)?)?}))}
-        else {keys(t,&["type","name","description","inputSchema","deferLoading"])?;Ok(json!({"type":t["type"],"name":t["name"],"description":t["description"],"parameters":t["inputSchema"],"defer_loading":t["deferLoading"]}))}
-    }).collect();
-    parse(&json!(converted?))
+    let converted: Result<Vec<_>> = tools
+        .iter()
+        .map(|t| {
+            if t["type"] == "namespace" {
+                keys(t, &["type", "name", "description", "tools"])?;
+                Ok(json!({
+                    "type":"namespace",
+                    "name":t["name"],
+                    "description":t["description"],
+                    "tools":from_native(t["tools"].as_array().ok_or_else(invalid)?)?
+                }))
+            } else {
+                keys(
+                    t,
+                    &[
+                        "type",
+                        "name",
+                        "description",
+                        "inputSchema",
+                        "outputSchema",
+                        "deferLoading",
+                    ],
+                )?;
+                Ok(json!({
+                    "type":t["type"],
+                    "name":t["name"],
+                    "description":t["description"],
+                    "parameters":t["inputSchema"],
+                    "output_schema":t["outputSchema"],
+                    "defer_loading":t["deferLoading"]
+                }))
+            }
+        })
+        .collect();
+    parse(&Value::Array(converted?))
 }

@@ -1,6 +1,8 @@
 """Installed auth process + direct compaction acceptance. Synthetic upstream only."""
 import concurrent.futures
+import gzip
 import json
+import os
 import subprocess
 import tempfile
 import time
@@ -13,8 +15,13 @@ CIPHER = "SYNTHETIC_DIRECT_CIPHER"
 
 
 def respond(handler, body, wire, lock):
+    headers = {name: handler.headers[name] for name in (
+        "session-id", "thread-id", "x-client-request-id", "x-codex-window-id",
+        "x-codex-turn-metadata", "x-codex-beta-features", "accept-encoding",
+        "originator", "user-agent", "x-codex-routing-hint",
+    ) if name in handler.headers}
     with lock:
-        wire.append({"body": body, "path": handler.path})
+        wire.append({"body": body, "path": handler.path, "headers": headers})
         index = len(wire)
     assert handler.path == "/v1/responses"
     assert body["store"] is False
@@ -29,6 +36,9 @@ def respond(handler, body, wire, lock):
         time.sleep(3)
     if "TEST_HTTP_FAILURE" in serialized:
         handler.send_response(429)
+        # Leave time for the next independent check within the queue deadline.
+        # The default backoff and default queue timeout are both 30 seconds.
+        handler.send_header("Retry-After", "1")
         handler.end_headers()
         return
     item = ({"type": "compaction", "id": "cmp_direct", "encrypted_content": CIPHER}
@@ -45,9 +55,13 @@ def respond(handler, body, wire, lock):
         events[-1]["response"]["error"] = {"message":CANARY}
     handler.send_response(200)
     handler.send_header("Content-Type", "text/event-stream")
+    data = "".join("data: "+json.dumps(event)+"\n\n" for event in events).encode()
+    if compact and "gzip" in headers.get("accept-encoding", ""):
+        handler.send_header("Content-Encoding", "gzip")
+        data = gzip.compress(data)
     handler.end_headers()
     try:
-        handler.wfile.write("".join("data: "+json.dumps(event)+"\n\n" for event in events).encode())
+        handler.wfile.write(data)
     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
         pass
 
@@ -64,15 +78,38 @@ def check(work, base, key, other_key, admin, wire, account):
                 return next(e["response"] for e in events if e["type"]=="response.completed")
             return json.loads(data)
     body = {"model":"gpt-6.1-sol", "input":[{"role":"user","content":CANARY}]}
+    client = {"prompt_cache_key":"fixture-session", "client_metadata":{
+        "thread_id":"fixture-session", "originator":"untrusted-client",
+        "x-codex-installation-id":"private-installation",
+        "x-codex-turn-metadata":json.dumps({"request_kind":"compaction","window_number":2,
+            "compaction":{"trigger":"manual","reason":"user_requested"}})}}
     result = post("/v1/responses/compact", body)
     assert result["object"] == "response.compaction"
     expected = {"type":"compaction","id":"cmp_direct","encrypted_content":CIPHER}
     assert result["output"] == [expected]
     assert "input_tokens_details" not in result["usage"]
+    assert "instructions" not in wire[-1]["body"] and "tools" not in wire[-1]["body"]
+    assert "session-id" not in wire[-1]["headers"]
     for stream in (False, True):
-        result = post("/v1/responses", {**body, "stream":stream, "input":body["input"]+[{"type":"compaction_trigger"}]})
+        result = post("/v1/responses", {**body, **client, "stream":stream, "input":body["input"]+[{"type":"compaction_trigger"}]})
         assert result["output"] == [expected]
+        headers, sent = wire[-1]["headers"], wire[-1]["body"]
+        assert headers["accept-encoding"] == "zstd,gzip"
+        assert headers["x-codex-beta-features"] == "remote_compaction_v2"
+        assert headers["originator"] == sent["client_metadata"]["originator"]
+        assert headers["user-agent"] and "x-codex-routing-hint" not in headers
+        assert not any(v in json.dumps(wire[-1]) for v in ("untrusted-client","private-installation","fixture-session"))
+        assert headers["x-codex-turn-metadata"] == sent["client_metadata"]["x-codex-turn-metadata"]
+        turn = json.loads(headers["x-codex-turn-metadata"])
+        assert turn["request_kind"] == "compaction" and turn["compaction"]["trigger"] == "manual"
+        if os.environ.get("BRIDGE_NATIVE_CACHE_REUSE") != "0":
+            assert headers["session-id"] == headers["thread-id"] == sent["prompt_cache_key"] == turn["thread_id"]
+            assert headers["x-codex-window-id"] == turn["window_id"] == headers["session-id"] + ":2"
+        else:
+            assert "session-id" not in headers and "prompt_cache_key" not in sent
     assert len(wire) == 3
+    assert wire[1]["headers"].get("session-id") == wire[2]["headers"].get("session-id")
+    assert wire[1]["headers"]["x-client-request-id"] != wire[2]["headers"]["x-client-request-id"]
     # Existing caller histories can contain an fc_ ID from a function/custom
     # adaptation. The real upstream rejects that typed ID during compaction.
     legacy = [{"type":"custom_tool_call","id":"fc_legacy","call_id":"call_legacy",
@@ -89,10 +126,12 @@ def check(work, base, key, other_key, admin, wire, account):
     before = len(wire)
     # Full client-supplied history may be imported into another authorized Key's
     # scope. It starts a new request; it does not claim the owner's live thread.
-    imported = post("/v1/responses/compact", {**body, "input":[expected]}, other_key)
+    imported = post("/v1/responses/compact", {**body, **client, "input":[expected]}, other_key)
     assert imported["output"] == [expected]
     assert len(wire)==before+1, "Imported history must be dispatched exactly once"
     assert wire[-1]["body"]["input"][0] == expected
+    if os.environ.get("BRIDGE_NATIVE_CACHE_REUSE") != "0":
+        assert wire[-1]["headers"]["session-id"] != wire[1]["headers"]["session-id"]
     before = len(wire)
     ws = subprocess.run(["node",str(Path(__file__).with_name("test_native_cache_websocket.mjs")),base,key,"compact-direct"],
         capture_output=True,text=True,encoding="utf-8",timeout=120,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
@@ -104,8 +143,10 @@ def check(work, base, key, other_key, admin, wire, account):
         try:
             post("/v1/responses/compact", {**body,"input":CANARY+marker})
             raise AssertionError("Failed compaction must not succeed")
-        except urllib.error.HTTPError:
-            pass
+        except urllib.error.HTTPError as error:
+            if marker == "TEST_HTTP_FAILURE":
+                assert error.code == 429, error.code
+                assert error.headers.get("Retry-After") == "1", error.headers.get("Retry-After")
         assert len(wire)==before+1, "Compaction was replayed"
     failed = post("/v1/responses/compact", {**body,"input":CANARY+"TEST_FAILED_USAGE"})
     assert failed["status"]=="failed" and failed["usage"]["total_tokens"]==12
@@ -136,6 +177,8 @@ def check(work, base, key, other_key, admin, wire, account):
             assert "result" in native.call("thread/compact/start",{"threadId":thread})
             finish_turn(native,thread)
             assert len(wire)==before+1
+            assert json.loads(wire[-1]["headers"]["x-codex-turn-metadata"])["request_kind"] == "compaction"
+            assert thread not in json.dumps(wire[-1]["body"]["client_metadata"])
             native.call("turn/start",{"threadId":thread,"input":[{"type":"text","text":"continue","text_elements":[]}]})
             finish_turn(native,thread)
             assert len(wire)==before+2

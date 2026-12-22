@@ -20,7 +20,7 @@
 
 返回 result 中包含原生 thread ID。默认支持 function 和 namespace 动态工具，无需能力验证；此原生入口不接受 custom 或任意服务器配置。可选 developerInstructions 由原生线程接口传入。
 
-开始一轮（以下为文本输入；图片输入需在起始 `thread/start` 中声明 `imageInput`）：
+开始一轮（以下为文本输入；图片和音频需在起始 `thread/start` 中分别声明 `imageInput` 和 `audioInput`）：
 
 ```json
 {"id":2,"method":"turn/start","params":{"input":[{"type":"text","text":"调用 client_time","text_elements":[]}]}}
@@ -37,7 +37,7 @@
 - `turn/interrupt`：中断当前轮次。
 - `session/close`：结束整个会话，回收独立进程并结算统计。
 - 断开连接、管理员停止实例、服务关闭会结束会话。会话最长 30 分钟；连接期间占用一个 Key/实例并发额度，包括等待客户端工具结果和轮次间空闲时间。
-- 授权与路由每 10 秒复核一次；暂停、撤销、分组变更可结束现有会话。
+- 会话期间定期复核授权与路由。账户改组不会打断当前轮次或工具回调。每次 `turn/start` 都会检查最新分组成员，原分组不再包含该账户时拒绝新轮次。密钥暂停或撤销仍可结束会话。
 - 参数错误、未知方法、跨会话工具回复或重复回复会关闭会话。不能调用 account/config/fs/command 等任意原生管理接口。
 - 原生通知保持原结构，不模拟 Responses SSE 或完整 Response JSON；真实原生 ID、工具回调和模型事件均由原生后端生成。
 
@@ -71,9 +71,24 @@ node scripts/cargo-with-memory.mjs test --locked --test native_direct -- --ignor
 
 ## 可选输入与工具扩展
 
-连接开始的 thread/start 可以声明 `capabilities:["imageInput","namespacedTools"]`，网关默认允许这些能力，并优先选择目录已声明支持的路由。无需验证记录，账户明确关闭 imageInput 时排除该路由。声明后才可在 turn/start 使用 `{"type":"image","url":"data:image/png;base64,..."}`。图片大小、类型和解码限制与 Responses 相同；不允许 localImage/localAudio、服务器文件路径或任意远程下载。
+连接开始的 `thread/start` 可以声明 `capabilities:["imageInput","audioInput","namespacedTools"]`。只声明需要的能力。账户明确关闭对应能力时排除该路由。声明 `audioInput` 时，当前原生模型目录必须为目标模型列出 `audio`。
 
-`dynamicTools` 支持原生 namespace：`{"type":"namespace","name":"client","description":"...","tools":[{"type":"function","name":"echo","description":"...","inputSchema":{"type":"object"}}]}`。工具回调保留 namespace，按原生 JSON-RPC id 回复。此原生入口的服务端搜索/生图尚未开放，请使用 Responses 工具入口。
+- `turn/start` 支持 `{"type":"image","url":"data:image/png;base64,..."}` 和 `{"type":"audio","url":"data:audio/wav;base64,..."}`。
+- 工具回复的 `contentItems` 可混合 `inputText`、`{"type":"inputImage","imageUrl":"data:image/png;base64,..."}` 和 `{"type":"inputAudio","audioUrl":"data:audio/wav;base64,..."}`，适用于客户端视频工具的画面与音轨。
+- 除内嵌数据外，图片和音频输入可用 `fileId` 引用[当前 Key 与分组上传的附件](RESPONSES.md#临时媒体文件)。不接受 `localImage`、`localAudio`、服务器文件路径、远程 URL 或外部文件 ID。每条消息最多 32 MiB，每次输入或工具结果最多 32 张图片，单张最多 4 MiB，图片和音频合计最多 16 MiB。媒体格式见[音频与视频工具输入](RESPONSES.md#音频与视频工具输入)。
+
+`dynamicTools` 支持原生 namespace：`{"type":"namespace","name":"client","description":"...","tools":[{"type":"function","name":"echo","description":"...","inputSchema":{"type":"object"}}]}`。工具回调保留 namespace，按原生 JSON-RPC id 回复。函数可声明 `outputSchema`。回复可使用 `{"success":true,"structuredContent":{"value":1}}` 或 `{"success":false,"errorMessage":"读取失败"}`。启动时可按需声明 `webSearch`、`imageGeneration`，实际工具由原生提供方决定。显式设置 `requestUserInput:true` 可接收 `item/tool/requestUserInput`，回复必须使用当前回调 ID 及对应问题的 ID。命令、文件、权限审批和宿主 MCP 追问不向远程 Key 开放。
+
+## 连接内的轮次与线程
+
+所有操作均限定在建立连接时选定的账户、独立进程和 Key 内。不会从账户目录加载其他线程，不接受路径和外部历史。断开即释放，不能用新连接恢复。原生临时线程没有持久历史，中转使用当前连接内已确认的事件实现以下子集。
+
+- `turn/start` 可带 `model`、`effort`、`summary`、`serviceTier`、`serviceTierForTurn` 或 `outputSchema`。独立工具产出可以提交 `{"input":[],"toolOutput":{"name":"clock","output":"12:00","retain":true}}`。在途 `turn/steer` 接受用户输入和 `expectedTurnId`，`turn/settings/update` 接受 `turnId`、模型、强度、摘要和服务等级。切换目标需通过原 Key、分组、当前账户及进程模型目录校验。更新只影响后续推理步骤。
+- `thread/list`、`thread/read`、`thread/turns/list`、`thread/items/list` 查询本连接的线程和事件。分页使用 `limit` 和返回的 `nextCursor`。归档和取消归档使用 `thread/archive` 和 `thread/unarchive`。归档只改变当前连接的可见状态。在历史容量范围内，已中断或失败的轮次按实际状态列出，后续完成的轮次和条目仍可查询。
+- `thread/fork` 可指定 `lastTurnId` 或 `beforeTurnId`。`thread/revert` 通过 `beforeTurnId` 回退，返回新线程 ID。`thread/resume` 只切换至本连接内仍存活的未归档线程。切换前须结束本轮并清空待发队列。连接最多创建 8 个临时线程，共保留 32 MiB 历史，压缩、不完整或跨模型的历史不能创建新分支。
+- `thread/queue/add` 接受 `clientUserMessageId` 和 `input`。支持 `list`、`update`、`delete`、`reorder` 和显式 `start`，最多 64 条、32 MiB。仅 `start` 启动轮次。
+- `thread/goal/set`、`thread/goal/get`、`thread/goal/clear` 管理当前线程目标。活跃目标随下一条用户输入提交，按实际通知累计用量并在轮次结束时更新预算状态，不后台自动运行。`review/start` 限当前模型的 `inline` 自定义指令审查，不能指定宿主仓库或分支。
+- 实时双向语音 `thread/realtime/*` 未开放。录音可用 `audio` 或 `turn/steer` 提交。
 
 ## 原生会话生命周期
 

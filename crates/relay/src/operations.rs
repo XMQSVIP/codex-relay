@@ -23,6 +23,7 @@ mod debug_content;
 mod history;
 pub(crate) mod images;
 mod inference;
+mod isolation;
 mod lease;
 mod proxy;
 mod queue;
@@ -65,6 +66,7 @@ struct Active {
     limited: bool,
     key_id: Option<Uuid>,
     exclusive: bool,
+    stale_proxy: bool,
 }
 struct Inner {
     debug_epoch: u64,
@@ -92,6 +94,7 @@ struct Pending {
     group: Option<Uuid>,
     client: Option<ClientAccess>,
     deadline: tokio::time::Instant,
+    affinity_until: tokio::time::Instant,
     started: Instant,
     cancellation: Arc<OnceLock<Error>>,
 }
@@ -103,6 +106,8 @@ struct QueueLabels {
     group: Option<String>,
 }
 struct Selection {
+    cooldown: Option<admission::Cooldown>,
+    busy_home: bool,
     key_expiry: Option<u64>,
     capacity_blocked: bool,
     key_full: bool,
@@ -128,6 +133,7 @@ struct Waiter {
 pub struct Operations {
     pub(crate) locations: Arc<crate::account_location::Manager>,
     inner: Mutex<Inner>,
+    history_cleanup: Mutex<()>,
     history_db: Mutex<Connection>,
     history_cache: Mutex<storage::QueryCache>,
     usage_cache: Mutex<quota::usage::WindowCache>,
@@ -139,10 +145,14 @@ pub struct Operations {
     _lock: storage::DirectoryLock,
 }
 pub struct Lease {
+    model: Option<String>,
+    pub(crate) retry_after: Option<u64>,
     pub provider: Option<crate::provider::Provider>,
     owner: Arc<Operations>,
     id: Uuid,
     started: Instant,
     pub account_id: Option<Uuid>,
+    // Admission can reserve capacity without creating a request history row.
+    journaled: bool,
     finished: bool,
 }

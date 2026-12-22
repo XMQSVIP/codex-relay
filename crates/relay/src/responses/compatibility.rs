@@ -52,7 +52,7 @@ pub(super) fn diagnose(v: &Value) -> Vec<Value> {
             note(
                 key.clone(),
                 "adapted",
-                "仅作为中转站账户亲和提示，不控制原生或上游缓存键",
+                "用于本地账户亲和及辅助区分分支，不能单独领取线程或指定原生缓存键",
             );
             continue;
         }
@@ -162,6 +162,12 @@ pub(super) fn diagnose(v: &Value) -> Vec<Value> {
             if tool["type"] == "tool_search" {
                 note("", "客户端函数适配");
             }
+            if tool["type"] == "video_read" && tool["execution"] == "client" {
+                note(
+                    "",
+                    "原生动态工具请求视频元数据或指定片段，客户端返回带时间戳的画面与音频",
+                );
+            }
             if tool["type"] == "web_search" || tool["type"] == "image_generation" {
                 for key in tool
                     .as_object()
@@ -228,6 +234,7 @@ pub(super) fn tools(value: &mut Value) -> Result<()> {
                         "name",
                         "description",
                         "parameters",
+                        "output_schema",
                         "defer_loading",
                         "strict",
                     ],

@@ -3,6 +3,9 @@ import { readFileSync } from 'node:fs';
 import type { Page } from '@playwright/test';
 import type { AccessConfig, Account, AccountPolicy, ClientKey, ConsoleView, KeyOperations, ModelCatalog, NativeCapabilities, Overview, RequestRecord, Statistics, UsageRanking } from '../src/api';
 
+const modelSucceeded = (r: RequestRecord) =>
+  r.status === 'succeeded' && r.modelOutcome !== 'queued' && r.modelOutcome !== 'in_progress';
+
 // Browser-only CI does not build or start the Rust service.
 const manifest = readFileSync(new URL('../../crates/relay/Cargo.toml', import.meta.url), 'utf8');
 const relayVersion = /^version\s*=\s*"([^"]+)"/m.exec(manifest)?.[1] ?? '';
@@ -18,13 +21,17 @@ export const modelCatalog = (): ModelCatalog => ({
 
 export const nativeCapabilities = (): NativeCapabilities => ({
   installation: 'fixture', provider: 'fixture', checkedAt: Date.now(), stale: false,
-  models: [{ id: 'test-model', model: 'test-model', inputModalities: ['text'], supportedReasoningEfforts: [{ reasoningEffort: 'high', description: 'High' }], serviceTiers: [{ id: 'ultrafast', name: 'Ultrafast', description: 'Synthetic tier' }], defaultServiceTier: null }],
+  models: [{ id: 'test-model', model: 'test-model', inputModalities: ['text', 'image', 'audio'], supportedReasoningEfforts: [{ reasoningEffort: 'high', description: 'High' }], serviceTiers: [{ id: 'ultrafast', name: 'Ultrafast', description: 'Synthetic tier' }], defaultServiceTier: null }],
   webSearch: null, imageGeneration: null, errorCode: null,
 });
 
 export const groupId = '00000000-0000-0000-0000-000000000000';
 export const nativeId = '10000000-0000-0000-0000-000000000001';
 export const oauthId = '10000000-0000-0000-0000-000000000002';
+const availableHealth = () => ({
+  state: 'available' as const, retryAt: null, consecutiveFailures: 0, reason: null,
+  referenceScore: 0.805, blockedModels: [], sharedUpstream: false, rateLimitFailures: 0, recoveryConcurrency: null, lastVerifiedAt: null,
+});
 export function overview(count = 3): Overview {
   const accounts: Account[] = Array.from({ length: count }, (_, i) => ({
     id: `10000000-0000-0000-0000-${String(i + 1).padStart(12, '0')}`, name: i === 0 ? '本机 Codex' : i === 1 ? '独立测试账户' : `生产账户 ${i + 1} / 长名称回归验证`,
@@ -32,7 +39,7 @@ export function overview(count = 3): Overview {
     source: i === 0 ? 'native-config' : 'isolated', credentialSource: i === 0 ? null : 'managed', createdAt: Date.now(), state: 'stopped', pid: null,
     account: i === 0 ? null : { type: 'chatgpt', email: `operator-${i}@example.test`, planType: 'plus' },
   }));
-  const policies: AccountPolicy[] = accounts.map(a => ({ id: a.id, name: a.name, groupIds: [groupId], enabled: true, maxConcurrency: 5, active: 0, queued: 0, route: { id: 'openai', model: 'test-model', baseUrl: 'https://model.example.test', auth: 'chatgpt' } }));
+  const policies: AccountPolicy[] = accounts.map(a => ({ health: availableHealth(), id: a.id, name: a.name, groupIds: [groupId], enabled: true, maxConcurrency: 5, active: 0, queued: 0, route: { id: 'openai', model: 'test-model', baseUrl: 'https://model.example.test', auth: 'chatgpt' } }));
   return {
     implementation: 'rust', version: relayVersion, inferenceEnabled: !!count, busy: false,
     managedCodex: { supported: false, architecture: null, activeVersion: null, latestVersion: null, downloadUrl: null, checkedAt: null, lastAttemptAt: null, versions: [], operation: null, error: null },
@@ -41,7 +48,7 @@ export function overview(count = 3): Overview {
     installationCheckedAt: Date.now(),
     installation: { manuallyConfigured: false, desktopExecutable: 'C:\\Program Files\\Codex\\Codex.exe', archive: 'C:\\Program Files\\Codex\\resources\\app.asar', nativeClientInfo: { name: 'codex_desktop', title: 'Codex Desktop', version: '26.1209.22210' }, appServerVersion: 'codex-cli 0.177.1', appServerExecutable: 'C:\\Program Files\\Codex\\resources\\codex.exe', appServerSha256: 'fixture' },
     desktop: { state: 'stopped' }, accounts, jobs: [], reports: {},
-    operations: { revision: 1, globalLimit: count * 5, globalLimitAuto: true, manualGlobalLimit: 5, accountCapacity: count * 5, active: 0, queued: 1, queueLimit: 64, queueTimeoutSeconds: 30, nativeAffinityTtlHours: 24, modelMappings: [], storageHealthy: true, draining: false, retentionDays: 30, groups: [{ id: groupId, name: '默认分组', enabled: true, active: 0, queued: 1, memberCount: count }, { id: '20000000-0000-0000-0000-000000000001', name: '开发测试', enabled: true, active: 0, queued: 0, memberCount: 0 }], accounts: policies },
+    operations: { revision: 1, globalLimit: count * 5, globalLimitAuto: true, manualGlobalLimit: 5, accountCapacity: count * 5, active: 0, queued: 1, queueLimit: 64, queueTimeoutSeconds: 30, nativeAffinityTtlHours: 24, nativeAffinityWaitSeconds: 5, requestBodyLimitMiB: 128, modelMappings: [], storageHealthy: true, draining: false, retentionDays: 30, groups: [{ id: groupId, name: '默认分组', enabled: true, models: [], deniedModels: [], active: 0, queued: 1, memberCount: count }, { id: '20000000-0000-0000-0000-000000000001', name: '开发测试', enabled: true, models: [], deniedModels: [], active: 0, queued: 0, memberCount: 0 }], accounts: policies },
   };
 }
 
@@ -102,7 +109,7 @@ function statisticsSummary(records: RequestRecord[]): Statistics['summary'] {
     averageFirstResponseMs: average(models.map(r => r.firstResponseMs)),
     averageModelFirstResponseMs: average(models.map(r => r.firstDeltaMs)),
     averageTotalMs: average(models.map(r => r.totalMs)), inferenceRequests: models.length,
-    inferenceSucceeded: models.filter(r => r.status === 'succeeded').length, inferenceFailed: models.filter(r => r.status === 'failed').length,
+    inferenceSucceeded: models.filter(modelSucceeded).length, inferenceFailed: models.filter(r => r.status === 'failed').length,
     inputTokens: sum(models, 'inputTokens'), outputTokens: sum(models, 'outputTokens'), usageKnownRequests: known.length,
     totalTokens: known.length ? known.reduce((n, r) => n + r.inputTokens! + r.outputTokens!, 0) : null,
     cachedInputTokens, cacheKnownInputTokens, cacheKnownRequests: cacheKnown.length,
@@ -112,8 +119,9 @@ function statisticsSummary(records: RequestRecord[]): Statistics['summary'] {
 export function keyOperations(ops: Overview['operations']): KeyOperations {
   const {revision, queued, storageHealthy, draining} = ops;
   return {revision, queued, storageHealthy, draining,
-    groups: ops.groups.map(({id,name,enabled})=>({id,name,enabled})),
-    accounts: ops.accounts.map(({groupIds,enabled,deleting,route})=>({groupIds,enabled,deleting:!!deleting,model:route?.model ?? null}))};
+    modelMappings:ops.modelMappings, groups: ops.groups.map(({id,name,enabled,models,deniedModels})=>({id,name,enabled,models,deniedModels})),
+    accounts: ops.accounts.map(({groupIds,enabled,deleting,route,capabilities,disabledFeatures})=>({groupIds,enabled,deleting:!!deleting,model:route?.model ?? null,
+    audioModels:capabilities&&!capabilities.stale&&!disabledFeatures?.includes('audioInput')?capabilities.models.filter(m=>m.inputModalities?.includes('audio')).map(m=>m.id):[]}))};
 }
 
 function menuSnapshot(data: Overview, view: ConsoleView, selected: string | null) {
@@ -142,7 +150,7 @@ export async function mockConsole(page: Page, options: { count?: number; emptyRe
   const logins = new Map<string, unknown>();
   const data = overview(options.count ?? 3);
   if (options.longNames) data.accounts[0].name = '超长账户名称'.repeat(8);
-  const key: ClientKey = { id: '30000000-0000-0000-0000-000000000001', name: '开发客户端', prefix: 'cr_fixture', secret: 'cr_test_secret_only_for_fixture', groupId, models: [], state: 'active', createdAt: Date.now(), expiresAt: null, lastAuthenticatedAt: null, revision: 1, maxConcurrency: 0, fastMode: false };
+  const key: ClientKey = { id: '30000000-0000-0000-0000-000000000001', name: '开发客户端', prefix: 'cr_fixture', secret: 'cr_test_secret_only_for_fixture', groupId, models: [], deniedModels: [], state: 'active', createdAt: Date.now(), expiresAt: null, lastAuthenticatedAt: null, revision: 1, maxConcurrency: 0, fastMode: false };
   const keys = options.emptyKeys ? [] : [key];
   const resetAutomation = new Map<string, { enabled: boolean; revision: number; pendingRequest: null }>();
   const records: RequestRecord[] = options.emptyRecords ? [] : [{ id: '40000000-0000-0000-0000-000000000001', startedAt: Date.now(), kind: 'inference', action: 'responses', accountId: nativeId, accountName: '本机 Codex', groupId, groupName: '默认分组', status: 'succeeded', durationMs: 1500, totalMs: 1500, waitMs: 50, errorCode: null, responseServiceTier: null, endpoint: '/v1/responses', clientTransport: 'sse', upstreamTransport: 'native', model: 'test-model', inputTokens: 100, outputTokens: 25, cachedInputTokens: 50, firstResponseMs: 250, firstDeltaMs: 200, streaming: true, keyId: key.id, keyName: key.name, reasoningEffort: 'default', userAgent: 'fixture-sdk/1.0', originalModel: null }];
@@ -175,14 +183,19 @@ export async function mockConsole(page: Page, options: { count?: number; emptyRe
       const inference = records.filter(r => r.kind === 'inference' && (!id || r.accountId === id));
       const list = inference.filter(r => r.startedAt >= from && r.startedAt <= to);
       const aggregate = (items: RequestRecord[], id: string | null) => {
-        const succeeded = items.filter(r => r.status === 'succeeded').length, failed = items.filter(r => r.status === 'failed').length;
+        const succeeded = items.filter(modelSucceeded).length, failed = items.filter(r => r.status === 'failed').length;
         const sum = (key: 'inputTokens' | 'outputTokens' | 'cachedInputTokens') => items.some(r => r[key] != null) ? items.reduce((n, r) => n + (r[key] ?? 0), 0) : null;
         const known = items.filter(r => r.inputTokens != null && r.outputTokens != null);
         return { id, requestCount: items.length, succeeded, failed, successRate: succeeded + failed ? succeeded / (succeeded + failed) : null, inputTokens: sum('inputTokens'), outputTokens: sum('outputTokens'), cachedInputTokens: sum('cachedInputTokens'), totalTokens: known.length ? known.reduce((n, r) => n + r.inputTokens! + r.outputTokens!, 0) : null, usageKnownRequests: known.length };
       };
       const accounts = [...new Set(inference.map(r => r.accountId))].map(id => ({ ...aggregate(list.filter(r => r.accountId === id), id), lastUsedAt: Math.max(...inference.filter(r => r.accountId === id).map(r => r.startedAt)) }));
       const models = id ? [...new Set(list.map(r => r.model ?? null))].map(id => aggregate(list.filter(r => (r.model ?? null) === id), id)) : [];
-      return reply({ from, to, updatedAt: Date.now(), accounts, models });
+      const now = Date.now();
+      const recent = inference.filter(r => r.startedAt > now - 86_400_000 && r.startedAt <= now);
+      const deltas = recent.flatMap(r => r.firstDeltaMs == null ? [] : [r.firstDeltaMs]);
+      const recent24h = id ? {rateLimited: recent.filter(r => r.errorCode === 'UPSTREAM_RATE_LIMITED').length,
+        successRate: aggregate(recent, id).successRate, averageModelFirstResponseMs: deltas.length ? deltas.reduce((sum,n) => sum+n, 0)/deltas.length : null} : null;
+      return reply({ from, to, updatedAt: now, accounts, models, recent24h });
     }
     if (method !== 'GET') state.writes.push({ path, body });
     if (path.endsWith('/quota/refresh')) return reply(data.operations.accounts.find(account => account.id === path.split('/')[2])?.quota ?? { status: 'unknown', stale: true, blocked: false, windows: [] });
@@ -230,7 +243,7 @@ export async function mockConsole(page: Page, options: { count?: number; emptyRe
     if (path.endsWith('/cancel')) { state.queue = false; data.operations.queued = 0; return reply({ ok: true }); }
     if (path === '/local-connection/inspect') return reply({ id: 'inspection-fixture', provider: 'openai', auth: 'chatgpt', model: 'test-model', endpoint: null });
     if (path === '/local-connection/connect') { const account: Account = { id: body.requestId, name: body.note || (body.autoName ? '未命名账户' : body.name), note: body.note ?? '', email: null, autoName: body.autoName ?? false, metadataRevision: 0, source: 'native-config', createdAt: Date.now(), state: 'stopped', pid: null, account: null }; data.accounts.push(account); data.operations.accounts.push({ ...data.operations.accounts[0], id: account.id, name: account.name, groupIds: [body.groupId] }); return reply({ status: 'enabled', account }); }
-    if (path === '/accounts' && method === 'POST') { const account: Account = { id: crypto.randomUUID(), name: body.note || (body.autoName ? '未命名账户' : body.name), note: body.note ?? '', email: null, autoName: body.autoName ?? false, metadataRevision: 0, source: body.source === 'api-key' ? 'api-key' : 'isolated', ...(body.source === 'api-key' ? { credentialSource: 'api-key', upstream: { baseUrl: body.upstream.baseUrl, transport: body.upstream.transport, hasApiKey: true } } : {}), createdAt: Date.now(), state: 'stopped', pid: null, account: null }; data.accounts.push(account); data.operations.accounts.push({ id: account.id, name: account.name, groupIds: [groupId], enabled: body.source !== 'api-key', maxConcurrency: 5, active: 0, queued: 0 }); return reply(account, 201); }
+    if (path === '/accounts' && method === 'POST') { const account: Account = { id: crypto.randomUUID(), name: body.note || (body.autoName ? '未命名账户' : body.name), note: body.note ?? '', email: null, autoName: body.autoName ?? false, metadataRevision: 0, source: body.source === 'api-key' ? 'api-key' : 'isolated', ...(body.source === 'api-key' ? { credentialSource: 'api-key', upstream: { baseUrl: body.upstream.baseUrl, transport: body.upstream.transport, hasApiKey: true } } : {}), createdAt: Date.now(), state: 'stopped', pid: null, account: null }; data.accounts.push(account); data.operations.accounts.push({ health: availableHealth(), id: account.id, name: account.name, groupIds: [groupId], enabled: body.source !== 'api-key', maxConcurrency: 5, active: 0, queued: 0 }); return reply(account, 201); }
     if (path.startsWith('/accounts/')) {
       const id = path.split('/')[2], account = data.accounts.find(a => a.id === id), policy = data.operations.accounts.find(a => a.id === id);
       if (!account || !policy) return reply({}, 404);
@@ -278,7 +291,7 @@ export async function mockConsole(page: Page, options: { count?: number; emptyRe
       if (state.conflict) { state.conflict = false; return reply({ error: { code: 'CONFIG_CONFLICT', message: '配置已更新，请重新打开编辑后重试。' } }, 409); }
       const id = path.split('/')[2];
       if (path === '/groups') {
-        const created = { id: crypto.randomUUID(), name:body.name, enabled:body.enabled, active: 0, queued: 0, memberCount: 0 };
+        const created = { id: crypto.randomUUID(), name:body.name, enabled:body.enabled, models:body.models ?? [], deniedModels:body.deniedModels ?? [], active: 0, queued: 0, memberCount: 0 };
         data.operations.groups.push(created);
         data.operations.revision++;
         return reply({id:created.id},201);
@@ -294,7 +307,7 @@ export async function mockConsole(page: Page, options: { count?: number; emptyRe
         return reply({ok:true});
       }
       if (method === 'DELETE') data.operations.groups = data.operations.groups.filter(g => g.id !== id);
-      else { const group = data.operations.groups.find(g => path.endsWith(g.id)); if (group) Object.assign(group, {name:body.name,enabled:body.enabled}); }
+      else { const group = data.operations.groups.find(g => path.endsWith(g.id)); if (group) Object.assign(group, {name:body.name,enabled:body.enabled,models:body.models ?? group.models,deniedModels:body.deniedModels ?? group.deniedModels}); }
       data.operations.revision++; return reply(data.operations);
     }
     if (path === '/settings/debug') {
@@ -319,9 +332,14 @@ export async function mockConsole(page: Page, options: { count?: number; emptyRe
       if (body.revision !== data.operations.revision) return reply({ error: { code: 'CONFIG_CONFLICT', message: '配置已更新，请刷新后重试。' } }, 409);
       data.operations.modelMappings = body.modelMappings;
     }
+    if (path === '/settings/request-body-limit') {
+      if (state.conflict || body.revision !== data.operations.revision) { state.conflict = false; return reply({ error: { code: 'CONFIG_CONFLICT', message: '配置已更新，请刷新后重试。' } }, 409); }
+      data.operations.requestBodyLimitMiB = body.requestBodyLimitMiB;
+    }
     if (path === '/settings/native-affinity') {
       if (state.conflict) { state.conflict = false; return reply({ error: { code: 'CONFIG_CONFLICT', message: '配置已更新，请刷新后重试。' } }, 409); }
       data.operations.nativeAffinityTtlHours = body.nativeAffinityTtlHours;
+      data.operations.nativeAffinityWaitSeconds = body.nativeAffinityWaitSeconds;
     }
     if (path.startsWith('/settings/')) { data.operations.revision++; return reply(data.operations); }
     if (path === '/jobs' || path.startsWith('/desktop/') || path === '/service/stop') return reply({ ok: true });

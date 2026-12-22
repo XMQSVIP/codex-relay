@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 fn create(ops: &Operations, name: &str) -> codex_relay::operations::ApiKeyCreated {
     ops.create_api_key(ApiKeyCreate {
+        denied_models: vec![],
         fast_mode: false,
         name: name.into(),
         group_id: DEFAULT_GROUP,

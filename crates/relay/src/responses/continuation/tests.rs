@@ -13,6 +13,8 @@ use uuid::Uuid;
 
 fn access() -> ClientAccess {
     ClientAccess {
+        group_models: vec![],
+        denied_models: vec![],
         fast_mode: false,
         key_id: Uuid::new_v4(),
         group_id: Uuid::new_v4(),
@@ -537,7 +539,17 @@ fn reply_batches_validate_all_calls_and_preserve_error_text() {
     ];
     let a = json!({"type":"function_call_output","call_id":"a","output":"Error: user tool failed"});
     let b = json!({"type":"custom_tool_call_output","call_id":"b","output":[{"type":"input_text","text":"ok"},{"type":"input_image","image_url":"data:image/png;base64,AA=="}]});
-    let values = replies(&session, &[b.clone(), a.clone()], 0).unwrap();
+    let mut named = a.clone();
+    named["namespace"] = json!("functions");
+    assert!(replies(&request, &session, &[b.clone(), named.clone()], 0).is_some());
+    named["namespace"] = json!("unrelated");
+    assert!(replies(&request, &session, &[b.clone(), named], 0).is_none());
+    let mut wrong = b.clone();
+    wrong["namespace"] = json!("functions");
+    assert!(replies(&request, &session, &[wrong, a.clone()], 0).is_none());
+    let changed = json!({"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"new"}]});
+    assert!(replies(&request, &session, &[b.clone(), changed, a.clone()], 0).is_none());
+    let values = replies(&request, &session, &[b.clone(), a.clone()], 0).unwrap();
     assert_eq!(
         values[0].1["contentItems"][0]["text"],
         "Error: user tool failed"
@@ -552,7 +564,7 @@ fn reply_batches_validate_all_calls_and_preserve_error_text() {
             json!({"type":"message","role":"user"}),
         ],
     ] {
-        assert!(replies(&session, &invalid, 0).is_none());
+        assert!(replies(&request, &session, &invalid, 0).is_none());
     }
     let control = json!({"type":"configuration_update","reasoning":{"effort":"high"}});
     for mixed in [
@@ -561,7 +573,7 @@ fn reply_batches_validate_all_calls_and_preserve_error_text() {
         vec![a.clone(), b.clone(), control.clone()],
     ] {
         assert_eq!(
-            replies(&session, &mixed, 0).is_some(),
+            replies(&request, &session, &mixed, 0).is_some(),
             crate::native_cache::enabled()
         );
     }
@@ -569,14 +581,14 @@ fn reply_batches_validate_all_calls_and_preserve_error_text() {
         json!({"type":"configuration_update","reasoning":{"effort":"bad value"}}),
         json!({"type":"configuration_update","reasoning":{"effort":"high"},"call_id":"a"}),
     ] {
-        assert!(replies(&session, &[a.clone(), b.clone(), bad], 0).is_none());
+        assert!(replies(&request, &session, &[a.clone(), b.clone(), bad], 0).is_none());
     }
-    assert!(replies(&session, &[a.clone(), a.clone(), control], 0).is_none());
+    assert!(replies(&request, &session, &[a.clone(), a.clone(), control], 0).is_none());
     let mut detailed = b;
     for detail in ["auto", "high", "low", "original"] {
         detailed["output"][1]["detail"] = json!(detail);
-        assert!(replies(&session, &[a.clone(), detailed.clone()], 0).is_some());
+        assert!(replies(&request, &session, &[a.clone(), detailed.clone()], 0).is_some());
     }
     detailed["output"][1]["detail"] = json!("invalid");
-    assert!(replies(&session, &[a, detailed], 0).is_none());
+    assert!(replies(&request, &session, &[a, detailed], 0).is_none());
 }

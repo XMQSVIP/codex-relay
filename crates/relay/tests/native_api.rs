@@ -24,6 +24,7 @@ async fn setup() -> (
     let key = state
         .operations
         .create_api_key(ApiKeyCreate {
+            denied_models: vec![],
             fast_mode: false,
             name: "test".into(),
             group_id: DEFAULT_GROUP,

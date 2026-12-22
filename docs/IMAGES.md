@@ -6,7 +6,7 @@ Codex 桌面的内置 `image_gen` 会在模型调用之外发送独立图片请�
 
 请求须提供 `model`、非空 `prompt`。桌面通常指定 `gpt-image-2`。配置[模型映射](CLIENT-ACCESS.md#模型映射)后按目标模型选路。图片模型必须属于当前 Key 的模型授权；账户的生图开关、编辑请求的图片输入开关、分组、额度、并发与排队约束继续生效。上游仍需支持该图片接口和模型。
 
-支持 `stream=false` 或省略 stream，返回完整 JSON；尚不支持图片 SSE。请求体上限 32 MiB，结果上限 64 MiB，超时 30 分钟。直连时未命中映射的 multipart 按原字节转发，命中时重组表单并替换 `model` 字段，保留图片、蒙版内容与边界值。JSON 规范化键后转发，并保留上游 base64/URL、generation_id、背景、用量等字段。官方工具路径另受 8 MiB 原生消息限制，输入不适配时提前选择直连；原生输出超限会报错而不重发。中转站不下载上游返回的 URL。
+省略 `stream` 或设为 false 返回完整 JSON。设为 true 时在原生 turn 发出前选择账户认证的 HTTP 传输，转发上游 SSE，包括部分图片和完成事件。原生账户要求上游支持图片 SSE 并在 `image_generation.completed` 或 `image_edit.completed` 中返回非空 `b64_json`，缺少终态按失败结算。请求体上限 32 MiB，结果上限 64 MiB，超时 30 分钟。直连时未命中映射的 multipart 按原字节转发，命中时重组表单并替换 `model` 字段，保留图片、蒙版内容与边界值。JSON 规范化键后转发，并保留上游 base64/URL、generation_id、背景、用量等字段。这些上限适用于独立 Images 接口。[Responses 图文输入](RESPONSES.md#可选图片与扩展工具)单独处理。内联参考图单张最多 4 MiB、合计最多 16 MiB，输入不适配时提前选择直连。原生输出超限会报错而不重发。中转站不下载上游返回的 URL。
 
 官方图片工具需要符合原生可用性条件的 ChatGPT 登录态；普通 API Key 登录和免费计划在准备阶段选择直连。工具路径要求 `gpt-image-2`、单张结果、`quality=auto`、`size=auto`、`response_format=b64_json`（除 model 外均可省略），编辑支持最多五张内联 PNG/JPEG/WebP。`background` 须为 auto、opaque、transparent 或空值；不兼容的类型在原生 turn 发出前选择直连，不静默转成默认值。Key 还须授权账户配置的文本模型，因为工具流程会新增文本推理。官方程序执行生图后由中转站提取 base64，并完整解码 PNG 校验；宽高各不超过 8192，解码内存不超过 64 MiB。`created` 为中转站收到结果的时间，`usage` 为 null，`native_usage` 单独提供原生会话统计，不能当作图片 token。`transport=official-app-server-tool-turn` 标明结果经过适配，不能保证原始上游的未知字段或错误 HTTP 状态。工具调用由模型选择，提示词不能保证模型严格保持所有参数；没有预期工具结果时返回错误。
 

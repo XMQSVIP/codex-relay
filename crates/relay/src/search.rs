@@ -117,13 +117,8 @@ impl SearchRequest {
 }
 impl SearchResponse {
     fn error(&self) -> Option<Error> {
-        if !self.status.is_success() {
-            Some(crate::upstream::status_error(self.status))
-        } else if !self.value["error"].is_null() {
-            Some(Error::new("UPSTREAM_REQUEST_FAILED", "上游搜索返回错误。"))
-        } else {
-            None
-        }
+        (!self.status.is_success() || !self.value["error"].is_null())
+            .then(|| crate::upstream::response_error(self.status, &self.value))
     }
     fn response(self) -> Response {
         let mut response = (self.status, self.body).into_response();
@@ -226,6 +221,7 @@ pub(crate) async fn create(
         Err(error) => return reject(&state, &access, &context, Some(&request.model), error),
     };
     let job = RequestJob {
+        request_id: lease.request_id(),
         account: lease.account_id.expect("inference selects an account"),
         access,
         provider: lease
@@ -263,7 +259,11 @@ pub(crate) async fn create(
             Some(error) => failed_execution(error.clone(), native_usage, native_cleanup_confirmed),
             None => ExecutionOutcome { model: Ok(crate::upstream::summary(&result.as_ref().unwrap().value, None)), cleanup_error: None },
         };
-        let settled = lease.finish_execution(&outcome, None);
+        let mut lease = lease;
+        lease.retry_after = result.as_ref().ok().and_then(|response|crate::upstream::retry_after(&response.headers));
+        // Settlement reports storage faults through storageHealthy. The search
+        // result is already known and repeating it could incur another charge.
+        let _ = lease.finish_execution(&outcome, None);
         if error.is_some() {
             let (status, body) = match &result {
                 Ok(response) => (response.status.as_u16(), response.value.clone()),
@@ -272,7 +272,7 @@ pub(crate) async fn create(
             // 搜索输入可能携带完整对话；错误详情只保留模型和脱敏标记。
             let _ = state.operations.record_failure_content(context.id, Some(&json!({"body":{"model":job.model,"input":"[已省略搜索指令与上下文]"},"textOmitted":true})), &body, "http", Some(status));
         }
-        let response = match settled.and(result) { Ok(response) => response.response(), Err(error) => crate::client_api::client_error(error) };
+        let response = match result { Ok(response) => response.response(), Err(error) => crate::client_api::client_error(error) };
         let _ = state.operations.record_delivery(context.id, tx.send(response).is_ok());
     });
     let response = rx.await.unwrap_or_else(|_| {

@@ -33,21 +33,25 @@ struct Fields {
     session: Field,
     thread: Field,
     parent: Field,
+    parent_name: Option<&'static str>,
     child: bool,
+    // A malformed explicit identity is not evidence of a sanitized request.
+    declared_identity: bool,
 }
 impl Fields {
     fn merge(&mut self, value: &Value) {
+        self.declared_identity |= [
+            "session_id",
+            "conversation_id",
+            "thread_id",
+            "window_id",
+            "x-codex-window-id",
+        ]
+        .iter()
+        .any(|key| value.get(*key).is_some());
         for (field, names) in [
             (&mut self.session, &["session_id", "conversation_id"][..]),
             (&mut self.thread, &["thread_id"][..]),
-            (
-                &mut self.parent,
-                &[
-                    "parent_thread_id",
-                    "forked_from_thread_id",
-                    "forked_from_id",
-                ][..],
-            ),
         ] {
             for name in names {
                 if let Some(value) = value[*name].as_str() {
@@ -55,16 +59,32 @@ impl Fields {
                 }
             }
         }
+        for name in [
+            "parent_thread_id",
+            "forked_from_thread_id",
+            "forked_from_id",
+        ] {
+            if let Some(value) = value[name].as_str() {
+                self.add_parent(name, value);
+            }
+        }
         self.child |= value["subagent_kind"]
             .as_str()
             .is_some_and(|v| !v.trim().is_empty());
     }
-    fn metadata(&mut self, raw: &str) {
-        if raw.len() <= 16 * 1024
-            && let Ok(value) = serde_json::from_str::<Value>(raw)
-        {
-            self.merge(&value);
+    fn add_parent(&mut self, name: &'static str, value: &str) {
+        self.parent.add(value);
+        if self.parent.present() {
+            self.parent_name.get_or_insert(name);
         }
+    }
+    fn metadata(&mut self, raw: &str) -> Option<Value> {
+        if raw.len() > 16 * 1024 {
+            return None;
+        }
+        let value = serde_json::from_str(raw).ok()?;
+        self.merge(&value);
+        Some(value)
     }
 }
 
@@ -78,7 +98,7 @@ impl Headers {
         let mut result = Self::default();
         for raw in headers.get_all("x-codex-turn-metadata") {
             if let Ok(raw) = raw.to_str() {
-                result.metadata.metadata(raw);
+                let _ = result.metadata.metadata(raw);
             }
         }
         for (field, names) in [
@@ -87,14 +107,20 @@ impl Headers {
                 &["session-id", "session_id", "conversation_id"][..],
             ),
             (&mut result.plain.thread, &["thread-id", "thread_id"][..]),
-            (&mut result.plain.parent, &["x-codex-parent-thread-id"][..]),
         ] {
             for name in names {
                 for raw in headers.get_all(*name) {
+                    result.plain.declared_identity = true;
                     if let Ok(raw) = raw.to_str() {
                         field.add(raw);
                     }
                 }
+            }
+        }
+        result.plain.declared_identity |= headers.contains_key("x-codex-window-id");
+        for raw in headers.get_all("x-codex-parent-thread-id") {
+            if let Ok(raw) = raw.to_str() {
+                result.plain.add_parent("x-codex-parent-thread-id", raw);
             }
         }
         result.plain.child = crate::subagent::from_headers(headers).is_some();
@@ -107,7 +133,39 @@ pub(crate) struct Body {
     explicit: Fields,
     metadata: Fields,
     plain: Fields,
+    fork: Option<Result<Digest, &'static str>>,
 }
+
+// On account changes codex-proxy-rs removes the session, thread and window
+// identifiers. It scopes the surviving IDs together and preserves UUIDv7 time.
+// Ordinary persisted forks use their own thread as the cache key. Ephemeral
+// forks can share an ancestor's key and context window, so neither is sufficient
+// on its own. This separate namespace never addresses explicitly named threads.
+fn scoped_fork(body: &Value, turn: &Value) -> Result<Digest, &'static str> {
+    fn id(value: &Value) -> Option<uuid::Uuid> {
+        let raw = value.as_str()?;
+        let id = uuid::Uuid::try_parse(raw).ok()?;
+        (id.get_version_num() == 7
+            && id.get_variant() == uuid::Variant::RFC4122
+            && id.to_string() == raw)
+            .then_some(id)
+    }
+    let parent = id(&turn["forked_from_thread_id"]).ok_or("invalid_fork_parent")?;
+    let child = id(&body["prompt_cache_key"]).ok_or("missing_or_invalid_fork_key")?;
+    if child.as_bytes()[..6] <= parent.as_bytes()[..6] {
+        return Err("shared_or_older_fork_key");
+    }
+    let ordinal = turn["forked_from_ordinal_exclusive"]
+        .as_u64()
+        .ok_or("missing_fork_position")?;
+    let window = id(&turn["context_window_id"]).ok_or("missing_or_invalid_context_window")?;
+    if child == window {
+        return Err("shared_context_window_key");
+    }
+    crate::profiles::warm::digest(&("scoped-codex-fork-v1", parent, ordinal, window, child))
+        .map_err(|_| "invalid_fork_metadata")
+}
+
 impl Body {
     pub(crate) fn parse(body: &Value) -> Self {
         let mut result = Self::default();
@@ -115,8 +173,15 @@ impl Body {
         result.plain.merge(body);
         for object in [body, &body["client_metadata"]] {
             for key in ["x-codex-turn-metadata", "turn_metadata", "turnMetadata"] {
-                if let Some(raw) = object[key].as_str() {
-                    result.metadata.metadata(raw);
+                if let Some(raw) = object[key].as_str()
+                    && let Some(turn) = result.metadata.metadata(raw)
+                    && turn.get("forked_from_thread_id").is_some()
+                {
+                    let candidate = scoped_fork(body, &turn);
+                    result.fork = Some(match result.fork {
+                        Some(other) if other != candidate => Err("conflicting_fork_metadata"),
+                        _ => candidate,
+                    });
                 }
             }
         }
@@ -150,6 +215,29 @@ impl Body {
         let thread = select(|f| f.thread, count);
         let parent = select(|f| f.parent, 5);
         let conflict = session.conflict || thread.conflict || parent.conflict;
+        // Only a per-request fork can use this fallback. Never derive identity
+        // from connection defaults, an anonymous agent or conflicting sources.
+        let fork = self.fork.filter(|_| {
+            !conflict
+                && self.metadata.parent.present()
+                && levels.iter().all(|f| {
+                    !f.child
+                        && !f.declared_identity
+                        && !f.parent.conflict
+                        && (!f.parent.present()
+                            || (f.parent.value == self.metadata.parent.value
+                                && f.parent_name == Some("forked_from_thread_id")))
+                })
+        });
+        if let Some(Ok(scope)) = fork {
+            return Identity {
+                own: Some(scope),
+                parent: parent.value,
+                reusable: true,
+                scoped_fork: true,
+                issue: None,
+            };
+        }
         let own = thread.value.or(session.value);
         let child = parent.present() || levels.iter().any(|f| f.child);
         let request_child = levels[..3].iter().any(|f| f.child || f.parent.present());
@@ -159,6 +247,44 @@ impl Body {
             && own != parent.value
             && (!request_child || request_owns_identity)
             && (thread.value.is_some() || (logical_session && parent.value.is_some()));
+        let reusable = !conflict && (!child || distinct_child);
+        let issue = (!reusable).then(|| {
+            let sources = [
+                "client_metadata",
+                "body_turn_metadata",
+                "body",
+                "header_turn_metadata",
+                "headers",
+            ];
+            let source = |get: fn(Fields) -> Field, count: usize| {
+                levels[..count]
+                    .iter()
+                    .position(|f| get(*f).present())
+                    .map(|i| sources[i])
+            };
+            IdentityIssue {
+                reason: if session.conflict {
+                    "session_conflict"
+                } else if thread.conflict {
+                    "thread_conflict"
+                } else if parent.conflict {
+                    "parent_conflict"
+                } else if own.is_none() {
+                    "child_missing_identity"
+                } else if own == parent.value {
+                    "child_matches_parent"
+                } else if request_child && !request_owns_identity {
+                    "child_only_connection_identity"
+                } else {
+                    "child_ambiguous_session"
+                },
+                session_source: source(|f| f.session, count),
+                thread_source: source(|f| f.thread, count),
+                parent_source: source(|f| f.parent, 5),
+                parent_field: levels.iter().find_map(|f| f.parent_name),
+                fork_rejection: fork.and_then(Result::err),
+            }
+        });
         Identity {
             own: if conflict { None } else { own },
             parent: if conflict || !distinct_child {
@@ -166,7 +292,9 @@ impl Body {
             } else {
                 parent.value
             },
-            reusable: !conflict && (!child || distinct_child),
+            reusable,
+            scoped_fork: false,
+            issue,
         }
     }
 }
@@ -176,6 +304,21 @@ pub(crate) struct Identity {
     pub own: Option<Digest>,
     pub parent: Option<Digest>,
     pub reusable: bool,
+    pub scoped_fork: bool,
+    pub issue: Option<IdentityIssue>,
+}
+
+// Only static protocol labels can reach the log. No identifiers or digests.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct IdentityIssue {
+    reason: &'static str,
+    session_source: Option<&'static str>,
+    thread_source: Option<&'static str>,
+    parent_source: Option<&'static str>,
+    parent_field: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fork_rejection: Option<&'static str>,
 }
 
 #[cfg(test)]

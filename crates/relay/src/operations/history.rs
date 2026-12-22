@@ -86,7 +86,14 @@ impl Operations {
         if page == 0
             || ![20, 50, 100].contains(&page_size)
             || query.kind.as_ref().is_some_and(|v| {
-                !["management", "diagnostic", "native_check", "inference"].contains(&v.as_str())
+                ![
+                    "management",
+                    "diagnostic",
+                    "native_check",
+                    "inference",
+                    "response_access",
+                ]
+                .contains(&v.as_str())
             })
             || query.status.as_ref().is_some_and(|v| {
                 ![
@@ -160,7 +167,7 @@ impl Operations {
         let summary = if records_only {
             let count: i64 = db
                 .query_row(
-                    &format!("SELECT COUNT(*) FROM requests WHERE {filter}"),
+                    &format!("SELECT COUNT(*) FROM retained_requests WHERE {filter}"),
                     bind,
                     |r| r.get(0),
                 )
@@ -192,7 +199,7 @@ impl Operations {
             } else {
                 ("DESC", start)
             };
-            let mut statement=db.prepare(&format!("SELECT id,started_at,kind,action,account_id,account_name,group_id,group_name,status,duration_ms,error_code,wait_ms,key_id,model,input_tokens,output_tokens,native_thread_id,native_turn_id,model_outcome,failure_stage,cleanup_error_code,first_delta_ms,delivery_status,cached_input_tokens,key_name,CASE WHEN finished_at IS NOT NULL THEN MAX(0,finished_at-started_at) END,first_response_ms,reasoning_effort,user_agent,streaming,response_model,parameter_handling,scheduling,subagent_kind,service_tier,response_service_tier,endpoint,client_transport,upstream_transport FROM requests WHERE {filter} ORDER BY started_at {order},id {order} LIMIT {limit} OFFSET {offset}")).map_err(storage)?;
+            let mut statement=db.prepare(&format!("SELECT id,started_at,kind,action,account_id,account_name,group_id,group_name,status,duration_ms,error_code,wait_ms,key_id,model,input_tokens,output_tokens,native_thread_id,native_turn_id,model_outcome,failure_stage,cleanup_error_code,first_delta_ms,delivery_status,cached_input_tokens,key_name,CASE WHEN finished_at IS NOT NULL THEN MAX(0,finished_at-started_at) END,first_response_ms,reasoning_effort,user_agent,streaming,response_model,parameter_handling,scheduling,subagent_kind,service_tier,response_service_tier,endpoint,client_transport,upstream_transport FROM retained_requests WHERE {filter} ORDER BY started_at {order},id {order} LIMIT {limit} OFFSET {offset}")).map_err(storage)?;
             let mut records=statement.query_map(bind,|r| {
             let mut routing = r.get::<_, Option<String>>(32)?
                 .and_then(|s| serde_json::from_str::<serde_json::Map<String, Value>>(&s).ok());

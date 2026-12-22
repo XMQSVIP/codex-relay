@@ -347,6 +347,7 @@ mod tests {
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
             let request = ImageRequest {
+                stream: false,
                 operation: Operation::Generate,
                 model: "gpt-image-2".into(),
                 content_type: "application/json".into(),

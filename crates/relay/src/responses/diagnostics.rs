@@ -1,6 +1,7 @@
 //! Adapter support is separate from account/provider capability verification.
 use serde_json::{Value, json};
-pub(crate) async fn report() -> Value {
+pub(crate) async fn report(limit_mib: u32) -> Value {
+    let body_bytes = (limit_mib != 0).then_some(u64::from(limit_mib) * 1024 * 1024);
     let installation = crate::installation::read().await.ok();
     let verified = installation.as_ref().is_some_and(|i| {
         i.app_server_sha256 == "1103e9e09c71fa2cd0afd6d8f3b9a2d63174fe8efd7cb5bd09f1cb14ef58a098"
@@ -9,7 +10,7 @@ pub(crate) async fn report() -> Value {
         (
             "standaloneImages",
             "adapted",
-            "POST images/generations and images/edits (JSON/multipart, non-streaming); relay HTTP with native account auth, proxy, admission and failure records",
+            "POST images/generations and images/edits (JSON/multipart, JSON or SSE responses); relay HTTP with native account auth, proxy, admission and failure records",
         ),
         (
             "responsesHttp",
@@ -19,7 +20,7 @@ pub(crate) async fn report() -> Value {
         (
             "responsesWebsocket",
             "adapted",
-            "Connection-local cache, FIFO lanes, response.interrupt and text steering",
+            "Connection-local cache, FIFO lanes, response.interrupt and text/image/audio steering",
         ),
         (
             "function",
@@ -64,7 +65,7 @@ pub(crate) async fn report() -> Value {
         (
             "compaction",
             "adapted",
-            "thread/compact/start with owned native rollout; provider must supply remote compaction or plaintext summary",
+            "Explicit compaction uses one HTTP request with native account authentication. Automatic compaction runs inside app-server.",
         ),
         (
             "structuredOutput",
@@ -80,6 +81,16 @@ pub(crate) async fn report() -> Value {
             "imageInput",
             "native",
             "Inline images; automatic unless explicitly disabled on the account",
+        ),
+        (
+            "audioInput",
+            "native",
+            "Inline or relay-file audio for user messages, steering and tool results. Video clients supply frames and audio. Requires a model declaring audio input.",
+        ),
+        (
+            "clientVideoRead",
+            "adapted",
+            "Client video_read and input_video_reference use typed metadata and segment callbacks through app-server. Native accounts cannot access hosted file IDs.",
         ),
         (
             "responsesInterrupt",
@@ -190,7 +201,7 @@ pub(crate) async fn report() -> Value {
     json!({"nativeVersion":installation.as_ref().and_then(|i|i.app_server_version.as_deref()),
         "nativeSha256":installation.as_ref().map(|i|i.app_server_sha256.as_str()),
         "sourceRevision":"adca78ddae79568279d0731dfdebef1df16f3cde",
-        "limits":{"bodyBytes":crate::media::BODY_LIMIT,"outputBytes":crate::media::BODY_LIMIT,"historyItems":crate::media::HISTORY_COUNT,"tools":crate::media::TOOL_COUNT,"imageBytes":crate::media::IMAGE_LIMIT,"imagesBytes":crate::media::MEDIA_LIMIT,"images":crate::media::IMAGE_COUNT,"nativeFrameBytes":crate::rpc::MAX_BYTES},
+        "limits":{"bodyBytes":body_bytes,"adaptive":limit_mib==0,"outputBytes":null,"historyItems":null,"tools":null,"imageBytes":null,"imagesBytes":null,"images":null,"nativeFrameBytes":null},
         "verifiedInstallation":verified,"verificationScope":"Synthetic model integration; real provider and desktop GUI acceptance are separate",
         "capabilities":capabilities.into_iter().map(|(name,status,note)|json!({"name":name,"status":if verified || status=="unsupported"{status}else{"unverified"},"implementation":status,"note":note})).collect::<Vec<_>>()})
 }

@@ -78,3 +78,29 @@ test('quota summary and window details are available without expanding account r
   await expect(page.locator('.account-quota-panel')).toContainText('codex · 周窗口');
   await expect(page.locator('.account-quota-panel')).toContainText('codex · 5 小时窗口');
 });
+
+for (const [action, submit] of [
+  ['批量配置', '提交配置'],
+  ['批量删除', '确认删除空闲账号'],
+]) {
+  test(action + ' locks the confirmed revision when polling detects a concurrent change', async ({ page }) => {
+    await page.clock.install();
+    const state = await mockConsole(page);
+    await page.goto('/?view=accounts');
+    await page.getByRole('checkbox', { name: '选择账号：本机 Codex', exact: true }).check();
+    await page.getByRole('button', { name: '更多', exact: true }).click();
+    await page.getByRole('button', { name: action, exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    if (action === '批量配置') {
+      await dialog.getByRole('spinbutton', { name: '账户并发上限' }).fill('7');
+    }
+    const confirm = dialog.getByRole('button', { name: submit });
+    await expect(confirm).toBeEnabled();
+    state.data.operations.accounts[0].maxConcurrency = 12;
+    state.data.operations.revision++;
+    await page.clock.fastForward(5500);
+    await expect(page.locator('#account-' + nativeId)).toContainText('12');
+    await expect(dialog.getByRole('alert')).toContainText('重新确认');
+    await expect(confirm).toBeDisabled();
+  });
+}

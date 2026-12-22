@@ -8,7 +8,7 @@ fn routed(digest: u8) -> RoutingRequest {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn first_admission_binds_before_completion_and_spillover_preserves_home() {
     if !crate::native_cache::enabled() {
         return;
@@ -23,13 +23,9 @@ async fn first_admission_binds_before_completion_and_spillover_preserves_home() 
         let e = &inner.runtime.scheduling.affinities[&key];
         (e.revision, e.expires)
     };
-    let spill = tokio::time::timeout(
-        Duration::from_secs(2),
-        ops.acquire_inference(&access, routed(1)),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let started = tokio::time::Instant::now();
+    let spill = ops.acquire_inference(&access, routed(1)).await.unwrap();
+    assert_eq!(started.elapsed(), Duration::from_secs(5));
     assert_ne!(spill.account_id, Some(home));
     {
         let inner = ops.inner.lock().unwrap();
@@ -388,6 +384,8 @@ async fn changing_key_or_account_groups_keeps_eligible_affinity_and_rechecks_acc
         .save_group(
             None,
             GroupInput {
+                models: None,
+                denied_models: None,
                 revision: ops.snapshot()["revision"].as_u64().unwrap(),
                 name: "second".into(),
                 enabled: true,
@@ -474,7 +472,7 @@ fn configured_ttl_applies_on_next_successful_admission_without_retroactive_exten
     let a = Uuid::from_u128(10);
     let key = AffinityKey::new(&access, "m", [1; 32]);
     commit_affinity(&mut ops.inner.lock().unwrap(), &access, &routed(1), a, now);
-    ops.set_native_affinity_ttl(ops.snapshot()["revision"].as_u64().unwrap(), 2)
+    ops.set_native_affinity(ops.snapshot()["revision"].as_u64().unwrap(), 2, 5)
         .unwrap();
     let mut inner = ops.inner.lock().unwrap();
     assert_eq!(
@@ -492,4 +490,177 @@ fn configured_ttl_applies_on_next_successful_admission_without_retroactive_exten
         inner.runtime.scheduling.affinities[&key].expires,
         now + Duration::from_secs(121 * 60)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_home_allows_other_traffic_and_claims_the_released_slot() {
+    if !crate::native_cache::enabled() {
+        return;
+    }
+    let (_temp, ops, access) = setup();
+    let first = ops.acquire_inference(&access, routed(1)).await.unwrap();
+    let home = first.account_id;
+    let (owner, client) = (ops.clone(), access.clone());
+    let waiting = tokio::spawn(async move { owner.acquire_inference(&client, routed(1)).await });
+    tokio::task::yield_now().await;
+    assert_eq!(ops.snapshot()["active"], 1);
+    assert_eq!(ops.snapshot()["queued"], 1);
+    let before = tokio::time::Instant::now();
+    let other = ops.acquire_inference(&access, routed(2)).await.unwrap();
+    assert_ne!(other.account_id, home);
+    assert_eq!(before.elapsed(), Duration::ZERO);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    drop(first);
+    let resumed = waiting.await.unwrap().unwrap();
+    assert_eq!(resumed.account_id, home);
+    assert_eq!(before.elapsed(), Duration::from_secs(1));
+    assert_eq!(ops.snapshot()["queued"], 0);
+    drop((other, resumed));
+    assert_eq!(ops.snapshot()["active"], 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn affinity_deadline_includes_saturation_and_is_not_reset_by_settings_changes() {
+    if !crate::native_cache::enabled() {
+        return;
+    }
+    let (_temp, ops, access) = setup();
+    ops.set_native_affinity(ops.snapshot()["revision"].as_u64().unwrap(), 24, 3)
+        .unwrap();
+    let first = ops.acquire_inference(&access, routed(1)).await.unwrap();
+    let second = ops.acquire_inference(&access, routed(2)).await.unwrap();
+    let (owner, client) = (ops.clone(), access.clone());
+    let before = tokio::time::Instant::now();
+    let waiting = tokio::spawn(async move { owner.acquire_inference(&client, routed(1)).await });
+    tokio::task::yield_now().await;
+    assert_eq!(ops.snapshot()["queued"], 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    ops.set_native_affinity(ops.snapshot()["revision"].as_u64().unwrap(), 24, 10)
+        .unwrap();
+    drop(second);
+    let spill = waiting.await.unwrap().unwrap();
+    assert_eq!(before.elapsed(), Duration::from_secs(3));
+    assert_ne!(spill.account_id, first.account_id);
+}
+
+#[tokio::test(start_paused = true)]
+async fn short_queue_timeout_and_full_queue_still_allow_spillover() {
+    if !crate::native_cache::enabled() {
+        return;
+    }
+    let (_temp, ops, access) = setup();
+    ops.set_queue(ops.snapshot()["revision"].as_u64().unwrap(), 1, 1)
+        .unwrap();
+    let first = ops.acquire_inference(&access, routed(1)).await.unwrap();
+    let before = tokio::time::Instant::now();
+    let spill = ops.acquire_inference(&access, routed(1)).await.unwrap();
+    assert_ne!(spill.account_id, first.account_id);
+    assert!(before.elapsed() < Duration::from_secs(1));
+    drop(spill);
+    let (owner, client) = (ops.clone(), access.clone());
+    let home = first.account_id.unwrap();
+    let pinned = tokio::spawn(async move { owner.acquire_client(home, &client).await });
+    tokio::task::yield_now().await;
+    assert_eq!(ops.snapshot()["queued"], 1);
+    let before = tokio::time::Instant::now();
+    let spill = ops.acquire_inference(&access, routed(1)).await.unwrap();
+    assert_ne!(spill.account_id, Some(home));
+    assert_eq!(before.elapsed(), Duration::ZERO);
+    drop(first);
+    assert_eq!(pinned.await.unwrap().unwrap().account_id, Some(home));
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocked_quota_disables_wait_even_if_the_home_is_full() {
+    if !crate::native_cache::enabled() {
+        return;
+    }
+    let (_temp, ops, access) = setup();
+    let first = ops.acquire_inference(&access, routed(1)).await.unwrap();
+    let home = first.account_id.unwrap();
+    let generation = runtime::fingerprint(&ops.configured_provider(home).unwrap());
+    ops.inner.lock().unwrap().runtime.quotas.insert(
+        home,
+        quota::QuotaSnapshot {
+            generation,
+            blocked: true,
+            ..Default::default()
+        },
+    );
+    let before = tokio::time::Instant::now();
+    let spill = ops.acquire_inference(&access, routed(1)).await.unwrap();
+    assert_ne!(spill.account_id, Some(home));
+    assert_eq!(before.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_an_affinity_wait_releases_the_queue_without_dispatch() {
+    if !crate::native_cache::enabled() {
+        return;
+    }
+    let (_temp, ops, access) = setup();
+    let first = ops.acquire_inference(&access, routed(1)).await.unwrap();
+    let (owner, client) = (ops.clone(), access.clone());
+    let next = routed(1);
+    let id = next.id;
+    let waiting = tokio::spawn(async move { owner.acquire_inference(&client, next).await });
+    tokio::task::yield_now().await;
+    ops.cancel_queued(id).unwrap();
+    assert_eq!(
+        waiting.await.unwrap().err().unwrap().code,
+        "REQUEST_CANCELLED"
+    );
+    assert_eq!(ops.snapshot()["queued"], 0);
+    assert_eq!(ops.snapshot()["active"], 1);
+    drop(first);
+    assert_eq!(ops.snapshot()["active"], 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn spillover_timer_is_armed_even_when_all_accounts_are_initially_full() {
+    if !crate::native_cache::enabled() {
+        return;
+    }
+    let (_temp, ops, access) = setup();
+    ops.set_queue(ops.snapshot()["revision"].as_u64().unwrap(), 2, 1)
+        .unwrap();
+    let first = ops.acquire_inference(&access, routed(1)).await.unwrap();
+    let second = ops.acquire_inference(&access, routed(2)).await.unwrap();
+    let (owner, client) = (ops.clone(), access.clone());
+    let before = tokio::time::Instant::now();
+    let pending = tokio::spawn(async move { owner.acquire_inference(&client, routed(1)).await });
+    tokio::task::yield_now().await;
+    assert_eq!(ops.snapshot()["queued"], 1);
+    tokio::time::advance(Duration::from_millis(400)).await;
+    drop(second);
+    let spill = pending.await.unwrap().unwrap();
+    assert_ne!(spill.account_id, first.account_id);
+    assert!(before.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn pausing_the_busy_home_ends_the_preference_immediately() {
+    if !crate::native_cache::enabled() {
+        return;
+    }
+    let (_temp, ops, access) = setup();
+    let first = ops.acquire_inference(&access, routed(1)).await.unwrap();
+    let (owner, client) = (ops.clone(), access.clone());
+    let pending = tokio::spawn(async move { owner.acquire_inference(&client, routed(1)).await });
+    tokio::task::yield_now().await;
+    assert_eq!(ops.snapshot()["queued"], 1);
+    let before = tokio::time::Instant::now();
+    ops.set_account(
+        first.account_id.unwrap(),
+        crate::operations::AccountInput {
+            revision: ops.snapshot()["revision"].as_u64().unwrap(),
+            group_id: access.group_id,
+            enabled: false,
+            max_concurrency: 1,
+        },
+    )
+    .unwrap();
+    let spill = pending.await.unwrap().unwrap();
+    assert_ne!(spill.account_id, first.account_id);
+    assert_eq!(before.elapsed(), Duration::ZERO);
 }

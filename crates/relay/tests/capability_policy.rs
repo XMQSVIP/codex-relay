@@ -27,6 +27,7 @@ fn provider() -> Provider {
 fn access(ops: &Operations, group: Uuid) -> ClientAccess {
     let key = ops
         .create_api_key(ApiKeyCreate {
+            denied_models: vec![],
             fast_mode: false,
             name: "isolated policy fixture".into(),
             group_id: group,
@@ -52,6 +53,7 @@ fn all() -> Vec<Feature> {
     vec![
         Feature::NamespacedTools,
         Feature::ImageInput,
+        Feature::AudioInput,
         Feature::WebSearch,
         Feature::ImageGeneration,
     ]
@@ -106,6 +108,44 @@ fn default_model_changes_preserve_capability_discovery_and_verification() {
             .code,
         "ROUTE_CHANGED"
     );
+}
+
+#[tokio::test]
+async fn audio_is_model_specific_and_has_an_independent_account_switch() {
+    let (_root, ops, id, key) = setup();
+    let mut catalog = caps(true);
+    catalog.models = vec![
+        json!({"model":"gpt-6.3-astra","inputModalities":["text","image","audio"]}),
+        json!({"model":"other","inputModalities":["text","image"]}),
+    ];
+    assert_eq!(
+        catalog.supports(Feature::AudioInput, "gpt-6.3-astra"),
+        Some(true)
+    );
+    assert_eq!(catalog.supports(Feature::AudioInput, "other"), Some(false));
+    assert_eq!(catalog.supports(Feature::AudioInput, "unknown"), None);
+    ops.publish_capabilities(id, catalog).unwrap();
+    let unsupported = ops.capabilities()["unsupported"].clone();
+    assert!(
+        !unsupported
+            .as_array()
+            .unwrap()
+            .contains(&json!("audioInput"))
+    );
+    ops.set_disabled_features(id, revision(&ops), vec![Feature::AudioInput])
+        .unwrap();
+    let denied = ops
+        .acquire_inference(&key, request("gpt-6.3-astra", vec![Feature::AudioInput]))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(denied.code, "CAPABILITY_UNAVAILABLE");
+    assert!(denied.message.contains("audioInput"));
+    ops.acquire_inference(&key, request("gpt-6.3-astra", vec![Feature::ImageInput]))
+        .await
+        .unwrap()
+        .complete(Ok(()))
+        .unwrap();
 }
 
 #[tokio::test]

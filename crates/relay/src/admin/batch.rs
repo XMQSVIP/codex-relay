@@ -127,26 +127,14 @@ pub(super) async fn submit(
                 .batch_lock
                 .try_lock()
                 .map_err(|_| Error::new("BUSY", "已有批量操作正在执行。"))?;
-            let snapshot = state.operations.snapshot();
-            if snapshot["draining"] == true {
-                return Err(Error::new("SERVICE_DRAINING", "服务正在退出。"));
-            }
-            if snapshot["storageHealthy"] == false {
-                return Err(Error::new(
-                    "OPERATIONS_STORAGE",
-                    "运行存储异常，暂不能执行批量操作。",
-                ));
-            }
-            if revision(&state) != input.revision {
-                return Err(conflict());
-            }
+            state.operations.check_batch(input.revision)?;
             Ok(Json(run(&state, input).await))
         })
         .await
         .map_err(|_| Error::new("INTERNAL", "批量操作未完成，请刷新账户状态。"))?
 }
 fn revision(state: &AdminState) -> u64 {
-    state.operations.snapshot()["revision"].as_u64().unwrap()
+    state.operations.settings_revision()
 }
 fn conflict() -> Error {
     Error::new(
@@ -232,8 +220,7 @@ async fn operate(
         state.operations.require_account_idle(id)?;
         state.operations.begin_account_delete(id, *expected)?;
         *expected += 1;
-        state.profiles.delete(id).await?;
-        state.operations.finish_account_delete(id)?;
+        super::accounts::finish_delete(state, id).await?;
         *expected += 1;
         return Ok(id);
     }
@@ -282,15 +269,7 @@ async fn import_one(
         .unwrap_or_else(|| vec![DEFAULT_GROUP]);
     let mut seen = HashSet::new();
     groups.retain(|id| seen.insert(*id));
-    if state.profiles.metadata().await.len() >= 32
-        || groups.iter().any(|id| {
-            !state.operations.snapshot()["groups"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|g| g["id"] == id.to_string())
-        })
-    {
+    if state.profiles.metadata().await.len() >= 32 || !state.operations.groups_exist(&groups) {
         return Err(invalid());
     }
     let api_config = item
@@ -334,13 +313,7 @@ async fn import_one(
     if revision(state) != *expected {
         return Err(conflict());
     }
-    if groups.iter().any(|id| {
-        !state.operations.snapshot()["groups"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|g| g["id"] == id.to_string())
-    }) {
+    if !state.operations.groups_exist(&groups) {
         return Err(invalid());
     }
     let account = if let Some(config) = api_config {
@@ -394,8 +367,7 @@ async fn import_one(
         if revision(state) == *expected {
             state.operations.begin_account_delete(id, *expected)?;
             *expected += 1;
-            state.profiles.delete(id).await?;
-            state.operations.finish_account_delete(id)?;
+            super::accounts::finish_delete(state, id).await?;
             *expected += 1;
         }
         return Err(error);
@@ -427,7 +399,7 @@ pub(super) async fn export(
         return Err(invalid());
     }
     let _setup = state.account_setup.lock().await;
-    let snapshot = state.operations.snapshot();
+    let groups = state.operations.batch_group_names();
     let mut items = vec![];
     let metadata = state.profiles.list().await;
     for id in &input.account_ids {
@@ -440,12 +412,10 @@ pub(super) async fn export(
             .find(|a| a.profile.id == *id)
             .ok_or_else(|| Error::new("NOT_FOUND", "账号不存在。"))?;
         let p = policy(&state, *id)?;
-        let group_names: Vec<_> = snapshot["groups"]
-            .as_array()
-            .unwrap()
+        let group_names: Vec<_> = groups
             .iter()
-            .filter(|g| p.groups().iter().any(|id| g["id"] == id.to_string()))
-            .map(|g| g["name"].clone())
+            .filter(|(id, _)| p.groups().contains(id))
+            .map(|(_, name)| name)
             .collect();
         let document = state.profiles.export_credentials(*id).await?;
         let mut item = json!({"name":account.profile.name,"note":account.profile.note,"email":account.profile.email,"autoName":account.profile.auto_name,"source":account.profile.source,"groupIds":p.groups(),"groupNames":group_names,"maxConcurrency":p.max_concurrency,"requiresReconnect":document.is_none(),"document":document});

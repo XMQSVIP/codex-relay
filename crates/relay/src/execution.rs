@@ -18,6 +18,7 @@ pub struct RequestContext {
     pub(crate) identity_headers: crate::responses::affinity::identity::Headers,
     pub(crate) native_handoff: std::sync::Arc<crate::profiles::continuations::Handoff>,
     pub(crate) native_observation: std::sync::Arc<crate::profiles::continuations::Observation>,
+    pub(crate) body_limit: Option<crate::responses::RequestLimit>,
     pub(crate) admission: Option<std::sync::Arc<Admission>>,
 }
 pub(crate) struct Admission(pub std::sync::Mutex<Option<crate::operations::Lease>>);
@@ -51,6 +52,7 @@ impl Default for RequestContext {
             identity_headers: Default::default(),
             native_handoff: Default::default(),
             native_observation: Default::default(),
+            body_limit: None,
             admission: None,
         }
     }
@@ -66,7 +68,10 @@ pub(crate) struct PreflightTiming {
     pub reused_process: bool,
     pub native_process_id: Option<u32>,
     pub reused_thread: bool,
+    pub preconnected: bool,
     pub native_reuse_reason: &'static str,
+    pub native_identity_issue: Option<crate::responses::affinity::identity::IdentityIssue>,
+    pub scoped_fork: bool,
 }
 impl PreflightTiming {
     pub fn new(context: &RequestContext) -> Self {
@@ -78,7 +83,10 @@ impl PreflightTiming {
             reused_process: false,
             native_process_id: None,
             reused_thread: false,
+            preconnected: false,
             native_reuse_reason: "not_evaluated",
+            native_identity_issue: None,
+            scoped_fork: false,
         }
     }
     pub fn mark(&mut self, stage: &'static str) {
@@ -100,19 +108,23 @@ impl PreflightTiming {
         self.submitted_as("native_turn_start_submit");
     }
     pub fn submitted_as(&self, end: &str) {
-        eprintln!(
-            "{}",
-            serde_json::json!({
-                "event":"request_preflight","requestId":self.context.id,
-                "measurementEnd":end,
-                "totalMs":self.context.started.elapsed().as_millis(),
-                "cachedNativeCatalog":self.cached_catalog,"reusedNativeProcess":self.reused_process,"nativeProcessId":self.native_process_id,
-                "reusedNativeThread":self.reused_thread,"stages":self.stages,
-                "nativeReuseReason": if self.reused_thread {
-                    if end == "native_tool_results_submit" { "reused_tool" } else { "reused_thread" }
-                } else { self.native_reuse_reason }
-            })
-        );
+        let mut event = serde_json::json!({
+            "event":"request_preflight","requestId":self.context.id,
+            "measurementEnd":end,
+            "totalMs":self.context.started.elapsed().as_millis(),
+            "cachedNativeCatalog":self.cached_catalog,"reusedNativeProcess":self.reused_process,"nativeProcessId":self.native_process_id,
+            "reusedNativeThread":self.reused_thread,"preconnectedNativeThread":self.preconnected,"stages":self.stages,
+            "nativeReuseReason": if self.reused_thread {
+                if end == "native_tool_results_submit" { "reused_tool" } else { "reused_thread" }
+            } else { self.native_reuse_reason }
+        });
+        if let Some(issue) = self.native_identity_issue {
+            event["nativeIdentityIssue"] = serde_json::json!(issue);
+        }
+        if self.scoped_fork {
+            event["nativeIdentitySource"] = serde_json::json!("scoped_fork");
+        }
+        eprintln!("{event}");
     }
     pub fn acknowledged(&self) {
         eprintln!(
@@ -172,7 +184,11 @@ pub fn cancelled(code: &str) -> bool {
 
 pub fn failure_stage(code: &str) -> &'static str {
     match code {
-        "RESPONSE_STORAGE_FULL" => "response_storage",
+        "RESPONSE_STORAGE_FULL"
+        | "RESPONSE_STORAGE"
+        | "RESPONSE_CHAIN_MISMATCH"
+        | "RESPONSE_ID_UNSUPPORTED" => "response_storage",
+        "UPSTREAM_TRAILER_ERROR" => "upstream_stream",
         "OPERATIONS_STORAGE" => "statistics_storage",
         "STREAM_BACKPRESSURE" | "STREAM_CONSUMER_CLOSED" => "downstream",
         "REQUEST_CANCELLED" | "REQUEST_INTERRUPTED" | "STREAM_CANCELLED" | "SERVICE_SHUTDOWN" => {
@@ -186,20 +202,25 @@ pub fn failure_stage(code: &str) -> &'static str {
 pub fn native_failure(value: &serde_json::Value) -> Error {
     // Native errors can carry the observed status inside a tagged enum variant.
     // Never infer a rate limit from arbitrary message text or unrelated fields.
-    if [
+    if let Some(status) = [
         "httpConnectionFailed",
         "responseStreamConnectionFailed",
         "responseStreamDisconnected",
         "responseTooManyFailedAttempts",
     ]
     .iter()
-    .any(|variant| value["codexErrorInfo"][variant]["httpStatusCode"].as_u64() == Some(429))
+    .filter_map(|variant| value["codexErrorInfo"][variant]["httpStatusCode"].as_u64())
+    .find(|code| matches!(code, 401 | 403 | 408 | 429 | 502..=504))
     {
-        return Error::new("UPSTREAM_RATE_LIMITED", "原生模型请求被上游限流。");
+        return crate::upstream::status_error(
+            axum::http::StatusCode::from_u16(status as u16).unwrap(),
+        );
     }
     let code = match value["codexErrorInfo"].as_str() {
         Some("rateLimitExceeded") => "UPSTREAM_RATE_LIMITED",
         Some("usageLimitExceeded" | "sessionBudgetExceeded") => "UPSTREAM_QUOTA_EXHAUSTED",
+        Some("accountDeactivated" | "accountDisabled") => "UPSTREAM_ACCOUNT_DISABLED",
+        Some("modelNotFound" | "modelAccessDenied") => "UPSTREAM_MODEL_DENIED",
         Some("unauthorized") => "UPSTREAM_AUTH_FAILED",
         Some("serverOverloaded" | "flexUnavailable") => "UPSTREAM_CAPACITY",
         Some("badRequest" | "contextWindowExceeded") => "UPSTREAM_REQUEST_REJECTED",

@@ -29,6 +29,10 @@ fn record(value: Value) {
     }
 }
 
+pub(crate) fn recording() -> bool {
+    ACTIVE.get().is_some_and(|a| a.lock().unwrap().is_some())
+}
+
 pub(crate) fn record_rpc(frame: &str) {
     if ACTIVE.get().is_none() {
         return;

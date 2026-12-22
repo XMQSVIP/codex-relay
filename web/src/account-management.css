@@ -2,10 +2,54 @@
   margin: 0;
   max-width: 180px;
 }
+.badge.critical {
+  color: var(--error);
+  background: var(--error-bg);
+}
+.badge.temporary {
+  color: light-dark(#984208, #ffb67c);
+  background: light-dark(#fce8d6, #4b2e1e);
+}
+.badge.caution {
+  color: light-dark(#765b05, #f6d75f);
+  background: light-dark(#faf1c4, #423b1f);
+}
+.account-recovery-countdown {
+  color: var(--secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.account-alert-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 40px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--control);
+  color: var(--secondary);
+  font-size: 13px;
+  white-space: nowrap;
+}
+.account-alert-filter:not(:disabled) svg,
+.account-alert-filter:not(:disabled) strong {
+  color: var(--warning);
+}
+.account-alert-filter:hover:not(:disabled),
+.account-alert-filter[aria-pressed='true'] {
+  border-color: var(--warning);
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+.account-alert-filter[aria-pressed='true'] {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
 .account-insights {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.4fr);
-  gap: 24px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px 24px;
+  font-variant-numeric: tabular-nums;
   background: var(--surface-subtle);
   padding: 20px;
   border-top: 1px solid var(--line);
@@ -16,6 +60,33 @@
 .account-insights p {
   font-size: 12px;
   overflow-wrap: anywhere;
+}
+.account-insight-status p + p {
+  margin-top: 4px;
+}
+.account-insight-status h4:not(:first-child) {
+  margin: 16px 0 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.account-recent-metrics {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  font-size: 13px;
+}
+.account-recent-metrics > div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
+}
+.account-recent-metrics dt {
+  color: var(--muted);
+}
+.account-recent-metrics dd {
+  margin: 0;
+  font-weight: 600;
 }
 .account-insights table {
   width: 100%;
@@ -29,13 +100,16 @@
   border-bottom: 1px solid var(--line);
   overflow-wrap: anywhere;
 }
+.account-insights :is(th, td):not(:first-child) {
+  text-align: right;
+}
 .account-insights th:first-child {
   max-width: 180px;
 }
 .account-token-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(min(104px, 100%), 1fr));
+  gap: 12px;
   margin: 0 0 12px;
 }
 .account-token-grid dt {
@@ -43,8 +117,9 @@
   color: var(--muted);
 }
 .account-token-grid dd {
-  margin: 4px 0;
-  font-variant-numeric: tabular-nums;
+  margin: 3px 0 0;
+  font-size: 16px;
+  font-weight: 600;
 }
 .account-insight-links {
   display: flex;
@@ -54,6 +129,9 @@
   color: var(--link);
 }
 .account-model-metrics {
+  grid-column: 1 / -1;
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
   min-width: 0;
 }
 .account-usage-cell strong {
@@ -62,18 +140,28 @@
 .account-usage-cell p {
   overflow-wrap: anywhere;
 }
-@media (max-width: 1360px) {
-  .account-insights {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+@container account-list (width >= 988px) {
+  .account-insights:has(> .account-quota-panel) {
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) minmax(0, 1.25fr);
   }
-  .account-model-metrics {
-    grid-column: 1/-1;
+  .account-insight-status:not(:first-child),
+  .account-insight-usage {
+    border-left: 1px solid var(--line);
+    padding-left: 24px;
+  }
+}
+@container account-list (width < 988px) {
+  .account-quota-panel ~ .account-insight-usage {
+    grid-column: 1 / -1;
+  }
+}
+@container account-list (width < 640px) {
+  .account-insights {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 16px;
   }
 }
 @media (max-width: 760px) {
-  .account-insights {
-    grid-template-columns: minmax(0, 1fr);
-  }
   .account-console-heading {
     flex-wrap: wrap;
   }
@@ -97,12 +185,18 @@
 }
 .quota-window {
   display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  overflow-wrap: anywhere;
   gap: 5px;
   margin: 10px 0;
   font-size: 12px;
 }
 .quota-window .quota-rate {
   white-space: normal;
+}
+.quota-window progress,
+.quota-window small {
+  grid-column: 1 / -1;
 }
 .quota-window progress {
   width: 100%;
@@ -154,9 +248,6 @@
   width: calc(100vw - 32px);
 }
 
-.account-model-metrics {
-  grid-column: 1/-1;
-}
 .account-list-page .account-name-line h3 a {
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -850,7 +941,7 @@
 .account-list-page .account-console-row {
   grid-template-columns:
     minmax(154px, 1.35fr) minmax(154px, 1.26fr) minmax(76px, 0.64fr) minmax(108px, 0.74fr)
-    minmax(166px, 1.32fr) minmax(64px, 0.53fr) minmax(86px, 0.78fr) 76px;
+    minmax(166px, 1.45fr) minmax(64px, 0.53fr) minmax(86px, 0.78fr) 76px;
   column-gap: clamp(10px, 3cqi - 20px, 20px);
   padding: 10px 16px;
 }
@@ -890,7 +981,11 @@
   display: flex;
   flex-flow: row wrap;
   align-items: center;
-  gap: 0 8px;
+  gap: 0 6px;
+}
+.account-runtime-cell .badge {
+  gap: 4px;
+  padding-inline: 6px;
 }
 .account-list-page .account-runtime-cell > .account-column-label,
 .account-list-page .account-runtime-cell > p,
@@ -1083,6 +1178,9 @@
   }
 }
 @container account-list (width < 740px) {
+  .account-list-page .account-filter-select {
+    min-width: 106px;
+  }
   .account-list-page .account-console-row {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr) minmax(108px, 0.72fr);
     grid-template-areas: 'identity identity actions' 'quota runtime subscription' 'group concurrency usage';
@@ -1110,6 +1208,15 @@
   }
 }
 @container account-list (width < 480px) {
+  .account-list-page .account-filter-select {
+    flex: 1 1 calc(50% - 4px);
+    min-width: 0;
+    max-width: none;
+  }
+  .account-list-page .account-filter-select select,
+  .account-list-page .account-alert-filter {
+    min-height: 44px;
+  }
   .account-list-page .account-console-row {
     grid-template-columns: minmax(0, 4fr) minmax(0, 1fr) 92px;
     grid-template-areas: 'identity identity actions' 'runtime group group' 'quota subscription subscription' 'concurrency usage usage';
@@ -1137,9 +1244,6 @@
   }
   .account-list-page .account-heading-actions > .button svg {
     display: none;
-  }
-  .account-list-page .account-filter-select {
-    min-width: 0;
   }
   .account-list-page .account-filter-select select {
     padding-inline: 4px;

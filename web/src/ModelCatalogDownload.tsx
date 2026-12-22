@@ -5,7 +5,13 @@ import { downloadJson } from './downloadJson';
 import { useToast } from './Toast';
 import './model-catalog.css';
 
-export function ModelCatalogDownload({ token, allowed }: { token: string; allowed?: string[] }) {
+export function ModelCatalogDownload({
+  token,
+  allows,
+}: {
+  token: string;
+  allows?: (id: string) => boolean;
+}) {
   const notify = useToast();
   const request = useRef<AbortController | null>(null);
   const [pending, setPending] = useState(false);
@@ -31,9 +37,7 @@ export function ModelCatalogDownload({ token, allowed }: { token: string; allowe
       ) {
         throw new Error('模型目录格式无效，请检查服务端 Codex 版本。');
       }
-      const models = allowed?.length
-        ? catalog.models.filter((item) => allowed.includes(item.slug))
-        : catalog.models;
+      const models = allows ? catalog.models.filter((item) => allows(item.slug)) : catalog.models;
       if (!models.length)
         throw new Error('此密钥允许的模型均不在当前 Codex 模型目录中，无法生成文件。');
       downloadJson({ models }, 'models.json');
@@ -50,7 +54,7 @@ export function ModelCatalogDownload({ token, allowed }: { token: string; allowe
   return (
     <div className="model-catalog">
       <div>
-        <strong>Codex 模型目录{allowed?.length ? '（仅含此密钥允许的模型）' : ''}</strong>
+        <strong>Codex 模型目录{allows ? '（仅含此密钥允许的模型）' : ''}</strong>
         <p className="helper">
           将 <code>models.json</code> 放在 <code>config.toml</code> 同一目录，在配置文件顶部添加{' '}
           <code>model_catalog_json = "models.json"</code>。

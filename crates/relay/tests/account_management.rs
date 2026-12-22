@@ -113,8 +113,13 @@ async fn account_multi_group_policy_batch_and_export() {
         state.operations.snapshot()["accounts"][1]["groupIds"],
         groups
     );
+    let lease = state
+        .operations
+        .begin(Some(id), None, "management", "check", true)
+        .unwrap();
     let (_, result) = call(&app, "/api/accounts/batch", Some(json!({"revision":rev(&state),"action":"configure","accountIds":[id],"groupIds":[group["id"]]}))).await;
     assert_eq!(result["status"], "completed");
+    lease.complete(Ok(())).unwrap();
     assert_eq!(
         state.operations.snapshot()["accounts"][0]["groupIds"],
         json!([group["id"]])

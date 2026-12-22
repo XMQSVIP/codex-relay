@@ -9,6 +9,8 @@ use serde::Serialize;
 pub struct Error {
     pub code: String,
     pub message: String,
+    #[serde(skip)]
+    pub(crate) retry_after: Option<u64>,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 impl Error {
@@ -16,6 +18,7 @@ impl Error {
         Self {
             code: code.into(),
             message: message.into(),
+            retry_after: None,
         }
     }
 }
@@ -53,7 +56,7 @@ impl IntoResponse for Error {
             | "OPERATIONS_LOCKED"
             | "REQUEST_CANCELLED"
             | "REQUEST_NOT_QUEUED" => StatusCode::CONFLICT,
-            "CONCURRENCY_LIMIT" | "QUEUE_FULL" | "ADMIN_LOGIN_RATE_LIMIT" => {
+            "CONCURRENCY_LIMIT" | "QUEUE_FULL" | "ACCOUNT_COOLDOWN" | "ADMIN_LOGIN_RATE_LIMIT" => {
                 StatusCode::TOO_MANY_REQUESTS
             }
             "QUEUE_TIMEOUT" | "LOCAL_INSPECTION_TIMEOUT" => StatusCode::GATEWAY_TIMEOUT,
@@ -66,7 +69,8 @@ impl IntoResponse for Error {
             | "OAUTH_IMPORT_REJECTED"
             | "OAUTH_TOKEN_EXPIRED"
             | "OAUTH_IDENTITY_MISMATCH" => StatusCode::BAD_REQUEST,
-            "INFERENCE_DISABLED"
+            "ACCOUNT_ISOLATED"
+            | "INFERENCE_DISABLED"
             | "DESKTOP_OAUTH_UNAVAILABLE"
             | "DESKTOP_INSTALLATION_STALE"
             | "OAUTH_NOT_SIGNED_IN"
@@ -76,16 +80,16 @@ impl IntoResponse for Error {
             | "SERVICE_SHUTDOWN" => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::BAD_GATEWAY,
         };
-        let retry = if self.code == "ADMIN_LOGIN_RATE_LIMIT" {
-            "60"
-        } else {
-            "1"
-        };
+        let retry = self
+            .retry_after
+            .unwrap_or(if self.code == "ADMIN_LOGIN_RATE_LIMIT" {
+                60
+            } else {
+                1
+            });
         let mut response = (status, Json(serde_json::json!({"error":self}))).into_response();
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            response
-                .headers_mut()
-                .insert("retry-after", axum::http::HeaderValue::from_static(retry));
+        if status == StatusCode::TOO_MANY_REQUESTS || self.retry_after.is_some() {
+            response.headers_mut().insert("retry-after", retry.into());
         }
         response
     }

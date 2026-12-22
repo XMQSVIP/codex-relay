@@ -3,6 +3,7 @@
 use super::AdminState;
 use crate::error::{Error, Result};
 use crate::profiles::RouteCheck;
+use crate::provider::valid_model_id;
 use axum::{
     Json,
     extract::{Path, State},
@@ -81,13 +82,7 @@ pub(super) async fn test_connection(
     Path(id): Path<uuid::Uuid>,
     Json(input): Json<ConnectionTestInput>,
 ) -> Result<Json<Value>> {
-    if input.model.as_ref().is_some_and(|model| {
-        model.is_empty()
-            || model.len() > 128
-            || !model
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
-    }) {
+    if input.model.as_ref().is_some_and(|m| !valid_model_id(m)) {
         return Err(Error::new("INVALID_INPUT", "测试模型 ID 格式无效。"));
     }
     let setup = state.account_setup.edit(id).await;
@@ -166,7 +161,8 @@ pub(super) async fn check_group(
 
 pub(super) async fn capabilities(State(state): State<Arc<AdminState>>) -> Json<Value> {
     let mut report = state.operations.capabilities();
-    report["responsesAdapter"] = crate::responses::diagnostics::report().await;
+    report["responsesAdapter"] =
+        crate::responses::diagnostics::report(state.operations.request_body_limit_mib()).await;
     Json(report)
 }
 #[derive(Deserialize)]

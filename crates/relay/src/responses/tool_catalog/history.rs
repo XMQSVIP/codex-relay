@@ -4,8 +4,9 @@ use super::{
     NATIVE_NAMESPACE_DESCRIPTION_CHARS, SEARCH_NAME, identities, member_name, native_declarations,
     native_name, original_identity,
 };
-use crate::responses::{client_actions, events};
+use crate::responses::{client_actions, events, video};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 /// Initial registration has a bounded description, but the model must see the
 /// complete caller contract. Only supplement namespaces absent from the full
@@ -38,7 +39,7 @@ fn namespace_description_items(tools: &[Value], history: &[Value]) -> Vec<Value>
                         .is_some()
                 })
         })
-        // Separate items let the existing injection batcher enforce frame bounds.
+        // Keep separate declarations independently batchable.
         .map(|tool| {
             json!({"type":"additional_tools","role":"developer",
             "tools":native_declarations(std::slice::from_ref(tool))})
@@ -48,22 +49,21 @@ fn namespace_description_items(tools: &[Value], history: &[Value]) -> Vec<Value>
 
 /// Shared by execution and resource accounting. Supplements belong to the new
 /// native thread only, never to the client's append-only history ledger.
-pub(in crate::responses) fn native_input(
-    history: &[Value],
+pub(in crate::responses) fn native_input<'a>(
+    history: &'a [Value],
     disabled: bool,
     tools: &[Value],
     offset: Option<usize>,
-) -> Vec<Value> {
+) -> Vec<Cow<'a, Value>> {
     let mut items = if offset.is_none() && !disabled {
         namespace_description_items(tools, history)
+            .into_iter()
+            .map(Cow::Owned)
+            .collect()
     } else {
         vec![]
     };
-    items.extend(native_history_with_catalog(
-        &history[offset.unwrap_or(0)..],
-        disabled,
-        tools,
-    ));
+    items.extend(project(&history[offset.unwrap_or(0)..], disabled, tools));
     items
 }
 
@@ -75,33 +75,72 @@ pub(in crate::responses) fn native_history(history: &[Value], disabled: bool) ->
         &resolve(&[], history).unwrap_or_default(),
     )
 }
+#[cfg(test)]
 pub(in crate::responses) fn native_history_with_catalog(
     history: &[Value],
     disabled: bool,
     tools: &[Value],
 ) -> Vec<Value> {
-    let map = identities(tools);
+    project(history, disabled, tools)
+        .into_iter()
+        .map(Cow::into_owned)
+        .collect()
+}
+
+fn project<'a>(history: &'a [Value], disabled: bool, tools: &[Value]) -> Vec<Cow<'a, Value>> {
+    project_with_map(history.iter(), disabled, &identities(tools))
+}
+
+pub(super) fn project_with_map<'a>(
+    history: impl Iterator<Item = &'a Value>,
+    disabled: bool,
+    map: &[super::Identity],
+) -> Vec<Cow<'a, Value>> {
     let mut calls = std::collections::HashMap::new();
     history
-        .iter()
-        .cloned()
-        .flat_map(|mut item| {
-            let original_type = item["type"].clone();
-            if let Some(mut call) = client_actions::function_call(&item) {
-                events::opaque_fields(&item, &mut call);
-                item = call;
-            } else if client_actions::is_result(&item) {
-                let mut result = client_actions::function_result(&item);
-                events::opaque_fields(&item, &mut result);
-                item = result;
+        .flat_map(|item| {
+            if item["type"] == "message" {
+                return [
+                    Some(video::project_message(item).map_or(Cow::Borrowed(item), Cow::Owned)),
+                    None,
+                ];
             }
+            if matches!(
+                item["type"].as_str(),
+                Some(
+                    "reasoning"
+                        | "image_generation_call"
+                        | "web_search_call"
+                        | "compaction"
+                        | "context_compaction"
+                        | "configuration_update"
+                        | "agent_message"
+                )
+            ) || (item["type"] == "local_shell_call" && item["call_id"].is_null())
+                || (item["type"] == "function_call_output"
+                    && !item["name"].is_string()
+                    && !item["namespace"].is_string())
+            {
+                return [Some(Cow::Borrowed(item)), None];
+            }
+            let original_type = item["type"].clone();
+            let mut item = if let Some(mut call) = client_actions::function_call(item) {
+                events::opaque_fields(item, &mut call);
+                call
+            } else if client_actions::is_result(item) {
+                let mut result = client_actions::function_result(item);
+                events::opaque_fields(item, &mut result);
+                result
+            } else {
+                item.clone()
+            };
             let original_call = matches!(
                 item["type"].as_str(),
                 Some("function_call" | "custom_tool_call")
             );
             let identity = if original_call {
                 let found = original_identity(
-                    &map,
+                    map,
                     item["namespace"].as_str(),
                     item["name"].as_str().unwrap_or(""),
                 )
@@ -183,7 +222,7 @@ pub(in crate::responses) fn native_history_with_catalog(
                     }
                 }
             }
-            [Some(item), loaded]
+            [Some(Cow::Owned(item)), loaded.map(Cow::Owned)]
         })
         .flatten()
         .collect()

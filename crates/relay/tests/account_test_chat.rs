@@ -21,8 +21,10 @@ async fn upstream(
 ) -> (HeaderMap, String) {
     assert_eq!(headers["authorization"], "Bearer synthetic-test-key");
     captured.lock().unwrap().push(body.clone());
-    let text = body["input"].as_array().unwrap().last().unwrap()["content"]
+    let content = &body["input"].as_array().unwrap().last().unwrap()["content"];
+    let text = content
         .as_str()
+        .or_else(|| content[0]["text"].as_str())
         .unwrap();
     if text == "wait" {
         tokio::time::sleep(Duration::from_secs(60)).await;
@@ -145,6 +147,22 @@ async fn chat_is_bound_to_selected_account_and_never_journals_content() {
     assert!(failure.contains("\"type\":\"error\""));
     assert!(!failure.contains("PRIVATE_FAILURE_TEXT"));
     assert!(captured.lock().unwrap()[1].get("reasoning").is_none());
+    for url in [
+        "https://example.invalid/test.wav",
+        "file:///tmp/any",
+        "data:audio/wav;base64,YWJj",
+    ] {
+        let response=call(&app,&path,json!({"model":"test-model","messages":[{"role":"user","content":"PRIVATE_PROMPT","attachments":[{"type":"input_audio","audio_url":url}]}]}),true).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let url = format!(
+        "data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAA{}",
+        "AAAA".repeat(17000)
+    );
+    let response=call(&app,&path,json!({"model":"test-model","messages":[{"role":"user","content":"PRIVATE_PROMPT","attachments":[{"type":"input_audio","audio_url":url}]}]}),true).await;
+    assert!(text(response).await.contains("PRIVATE_REPLY"));
+    let sent = captured.lock().unwrap()[2].clone();
+    assert_eq!(sent["input"][0]["content"][1]["audio_url"], url);
     let records = state.operations.statistics(Default::default()).unwrap();
     for record in records["records"]
         .as_array()
@@ -169,7 +187,7 @@ async fn chat_is_bound_to_selected_account_and_never_journals_content() {
     )
     .await;
     tokio::time::timeout(Duration::from_secs(5), async {
-        while captured.lock().unwrap().len() < 3 {
+        while captured.lock().unwrap().len() < 4 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })

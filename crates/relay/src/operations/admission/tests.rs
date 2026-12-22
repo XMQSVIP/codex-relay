@@ -168,6 +168,118 @@ fn quota_refresh_reserves_capacity_without_request_history() {
 }
 
 #[test]
+fn unjournaled_maintenance_settles_under_an_external_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let ops = Operations::open(dir.path()).unwrap();
+    let account = Uuid::new_v4();
+    ops.register_accounts(&[(account, "native".into())])
+        .unwrap();
+    let writer = rusqlite::Connection::open(dir.path().join("operations.sqlite3")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    for action in ["auto_start", "quota_refresh"] {
+        for outcome in ["success", "failure", "cancel", "drop"] {
+            let lease = if action == "auto_start" {
+                ops.begin_account_maintenance(account, "management", action)
+            } else {
+                ops.begin(Some(account), None, "management", action, false)
+            }
+            .unwrap();
+            assert_eq!(ops.inner.lock().unwrap().active.len(), 1);
+            match outcome {
+                "success" => lease.complete(Ok(())).unwrap(),
+                "drop" => drop(lease),
+                _ => {
+                    let code = if outcome == "cancel" {
+                        "REQUEST_CANCELLED"
+                    } else {
+                        "RPC_TIMEOUT"
+                    };
+                    assert_eq!(
+                        lease
+                            .complete::<()>(Err(Error::new(code, "fixture")))
+                            .unwrap_err()
+                            .code,
+                        code
+                    );
+                }
+            }
+            assert!(ops.inner.lock().unwrap().active.is_empty());
+            assert_eq!(ops.snapshot()["storageHealthy"], true);
+        }
+    }
+
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(
+        ops.statistics(StatsQuery::default()).unwrap()["summary"]["total"],
+        0
+    );
+    ops.begin(Some(account), None, "inference", "responses", true)
+        .unwrap()
+        .complete(Ok(()))
+        .unwrap();
+    assert_eq!(
+        ops.statistics(StatsQuery::default()).unwrap()["summary"]["total"],
+        1
+    );
+}
+
+#[test]
+fn journaled_settlement_still_reports_storage_failure_and_releases_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let ops = Operations::open(dir.path()).unwrap();
+    let lease = ops.begin(None, None, "diagnostic", "check", true).unwrap();
+    let writer = rusqlite::Connection::open(dir.path().join("operations.sqlite3")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    ops.inner
+        .lock()
+        .unwrap()
+        .db
+        .busy_timeout(std::time::Duration::ZERO)
+        .unwrap();
+    assert_eq!(
+        lease.complete(Ok(())).unwrap_err().code,
+        "OPERATIONS_STORAGE"
+    );
+    assert_eq!(ops.snapshot()["active"], 0);
+    assert_eq!(ops.snapshot()["storageHealthy"], false);
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(
+        ops.begin(None, None, "diagnostic", "next", true)
+            .err()
+            .unwrap()
+            .code,
+        "OPERATIONS_STORAGE"
+    );
+}
+
+#[tokio::test]
+async fn startup_release_wakes_a_queued_request_and_preserves_its_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let ops = Operations::open(dir.path()).unwrap();
+    let account = Uuid::new_v4();
+    ops.register_accounts(&[(account, "native".into())])
+        .unwrap();
+    let startup = ops
+        .begin_account_maintenance(account, "management", "auto_start")
+        .unwrap();
+    // A waiting caller has a journal row even when its action name matches startup.
+    let mut waiting = Box::pin(ops.acquire(Some(account), None, "management", "auto_start"));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    assert_eq!(ops.snapshot()["queued"], 1);
+    drop(startup);
+    let queued = waiting.await.unwrap();
+    assert_eq!(ops.snapshot()["queued"], 0);
+    let result = queued.complete::<()>(Err(Error::new("RPC_TIMEOUT", "fixture")));
+    assert_eq!(result.unwrap_err().code, "RPC_TIMEOUT");
+    let stats = ops.statistics(StatsQuery::default()).unwrap();
+    assert_eq!(stats["summary"]["total"], 1);
+    assert_eq!(stats["records"][0]["status"], "failed");
+    assert_eq!(stats["records"][0]["errorCode"], "RPC_TIMEOUT");
+    assert_eq!(ops.snapshot()["active"], 0);
+}
+
+#[test]
 fn reopening_preserves_current_history_and_recovers_interrupted_work() {
     let temp = tempfile::tempdir().unwrap();
     let ops = Operations::open(temp.path()).unwrap();
@@ -205,6 +317,7 @@ async fn queued_bytes_follow_pending_entries_on_cancel_drop_dispatch_and_shutdow
     ops.set_global(revision(), 1).unwrap();
     let key = ops
         .create_api_key(ApiKeyCreate {
+            denied_models: vec![],
             fast_mode: false,
             name: "test".into(),
             group_id: DEFAULT_GROUP,
@@ -274,6 +387,7 @@ async fn saturated_feature_route_does_not_hide_a_later_eligible_waiter() {
         .unwrap();
     let key = ops
         .create_api_key(ApiKeyCreate {
+            denied_models: vec![],
             fast_mode: false,
             name: "test".into(),
             group_id: DEFAULT_GROUP,

@@ -25,7 +25,7 @@ export function useConsoleSession(
     switchingKeyTabs
       ? snapshot
       : null;
-  const quotaChanged = useRef(false);
+  const quotaVersion = useRef(0);
   const manualRead = useRef<() => Promise<void>>(async () => {});
   const [connectionError, setConnectionError] = useState('');
   const [pending, setPending] = useState('');
@@ -37,7 +37,7 @@ export function useConsoleSession(
   }, []);
   const refreshAccounts = useCallback(() => manualRead.current(), []);
   const updateAccountQuota = useCallback((id: string, quota: AccountQuota) => {
-    quotaChanged.current = true;
+    quotaVersion.current++;
     setData((previous) =>
       previous?.view === 'accounts'
         ? {
@@ -107,17 +107,22 @@ export function useConsoleSession(
         : '';
     const readOverview = watchResource<ConsoleOverview>(token, '/overview?view=' + view + filter);
     let delay = 4000;
+    let syncedQuotaVersion = quotaVersion.current;
     const load = async (manual: boolean) => {
       request?.abort();
       request = new AbortController();
       const { signal } = request;
       try {
-        const next = await readOverview(signal, manual || quotaChanged.current);
+        const version = quotaVersion.current;
+        const next = await readOverview(signal, manual || version !== syncedQuotaVersion);
         if (signal.aborted) return;
         if (next !== undefined) {
           if (next.view !== view) throw new Error('管理台数据与当前页面不匹配，请刷新页面。');
           delay = next.view === 'queue' && next.operations.queued === 0 ? 2000 : 4000;
-          quotaChanged.current = false;
+          // An older overview can arrive after an explicit quota read or reset.
+          // Keep the local result and bypass this response's ETag on the next poll.
+          if (view === 'accounts' && version !== quotaVersion.current) return;
+          syncedQuotaVersion = version;
           setLoadedAccount(accountId);
           setData(next);
         }

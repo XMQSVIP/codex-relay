@@ -21,11 +21,12 @@ test('action feedback floats above the page without moving content or taking foc
 test('error feedback is visible and dismissible inside a modal while preserving the draft', async ({ page }) => {
   const state = await mockConsole(page);
   await page.goto('/?view=groups');
-  await page.getByRole('button', { name: '编辑分组：默认分组', exact: true }).click();
-  const dialog = page.getByRole('dialog', { name: '编辑分组', exact: true });
+  await page.getByRole('button', { name: '分组操作：默认分组', exact: true }).click();
+  await page.getByRole('menuitem', { name: '重命名', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '重命名分组：默认分组', exact: true });
   await dialog.getByLabel('分组名称').fill('保留编辑内容');
   state.conflict = true;
-  await dialog.getByRole('button', { name: '保存分组' }).click();
+  await dialog.getByRole('button', { name: '保存名称' }).click();
   const toast = dialog.locator('.toast-error');
   await expect(toast.getByRole('alert')).toContainText('配置已更新');
   await expect(dialog.getByLabel('分组名称')).toHaveValue('保留编辑内容');

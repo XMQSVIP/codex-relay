@@ -1,27 +1,11 @@
 import { pollWhileVisible } from './pollWhileVisible';
+import { requestActionLabel } from './requestActions';
 import { useToast } from './Toast';
 import { useEffect, useState } from 'react';
 import { ArrowLeft, ArrowRight, Clock3, LoaderCircle, RefreshCw, X } from 'lucide-react';
 import { api } from './api';
 import { useQueryState, useQueryNumber } from './navigation';
 import type { QueueOperations, QueueSnapshot } from './api';
-
-const actions: Record<string, string> = {
-  responses: '文本推理',
-  inspect_route: '读取模型路由',
-  start: '启动账户',
-  login: '发起登录',
-  import_credentials: '导入凭据',
-  account_check: '检查账户',
-  group_check: '按组调度检查',
-  shared: '共享连接验证',
-  guard: '过滤与取消验证',
-  stream: '流式输出映射验证',
-  provider: '提供方验证',
-  doctor: '桌面检查',
-  prepare: '准备安装',
-  'inspect-provider': '读取提供方',
-};
 
 export function QueuePanel({
   token,
@@ -162,7 +146,7 @@ export function QueuePanel({
                 <tr key={record.id}>
                   <td>
                     <span className="queue-position">#{record.position}</span>
-                    <strong>{actions[record.action] ?? record.action}</strong>
+                    <strong>{requestActionLabel(record.action)}</strong>
                     <small title={record.id}>{record.id.slice(0, 8)}</small>
                   </td>
                   <td>

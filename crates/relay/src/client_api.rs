@@ -21,19 +21,27 @@ pub(crate) fn client_error_payload(error: &Error) -> (StatusCode, Value) {
         "INVALID_INPUT" | "SERVICE_TIER_UNAVAILABLE" | "REASONING_EFFORT_UNAVAILABLE" => {
             (StatusCode::BAD_REQUEST, "invalid_request_error")
         }
-        "ENDPOINT_NOT_SUPPORTED" => (StatusCode::NOT_FOUND, "invalid_request_error"),
+        "ENDPOINT_NOT_SUPPORTED" | "FILE_NOT_FOUND" => {
+            (StatusCode::NOT_FOUND, "invalid_request_error")
+        }
         "METHOD_NOT_ALLOWED" => (StatusCode::METHOD_NOT_ALLOWED, "invalid_request_error"),
         "UNSUPPORTED_MEDIA_TYPE" => (StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request_error"),
         "RESPONSE_CHAIN_MISMATCH" | "RESPONSE_NOT_ACTIVE" | "RESPONSE_CONTINUATION_BUSY" => {
             (StatusCode::CONFLICT, "invalid_request_error")
         }
+        "REQUEST_MEMORY_PRESSURE" => (StatusCode::SERVICE_UNAVAILABLE, "server_error"),
         "PAYLOAD_TOO_LARGE" => (StatusCode::PAYLOAD_TOO_LARGE, "invalid_request_error"),
         "RESPONSE_NOT_FOUND" => (StatusCode::NOT_FOUND, "invalid_request_error"),
         "RESPONSE_STORAGE_FULL" => (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"),
-        "QUEUE_FULL" | "CONCURRENCY_LIMIT" => (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"),
+        "QUEUE_FULL" | "CONCURRENCY_LIMIT" | "ACCOUNT_COOLDOWN" => {
+            (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error")
+        }
         "QUEUE_TIMEOUT" | "UPSTREAM_TIMEOUT" => (StatusCode::GATEWAY_TIMEOUT, "server_error"),
         "UPSTREAM_RATE_LIMITED" => (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"),
         "UPSTREAM_AUTH_FAILED"
+        | "UPSTREAM_ACCOUNT_DISABLED"
+        | "UPSTREAM_PERMISSION_DENIED"
+        | "UPSTREAM_MODEL_DENIED"
         | "UPSTREAM_REQUEST_REJECTED"
         | "UPSTREAM_CONNECTION_FAILED"
         | "UPSTREAM_INVALID_RESPONSE" => (StatusCode::BAD_GATEWAY, "server_error"),
@@ -54,10 +62,16 @@ pub(crate) fn client_error(error: Error) -> Response {
             header::HeaderValue::from_static("Bearer"),
         );
     }
-    if status == StatusCode::TOO_MANY_REQUESTS && error.code != "UPSTREAM_RATE_LIMITED" {
+    if (status == StatusCode::TOO_MANY_REQUESTS
+        && (error.code != "UPSTREAM_RATE_LIMITED" || error.retry_after.is_some()))
+        || matches!(
+            error.code.as_str(),
+            "REQUEST_MEMORY_PRESSURE" | "ACCOUNT_ISOLATED"
+        )
+    {
         response
             .headers_mut()
-            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+            .insert(header::RETRY_AFTER, error.retry_after.unwrap_or(1).into());
     }
     response
 }
@@ -149,6 +163,7 @@ async fn authorize(
         (
             &Method::POST,
             "/responses"
+                | "/files"
                 | "/responses/compact"
                 | "/images/generations"
                 | "/images/edits"
@@ -158,17 +173,39 @@ async fn authorize(
     if model_request && let Err(error) = state.access.check_user_agent(client_user_agent(headers)) {
         return client_error(error);
     }
+    if *request.method() == Method::POST
+        && matches!(request.uri().path(), "/responses" | "/responses/compact")
+    {
+        // Capture one policy before either direct or native routing reads the body.
+        let limit = state
+            .request_memory
+            .begin(state.operations.request_body_limit_mib());
+        if let Some(size) = headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            && let Err(err) = limit.check(size)
+        {
+            return client_error(err);
+        }
+        request
+            .extensions_mut()
+            .get_mut::<crate::execution::RequestContext>()
+            .expect("request_context runs before authorization")
+            .body_limit = Some(limit);
+    }
     request.extensions_mut().insert(access);
     next.run(request).await
 }
 async fn models(
     State(state): State<Arc<AdminState>>,
     Extension(access): Extension<ClientAccess>,
-) -> Json<Value> {
+) -> Response {
     crate::upstream::refresh_models(&state, &access).await;
-    Json(
-        json!({"object":"list","data":state.operations.inference_models(Some(&access)).iter().map(|id|json!({"id":id,"object":"model","created":0,"owned_by":"native-provider"})).collect::<Vec<_>>()}),
-    )
+    match state.operations.client_models(&access) {
+        Ok(data) => Json(json!({"object":"list","data":data})).into_response(),
+        Err(err) => client_error(err),
+    }
 }
 pub fn router(state: Arc<AdminState>) -> Router<Arc<AdminState>> {
     let policy = state.local_access_policy();
@@ -223,6 +260,11 @@ pub(crate) fn router_with_policy(
     Router::new()
         .route("/models", get(models))
         .route("/usage", get(usage))
+        .route("/files", post(crate::attachments::upload))
+        .route(
+            "/files/{id}",
+            get(crate::attachments::metadata).delete(crate::attachments::metadata),
+        )
         .route("/images/generations", post(crate::images::generate))
         .route("/images/edits", post(crate::images::edit))
         .route("/alpha/search", post(crate::search::create))

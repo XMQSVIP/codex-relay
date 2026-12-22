@@ -27,7 +27,7 @@ impl WindowCache {
         {
             // An existing future row may enter a window without another write.
             self.next_start = db.query_row(
-                "SELECT MIN(started_at) FROM requests WHERE started_at>?1",
+                "SELECT MIN(started_at) FROM retained_requests WHERE started_at>?1",
                 [now as i64],
                 |r| Ok(r.get::<_, Option<i64>>(0)?.map(|at| at as u64)),
             )?;
@@ -103,7 +103,7 @@ fn usage(db: &Connection, account: Uuid, window: &QuotaWindow, now: u64) -> Opti
         return None;
     }
     db.query_row(
-        "SELECT COUNT(*), COUNT(input_tokens + output_tokens), SUM(input_tokens + output_tokens) FROM requests WHERE account_id=?1 AND kind='inference' AND action NOT IN ('images.generations','images.edits') AND started_at>=?2 AND started_at<=?3",
+        "SELECT COUNT(*), COUNT(input_tokens + output_tokens), SUM(input_tokens + output_tokens) FROM retained_requests WHERE account_id=?1 AND kind='inference' AND action NOT IN ('images.generations','images.edits') AND started_at>=?2 AND started_at<=?3",
         rusqlite::params![account.to_string(), start as i64, now as i64],
         |row| {
             let count: i64 = row.get(0)?;

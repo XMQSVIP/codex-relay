@@ -77,6 +77,7 @@ impl Usage {
         Self::parse(&json!({
             "inputTokens":value["input_tokens"], "outputTokens":value["output_tokens"], "totalTokens":value["total_tokens"],
             "cachedInputTokens":value["input_tokens_details"]["cached_tokens"],
+            "cacheWriteInputTokens":value["input_tokens_details"]["cache_write_tokens"],
             "reasoningOutputTokens":value["output_tokens_details"]["reasoning_tokens"]
         })).map(Some)
     }
@@ -120,7 +121,10 @@ impl Usage {
     pub(crate) fn responses(&self) -> Value {
         let mut value = json!({"input_tokens":self.input_tokens,"output_tokens":self.output_tokens,"total_tokens":self.total_tokens});
         if let Some(count) = self.cached_input_tokens {
-            value["input_tokens_details"] = json!({"cached_tokens":count});
+            value["input_tokens_details"]["cached_tokens"] = json!(count);
+        }
+        if let Some(count) = self.cache_write_input_tokens {
+            value["input_tokens_details"]["cache_write_tokens"] = json!(count);
         }
         if let Some(count) = self.reasoning_output_tokens {
             value["output_tokens_details"] = json!({"reasoning_tokens":count});
@@ -704,6 +708,7 @@ pub fn classify_failure(code: &str, stats: &Stats) -> Error {
         "STREAM_GUARD_INCOMPLETE",
         "UPSTREAM_UNAVAILABLE",
         "UPSTREAM_AUTH_FAILED",
+        "UPSTREAM_PERMISSION_DENIED",
         "UPSTREAM_RATE_LIMITED",
         "UPSTREAM_TIMEOUT",
         "UPSTREAM_REQUEST_REJECTED",
@@ -714,7 +719,8 @@ pub fn classify_failure(code: &str, stats: &Stats) -> Error {
     {
         if let Some(status) = stats.upstream_status.filter(|s| *s != 200) {
             let (code, detail) = match status {
-                401 | 403 => (
+                403 => ("UPSTREAM_PERMISSION_DENIED", "上游拒绝访问此资源。"),
+                401 => (
                     "UPSTREAM_AUTH_FAILED",
                     "上游拒绝原生凭据，请检查上游账户与授权。",
                 ),
@@ -763,6 +769,28 @@ pub fn classify_failure(code: &str, stats: &Stats) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cache_writes_roundtrip_independently_of_cache_reads() {
+        for details in [
+            json!({"cached_tokens":742,"cache_write_tokens":51}),
+            json!({"cache_write_tokens":0}),
+            json!({"cached_tokens":0}),
+            Value::Null,
+        ] {
+            let mut wire = json!({"input_tokens":1234,"output_tokens":18,"total_tokens":1252});
+            if !details.is_null() {
+                wire["input_tokens_details"] = details.clone();
+            }
+            let usage = Usage::from_response(&wire).unwrap().unwrap();
+            assert_eq!(usage.cached_input_tokens, details["cached_tokens"].as_u64());
+            assert_eq!(
+                usage.cache_write_input_tokens,
+                details["cache_write_tokens"].as_u64()
+            );
+            assert_eq!(usage.responses(), wire);
+        }
+    }
+
     #[test]
     fn model_step_usage_adds_all_details_and_checks_overflow_atomically() {
         let usage = Usage::parse(&json!({"inputTokens":10,"outputTokens":2,"totalTokens":12,

@@ -37,13 +37,17 @@ const modelId = z
   .min(1)
   .max(128)
   .regex(/^[A-Za-z0-9._:/-]+$/);
+const modelLists = {
+  models: z.array(modelId).max(32),
+  deniedModels: z.array(modelId).max(32),
+};
 export const clientKeySchema = z.strictObject({
   id: z.string().uuid(),
   name: z.string(),
   prefix: z.string(),
   secret: z.string().nullable().optional(),
   groupId: z.string().uuid(),
-  models: z.array(modelId).max(32),
+  ...modelLists,
   state: z.enum(['active', 'paused', 'expired', 'revoked']),
   createdAt: z.number(),
   expiresAt: z.number().nullable(),
@@ -72,6 +76,7 @@ export const modelMappingsSchema = z
 
 export const nativeAffinitySettingsSchema = z.object({
   nativeAffinityTtlHours: z.number().int().min(1).max(720),
+  nativeAffinityWaitSeconds: z.number().int().min(0).max(300),
 });
 export type NativeAffinitySettings = z.infer<typeof nativeAffinitySettingsSchema>;
 
@@ -90,6 +95,27 @@ export const modelCatalogSchema = z.strictObject({
 });
 export type ModelCatalog = z.infer<typeof modelCatalogSchema>;
 
+export const nativeFeatureSchema = z.enum([
+  'imageInput',
+  'audioInput',
+  'namespacedTools',
+  'webSearch',
+  'imageGeneration',
+]);
+export type NativeFeature = z.infer<typeof nativeFeatureSchema>;
+
+export const testChatAttachmentSchema = z.discriminatedUnion('type', [
+  z.strictObject({
+    type: z.literal('input_audio'),
+    audio_url: z.string().startsWith('data:audio/'),
+  }),
+  z.strictObject({
+    type: z.literal('input_image'),
+    image_url: z.string().startsWith('data:image/'),
+  }),
+]);
+export type TestChatAttachment = z.infer<typeof testChatAttachmentSchema>;
+
 export const nativeCapabilitiesSchema = z.object({
   installation: z.string(),
   provider: z.string(),
@@ -106,15 +132,14 @@ export const nativeCapabilitiesSchema = z.object({
       serviceTiers: z
         .array(z.object({ id: z.string(), name: z.string(), description: z.string() }))
         .nullable(),
+      defaultReasoningEffort: z.string().nullable().optional(),
       defaultServiceTier: z.string().nullable(),
     }),
   ),
   webSearch: z.boolean().nullable(),
   imageGeneration: z.boolean().nullable(),
   errorCode: z.string().nullable(),
-  verifiedFeatures: z
-    .array(z.enum(['imageInput', 'namespacedTools', 'webSearch', 'imageGeneration']))
-    .optional(),
+  verifiedFeatures: z.array(nativeFeatureSchema).optional(),
   verifiedModel: z.string().nullable().optional(),
   verificationErrors: z.record(z.string(), z.string()).optional(),
 });
@@ -320,6 +345,35 @@ export const usageRankingSchema = z.object({
   usageKnownRequests: z.number(),
 });
 
+const accountMetricSchema = z.object({
+  id: z.string().nullable(),
+  requestCount: z.number(),
+  succeeded: z.number(),
+  failed: z.number(),
+  successRate: z.number().min(0).max(1).nullable(),
+  inputTokens: z.number().nullable(),
+  outputTokens: z.number().nullable(),
+  cachedInputTokens: z.number().nullable(),
+  totalTokens: z.number().nullable(),
+  usageKnownRequests: z.number(),
+  lastUsedAt: z.number().nullable().optional(),
+});
+export const accountMetricsSchema = z.object({
+  from: z.number(),
+  to: z.number(),
+  updatedAt: z.number(),
+  accounts: z.array(accountMetricSchema),
+  models: z.array(accountMetricSchema),
+  recent24h: z
+    .object({
+      rateLimited: z.number().int().nonnegative(),
+      successRate: z.number().min(0).max(1).nullable(),
+      averageModelFirstResponseMs: z.number().nonnegative().nullable(),
+    })
+    .nullable(),
+});
+export type AccountMetrics = z.infer<typeof accountMetricsSchema>;
+
 export const statisticsSchema = z.object({
   from: z.number(),
   to: z.number(),
@@ -491,7 +545,7 @@ export type ManagedCodex = z.infer<typeof managedCodexSchema>;
 
 // Each menu receives its own projection, plus the same service status fields.
 const label = z.strictObject({ id: z.string(), name: z.string() });
-const group = label.extend({ enabled: z.boolean() });
+const group = label.extend({ enabled: z.boolean(), ...modelLists });
 const members = group.extend({ active: z.number(), queued: z.number(), memberCount: z.number() });
 const status = z.strictObject({
   revision: z.number(),
@@ -506,12 +560,26 @@ const capacity = status.extend({
   accountCapacity: z.number(),
   queueLimit: z.number(),
   queueTimeoutSeconds: z.number(),
-  nativeAffinityTtlHours: nativeAffinitySettingsSchema.shape.nativeAffinityTtlHours,
+  ...nativeAffinitySettingsSchema.shape,
+  requestBodyLimitMiB: z.number().int().min(0).max(0xffffffff),
   active: z.number(),
   retentionDays: z.number(),
 });
 const base = z.strictObject({ version: z.string(), accountCount: z.number().int().nonnegative() });
 const membership = { groupIds: accountMembershipSchema.shape.groupIds };
+const nativeHealthSchema = z.object({
+  state: z.enum(['available', 'cooling', 'halfOpen']),
+  consecutiveFailures: z.number().int().nonnegative(),
+  retryAt: z.number().nullable(),
+  reason: z.string().nullable(),
+  sharedUpstream: z.boolean(),
+  referenceScore: z.number().min(0).max(1).nullable(),
+  blockedModels: z.array(z.object({ model: z.string(), retryAt: z.number() })),
+  rateLimitFailures: z.number().int().nonnegative(),
+  recoveryConcurrency: z.number().int().min(1).max(256).nullable(),
+  lastVerifiedAt: z.number().nullable(),
+});
+export type NativeHealth = z.infer<typeof nativeHealthSchema>;
 export const consoleOverviewSchema = z.discriminatedUnion('view', [
   base.extend({
     view: z.literal('accounts'),
@@ -527,6 +595,7 @@ export const consoleOverviewSchema = z.discriminatedUnion('view', [
       groups: z.array(members),
       accounts: z.array(
         accountMembershipSchema.extend({
+          health: nativeHealthSchema,
           id: z.string(),
           name: z.string(),
           active: z.number(),
@@ -558,12 +627,14 @@ export const consoleOverviewSchema = z.discriminatedUnion('view', [
     view: z.literal('keys'),
     operations: status.extend({
       groups: z.array(group),
+      modelMappings: modelMappingsSchema,
       accounts: z.array(
         z.strictObject({
           ...membership,
           enabled: z.boolean(),
           deleting: z.boolean(),
           model: z.string().nullable(),
+          audioModels: z.array(z.string()).optional(),
         }),
       ),
     }),

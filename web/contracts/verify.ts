@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import {
   consoleOverviewSchema,
+  accountMetricsSchema,
   clientKeySchema,
   copiedGroupKeySchema,
   groupKeysSchema,
@@ -15,6 +16,7 @@ import {
   accessConfigSchema,
   debugSettingsSchema,
   nativeCapabilitiesSchema,
+  nativeFeatureSchema,
   modelCatalogSchema,
   modelMappingsSchema,
   requestContentSchema,
@@ -31,6 +33,7 @@ import {
 const cases = <T extends z.ZodType>(schema: T) =>
   z.array(z.object({ name: z.string(), value: schema })).nonempty();
 const corpusSchema = z.object({
+  accountMetrics: accountMetricsSchema,
   consoleViews: z.array(consoleOverviewSchema).length(9),
   editedKey: clientKeySchema.omit({ secret: true }),
   copiedGroupKey: copiedGroupKeySchema,
@@ -58,7 +61,13 @@ const corpusSchema = z.object({
   operations: z.object({
     modelMappings: modelMappingsSchema,
     accounts: z
-      .array(accountMembershipSchema.extend({ capabilities: nativeCapabilitiesSchema.nullable() }))
+      .array(
+        accountMembershipSchema.extend({
+          capabilities: nativeCapabilitiesSchema.nullable(),
+          features: z.array(nativeFeatureSchema),
+          disabledFeatures: z.array(nativeFeatureSchema),
+        }),
+      )
       .nonempty(),
   }),
   accountBackup: accountBackupSchema,
@@ -87,6 +96,13 @@ assert.equal(desktop?.nativeClientInfo?.version, '26.1209.22210');
 assert.equal(desktop?.appServerVersion, 'codex-cli 0.177.1');
 assert.equal(corpus.modelCatalog.models[0].tool_mode, 'code_mode_only');
 assert.equal(corpus.modelCatalog.models[0].context_window, 123456);
+assert.ok(
+  corpus.operations.accounts.some(
+    (account) =>
+      account.features.includes('audioInput') &&
+      account.capabilities?.models.some((model) => model.inputModalities?.includes('audio')),
+  ),
+);
 assert.ok(
   corpus.operations.accounts.some((account) =>
     account.capabilities?.models.some((model) =>

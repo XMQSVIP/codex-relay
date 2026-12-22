@@ -6,24 +6,54 @@ use rusqlite::params;
 
 impl Lease {
     pub(super) fn settle(&mut self, status: &str, error: Option<&str>) -> Result<()> {
-        if status == "succeeded" {
+        self.settle_result(status, error, status == "succeeded")
+    }
+
+    pub(crate) fn finish_response_access(mut self, result: Result<()>) -> Result<()> {
+        match result {
+            // A successful lookup says nothing about model health or recovery.
+            Ok(()) => self.settle_result("succeeded", None, false),
+            Err(error) => self.complete(Err(error)),
+        }
+    }
+
+    fn settle_result(
+        &mut self,
+        status: &str,
+        error: Option<&str>,
+        model_success: bool,
+    ) -> Result<()> {
+        if model_success {
             self.owner.quota_success(self.id);
         }
         let mut inner = self.owner.inner.lock().unwrap();
-        super::rate_limit::finished(
-            &mut inner,
-            self.account_id,
-            self.provider.as_ref(),
-            self.id,
-            status == "succeeded",
-            error,
-        );
-        super::scheduler::finished(&mut inner, self.id, status == "succeeded", error, None);
+        super::runtime::finished(&mut inner, self, model_success, error);
+        super::scheduler::finished(&mut inner, self.id, model_success, error, None);
         inner.active.remove(&self.id);
         self.finished = true;
-        let result=inner.write_request("UPDATE requests SET status=?1,finished_at=?2,duration_ms=?3,error_code=?4 WHERE id=?5 AND status='running'",params![status,crate::now_ms() as i64,self.started.elapsed().as_millis().min(i64::MAX as u128) as i64,error,self.id.to_string()]);
+        // Even an UPDATE matching no rows would contend for SQLite's writer.
+        let result = if self.journaled {
+            inner.write_request(
+                "UPDATE requests SET status=?1,finished_at=?2,duration_ms=?3,error_code=?4
+                 WHERE id=?5 AND status='running'",
+                params![
+                    status,
+                    crate::now_ms() as i64,
+                    self.started.elapsed().as_millis().min(i64::MAX as u128) as i64,
+                    error,
+                    self.id.to_string()
+                ],
+            )
+        } else {
+            Ok(0)
+        };
         if result.is_err() {
             inner.storage_healthy = false;
+            let _ = inner.write_request(
+                "UPDATE requests SET status='failed',error_code='OPERATIONS_STORAGE',
+                 failure_stage='statistics_storage',finished_at=?2 WHERE id=?1 AND status='running'",
+                params![self.id.to_string(), crate::now_ms() as i64],
+            );
         }
         self.owner.capacity_changed(&inner);
         result.map_err(storage)?;
@@ -38,7 +68,9 @@ impl Lease {
             },
             result.as_ref().err().map(|e| e.code.as_str()),
         )?;
-        if let Err(error) = &result {
+        if self.journaled
+            && let Err(error) = &result
+        {
             let _ = self.owner.record_failure_content(
                 self.id,
                 None,

@@ -1,16 +1,16 @@
 import { useState } from 'react';
 import { ArrowRight, ArrowRightLeft, Plus, Save, Trash2 } from 'lucide-react';
 import type { ConnectionOperations } from './api';
+import { validCodexModel } from './codexConfig';
 
 type Rules = ConnectionOperations['modelMappings'];
 
 function validationError(rules: Rules) {
   const sources = new Set<string>();
-  const modelId = /^[A-Za-z0-9._:/-]{1,128}$/;
   for (const [index, { source, target }] of rules.entries()) {
     const prefix = `第 ${index + 1} 条映射`;
     if (!source || !target) return `${prefix}需要填写两个模型 ID。`;
-    if (!modelId.test(source) || !modelId.test(target)) {
+    if (!validCodexModel(source) || !validCodexModel(target)) {
       return `${prefix}的模型 ID 只能包含英文字母、数字和 -_.:/。`;
     }
     if (source === target) return `${prefix}的请求模型与目标模型不能相同。`;
@@ -62,41 +62,45 @@ export function ModelMappings({
       >
         {rows.length === 0 ? (
           <p className="helper">{dirty ? '保存后将清空所有映射。' : '尚未设置映射。'}</p>
-        ) : null}
-        {rows.map((row, index) => (
-          <div className="mapping-row" key={index}>
-            {(['source', 'target'] as const).map((field) => (
-              <label key={field}>
-                <span>{field === 'source' ? '请求模型 ID' : '目标模型 ID'}</span>
-                <input
-                  value={row[field]}
-                  required
+        ) : (
+          <div className="mapping-list">
+            {rows.map((row, index) => (
+              <div className="mapping-row" key={index}>
+                {(['source', 'target'] as const).map((field) => (
+                  <label key={field}>
+                    <span>{field === 'source' ? '请求模型 ID' : '目标模型 ID'}</span>
+                    <input
+                      autoFocus={!!draft && index === rows.length - 1 && field === 'source'}
+                      value={row[field]}
+                      required
+                      disabled={disabled}
+                      maxLength={128}
+                      spellCheck={false}
+                      placeholder={field === 'source' ? '例如 model-a' : '例如 model-b'}
+                      onChange={(event) =>
+                        update(
+                          rows.map((rule, i) =>
+                            i === index ? { ...rule, [field]: event.target.value } : rule,
+                          ),
+                        )
+                      }
+                    />
+                  </label>
+                ))}
+                <ArrowRight className="mapping-direction" size={16} aria-hidden="true" />
+                <button
+                  type="button"
+                  className="text-button"
+                  aria-label={`删除第 ${index + 1} 条映射`}
                   disabled={disabled}
-                  maxLength={128}
-                  spellCheck={false}
-                  placeholder={field === 'source' ? '例如 model-a' : '例如 model-b'}
-                  onChange={(event) =>
-                    update(
-                      rows.map((rule, i) =>
-                        i === index ? { ...rule, [field]: event.target.value } : rule,
-                      ),
-                    )
-                  }
-                />
-              </label>
+                  onClick={() => update(rows.filter((_, i) => i !== index))}
+                >
+                  <Trash2 size={16} aria-hidden="true" />
+                </button>
+              </div>
             ))}
-            <ArrowRight className="mapping-direction" size={16} aria-hidden="true" />
-            <button
-              type="button"
-              className="text-button"
-              aria-label={`删除第 ${index + 1} 条映射`}
-              disabled={disabled}
-              onClick={() => update(rows.filter((_, i) => i !== index))}
-            >
-              <Trash2 size={16} aria-hidden="true" />
-            </button>
           </div>
-        ))}
+        )}
         {error ? (
           <p role="alert" className="field-error">
             {error}

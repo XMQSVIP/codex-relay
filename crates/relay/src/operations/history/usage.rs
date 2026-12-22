@@ -214,7 +214,13 @@ impl Summary {
         self.full += u64::from(row.get_ref(18)?.as_str_or_null()? == Some("QUEUE_FULL"));
         if sample.inference {
             self.inference += 1;
-            self.inference_ok += u64::from(status == "succeeded");
+            self.inference_ok += u64::from(
+                status == "succeeded"
+                    && !matches!(
+                        row.get_ref(19)?.as_str_or_null()?,
+                        Some("queued" | "in_progress")
+                    ),
+            );
             self.inference_failed += u64::from(sample.failed);
             self.first.add(sample.first);
             self.delta.add(sample.delta);
@@ -299,7 +305,7 @@ impl Usage {
         let mut statement = db.prepare(&format!(
             "SELECT started_at,id,status,kind,input_tokens,output_tokens,input_tokens+output_tokens,
              cached_input_tokens,first_response_ms,first_delta_ms,MAX(0,finished_at-started_at),
-             account_id,account_name,key_id,key_name,model,duration_ms,wait_ms,error_code FROM requests WHERE {filter}"
+             account_id,account_name,key_id,key_name,model,duration_ms,wait_ms,error_code,model_outcome FROM retained_requests WHERE {filter}"
         ))?;
         let mut rows = statement.query(bind)?;
         let mut usage = Self::default();

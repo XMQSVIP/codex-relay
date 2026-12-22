@@ -118,6 +118,17 @@ pub fn lan_url(value: &str) -> Result<url::Url> {
     url.set_path("/v1");
     Ok(url)
 }
+
+/// Model IDs used for relay routing, access lists and account tests.
+/// Upstream-reported names have a separate, wider limit.
+pub(crate) fn valid_model_id(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 128
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:/".contains(&b))
+}
+
 pub fn config_key(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128

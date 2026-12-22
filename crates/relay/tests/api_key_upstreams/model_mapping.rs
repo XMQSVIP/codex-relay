@@ -198,3 +198,47 @@ async fn compact_search_and_images_send_the_mapped_model_and_preserve_payloads()
         assert_eq!(record["model"], "test-model");
     }
 }
+
+#[tokio::test]
+async fn group_and_key_lists_apply_to_aliases_catalog_and_direct_requests() {
+    let f = Fixture::new("http-sse").await;
+    let access = f.state.operations.authenticate_api_key(&f.key).unwrap();
+    f.state
+        .operations
+        .set_model_mappings(
+            f.revision(),
+            serde_json::from_value(json!([{"source":"alias","target":"test-model"}])).unwrap(),
+        )
+        .unwrap();
+    let (status, _) = f.admin(&format!("/api/groups/{}",access.group_id),json!({
+        "revision":f.revision(),"name":"test","enabled":true,"models":["alias","test-model","shared","blocked"],"deniedModels":["test-model"]
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = f.admin(&format!("/api/api-keys/{}",access.key_id),json!({
+        "revision":1,"models":["alias","test-model","shared","blocked","outside"],"deniedModels":["blocked"]
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+    let list = f
+        .request("GET", "/v1/models", Body::empty(), "application/json")
+        .await;
+    let list: Value =
+        serde_json::from_slice(&to_bytes(list.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(list["data"].as_array().unwrap().len(), 1);
+    assert_eq!(list["data"][0]["id"], "shared");
+    let before = f.upstream.calls.lock().unwrap().len();
+    for model in ["alias", "test-model", "outside", "blocked"] {
+        let (status, body) = f
+            .json("/v1/responses", json!({"model":model,"input":"hello"}))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"]["code"], "MODEL_NOT_ALLOWED");
+    }
+    assert_eq!(f.upstream.calls.lock().unwrap().len(), before);
+    let (status, _) = f.admin(&format!("/api/groups/{}",access.group_id),json!({
+        "revision":f.revision(),"name":"test","enabled":true,"models":["different"],"deniedModels":[]
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+    let now = f.state.operations.authenticate_api_key(&f.key).unwrap();
+    assert!(f.state.operations.inference_models(Some(&now)).is_empty());
+    assert!(!now.allows("different") && !now.allows("shared"));
+}

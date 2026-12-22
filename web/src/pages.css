@@ -685,12 +685,6 @@
   max-width: 160px;
   border-color: var(--line);
 }
-.account-group-hint {
-  display: block;
-  width: 100%;
-  font-size: 11px;
-  color: var(--muted);
-}
 .account-control-cell p,
 .account-concurrency-cell p {
   font-size: 11px;
@@ -1545,17 +1539,17 @@
     transition: none;
   }
 }
-.records-table .record-response-model {
+.records-table .record-model-change {
   display: flex;
   align-items: baseline;
   gap: 4px;
   font-size: 12px;
 }
-.record-response-model > svg {
+.record-model-change > svg {
   flex-shrink: 0;
   align-self: center;
 }
-.record-response-model > span {
+.record-model-change > span {
   min-width: 0;
 }
 .records-table .record-effort {

@@ -46,6 +46,7 @@ async fn responses_auth_validation_and_storage_are_scoped_before_native_dispatch
     let key = state
         .operations
         .create_api_key(ApiKeyCreate {
+            denied_models: vec![],
             fast_mode: false,
             name: "caller".into(),
             group_id: DEFAULT_GROUP,
@@ -214,12 +215,119 @@ async fn responses_auth_validation_and_storage_are_scoped_before_native_dispatch
         )
         .await
         .unwrap();
-    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(oversized.status(), StatusCode::SERVICE_UNAVAILABLE);
     let body: Value =
         serde_json::from_slice(&to_bytes(oversized.into_body(), 4096).await.unwrap()).unwrap();
-    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(body["error"]["code"], "INFERENCE_DISABLED");
+    let revision = state.operations.snapshot()["revision"].clone();
+    let (status, saved) = call(
+        &app,
+        "POST",
+        "/api/settings/request-body-limit",
+        &admin,
+        json!({"revision":revision,"requestBodyLimitMiB":1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["requestBodyLimitMiB"], 1);
+    let mut wire = basic.to_string().into_bytes();
+    wire.resize(1024 * 1024, b' ');
+    let send = |path: &'static str, body: Body, encoding: &'static str| {
+        app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("host", "127.0.0.1:4317")
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/json")
+                .header("content-encoding", encoding)
+                .body(body)
+                .unwrap(),
+        )
+    };
+    let plain = "/v1/responses";
+    assert_eq!(
+        send(plain, Body::from(wire.clone()), "identity")
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    wire.push(b' ');
+    let chunks = wire
+        .chunks(16000)
+        .map(|chunk| Ok::<_, std::io::Error>(chunk.to_vec()))
+        .collect::<Vec<_>>();
+    let chunked = Body::from_stream(futures_util::stream::iter(chunks));
+    use std::io::Write;
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(&wire).unwrap();
+    for (path, input, encoding) in [
+        (plain, chunked, "identity"),
+        (plain, Body::from(gzip.finish().unwrap()), "gzip"),
+        (
+            "/v1/responses/compact",
+            Body::from(zstd::stream::encode_all(&wire[..], 1).unwrap()),
+            "zstd",
+        ),
+    ] {
+        let response = send(path, input, encoding).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let error: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(error["error"]["code"], "PAYLOAD_TOO_LARGE");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("1 MiB")
+        );
+    }
+    // Content-Length alone must be enough to reject, even with a stalled client.
+    let stalled = Body::from_stream(futures_util::stream::pending::<
+        std::io::Result<axum::body::Bytes>,
+    >());
+    let request = Request::builder()
+        .method("POST")
+        .uri(plain)
+        .header("host", "127.0.0.1:4317")
+        .header("authorization", format!("Bearer {key}"))
+        .header("content-type", "application/json")
+        .header("content-length", "1048577")
+        .body(stalled)
+        .unwrap();
+    let early = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        app.clone().oneshot(request),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(early.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    state
+        .operations
+        .set_request_body_limit(saved["revision"].as_u64().unwrap(), 2)
+        .unwrap();
+    assert_eq!(
+        send(plain, Body::from(wire), "identity")
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(state.operations.snapshot()["active"], 0);
     assert!(state.profiles.list().await.is_empty());
 }
+#[test]
+fn long_history_is_normalized_without_a_relay_item_cutoff() {
+    let count = codex_relay::media::HISTORY_COUNT + 1;
+    let mut body = json!({"model":"m"});
+    body["input"] = Value::Array(vec![json!({"role":"user","content":"hello"}); count]);
+    let request = codex_relay::responses::Request::parse(body).unwrap();
+    assert_eq!(request.input.len(), count);
+    assert_eq!(request.input[count - 1]["content"][0]["text"], "hello");
+}
+
 #[test]
 fn store_options_never_enable_body_storage() {
     for options in [
@@ -270,6 +378,8 @@ fn response_streaming_requires_explicit_true() {
 fn response_history_is_isolated_and_does_not_inherit_instructions() {
     let store = Store::default();
     let a = ClientAccess {
+        group_models: vec![],
+        denied_models: vec![],
         fast_mode: false,
         key_id: uuid::Uuid::new_v4(),
         group_id: DEFAULT_GROUP,
@@ -302,6 +412,59 @@ fn response_history_is_isolated_and_does_not_inherit_instructions() {
     b = a.clone();
     b.models = vec!["different".into()];
     assert!(store.get(&b, "resp_a").is_err());
+}
+#[test]
+fn inline_audio_and_video_tool_parts_keep_order_and_require_both_modalities() {
+    use codex_relay::operations::Feature;
+    let audio = json!({"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAAAA=="});
+    let frame = json!({"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFUlEQVR4nGNgYPhPIhrVMKph2GoAAJLb/wFh5Z4RAAAAAElFTkSuQmCC"});
+    let parts = json!([{"type":"input_text","text":"0.0s"},frame,audio,frame]);
+    for item in [
+        json!({"role":"user","content":parts}),
+        json!({"type":"function_call_output","call_id":"v","output":parts}),
+        json!({"type":"custom_tool_call_output","call_id":"v","output":parts}),
+    ] {
+        let req =
+            responses::Request::parse(json!({"model":"gpt-6.3-astra","input":[item]})).unwrap();
+        let key = if item["role"] == "user" {
+            "content"
+        } else {
+            "output"
+        };
+        assert_eq!(req.input[0][key], parts);
+        assert_eq!(
+            req.required_features(&req.input).unwrap(),
+            vec![Feature::ImageInput, Feature::AudioInput]
+        );
+    }
+    for role in ["system", "developer", "assistant"] {
+        assert!(
+            responses::Request::parse(
+                json!({"model":"m","input":[{"role":role,"content":[audio]}]})
+            )
+            .is_err()
+        );
+    }
+    for bad in [
+        json!({"type":"input_audio","audio_url":"file:///tmp/recording.wav"}),
+        json!({"type":"input_audio","audio_url":"https://example.invalid/a.wav"}),
+        json!({"type":"input_audio","file_id":"file-a"}),
+        json!({"type":"input_audio","audio_url":audio["audio_url"],"file_id":"file-a"}),
+        json!({"type":"input_audio","audio_url":"data:audio/wav;base64,"}),
+        json!({"type":"input_audio","audio_url":format!("{}!",audio["audio_url"].as_str().unwrap())}),
+        json!({"type":"input_audio","audio_url":audio["audio_url"].as_str().unwrap().replace("audio/wav","audio/ogg")}),
+        json!({"type":"input_video","video_url":"file:///tmp/private.mp4"}),
+    ] {
+        for item in [
+            json!({"role":"user","content":[bad]}),
+            json!({"type":"function_call_output","call_id":"x","output":[bad]}),
+        ] {
+            assert!(
+                responses::Request::parse(json!({"model":"m","input":[item]})).is_err(),
+                "{bad}"
+            );
+        }
+    }
 }
 #[test]
 fn standard_request_preserves_roles_and_validates_unsupported_features() {

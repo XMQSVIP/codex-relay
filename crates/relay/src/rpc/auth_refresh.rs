@@ -58,7 +58,7 @@ impl Rpc {
             };
             tokio::select! {
                 _ = cancel.cancelled() => {},
-                _ = outgoing.send(reply.to_string()) => {},
+                _ = outgoing.send(reply.to_string().into()) => {},
             }
         });
         Ok(true)

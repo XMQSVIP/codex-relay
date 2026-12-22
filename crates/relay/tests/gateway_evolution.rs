@@ -64,6 +64,7 @@ fn summary() -> StreamSummary {
 fn key(ops: &Operations, name: &str) -> codex_relay::operations::ClientAccess {
     let key = ops
         .create_api_key(ApiKeyCreate {
+            denied_models: vec![],
             fast_mode: false,
             name: name.into(),
             group_id: DEFAULT_GROUP,
@@ -151,6 +152,34 @@ async fn dynamic_route_claim_uses_whichever_instance_becomes_available() {
     assert_eq!(lease.request_id(), id);
     assert_eq!(lease.provider.as_ref().unwrap().id, "lan");
     first.complete(Ok(())).unwrap();
+}
+#[tokio::test]
+async fn cleanup_after_a_confirmed_model_success_is_a_warning_and_retains_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let ops = Operations::open(dir.path()).unwrap();
+    let id = Uuid::new_v4();
+    ops.register_accounts(&[(id, "a".into())]).unwrap();
+    ops.set_inference_route(id, revision(&ops), Some(provider()))
+        .unwrap();
+    let access = key(&ops, "fixture");
+    let lease = ops.acquire_inference(&access, request()).await.unwrap();
+    lease
+        .finish_execution(
+            &ExecutionOutcome {
+                model: Ok(summary()),
+                cleanup_error: Some(Error::new("CLEANUP_TEST", "cleanup failed")),
+            },
+            None,
+        )
+        .unwrap();
+    let stats = ops.statistics(Default::default()).unwrap();
+    let row = &stats["records"][0];
+    assert_eq!(row["status"], "succeeded");
+    assert_eq!(row["modelOutcome"], "completed");
+    assert_eq!(row["cleanupErrorCode"], "CLEANUP_TEST");
+    assert_eq!(row["failureStage"], "cleanup");
+    assert_eq!(row["inputTokens"], 10);
+    assert_eq!(ops.snapshot()["active"], 0);
 }
 #[tokio::test]
 async fn response_storage_failure_retains_model_usage_and_cleanup_diagnostics() {
@@ -418,6 +447,7 @@ async fn ingress_ids_usage_and_admin_visibility_are_scoped() {
     let secret = state
         .operations
         .create_api_key(ApiKeyCreate {
+            denied_models: vec![],
             fast_mode: false,
             name: "client".into(),
             group_id: DEFAULT_GROUP,
@@ -454,4 +484,80 @@ async fn ingress_ids_usage_and_admin_visibility_are_scoped() {
         let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         assert!(!String::from_utf8_lossy(&body).contains(&secret));
     }
+}
+
+#[tokio::test]
+async fn cooling_accounts_reject_http_before_dispatch_with_retry_after() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let dir = tempfile::tempdir().unwrap();
+    let state =
+        codex_relay::admin::AdminState::new(4317, dir.path().join("accounts"), "a".repeat(64))
+            .await
+            .unwrap();
+    let ops = &state.operations;
+    let account = Uuid::new_v4();
+    ops.register_accounts(&[(account, "cooling".into())])
+        .unwrap();
+    ops.set_inference_route(
+        account,
+        revision(ops),
+        Some(Provider {
+            auth: "chatgpt".into(),
+            ..provider()
+        }),
+    )
+    .unwrap();
+    ops.set_queue(revision(ops), 64, 2).unwrap();
+    let secret = ops
+        .create_api_key(ApiKeyCreate {
+            name: "client".into(),
+            group_id: DEFAULT_GROUP,
+            models: vec![],
+            denied_models: vec![],
+            fast_mode: false,
+            expires_in_days: None,
+            max_concurrency: 0,
+        })
+        .unwrap()
+        .secret;
+    let access = ops.authenticate_api_key(&secret).unwrap();
+    ops.acquire_inference(&access, request())
+        .await
+        .unwrap()
+        .complete::<()>(Err(Error::new("UPSTREAM_RATE_LIMITED", "test")))
+        .unwrap_err();
+    let app = codex_relay::admin::router(state.clone(), dir.path().join("web"));
+    for stream in [false, true] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/responses")
+                    .header("host", "127.0.0.1:4317")
+                    .header("authorization", format!("Bearer {secret}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"model":"m","input":"hello","stream":stream}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 429);
+        let delay = response.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!((28..=30).contains(&delay));
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "ACCOUNT_COOLDOWN");
+        assert_eq!(body["error"]["type"], "rate_limit_error");
+    }
+    assert_eq!(ops.snapshot()["queued"], 0);
+    assert_eq!(ops.snapshot()["active"], 0);
 }

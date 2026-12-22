@@ -110,6 +110,8 @@ impl Operations {
         let db = Connection::open(root.join("operations.sqlite3")).map_err(storage)?;
         db.busy_timeout(BUSY_TIMEOUT).map_err(storage)?;
         schema::initialize(&db)?;
+        schema::initialize_debug_storage(&db)?;
+        schema::initialize_history_view(&db)?;
         db.execute("UPDATE requests SET request_content=NULL,response_content=NULL WHERE json_extract(request_content,'$.debug')=1 OR json_extract(response_content,'$.debug')=1", []).map_err(storage)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
             .map_err(storage)?;
@@ -138,6 +140,7 @@ impl Operations {
             )
             .map_err(storage)?;
             db.busy_timeout(BUSY_TIMEOUT).map_err(storage)?;
+            schema::initialize_history_view(&db)?;
             Ok::<_, Error>(Mutex::new(db))
         };
         let changed = Arc::new(Notify::new());
@@ -157,6 +160,7 @@ impl Operations {
                 changed: changed.clone(),
                 draining: false,
             }),
+            history_cleanup: Mutex::new(()),
             history_db: reader()?,
             history_cache: Default::default(),
             usage_cache: Default::default(),

@@ -34,3 +34,30 @@ for (const width of [375, 1024, 1280, 1440, 1920]) {
     await page.screenshot({ path: `../.cache/ui-tests/request-transports-${width}.png`, fullPage: true });
   });
 }
+
+test('background generation and response lookups show distinct outcomes and transport details', async ({ page }) => {
+  const state = await mockConsole(page);
+  const original = state.records[0];
+  original.modelOutcome = 'queued';
+  original.inputTokens = original.outputTokens = original.cachedInputTokens = null;
+  for (const action of ['responses.retrieve', 'responses.delete']) {
+    state.records.push({
+      ...original, id: action, kind: 'response_access', action, modelOutcome: null,
+      upstreamTransport: 'http', clientTransport: 'http', streaming: false,
+    });
+  }
+  await page.goto('/?view=requests');
+  const rows = page.locator('.records-table tbody tr');
+  await rows.first().getByRole('button').click();
+  await expect(page.getByRole('dialog')).toContainText('上游排队中');
+  await page.keyboard.press('Escape');
+  await page.goto('/?view=requests&kind=response_access');
+  await expect(rows).toHaveCount(2);
+  await expect(rows.first()).toContainText('响应管理');
+  await expect(rows.locator('.record-upstream')).toHaveText(['HTTP', 'HTTP']);
+  for (const [index, label] of ['查询响应', '删除响应'].entries()) {
+    await rows.nth(index).getByRole('button').click();
+    await expect(page.getByRole('dialog')).toContainText(label);
+    await page.keyboard.press('Escape');
+  }
+});

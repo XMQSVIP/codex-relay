@@ -17,7 +17,6 @@ impl Output {
             self.event(json!({"type":"response.output_item.added","output_index":i,"item":item})),
         );
         self.items.push(item);
-        self.check_budget()?;
         Ok(i)
     }
     fn reasoning_delta(
@@ -31,12 +30,12 @@ impl Output {
         let summary = self.items[i]["summary"]
             .as_array_mut()
             .ok_or_else(protocol)?;
-        if n > summary.len() || n >= crate::media::HISTORY_COUNT {
+        if n > summary.len() {
             return Err(protocol());
         }
         if n == summary.len() {
             let part = json!({"type":"summary_text","text":""});
-            self.encoded_bytes += crate::media::json_size(&part)? + usize::from(n != 0);
+
             summary.push(part);
             out.push(self.event(json!({"type":"response.reasoning_summary_part.added","item_id":id,"output_index":i,"summary_index":n,"part":{"type":"summary_text","text":""}})));
         }
@@ -45,13 +44,13 @@ impl Output {
                 return Err(protocol());
             };
             text.push_str(delta);
-            self.encoded_bytes += crate::media::json_size(delta)? - 2;
+
             self.bytes += delta.len();
             self.deltas += 1;
             self.first.get_or_insert(crate::now_ms());
             out.push(self.event(json!({"type":"response.reasoning_summary_text.delta","item_id":id,"output_index":i,"summary_index":n,"delta":delta})));
         }
-        self.check_limits()
+        Ok(())
     }
 
     pub(super) fn consume_reasoning_delta(
@@ -86,7 +85,7 @@ impl Output {
         if !raw["content"].is_null() {
             request::validate_reasoning_content(&raw["content"]).map_err(|_| protocol())?;
             item["content"] = raw["content"].clone();
-            self.bytes += serde_json::to_vec(&raw["content"])?.len();
+            self.bytes += crate::media::json_size(&raw["content"])?;
         }
         if self.items[i]["summary"].as_array().unwrap().len()
             > raw["summary"].as_array().unwrap().len()

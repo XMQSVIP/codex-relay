@@ -77,7 +77,7 @@ class Model(http.server.BaseHTTPRequestHandler):
             item = {"id":"fc_rejected", "type":"function_call", "namespace":"client", "name":"undeclared_fixture", "call_id":"rejected_call", "arguments":'{"private":"DO_NOT_ECHO_SCOPE_ARGUMENTS"}'}
         elif "CUSTOM_IMAGE_TOOL" in str(history) and custom_result is None:
             namespace = next(tool["name"] for entry in reversed(history) if entry.get("type") == "additional_tools"
-                             for tool in entry["tools"] if tool.get("type") == "namespace" and tool.get("name", "").startswith("relay_")
+                             for tool in entry["tools"] if tool.get("type") == "namespace" and tool.get("name") == "functions"
                              and any(member.get("name") == "exec" for member in tool.get("tools", [])))
             if "ORIGINAL_CUSTOM_NAME" in str(history):
                 namespace = "functions"
@@ -112,7 +112,8 @@ class Model(http.server.BaseHTTPRequestHandler):
                     assert "namespace" not in replayed and "namespace" not in result
                 if "NAMESPACE_ONLY_RESULT" in str(history):
                     replayed = next(i for i in history if i.get("call_id") == "sdk_call" and i.get("type") == "function_call")
-                    assert replayed["namespace"].startswith("relay_") and result["namespace"] == replayed["namespace"]
+                    assert replayed.get("namespace") is None and result.get("namespace") is None
+                    assert replayed["name"] == "client_echo"
                     assert "name" not in result
                 if "MALFORMED_ARGUMENT_REPLAY" in str(history):
                     replayed = next(i for i in history if i.get("call_id") == "sdk_call" and i.get("type") == "function_call")
@@ -394,7 +395,7 @@ remote_compaction="v2"
                 continued=sdk.responses.create(model="gpt-6.1-sol",input=full_history("CUSTOM_IMAGE_TOOL", generated, notification, notification, image_output, notification),tools=image_tools)
                 assert continued.output_text=="SDK verified"
                 notifications=[i for i in seen[-1]["input"] if i.get("call_id")=="client_image_call" and i.get("output")=="CLIENT_PROGRESS"]
-                assert len(notifications)==3 and all(i.get("name")=="exec" and i.get("namespace","").startswith("relay_") for i in notifications)
+                assert len(notifications)==3 and all(i.get("name")=="exec" and i.get("namespace") is None for i in notifications)
                 print("Native injection preserves repeated code-mode progress and final media result",flush=True)
 
                 search_tools = [{"type":"tool_search", "execution":"client"}]
@@ -629,7 +630,7 @@ remote_compaction="v2"
                 installation=json.loads((ROOT / ".cache/launch-config.json").read_text(encoding="utf-8-sig"))
                 policy = next(a for a in admin.get("/api/operations").json()["accounts"] if a["id"] == account["id"])
                 assert policy["disabledFeatures"] == []
-                assert set(policy["features"]) == {"namespacedTools", "imageInput", "webSearch", "imageGeneration"}
+                assert set(policy["features"]) == {"namespacedTools", "imageInput", "audioInput", "webSearch", "imageGeneration"}
                 # Both SDK and desktop paths must work without a paid capability probe or manual enablement.
                 before=len(seen)
                 direct=native_turn(root,installation,f"http://{args.model_host}:{model.server_port}/v1","SYNTHETIC_SDK_ONLY","desktop-direct")

@@ -237,3 +237,45 @@ test('detail reads one account and defers custom time zones until access is open
   await page.getByRole('navigation', { name: '工作台导航' }).locator('a[href="?view=accounts"]').click();
   await expect(page.locator('.account-console-row')).toHaveCount(32);
 });
+
+test('a delayed overview cannot undo a completed quota refresh', async ({page}) => {
+  await page.clock.install();
+  const state=await mockConsole(page);
+  const checkedAt = Date.now();
+  const quota = (percent:number,at:number) => ({
+    status: 'supported' as const, checkedAt: at, lastAttemptAt: at, stale:false, blocked:false,
+    windows:[{bucket:'codex',window:'secondary',durationMins:10080,usedPercent:percent,resetsAt:checkedAt+86_400_000,reached:false}]
+  });
+  state.data.operations.accounts[0].quota = quota(45,checkedAt);
+  const initial=page.waitForResponse('**/api/overview?view=accounts');
+  await page.goto('/?view=accounts&expanded='+nativeId);
+  const cell = page.locator('#account-'+nativeId+' .account-quota-cell');
+  await expect(cell).toContainText('使用率 45.0%');
+  const old = await (await initial).json();
+  let release=()=>{};
+  const blocked = new Promise<void>((resolve)=>{release=resolve;});
+  let reads=0;
+  await page.route('**/api/overview?view=accounts', async (route) => {
+    if(++reads===1){
+      await blocked;
+      return route.fulfill({json:old,headers:{ETag:'"held"'}});
+    }
+    await route.fallback();
+  });
+  await page.route('**/api/accounts/'+nativeId+'/quota/refresh', (route)=>{
+    state.data.operations.accounts[0].quota=quota(25,checkedAt+100);
+    return route.fulfill({json:state.data.operations.accounts[0].quota});
+  });
+  await page.clock.fastForward(5000);
+  await expect.poll(()=>reads).toBe(1);
+  await page.locator('#insights-'+nativeId).getByRole('button',{name:'刷新额度',exact:true}).click();
+  await expect(cell).toContainText('使用率 25.0%');
+  const delayed=page.waitForResponse('**/api/overview?view=accounts');
+  release();
+  await (await delayed).finished();
+  await page.clock.runFor(200);
+  await expect(cell).toContainText('使用率 25.0%',{timeout:600});
+  state.data.operations.accounts[0].quota=quota(30,checkedAt+200);
+  await page.clock.fastForward(5000);
+  await expect(cell).toContainText('使用率 30.0%');
+});

@@ -1,6 +1,41 @@
 import { test, expect } from '@playwright/test';
 import { mockConsole } from './fixtures';
 
+test('queue and history label known actions and preserve unknown ones', async ({ page }) => {
+  const state = await mockConsole(page);
+  const actions = [
+    ['inference', 'responses', '客户端推理'],
+    ['inference', 'web.search', '网页搜索'],
+    ['inference', 'images.edits', '图片编辑'],
+    ['response_access', 'responses.retrieve', '查询响应'],
+    ['diagnostic', 'chat_test', '账户测试对话'],
+    ['diagnostic', 'future.action', 'future.action'],
+  ];
+  const records = actions.map(([kind, action], index) => ({
+    ...state.records[0],
+    id: 'queue-' + index,
+    kind,
+    action,
+    position: index + 1,
+    waitMs: 1000,
+    remainingMs: 29000,
+  }));
+  state.data.operations.queued = records.length;
+  await page.route('**/api/queue?*', (route) =>
+    route.fulfill({
+      json: { page: 1, pageSize: 50, total: records.length, totalQueued: records.length, records },
+    }),
+  );
+  await page.goto('/?view=requests&tab=queue');
+  await expect(page.locator('.queue-table tbody strong')).toHaveText(
+    actions.map(([, , label]) => label),
+  );
+
+  Object.assign(state.records[0], { kind: 'management', model: null, action: 'restart' });
+  await page.goto('/?view=requests&kind=management');
+  await expect(page.locator('.record-model strong')).toHaveText('重启账户');
+});
+
 test('search and rejected API requests have readable actions and failure details', async ({ page }) => {
   const state = await mockConsole(page);
   Object.assign(state.records[0], { action: 'web.search', status: 'failed', errorCode: 'UPSTREAM_REQUEST_REJECTED' });

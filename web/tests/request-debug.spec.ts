@@ -42,3 +42,34 @@ test('token column shows cache rate and unknown when input is zero', async ({ pa
   await expect(cells.filter({ hasText: '75%' })).toHaveCount(1);
   await expect(cells.filter({ hasText: '未知' })).toHaveCount(1);
 });
+
+test('a failed debug toggle reports the cause after loading the current switch state', async ({page}) => {
+  const state=await mockConsole(page);
+  await page.goto('/?view=settings&tab=diagnostics');
+  const toggle=page.getByRole('switch',{name:'请求原文调试'});
+  await expect(toggle).toBeEnabled();
+  state.debug.enabled=true;
+  state.debug.revision++;
+  await toggle.click();
+  await expect(toggle).toBeChecked();
+  await expect(page.getByRole('alert')).toContainText('调试设置已变化',{timeout:1000});
+  await toggle.click();
+  await expect(toggle).not.toBeChecked();
+  expect(state.debug.enabled).toBe(false);
+});
+
+test('a completed generation with an ancillary error displays a warning and its usage', async ({ page }) => {
+  const state = await mockConsole(page);
+  Object.assign(state.records[0], { status: 'succeeded', modelOutcome: 'completed',
+    failureStage: 'response_storage', errorCode: 'RESPONSE_STORAGE', deliveryStatus: 'handed_off' });
+  await page.goto('/?view=requests');
+  const row = page.locator('.records-table tbody tr').first();
+  await expect(row).toContainText('成功');
+  await expect(row).toContainText('响应绑定写入失败');
+  await row.getByRole('button').click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toContainText('已完成');
+  await expect(dialog).toContainText('告警原因');
+  await expect(dialog).toContainText('保存响应');
+  await expect(dialog).toContainText('RESPONSE_STORAGE');
+});

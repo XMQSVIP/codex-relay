@@ -7,13 +7,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 mod bindings;
+mod passthrough;
 mod requirements;
 pub(crate) use bindings::{bind_search, search_account, search_native_mode};
 pub(crate) mod chat_test;
 pub(crate) mod dispatch;
 mod transport;
+mod wire;
 pub(crate) use transport::Connections;
-pub(crate) use transport::{http_error, status_error};
+pub(crate) use transport::{http_error, response_error, retry_after, status_error};
+pub(crate) use wire::compaction_chunks;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Transport {

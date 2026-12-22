@@ -4,6 +4,7 @@ import type { RequestRecord } from './api';
 import { TokenCount } from './TokenCount';
 import { exactTokens } from './tokenFormat';
 import { RequestFailureContent } from './RequestFailureContent';
+import { requestActionLabel } from './requestActions';
 import { requestErrorReason } from './requestErrorReasons';
 
 export const requestKinds: Record<string, string> = {
@@ -11,6 +12,7 @@ export const requestKinds: Record<string, string> = {
   diagnostic: '诊断',
   native_check: '原生调度检查',
   inference: '模型推理',
+  response_access: '响应管理',
 };
 export const requestStatuses: Record<string, string> = {
   queued: '排队中',
@@ -21,30 +23,6 @@ export const requestStatuses: Record<string, string> = {
   rejected: '已拒绝',
   cancelled: '已取消',
   interrupted: '服务中断',
-};
-const actions: Record<string, string> = {
-  chat_test: '账户测试对话',
-  connection_test: '连接测试',
-  responses: '客户端推理',
-  'web.search': '网页搜索',
-  'api.rejected': '接口拒绝',
-  'images.generations': '图片生成',
-  'images.edits': '图片编辑',
-  inspect_route: '读取模型路由',
-  start: '启动账户',
-  stop: '停止账户',
-  login: '发起登录',
-  cancel_login: '取消登录',
-  import_credentials: '导入凭据',
-  account_check: '检查账户',
-  group_check: '按组调度检查',
-  shared: '桌面连接协议验证',
-  guard: '过滤与取消验证',
-  stream: '流式输出映射验证',
-  provider: '提供方验证',
-  doctor: '桌面检查',
-  prepare: '准备安装',
-  'inspect-provider': '读取提供方',
 };
 export const formatDuration = (ms: number | null | undefined) =>
   ms == null
@@ -66,11 +44,10 @@ const date = (ms: number) =>
     second: '2-digit',
     hour12: false,
   });
-const action = (r: RequestRecord) => actions[r.action] ?? r.action;
 const mapped = (r: RequestRecord) =>
   r.kind === 'inference' && r.originalModel && r.model && r.originalModel !== r.model;
 const modelLabel = (r: RequestRecord) =>
-  mapped(r) ? `${r.originalModel} → ${r.model}` : (r.model ?? action(r));
+  mapped(r) ? `${r.originalModel} → ${r.model}` : (r.model ?? requestActionLabel(r.action));
 const effort = (r: RequestRecord) =>
   r.reasoningEffort === 'default' ? '默认' : (r.reasoningEffort ?? '—');
 const serviceModes: Record<string, string> = {
@@ -105,6 +82,19 @@ function RequestFastMode({ record: r }: { record: RequestRecord }) {
     </span>
   );
 }
+function ModelChange({ kind, model }: { kind: 'mapped' | 'response'; model: string }) {
+  const label = kind === 'mapped' ? '映射后模型' : '实际响应模型';
+  return (
+    <small className={`record-model-change record-${kind}-model`} title={`${label}：${model}`}>
+      <CornerDownRight size={13} aria-hidden="true" />
+      <span>
+        <span className="visually-hidden">{label}：</span>
+        {model}
+      </span>
+    </small>
+  );
+}
+
 const transportLabel = (value: string | null) =>
   ({ ws: 'WS', sse: 'SSE', http: 'HTTP', native: '原生' })[value ?? ''] ?? '未知';
 function TransportBadge({ value }: { value: string | null }) {
@@ -117,8 +107,9 @@ function TransportBadge({ value }: { value: string | null }) {
     </span>
   );
 }
+const hasTransport = (r: RequestRecord) => r.kind === 'inference' || r.kind === 'response_access';
 const responseMode = (r: RequestRecord) =>
-  r.kind !== 'inference'
+  !hasTransport(r)
     ? '—'
     : r.streaming === true
       ? '流式'
@@ -144,6 +135,7 @@ const affinityReasons: Record<string, string> = {
 };
 const failureStages: Record<string, string> = {
   response_storage: '保存响应',
+  upstream_stream: '上游终态后续数据',
   statistics_storage: '保存统计',
   downstream: '向客户端发送响应',
   cancellation: '取消请求',
@@ -171,7 +163,7 @@ export function RequestRows({
           </td>
           <td className="record-account">
             <strong title={r.accountName ?? undefined}>
-              {r.accountName ?? (r.kind === 'inference' ? '未分配账户' : '全局操作')}
+              {r.accountName ?? (hasTransport(r) ? '未分配账户' : '全局操作')}
             </strong>
             <small title={r.groupName ?? undefined}>{r.groupName ?? '—'}</small>
           </td>
@@ -185,17 +177,12 @@ export function RequestRows({
                     : undefined
               }
             >
-              {modelLabel(r)}
+              {mapped(r) ? r.originalModel : (r.model ?? requestActionLabel(r.action))}
               <RequestFastMode record={r} />
             </strong>
+            {mapped(r) && r.model ? <ModelChange kind="mapped" model={r.model} /> : null}
             {r.kind === 'inference' && r.responseModel && r.responseModel !== r.model ? (
-              <small className="record-response-model" title={`实际响应模型：${r.responseModel}`}>
-                <CornerDownRight size={13} aria-hidden="true" />
-                <span>
-                  <span className="visually-hidden">实际响应模型：</span>
-                  {r.responseModel}
-                </span>
-              </small>
+              <ModelChange kind="response" model={r.responseModel} />
             ) : null}
           </td>
           <td
@@ -227,13 +214,13 @@ export function RequestRows({
               <span>
                 上游{' '}
                 <span className="record-upstream">
-                  {r.kind === 'inference' ? <TransportBadge value={r.upstreamTransport} /> : '—'}
+                  {hasTransport(r) ? <TransportBadge value={r.upstreamTransport} /> : '—'}
                 </span>
               </span>
               <span>
                 接入{' '}
                 <span className="record-client">
-                  {r.kind === 'inference' ? <TransportBadge value={r.clientTransport} /> : '—'}
+                  {hasTransport(r) ? <TransportBadge value={r.clientTransport} /> : '—'}
                 </span>
               </span>
             </div>
@@ -357,9 +344,12 @@ export function RequestDetailsDialog({
   };
   const outcome: Record<string, string> = {
     completed: '已完成',
+    queued: '上游排队中',
+    in_progress: '上游处理中',
     failed: '失败',
     cancelled: '已取消',
   };
+  const warning = r.status === 'succeeded' && !!r.errorCode;
   const errorReason =
     r.errorCode === 'INFERENCE_DISABLED' && r.kind === 'inference'
       ? '此密钥所属分组没有可用的模型路由。请在「账户管理 → 接入与调度」检查同组账户是否已启用接入。'
@@ -397,7 +387,7 @@ export function RequestDetailsDialog({
           : '未确认（上游未返回实际等级）',
     ],
     ['User-Agent', r.userAgent],
-    ['操作', action(r)],
+    ['操作', requestActionLabel(r.action)],
     ['请求时间', date(r.startedAt)],
     ['请求 ID', r.id],
     ['端点', r.endpoint],
@@ -412,8 +402,11 @@ export function RequestDetailsDialog({
     ['原生线程', r.nativeThreadId],
     ['原生轮次', r.nativeTurnId],
     ['模型结果', r.modelOutcome ? (outcome[r.modelOutcome] ?? r.modelOutcome) : null],
-    ['错误码', r.errorCode],
-    ['失败阶段', r.failureStage ? (failureStages[r.failureStage] ?? r.failureStage) : null],
+    [warning ? '告警码' : '错误码', r.errorCode],
+    [
+      warning ? '告警阶段' : '失败阶段',
+      r.failureStage ? (failureStages[r.failureStage] ?? r.failureStage) : null,
+    ],
     [
       '清理错误',
       r.cleanupErrorCode
@@ -468,7 +461,7 @@ export function RequestDetailsDialog({
         <dl className="request-fields">
           {errorReason ? (
             <div className="request-error-reason">
-              <dt>失败原因</dt>
+              <dt>{warning ? '告警原因' : '失败原因'}</dt>
               <dd>{errorReason}</dd>
             </div>
           ) : null}

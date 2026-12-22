@@ -1,6 +1,5 @@
 import { useRef, useState } from 'react';
 import { api, type Account, type AccountOverview, type AccountPolicy } from './api';
-import { accountGroupIds, sameGroups } from './accountMembership';
 import { useToast } from './Toast';
 
 export type AccountAction = 'enable' | 'disable' | 'group';
@@ -35,8 +34,7 @@ export function useAccountActions(
         !nextGroups.length ||
         policy.deleting ||
         !operations.storageHealthy ||
-        operations.draining ||
-        (!sameGroups(groupIds ?? [], accountGroupIds(policy)) && (policy.active || policy.queued)))
+        operations.draining)
     )
       return false;
     inFlight.current = true;

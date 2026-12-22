@@ -95,7 +95,8 @@ impl<'a> Matcher<'a> {
             }
         } else {
             self.stage = self.stage.max(Stage::ToolResults);
-            if super::super::continuation::replies(s, self.history, s.count).is_none() {
+            if super::super::continuation::replies(self.request, s, self.history, s.count).is_none()
+            {
                 return Ok(false);
             }
         }

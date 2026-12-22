@@ -110,6 +110,8 @@ async fn roundtrip(mode: &'static str, count: usize) {
         panic!("native stream closed before completion");
     });
     let owner = ClientAccess {
+        group_models: vec![],
+        denied_models: vec![],
         fast_mode: false,
         key_id: Uuid::new_v4(),
         group_id: Uuid::new_v4(),

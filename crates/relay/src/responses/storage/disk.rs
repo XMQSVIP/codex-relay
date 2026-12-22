@@ -1,10 +1,10 @@
 //! Persist routing fingerprints only; response bodies live in connection caches.
-use super::{Binding, Store, missing};
+use super::Binding;
 use crate::{
     error::{Error, Result},
     operations::{ClientAccess, Operations},
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::params;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -22,135 +22,94 @@ fn mismatch() -> Error {
         "历史混合了不同账户或路由的响应；请重新开始会话。",
     )
 }
-fn authorized(db: &Connection, access: &ClientAccess, model: &str) -> Result<()> {
-    let row: Option<(String, String, String, i64)> = db
-        .query_row(
-            "SELECT state,group_id,models,expires_at FROM api_keys WHERE id=?1",
-            [access.key_id.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()
-        .map_err(sql)?;
-    let Some((state, group, models, expiry)) = row else {
-        return Err(missing());
-    };
-    let models: Vec<String> = serde_json::from_str(&models)?;
-    if state != "active"
-        || group != access.group_id.to_string()
-        || expiry <= crate::now_ms() as i64
-        || !access.allows(model)
-        || (!models.is_empty() && !models.iter().any(|m| m == model))
-    {
-        return Err(missing());
-    }
-    Ok(())
-}
-const LOOKUP: &str = "SELECT binding FROM response_affinities
-    WHERE owner=?1 AND group_id=?2 AND model=?3 AND fingerprint=?4 AND expires>?5";
+// Keep the SQL and the number of bound parameters fixed. Drive indexed
+// lookups from the supplied digests, even when the owner has many other rows.
+const LOOKUP: &str = "SELECT DISTINCT a.binding
+    FROM json_each(?4) k CROSS JOIN response_affinities a
+    WHERE a.owner=?1 AND a.group_id=?2 AND a.model=?3 AND a.fingerprint=k.value AND a.expires>?5";
 
-fn lookup(
-    statement: &mut rusqlite::Statement<'_>,
-    params: impl rusqlite::Params,
-) -> Result<Option<Binding>> {
-    let value: Option<String> = statement
-        .query_row(params, |r| r.get(0))
-        .optional()
-        .map_err(sql)?;
-    value
-        .map(|v| serde_json::from_str(&v).map_err(Into::into))
-        .transpose()
-}
 impl Disk {
     pub fn binding(
         &self,
         access: &ClientAccess,
         model: &str,
-        history: &[Value],
+        keys: &[String],
         renew: Option<&Binding>,
     ) -> Result<Option<Binding>> {
         // Only immutable request data is processed outside the admission lock.
         // Authorization, expiry, conflict checks and renewal share one transaction.
-        let keys: Vec<_> = history.iter().flat_map(Store::history_keys).collect();
+        let digests = serde_json::to_string(keys)?;
         let owner = access.key_id.to_string();
         let group = access.group_id.to_string();
-        self.ops.with_response_db(|db| {
+        self.ops.with_response_access(access, model, |tx| {
             let now = crate::now_ms() as i64;
-            let tx = db.transaction().map_err(sql)?;
-            authorized(&tx, access, model)?;
             let mut found = None;
             if !keys.is_empty() {
                 let mut read = tx.prepare_cached(LOOKUP).map_err(sql)?;
-                let mut update = renew
-                    .map(|_| {
-                        tx.prepare_cached(
-                            "UPDATE response_affinities SET expires=?6
-                     WHERE owner=?1 AND group_id=?2 AND model=?3 AND fingerprint=?4 AND expires>?5",
-                        )
-                    })
-                    .transpose()
+                let mut rows = read
+                    .query(params![owner, group, model, digests, now])
                     .map_err(sql)?;
-                for key in &keys {
-                    let Some(binding) = lookup(&mut read, params![owner, group, model, key, now])?
-                    else {
-                        continue;
-                    };
-                    if found.as_ref().is_some_and(|v| v != &binding) {
+                while let Some(row) = rows.next().map_err(sql)? {
+                    let encoded: String = row.get(0).map_err(sql)?;
+                    let binding: Binding = serde_json::from_str(&encoded)?;
+                    if found.as_ref().or(renew).is_some_and(|v| v != &binding) {
                         return Err(mismatch());
                     }
                     found = Some(binding);
-                    if let Some(stmt) = &mut update {
-                        stmt.execute(params![owner, group, model, key, now, now + RETENTION_MS])
-                            .map_err(sql)?;
-                    }
+                }
+                if renew.is_some() && found.is_some() {
+                    tx.prepare_cached(
+                        "UPDATE response_affinities SET expires=?6
+                         WHERE owner=?1 AND group_id=?2 AND model=?3
+                         AND fingerprint IN (SELECT value FROM json_each(?4)) AND expires>?5",
+                    )
+                    .map_err(sql)?
+                    .execute(params![
+                        owner,
+                        group,
+                        model,
+                        digests,
+                        now,
+                        now + RETENTION_MS
+                    ])
+                    .map_err(sql)?;
                 }
             }
-            if let Some(expected) = renew {
-                if found.as_ref().is_some_and(|v| v != expected) {
-                    return Err(mismatch());
-                }
-            }
-            tx.commit().map_err(sql)?;
             Ok(found)
         })
     }
     pub fn remember(
         &self,
         access: &ClientAccess,
-        history: &[Value],
-        response: &Value,
+        keys: &[String],
         binding: &Binding,
     ) -> Result<()> {
-        let keys: Vec<_> = Store::exchange_keys(history, response).collect();
         let owner = access.key_id.to_string();
         let group = access.group_id.to_string();
         let account = binding.account.to_string();
         let serialized = serde_json::to_string(binding)?;
-        self.ops.with_response_db(|db| {
+        let digests = serde_json::to_string(keys)?;
+        self.ops.with_response_access(access, &binding.model, |tx| {
             let now = crate::now_ms() as i64;
-            let tx = db.transaction().map_err(sql)?;
-            authorized(&tx, access, &binding.model)?;
             if !keys.is_empty() {
-                let mut read = tx.prepare_cached(LOOKUP).map_err(sql)?;
-                let mut write = tx.prepare_cached(
+                // A skipped upsert means a still-live encrypted digest belongs
+                // to a different route. Roll back the entire batch, including
+                // new fingerprints and the usage triggers. Item IDs retain
+                // their original overwrite semantics.
+                let changed = tx.prepare_cached(
                     "INSERT INTO response_affinities(owner,group_id,model,fingerprint,account,binding,expires)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(owner,group_id,model,fingerprint)
-                     DO UPDATE SET binding=excluded.binding,account=excluded.account,expires=excluded.expires"
-                ).map_err(sql)?;
-                for key in &keys {
-                    if key.starts_with("encrypted:")
-                        && lookup(&mut read, params![owner, group, binding.model, key, now])?
-                            .is_some_and(|old| old != *binding)
-                    {
-                        return Err(mismatch());
-                    }
-                    write.execute(params![owner, group, binding.model, key, account, serialized, now + RETENTION_MS]).map_err(sql)?;
-                }
+                     SELECT ?1,?2,?3,value,?5,?6,?7 FROM json_each(?4) WHERE true
+                     ON CONFLICT(owner,group_id,model,fingerprint) DO UPDATE SET
+                        binding=excluded.binding,account=excluded.account,expires=excluded.expires
+                     WHERE response_affinities.expires<=?8 OR response_affinities.binding=excluded.binding
+                        OR excluded.fingerprint NOT GLOB 'encrypted:*'"
+                ).map_err(sql)?.execute(params![owner,group,binding.model,digests,account,serialized,now+RETENTION_MS,now]).map_err(sql)?;
+                if changed != keys.len() { return Err(mismatch()); }
             }
-            if Operations::binding_budget_exceeded(&tx,self.budget as i64,now).map_err(sql)? {
+            if Operations::binding_budget_exceeded(tx,self.budget as i64,now).map_err(sql)? {
                 return Err(Error::new("RESPONSE_STORAGE_FULL",
                     &format!("账户绑定超过逻辑预算 {} 字节；请调整 BRIDGE_RESPONSE_BINDING_BYTES。",self.budget)));
             }
-            tx.commit().map_err(sql)?;
             Ok(())
         })
     }
@@ -164,6 +123,7 @@ impl Disk {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Store;
     use super::*;
     use crate::operations::{ApiKeyCreate, DEFAULT_GROUP};
     use uuid::Uuid;
@@ -171,6 +131,7 @@ mod tests {
         let ops = Operations::open(root).unwrap();
         let key = ops
             .create_api_key(ApiKeyCreate {
+                denied_models: vec![],
                 fast_mode: false,
                 name: "persistence test".into(),
                 group_id: DEFAULT_GROUP,
@@ -365,6 +326,85 @@ mod tests {
             None
         );
     }
+    #[tokio::test]
+    async fn short_publications_bypass_waiting_history_writers_and_cancel_releases_the_slot() {
+        let root = tempfile::tempdir().unwrap();
+        let (_ops, store, ..) = fixture(root.path());
+        let writer = store.publication_slot(1024).await.unwrap();
+        {
+            let queued = store.publication_slot(512);
+            tokio::pin!(queued);
+            assert!(futures_util::poll!(&mut queued).is_pending());
+            assert!(matches!(
+                futures_util::poll!(std::pin::pin!(store.publication_slot(1))),
+                std::task::Poll::Ready(None)
+            ));
+        }
+        drop(writer);
+        assert!(matches!(
+            futures_util::poll!(std::pin::pin!(store.publication_slot(512))),
+            std::task::Poll::Ready(Some(_))
+        ));
+    }
+
+    #[test]
+    fn batched_history_rolls_back_conflicts_and_rebinds_only_expired_digests() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ops, store, access, _, binding) = fixture(dir.path());
+        let history: Vec<_> = (0..1024)
+            .map(|i| json!({"type":"reasoning","encrypted_content":format!("opaque-{i}")}))
+            .collect();
+        let remember = |items: &[Value], who: &Binding| {
+            store.remember_exchange(&access, items, &json!({"output":[]}), who)
+        };
+        remember(&history, &binding).unwrap();
+        let other = Binding {
+            account: Uuid::new_v4(),
+            ..binding.clone()
+        };
+        let mut mixed = vec![json!({"type":"reasoning","encrypted_content":"new"})];
+        mixed.push(history[1].clone());
+        assert_eq!(
+            remember(&mixed, &other).unwrap_err().code,
+            "RESPONSE_CHAIN_MISMATCH"
+        );
+        assert_eq!(store.snapshot()["count"], 1024);
+        assert_eq!(
+            store
+                .binding_for_history(&access, "m", &mixed[..1])
+                .unwrap(),
+            None
+        );
+        remember(&mixed[..1], &other).unwrap();
+        assert_eq!(
+            store
+                .binding_for_history(&access, "m", &mixed)
+                .unwrap_err()
+                .code,
+            "RESPONSE_CHAIN_MISMATCH"
+        );
+        assert_eq!(
+            store
+                .renew(&access, "m", &mixed, &binding)
+                .unwrap_err()
+                .code,
+            "RESPONSE_CHAIN_MISMATCH"
+        );
+        ops.with_response_db(|db| {
+            db.execute("UPDATE response_affinities SET expires=0", [])
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        mixed.push(mixed[0].clone());
+        remember(&mixed, &other).unwrap();
+        assert_eq!(
+            store.binding_for_history(&access, "m", &mixed).unwrap(),
+            Some(other)
+        );
+        assert_eq!(store.snapshot()["count"], 2);
+    }
+
     #[test]
     fn key_deletion_clears_fingerprints() {
         let root = tempfile::tempdir().unwrap();
@@ -397,6 +437,7 @@ mod tests {
             .unwrap();
         let other = ops
             .create_api_key(ApiKeyCreate {
+                denied_models: vec![],
                 fast_mode: false,
                 name: "other".into(),
                 group_id: DEFAULT_GROUP,

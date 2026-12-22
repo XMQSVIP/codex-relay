@@ -3,6 +3,7 @@ import type {
   ClientKey,
   ConsoleSnapshot,
   NativeCapabilities,
+  NativeFeature,
   NativeAffinitySettings,
   AccountMembership,
   AccountSubscriptionInfo,
@@ -19,6 +20,7 @@ import type {
   ManagedCodex,
 } from '../contracts/admin';
 export type {
+  TestChatAttachment,
   AccountBackup,
   AccountBatchResult,
   GroupKeys,
@@ -110,23 +112,9 @@ export type QueueOperations = Snapshot<'queue'>['operations'];
 export type ConnectionOperations = Snapshot<'connection'>['operations'];
 export type HistoryOperations = Snapshot<'history'>['operations'];
 
-export interface Group {
-  id: string;
-  name: string;
-  enabled: boolean;
-  active: number;
-  queued: number;
-  memberCount: number;
-}
-export type NativeFeature = 'imageInput' | 'namespacedTools' | 'webSearch' | 'imageGeneration';
-export interface NativeHealth {
-  state: 'available' | 'cooling' | 'halfOpen';
-  consecutiveFailures: number;
-  retryAt: number | null;
-  reason: string | null;
-  sharedUpstream: boolean;
-  lastVerifiedAt: number | null;
-}
+export type Group = GroupOperations['groups'][number];
+export type { NativeFeature };
+export type NativeHealth = import('../contracts/admin').NativeHealth;
 export interface AccountLocation {
   enabled: boolean;
   source: 'proxy' | 'custom';
@@ -166,6 +154,7 @@ export interface ProxyStatus {
   error?: { code: string; message: string } | null;
 }
 export interface Operations extends NativeAffinitySettings {
+  requestBodyLimitMiB: ConnectionOperations['requestBodyLimitMiB'];
   modelMappings: ConnectionOperations['modelMappings'];
   responseBindings?: { persistent: true; bodiesStored: false } & (
     { count: number; bytes: number; maxBytes: number; ttlSeconds: number } | { error: string }
@@ -214,21 +203,8 @@ export class ApiError extends Error {
     this.name = 'ApiError';
   }
 }
-export interface AccountMetric extends Omit<UsageRanking, 'name' | 'id'> {
-  id: string | null;
-  succeeded: number;
-  failed: number;
-  successRate: number | null;
-  cachedInputTokens: number | null;
-  lastUsedAt?: number | null;
-}
-export interface AccountMetrics {
-  from: number;
-  to: number;
-  updatedAt: number;
-  accounts: AccountMetric[];
-  models: AccountMetric[];
-}
+export type AccountMetrics = import('../contracts/admin').AccountMetrics;
+export type AccountMetric = AccountMetrics['accounts'][number];
 export type { RequestContent } from '../contracts/admin';
 
 export interface Login {

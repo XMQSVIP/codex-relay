@@ -116,7 +116,9 @@ pub(crate) async fn run_profiled(
         .control
         .as_ref()
         .is_some_and(|control| !control.cache_reusable());
+    let replayable = reuse::has_replay_identity(request, output.items());
     let parked = can_keep_tools
+        && replayable
         && !history_changed
         && native_context.reusable()
         && !turn_ended
@@ -170,6 +172,7 @@ pub(crate) async fn run_profiled(
     if let Some(reuse) = &mut reuse {
         if summary.outcome == "completed"
             && request.reuse_allowed
+            && replayable
             && !history_changed
             && (!output.has_calls() || parked)
             && native_context.reusable()

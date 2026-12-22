@@ -35,7 +35,8 @@ def main():
         (root / "web/index.html").write_text("Isolated tool regression", encoding="utf-8")
         shutil.copyfile(ROOT / ".cache/launch-config.json", root / ".cache/launch-config.json")
         binary = root / "codex-relay.exe"
-        shutil.copyfile(args.relay_binary, binary)
+        # The temporary executable needs the source mode on macOS/Linux.
+        shutil.copy2(args.relay_binary, binary)
         env = {key: value for key, value in os.environ.items()
                if not key.upper().startswith(("CODEX_", "OPENAI_", "CHATGPT_", "ANTHROPIC_", "AZURE_OPENAI_"))}
         with (root / "service.log").open("wb") as log, httpx.Client(
@@ -64,7 +65,12 @@ def main():
                 account = post("/api/accounts", {"name":"Real tool regression", "nativeConfig":True})
                 revision = admin.get("/api/operations").json()["revision"]
                 post(f"/api/accounts/{account['id']}/route", {"revision":revision, "enabled":True})
-                key = post("/api/api-keys", {"name":"Isolated diagnostic", "groupId":"00000000-0000-0000-0000-000000000000"})["secret"]
+                ops = admin.get("/api/operations").json()
+                group = next(group["id"] for group in ops["groups"] if group["enabled"])
+                post(f"/api/accounts/{account['id']}/policy", {"revision": ops["revision"], "enabled": True,
+                     "groupIds": [group], "maxConcurrency": 1})
+                key = post("/api/api-keys", {"name":"Isolated diagnostic", "groupId":group,
+                           "models":[args.model], "maxConcurrency":1, "expiresInDays":1})["secret"]
                 headers = {"Authorization": f"Bearer {key}"}
                 marker = "BRIDGE_TOOL_ID_" + uuid.uuid4().hex
                 code = f'text("{marker}");'

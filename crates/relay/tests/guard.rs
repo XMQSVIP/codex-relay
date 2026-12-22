@@ -264,3 +264,20 @@ fn text_filter_preserves_native_message_cache_and_client_identifiers() {
     let added = filter.accept(events()[1].clone(), None).unwrap().unwrap();
     assert_eq!(added["item"]["id"], "m");
 }
+
+#[test]
+fn usage_filter_keeps_numeric_cache_reads_and_writes_only() {
+    let mut completed = events().pop().unwrap();
+    completed["response"]["usage"] = json!({
+        "input_tokens":1234,"output_tokens":18,"total_tokens":1252,
+        "input_tokens_details":{"cached_tokens":742,"cache_write_tokens":51,"untrusted":"private"}
+    });
+    let mut filter = TextEvents::default();
+    let clean = filter.accept(completed.clone(), None).unwrap().unwrap();
+    assert_eq!(
+        clean["response"]["usage"]["input_tokens_details"],
+        json!({"cached_tokens":742,"cache_write_tokens":51})
+    );
+    completed["response"]["usage"]["input_tokens_details"]["cache_write_tokens"] = json!("invalid");
+    assert!(TextEvents::default().accept(completed, None).is_err());
+}

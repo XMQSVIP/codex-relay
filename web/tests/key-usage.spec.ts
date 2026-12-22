@@ -1,8 +1,7 @@
 import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
 import { buildCodexConfig, keyModelChoices } from '../src/codexConfig';
-import type { ClientKey } from '../src/api';
-import { groupId, keyOperations, mockConsole, overview } from './fixtures';
+import { groupId, keyOperations, mockConsole, nativeCapabilities, overview } from './fixtures';
 
 const useKey = (page: Page, name = '开发客户端') => page.getByRole('button', { name: `使用密钥：${name}`, exact: true });
 const usage = (page: Page) => page.getByRole('dialog', { name: '使用密钥', exact: true });
@@ -36,12 +35,47 @@ test('TOML escapes credentials and preserves URL paths while removing trailing s
   expect(result).toContain('X-OpenAI-Actor-Authorization = "proxy-managed"');
   expect(result).toContain('[features]\nimage_generation = true\ngoals = true');
   expect(result).not.toContain('env_key');
+  expect(result).toContain('\ncli_auth_credentials_store = "ephemeral"\n');
+});
+
+test('relay-only startup defaults on, can be disabled and resets independently of transport', async ({ page }) => {
+  await clipboard(page);
+  const state = await mockConsole(page);
+  await page.goto('/?view=keys');
+  await useKey(page).click();
+  const fast = usage(page).getByRole('checkbox', { name: '加速新会话（中转专用）' });
+  const ws = usage(page).getByRole('checkbox', { name: '启用 WebSocket' });
+  await expect(fast).toBeChecked();
+  await expect(fast).toHaveAccessibleDescription(/整个客户端.*Git.*CODEX_HOME/);
+  const enabled = await config(page).inputValue();
+  const section = enabled.indexOf('[model_providers.OpenAI]');
+  expect(section).toBeGreaterThan(0);
+  expect(enabled.slice(0, section)).toContain('\ncli_auth_credentials_store = "ephemeral"\n');
+  expect(enabled.match(/cli_auth_credentials_store/g)).toHaveLength(1);
+  await fast.uncheck();
+  await expect(fast).toHaveAccessibleDescription(/还原.*cli_auth_credentials_store/);
+  const disabled = await config(page).inputValue();
+  expect(disabled).not.toContain('cli_auth_credentials_store');
+  expect(enabled.slice(section)).toBe(disabled.slice(disabled.indexOf('[model_providers.OpenAI]')));
+  await ws.check();
+  await expect(config(page)).toHaveValue(disabled.replace('supports_websockets = false', 'supports_websockets = true'));
+  await usage(page).getByRole('button', { name: '复制配置', exact: true }).click();
+  await expect(usage(page).getByRole('button', { name: '已复制配置', exact: true })).toBeEnabled();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(await config(page).inputValue());
+  await fast.check();
+  await expect(config(page)).toHaveValue(enabled.replace('supports_websockets = false', 'supports_websockets = true'));
+  await fast.uncheck();
+  await page.keyboard.press('Escape');
+  await useKey(page).click();
+  await expect(fast).toBeChecked();
+  await expect(config(page)).toHaveValue(enabled);
+  expect(state.writes).toEqual([]);
 });
 
 test('model defaults respect key scope, enabled groups and account routes', () => {
   const operations = keyOperations(overview().operations);
-  const key = { groupId, models: ['allowed-first', 'test-model'] } as ClientKey;
-  expect(keyModelChoices(key, operations)).toEqual({ choices: ['allowed-first', 'test-model'], preferred: 'test-model' });
+  const key = { groupId, models: ['allowed-first', 'test-model'], deniedModels: [] as string[] };
+  expect(keyModelChoices(key, operations)).toEqual({ audioModels: [], choices: ['allowed-first', 'test-model'], preferred: 'test-model' });
   key.models = ['test-model', 'gpt-6.1-sol'];
   expect(keyModelChoices(key, operations).preferred).toBe('gpt-6.1-sol');
   key.models = ['other'];
@@ -50,9 +84,35 @@ test('model defaults respect key scope, enabled groups and account routes', () =
   operations.accounts[0].enabled = false;
   operations.accounts[1].groupIds = ['another-group'];
   operations.accounts[2].model = 'chosen-route';
-  expect(keyModelChoices(key, operations)).toEqual({ choices: ['gpt-6.1-sol', 'chosen-route'], preferred: 'gpt-6.1-sol' });
+  expect(keyModelChoices(key, operations)).toEqual({ audioModels: [], choices: ['gpt-6.1-sol', 'chosen-route'], preferred: 'gpt-6.1-sol' });
+  operations.accounts[2].audioModels = ['gpt-6.3-astra','blocked'];
+  key.deniedModels = ['blocked'];
+  expect(keyModelChoices(key, operations).audioModels).toEqual(['gpt-6.3-astra']);
   operations.groups[0].enabled = false;
-  expect(keyModelChoices(key, operations)).toEqual({ choices: ['gpt-6.1-sol'], preferred: 'gpt-6.1-sol' });
+  expect(keyModelChoices(key, operations)).toEqual({ audioModels: [], choices: ['gpt-6.1-sol'], preferred: 'gpt-6.1-sol' });
+});
+
+test('audio suggestions resolve only one mapping regardless of rule order', async ({ page }) => {
+  const state = await mockConsole(page);
+  const ops = state.data.operations;
+  const caps = nativeCapabilities();
+  caps.models[0].id = 'audio';
+  ops.accounts[0].capabilities = caps;
+  const alias = { source: 'gpt-6.3-astra', target: 'text' };
+  const mapped = { source: 'text', target: 'audio' };
+  const key = state.keys[0];
+  for (const rules of [[alias, mapped], [mapped, alias]]) {
+    ops.modelMappings = rules;
+    expect(keyModelChoices(key, keyOperations(ops)).audioModels).toEqual(['audio', 'text']);
+  }
+  await page.goto('/?view=keys');
+  await useKey(page).click();
+  await usage(page).getByRole('button', { name: '选用支持音频的模型' }).click();
+  await expect(config(page)).toHaveValue(/^model_provider = "OpenAI"\nmodel = "audio"/);
+  ops.modelMappings = [{ source: 'audio', target: 'text' }, mapped];
+  expect(keyModelChoices(key, keyOperations(ops)).audioModels).toEqual(['text']);
+  key.deniedModels = ['audio'];
+  expect(keyModelChoices(key, keyOperations(ops)).audioModels).toEqual([]);
 });
 
 test('copies the selected key and current settings without writes or browser persistence', async ({ page }) => {

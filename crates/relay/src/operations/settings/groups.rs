@@ -8,6 +8,11 @@ impl Operations {
         if !valid_name(&input.name) {
             return Err(Error::new("INVALID_INPUT", "分组名称应为 1–60 个字符。"));
         }
+        let models = input.models.map(api_keys::normalize_models).transpose()?;
+        let denied_models = input
+            .denied_models
+            .map(api_keys::normalize_models)
+            .transpose()?;
         let mut inner = self.inner.lock().unwrap();
         let mut next = inner.settings.clone();
         if next
@@ -17,7 +22,14 @@ impl Operations {
         {
             return Err(Error::new("INVALID_INPUT", "分组名称已存在。"));
         }
+        let prior = next.groups.iter().find(|g| Some(g.id) == id);
         let group = Group {
+            models: models
+                .or_else(|| prior.map(|g| g.models.clone()))
+                .unwrap_or_default(),
+            denied_models: denied_models
+                .or_else(|| prior.map(|g| g.denied_models.clone()))
+                .unwrap_or_default(),
             id: id.unwrap_or_else(Uuid::new_v4),
             name: input.name.trim().into(),
             enabled: input.enabled,
@@ -105,7 +117,12 @@ impl Operations {
                     "账户归属已变化，请重新打开成员管理。",
                 ));
             }
-            Self::check_membership_change(&inner, account)?;
+            if account.deleting {
+                return Err(Error::new(
+                    "BUSY",
+                    &format!("账户“{}”正在删除，无法调整分组。", account.name),
+                ));
+            }
             if adding {
                 account.group_ids.push(group);
             } else {

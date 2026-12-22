@@ -2,13 +2,21 @@ import { AccountPolicyCells } from './AccountPolicyCells';
 import { accountGroupIds, availableAccountGroup } from './accountMembership';
 import { useToast } from './Toast';
 import { useEffect, useId, useRef, useState } from 'react';
-import { ChevronDown, LoaderCircle, Search, Settings2, ShieldCheck, Users } from 'lucide-react';
-import type { Account, AccountQuota, AccountOverview } from './api';
+import {
+  ChevronDown,
+  LoaderCircle,
+  Search,
+  Settings2,
+  ShieldCheck,
+  TriangleAlert,
+  Users,
+} from 'lucide-react';
+import type { AccountQuota, AccountOverview } from './api';
 import { CreateAccount } from './CreateAccount';
 import { DeleteAccount } from './DeleteAccount';
 import { AccountGrip, useAccountOrder } from './AccountOrder';
 import { useQueryState } from './navigation';
-import { accountStatus, hasCredentials, hasProcess } from './accountStatus';
+import { accountStatus, hasCredentials, hasProcess, isAccountAlert } from './accountStatus';
 import { AccountInsights, useAccountMetrics, timestamp } from './AccountInsights';
 import { TokenCount } from './TokenCount';
 import './account-management.css';
@@ -55,22 +63,7 @@ export function Accounts({
   const pool = data.accounts.filter((account) => account.source !== 'shared-desktop');
   const { sortedAccounts, move } = useAccountOrder(pool);
   const term = query.trim().toLocaleLowerCase();
-  const matchesFilter = (account: Account, value: string) => {
-    const policy = policies.get(account.id);
-    const category = accountStatus(
-      account,
-      policy,
-      availableAccountGroup(policy, data.operations.groups),
-    ).category;
-    return (
-      value === 'all' ||
-      category === value ||
-      (value === 'enabled' && category === 'available') ||
-      (value === 'running' && hasProcess(account)) ||
-      (value === 'unconfigured' && !policy?.route)
-    );
-  };
-  const visible = sortedAccounts.filter((account) => {
+  const scoped = sortedAccounts.filter((account) => {
     const policy = policies.get(account.id);
     const text = [
       account.name,
@@ -85,19 +78,47 @@ export function Accounts({
       .toLocaleLowerCase();
     return (
       (!term || text.includes(term)) &&
-      (!groupFilter || accountGroupIds(policy).includes(groupFilter)) &&
-      matchesFilter(account, filter)
+      (!groupFilter || accountGroupIds(policy).includes(groupFilter))
+    );
+  });
+  const statuses = new Map(
+    scoped.map((account) => {
+      const policy = policies.get(account.id);
+      return [
+        account.id,
+        accountStatus(account, policy, availableAccountGroup(policy, data.operations.groups)),
+      ];
+    }),
+  );
+  const alertCount = [...statuses.values()].filter(isAccountAlert).length;
+  const visible = scoped.filter((account) => {
+    const status = statuses.get(account.id)!;
+    return (
+      filter === 'all' ||
+      filter === status.category ||
+      (filter === 'alerts' && isAccountAlert(status)) ||
+      (filter === 'enabled' && status.category === 'available') ||
+      (filter === 'running' && hasProcess(account)) ||
+      (filter === 'unconfigured' && !policies.get(account.id)?.route)
     );
   });
   const metricsById = new Map(metrics.data?.accounts.map((row) => [row.id, row]));
   const quotaNow = useQuotaClock(visible.map((account) => policies.get(account.id)?.quota));
   const selectedIds = new Set(selected);
-  const selectedVisible = visible.filter((account) => selectedIds.has(account.id)).length;
+  const visibleIds = new Set(visible.map((account) => account.id));
+  const selectedVisible = selected.filter((id) => visibleIds.has(id));
+  // A recovering account can leave the filtered list between overview refreshes.
+  useEffect(() => {
+    if (selectedVisible.length !== selected.length) {
+      setSelected((ids) => ids.filter((id) => visibleIds.has(id)));
+    }
+  }, [selectedVisible.length, selected.length, visibleIds]);
   const selectAll = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (selectAll.current)
-      selectAll.current.indeterminate = selectedVisible > 0 && selectedVisible < visible.length;
-  }, [selectedVisible, visible.length]);
+      selectAll.current.indeterminate =
+        selectedVisible.length > 0 && selectedVisible.length < visible.length;
+  }, [selectedVisible.length, visible.length]);
   const busy = disabled || !!pending;
   useEffect(() => {
     if (location.hash.startsWith('#account-'))
@@ -156,6 +177,7 @@ export function Accounts({
             >
               {[
                 ['all', '全部状态'],
+                ['alerts', '异常账户'],
                 ['available', '可调度'],
                 ['limited', '暂时受限'],
                 ['pending', '待处理'],
@@ -187,7 +209,17 @@ export function Accounts({
               ))}
             </select>
           </label>
-          {!selected.length ? (
+          <button
+            type="button"
+            className="account-alert-filter"
+            aria-pressed={filter === 'alerts'}
+            disabled={alertCount === 0 && filter !== 'alerts'}
+            onClick={() => setFilter(filter === 'alerts' ? 'all' : 'alerts')}
+          >
+            <TriangleAlert size={15} aria-hidden="true" />
+            异常账户 <strong>{alertCount}</strong>
+          </button>
+          {!selectedVisible.length ? (
             <div className="account-list-count" role="status" aria-atomic="true">
               <span>显示 {visible.length} 个账户</span>
             </div>
@@ -196,7 +228,7 @@ export function Accounts({
             token={token}
             accounts={pool}
             operations={data.operations}
-            selected={selected}
+            selected={selectedVisible}
             clear={() => setSelected([])}
             reload={reload}
             disabled={busy || data.operations.draining}
@@ -253,7 +285,7 @@ export function Accounts({
                   type="checkbox"
                   aria-label="选择所有匹配账户"
                   disabled={!visible.length}
-                  checked={visible.length > 0 && selectedVisible === visible.length}
+                  checked={visible.length > 0 && selectedVisible.length === visible.length}
                   onChange={(event) => {
                     setSelected(event.target.checked ? visible.map((account) => account.id) : []);
                   }}
@@ -271,7 +303,10 @@ export function Accounts({
             <ul className="account-console-list">
               {visible.map((account, index) => {
                 const policy = policies.get(account.id);
-                const login = loginStatus(account, policy);
+                const status = statuses.get(account.id)!;
+                const login = loginStatus(account, policy, status);
+                const recoveryLimit =
+                  policy?.health?.state === 'available' ? policy.health.recoveryConcurrency : null;
                 const metric = metricsById.get(account.id);
                 const desktop = account.source === 'shared-desktop';
                 const ownPending = pending?.id === account.id ? pending.action : null;
@@ -374,6 +409,7 @@ export function Accounts({
 
                       <AccountPolicyCells
                         account={account}
+                        status={status}
                         policy={policy}
                         data={data}
                         prefix={prefix}
@@ -387,14 +423,16 @@ export function Accounts({
                           <>
                             <strong>
                               {policy.active}
-                              <span> / {policy.maxConcurrency}</span>
+                              <span> / {recoveryLimit ?? policy.maxConcurrency}</span>
                             </strong>
                             <p>
                               {policy.queued
                                 ? `${policy.queued} 个请求排队`
-                                : policy.active >= policy.maxConcurrency
-                                  ? '并发已满'
-                                  : '可调整上限'}
+                                : recoveryLimit != null
+                                  ? `恢复中，配置上限 ${policy.maxConcurrency}`
+                                  : policy.active >= policy.maxConcurrency
+                                    ? '并发已满'
+                                    : '可调整上限'}
                             </p>
                           </>
                         ) : (
@@ -459,6 +497,7 @@ export function Accounts({
                     {isExpanded ? (
                       <div id={`insights-${account.id}`}>
                         <AccountInsights
+                          status={status}
                           account={account}
                           policy={policy}
                           token={token}
@@ -475,8 +514,8 @@ export function Accounts({
             {!visible.length ? (
               <div className="account-no-results">
                 <Search size={24} aria-hidden="true" />
-                <h3>没有匹配的账户</h3>
-                <p>试试其他名称、邮箱或分组。</p>
+                <h3>{filter === 'alerts' ? '当前范围内没有异常账户' : '没有匹配的账户'}</h3>
+                {filter !== 'alerts' ? <p>试试其他名称、邮箱或分组。</p> : null}
                 <button
                   className="button secondary"
                   onClick={() => {

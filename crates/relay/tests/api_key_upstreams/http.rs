@@ -126,6 +126,37 @@ async fn sse_compact_and_image_multipart_are_forwarded() {
 }
 
 #[tokio::test]
+async fn direct_responses_reject_expanded_bodies_before_route_admission() {
+    let f = Fixture::new("http-sse").await;
+    let ops = &f.state.operations;
+    let calls_before = f.upstream.calls.lock().unwrap().len(); // activation reads /models
+    ops.set_request_body_limit(f.revision(), 1).unwrap();
+    let data = json!({"model":"test-model","input":"x".repeat(1024*1024)}).to_string();
+    let bytes = zstd::stream::encode_all(data.as_bytes(), 1).unwrap();
+    for path in ["/v1/responses", "/v1/responses/compact"] {
+        let response = f
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("host", "127.0.0.1:4317")
+                    .header("authorization", format!("Bearer {}", f.key))
+                    .header("content-type", "application/json")
+                    .header("content-encoding", "zstd")
+                    .body(Body::from(bytes.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    assert_eq!(f.upstream.calls.lock().unwrap().len(), calls_before);
+    assert_eq!(ops.snapshot()["active"], 0);
+}
+
+#[tokio::test]
 async fn direct_json_media_types_and_encodings_match_native_ingress_validation() {
     use std::io::Write;
     let f = Fixture::new("http-sse").await;
@@ -351,4 +382,174 @@ async fn schema_examples_are_not_capability_requests() {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response["error"]["code"], "CAPABILITY_UNAVAILABLE");
     }
+}
+
+#[tokio::test]
+async fn direct_audio_policy_applies_to_recordings_and_video_tool_results() {
+    let f = Fixture::new("http-sse").await;
+    let (status, _) = f
+        .admin(
+            &format!("/api/accounts/{}/features", f.account),
+            json!({"revision":f.revision(),"disabledFeatures":["audioInput"]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let audio = json!({"type":"input_audio","audio_url":"data:audio/wav;base64,AAAA"});
+    for item in [
+        json!({"role":"user","content":[audio]}),
+        json!({"type":"function_call_output","call_id":"v","output":[{"type":"input_image","image_url":"data:image/jpeg;base64,AAAA"},audio]}),
+        json!({"type":"custom_tool_call_output","call_id":"v","output":[audio]}),
+        json!({"type":"video_read_call_output","execution":"client","call_id":"v","status":"completed",
+            "output":{"audio":{"audio_url":audio["audio_url"],"start_seconds":0}}}),
+        json!({"role":"user","content":[{"type":"input_video_reference","execution":"server","file_id":"file-a"}]}),
+    ] {
+        let (status, response) = f
+            .json(
+                "/v1/responses",
+                json!({"model":"test-model","input":[item]}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response["error"]["code"], "CAPABILITY_UNAVAILABLE");
+    }
+    assert!(
+        f.upstream
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(path, _, _)| path.ends_with("/models"))
+    );
+    assert_eq!(f.state.operations.snapshot()["active"], 0);
+}
+
+#[tokio::test]
+async fn direct_json_reuses_original_wire_bytes_and_preserves_large_images_on_conversion() {
+    let image = format!("data:image/png;base64,{}", "QUJD".repeat(4096));
+    let audio = format!("data:audio/wav;base64,{}", "QUJD".repeat(4096));
+    let video = format!("data:video/mp4;base64,{}", "QUJD".repeat(4096));
+    let text = "测试正文".repeat(2048);
+    let content = json!([{"type":"input_image","image_url":image},{"type":"input_text","text":text},
+            {"type":"input_audio","audio_url":audio},{"type":"input_video","video_url":video}]);
+    let input = json!([{"role":"user","content":content}]);
+    let wire =
+        format!(" {{ \"model\" : \"test-model\", \"input\": {input}, \"vendor\": 1.2300 }}\n");
+    for mode in [
+        "original",
+        "compact",
+        "mapped",
+        "fast",
+        "websocket",
+        "fallback",
+    ] {
+        let ws = matches!(mode, "websocket" | "fallback");
+        let f = Fixture::new(if ws { "ws-first" } else { "http-sse" }).await;
+        if mode == "fallback" {
+            f.upstream.ws_status.store(404, Ordering::SeqCst);
+        }
+        if mode == "mapped" {
+            let (s,b)=f.admin("/api/settings/model-mappings",json!({"revision":f.revision(),"modelMappings":[{"source":"test-model","target":"alias"}]})).await;
+            assert_eq!(s, StatusCode::OK, "{b}");
+        }
+        if mode == "fast" {
+            let id = f
+                .state
+                .operations
+                .authenticate_api_key(&f.key)
+                .unwrap()
+                .key_id;
+            let (s, b) = f
+                .admin(
+                    &format!("/api/api-keys/{id}"),
+                    json!({"revision":1,"fastMode":true}),
+                )
+                .await;
+            assert_eq!(s, StatusCode::OK, "{b}");
+        }
+        let path = if mode == "compact" {
+            "/v1/responses/compact"
+        } else {
+            "/v1/responses"
+        };
+        let response = f
+            .request("POST", path, wire.clone(), "application/json")
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "{mode}");
+        let _ = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let calls = f.upstream.calls.lock().unwrap();
+        let mut sent = calls
+            .iter()
+            .filter(|(path, _, _)| !path.ends_with("/models"));
+        let (target, _, bytes) = sent.next().unwrap();
+        assert!(sent.next().is_none(), "duplicate submission for {mode}");
+        if matches!(mode, "original" | "compact" | "fallback") {
+            assert_eq!(&bytes[..], wire.as_bytes(), "wire bytes changed for {mode}");
+        }
+        let v: Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(
+            v["model"],
+            if mode == "mapped" {
+                "alias"
+            } else {
+                "test-model"
+            }
+        );
+        assert_eq!(v["input"], input, "{mode}");
+        assert_eq!(v["vendor"], 1.23);
+        if mode == "fast" {
+            assert_eq!(v["service_tier"], "priority");
+        }
+        if mode == "websocket" {
+            assert_eq!(target, "ws");
+            assert_eq!(v["type"], "response.create");
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_wire_expands_only_owned_file_ids_and_checks_the_media_policy() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let f = Fixture::new("http-sse").await;
+    let png = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFUlEQVR4nGNgYPhPIhrVMKph2GoAAJLb/wFh5Z4RAAAAAElFTkSuQmCC";
+    let mut data=b"--demo\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nvision\r\n--demo\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.png\"\r\nContent-Type: image/png\r\n\r\n".to_vec();
+    data.extend(STANDARD.decode(png).unwrap());
+    data.extend(b"\r\n--demo--\r\n");
+    let r = f
+        .request(
+            "POST",
+            "/v1/files",
+            data,
+            "multipart/form-data; boundary=demo",
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let meta: Value =
+        serde_json::from_slice(&to_bytes(r.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(meta["purpose"], "vision");
+    let body = json!({"model":"test-model","input":[{"role":"user","content":[{"type":"input_image","file_id":meta["id"]}]}]});
+    let (status, result) = f.json("/v1/responses", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let wire: Value =
+        serde_json::from_slice(&f.upstream.calls.lock().unwrap().last().unwrap().2).unwrap();
+    assert_eq!(
+        wire["input"][0]["content"][0],
+        json!({"type":"input_image","image_url":format!("data:image/png;base64,{png}")})
+    );
+    let (status, _) = f
+        .admin(
+            &format!("/api/accounts/{}/features", f.account),
+            json!({"revision":f.revision(),"disabledFeatures":["imageInput"]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, error) = f.json("/v1/responses", body.clone()).await;
+    assert_eq!(error["error"]["code"], "CAPABILITY_UNAVAILABLE");
+    let path = format!("/v1/files/{}", meta["id"].as_str().unwrap());
+    assert_eq!(
+        f.request("DELETE", &path, Body::empty(), "application/json")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(f.json("/v1/responses", body).await.0, StatusCode::NOT_FOUND);
 }

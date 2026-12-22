@@ -4,14 +4,14 @@ import { X } from 'lucide-react';
 import { ApiError } from './api';
 import type { ClientKey, Group } from './api';
 import { KeyFastMode } from './KeyFastMode';
-import { KeyModels, parseKeyModels } from './KeyModels';
+import { KeyModels, useModelLists } from './KeyModels';
 import './key-editor.css';
 
 export const validKeyConcurrency = (value: number) =>
   Number.isInteger(value) && value >= 0 && value <= 256;
 export type KeyEditValues = Pick<
   ClientKey,
-  'name' | 'groupId' | 'models' | 'maxConcurrency' | 'fastMode'
+  'name' | 'groupId' | 'models' | 'deniedModels' | 'maxConcurrency' | 'fastMode'
 >;
 
 export function KeyEditor({
@@ -22,7 +22,7 @@ export function KeyEditor({
   close,
 }: {
   value: ClientKey;
-  groups: Pick<Group, 'id' | 'name' | 'enabled'>[];
+  groups: Pick<Group, 'id' | 'name' | 'enabled' | 'models' | 'deniedModels'>[];
   disabled: boolean;
   save: (values: KeyEditValues) => Promise<void>;
   close: () => void;
@@ -34,8 +34,7 @@ export function KeyEditor({
   const [name, setName] = useState(value.name);
   const [groupId, setGroup] = useState(value.groupId);
   const [limit, setLimit] = useState(value.maxConcurrency);
-  const [modelText, setModelText] = useState(value.models.join('\n'));
-  const { models, error: modelError } = parseKeyModels(modelText);
+  const draft = useModelLists(value);
   const [fastMode, setFastMode] = useState(value.fastMode);
   const notify = useToast();
   const [conflict, setConflict] = useState(false);
@@ -50,14 +49,17 @@ export function KeyEditor({
     };
   }, []);
   const valid =
-    !modelError &&
+    draft.valid &&
     !!name.trim() &&
     [...name.trim()].length <= 60 &&
     !/[\u0000-\u001f\u007f]/.test(name) &&
     validKeyConcurrency(limit) &&
     groups.some((group) => group.id === groupId && (group.enabled || group.id === value.groupId));
-  const modelsChanged =
-    models.length !== value.models.length || models.some((model) => !value.models.includes(model));
+  const modelsChanged = (['models', 'deniedModels'] as const).some(
+    (field) =>
+      draft.values[field].length !== value[field].length ||
+      draft.values[field].some((model) => !value[field].includes(model)),
+  );
   const dirty =
     modelsChanged ||
     name.trim() !== value.name ||
@@ -73,7 +75,7 @@ export function KeyEditor({
     submitting.current = true;
     setPending(true);
     try {
-      await save({ name: name.trim(), groupId, models, maxConcurrency: limit, fastMode });
+      await save({ name: name.trim(), groupId, ...draft.values, maxConcurrency: limit, fastMode });
       dismiss();
     } catch (cause) {
       notify(
@@ -184,9 +186,8 @@ export function KeyEditor({
           </div>
           <KeyModels
             id={`${id}-models`}
-            value={modelText}
-            error={modelError}
-            onChange={setModelText}
+            draft={draft}
+            group={groups.find((item) => item.id === groupId)}
             disabled={pending}
           />
           <KeyFastMode value={fastMode} disabled={pending} onChange={setFastMode} />

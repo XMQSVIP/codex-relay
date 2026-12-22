@@ -4,7 +4,7 @@ import { api, type CreatedClientKey, type KeyOperations } from './api';
 import { useToast } from './Toast';
 import { validKeyConcurrency } from './KeyEditor';
 import { KeyFastMode } from './KeyFastMode';
-import { KeyModels, parseKeyModels } from './KeyModels';
+import { KeyModels, useModelLists } from './KeyModels';
 
 // Remains mounted so canceling or refreshing the list preserves the draft.
 export function CreateKeyDialog({
@@ -33,16 +33,15 @@ export function CreateKeyDialog({
   const notify = useToast();
   const [name, setName] = useState('');
   const [group, setGroup] = useState(() => new URLSearchParams(location.search).get('group') ?? '');
-  const [models, setModels] = useState('');
+  const draft = useModelLists();
   const [maxConcurrency, setMaxConcurrency] = useState(0);
   const [fastMode, setFastMode] = useState(false);
   const availableGroups = groups.filter((item) => item.enabled);
   const selectedGroup = group || availableGroups[0]?.id || '';
-  const { models: modelList, error: modelError } = parseKeyModels(models);
   const valid =
     name.trim().length > 0 &&
     availableGroups.some((item) => item.id === selectedGroup) &&
-    !modelError &&
+    draft.valid &&
     validKeyConcurrency(maxConcurrency);
   const create = async () => {
     if (!valid || busy) return;
@@ -51,14 +50,14 @@ export function CreateKeyDialog({
       const result = await api<CreatedClientKey>(token, '/api-keys', {
         name: name.trim(),
         groupId: selectedGroup,
-        models: modelList,
+        ...draft.values,
         maxConcurrency,
         fastMode,
       });
       createDialog.current?.close();
       onCreated(result);
       setName('');
-      setModels('');
+      draft.clear();
       setGroup('');
       setMaxConcurrency(0);
       setFastMode(false);
@@ -85,7 +84,7 @@ export function CreateKeyDialog({
       <div className="section-heading">
         <div>
           <h2 id="create-key-heading">创建 API Key</h2>
-          <p id="create-key-description">分配分组与调用权限，新密钥长期有效。</p>
+          <p id="create-key-description">新密钥长期有效，可随时暂停或删除。</p>
         </div>
         <button
           type="button"
@@ -99,6 +98,7 @@ export function CreateKeyDialog({
       </div>
       <div className="dialog-body">
         <form
+          id="create-key-form"
           className="key-form"
           aria-busy={creating}
           onSubmit={(e) => {
@@ -106,75 +106,86 @@ export function CreateKeyDialog({
             void create();
           }}
         >
-          <label htmlFor="key-name">密钥名称</label>
-          <input
-            id="key-name"
-            ref={nameInput}
-            required
-            maxLength={60}
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="例如：开发客户端"
-            disabled={busy}
-          />
-          <label htmlFor="key-group">授权分组</label>
-          <select
-            id="key-group"
-            value={selectedGroup}
-            onChange={(e) => setGroup(e.target.value)}
-            disabled={busy || !availableGroups.length}
-          >
-            {!availableGroups.length ? (
-              <option value="">请先启用一个分组</option>
-            ) : (
-              availableGroups.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.name}
-                </option>
-              ))
-            )}
-          </select>
+          <div className="key-create-fields">
+            <div className="key-edit-field">
+              <label htmlFor="key-name">密钥名称</label>
+              <input
+                id="key-name"
+                ref={nameInput}
+                required
+                maxLength={60}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="例如：开发客户端"
+                disabled={busy}
+              />
+            </div>
+            <div className="key-edit-field">
+              <label htmlFor="key-group">授权分组</label>
+              <select
+                id="key-group"
+                value={selectedGroup}
+                onChange={(e) => setGroup(e.target.value)}
+                disabled={busy || !availableGroups.length}
+              >
+                {!availableGroups.length ? (
+                  <option value="">请先启用一个分组</option>
+                ) : (
+                  availableGroups.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.name}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+            <div className="key-edit-field">
+              <label htmlFor="key-concurrency">调用方并发上限</label>
+              <input
+                id="key-concurrency"
+                type="number"
+                min={0}
+                max={256}
+                step={1}
+                required
+                value={Number.isNaN(maxConcurrency) ? '' : maxConcurrency}
+                onChange={(e) => setMaxConcurrency(e.target.valueAsNumber)}
+                aria-invalid={!validKeyConcurrency(maxConcurrency)}
+                aria-describedby="key-concurrency-help"
+                disabled={busy}
+              />
+            </div>
+            <p id="key-concurrency-help" className="helper">
+              并发按密钥独立计数，0 表示不单独限制，最高
+              256。超限后进入有界等待队列，实际并发仍受服务和实例容量限制。
+            </p>
+          </div>
           <KeyModels
             id="key-models"
-            value={models}
-            error={modelError}
-            onChange={setModels}
+            draft={draft}
+            group={groups.find((item) => item.id === selectedGroup)}
             disabled={busy}
           />
-          <p className="helper">新密钥长期有效，可随时暂停或删除。</p>
           <KeyFastMode value={fastMode} disabled={busy} onChange={setFastMode} />
-          <label htmlFor="key-concurrency">调用方并发上限</label>
-          <input
-            id="key-concurrency"
-            type="number"
-            min={0}
-            max={256}
-            step={1}
-            required
-            value={Number.isNaN(maxConcurrency) ? '' : maxConcurrency}
-            onChange={(e) => setMaxConcurrency(e.target.valueAsNumber)}
-            aria-invalid={!validKeyConcurrency(maxConcurrency)}
-            aria-describedby="key-concurrency-help"
-            disabled={busy}
-          />
-          <p id="key-concurrency-help" className="helper">
-            0 表示不单独限制，最高 256。达到上限后进入有界等待队列；不同 Key
-            独立计数；实际执行仍受服务总容量和实例容量约束。
-          </p>
-          <div className="key-dialog-actions">
-            <button
-              type="button"
-              className="button secondary"
-              disabled={creating}
-              onClick={() => createDialog.current?.close()}
-            >
-              取消
-            </button>
-            <button className="button primary" disabled={!valid || busy || !ready}>
-              {creating ? '正在创建…' : '创建密钥'}
-            </button>
-          </div>
         </form>
+      </div>
+      <div className="key-dialog-actions">
+        <button
+          type="button"
+          className="button secondary"
+          disabled={creating}
+          onClick={() => createDialog.current?.close()}
+        >
+          取消
+        </button>
+        <button
+          type="submit"
+          form="create-key-form"
+          className="button primary"
+          disabled={!valid || busy || !ready}
+        >
+          {creating ? '正在创建…' : '创建密钥'}
+        </button>
       </div>
     </dialog>
   );

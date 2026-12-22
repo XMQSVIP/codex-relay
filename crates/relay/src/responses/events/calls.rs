@@ -24,16 +24,15 @@ impl Output {
         let native_name = raw["name"].as_str().ok_or_else(protocol)?;
         let native_custom = kind == "custom_tool_call";
         let original_namespace = raw["namespace"].as_str();
-        let (namespace, name) =
-            tool_catalog::output_identity(&r.tools, original_namespace, native_name).ok_or_else(
-                || {
-                    tool_catalog::scope_error(
-                        "模型调用了未注册的客户端函数。",
-                        original_namespace,
-                        native_name,
-                    )
-                },
-            )?;
+        let (namespace, name) = r
+            .output_tool_identity(original_namespace, native_name)
+            .ok_or_else(|| {
+                tool_catalog::scope_error(
+                    "模型调用了未注册的客户端函数。",
+                    original_namespace,
+                    native_name,
+                )
+            })?;
         let namespace = namespace.as_deref();
         let name = name.as_str();
         let custom = r.is_custom_tool(namespace, name);
@@ -56,7 +55,7 @@ impl Output {
                 .filter_map(client_actions::definition)
                 .find(|a| a.name == name)
         {
-            let mut item = action.output(call, args)?;
+            let mut item = action.output(call, args, r)?;
             if raw["status"] == "incomplete" {
                 return Err(protocol());
             }
@@ -65,7 +64,9 @@ impl Output {
             self.bytes += args.len();
             self.calls = true;
             let mut started = item.clone();
-            started["status"] = json!("in_progress");
+            if started.get("status").is_some() {
+                started["status"] = json!("in_progress");
+            }
             out.push(self.event(
                 json!({"type":"response.output_item.added","output_index":i,"item":started}),
             ));
@@ -111,6 +112,7 @@ impl Output {
         // even though dynamic registration uses a function envelope.
         // Freeform input must not be parsed as JSON or executed here.
         let payload = if native_custom {
+            self.raw_custom_call = true;
             args.to_owned()
         } else if custom {
             let value: Value = serde_json::from_str(args).map_err(|_| protocol())?;

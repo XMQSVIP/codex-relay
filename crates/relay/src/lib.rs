@@ -2,6 +2,7 @@ pub mod account_location;
 pub mod admin;
 mod admin_access;
 pub mod app_server_proxy;
+mod attachments;
 pub mod backend;
 mod capability_probe;
 pub mod client_api;

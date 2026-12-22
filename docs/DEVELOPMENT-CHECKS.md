@@ -12,6 +12,7 @@
 | `pnpm check:quick:web` | 前端日常入口：浏览器并发策略测试、前端格式和源码/测试类型；不启动浏览器 |
 | `pnpm check:quick` | 依次执行上述两个快速入口，适合前后端同时修改 |
 | `pnpm check` | 完整检查入口，依次运行后端、真实接口契约和前端完整检查，任一步失败即退出；不作为日常收尾的默认命令 |
+| `pnpm quality:review` | [八维质量审查](QUALITY-REVIEW.md)，独立收集三套完整检查与六项本地合成测量的日志，核对关键用例并生成 JSON 报告 |
 | `pnpm check:rust` | 内存检查入口的 Node 测试、`cargo fmt --check`、所有 target 的严格 Clippy、默认 Rust 单元/集成/文档测试 |
 | `pnpm test:contracts` | 在隔离数据目录中通过真实 Rust 管理路由生成响应，按前端契约校验 |
 | `pnpm check:web` | 已纳入文件的格式、前端源码和测试的 TypeScript 检查、Vite 生产构建、完整 Playwright 测试 |
@@ -46,6 +47,21 @@ node scripts/cargo-with-memory.mjs test --locked --lib operations::
 ```
 
 不需要同时重跑完整浏览器套件。性能优化另跑与目标相关的性能基准，不以功能测试代替性能测量。需要 Clippy 时按目标运行，例如 `node scripts/cargo-with-memory.mjs clippy --locked --lib --test queue -- -D warnings`；所有 target 的 lint 保留在完整后端检查及 CI 中。
+
+用相同的 1、16、64 MiB 输入分别测量纯直连和混合分组的请求准备耗时。两条路径都校验排队字节数，混合分组保留原生续聊预解析。单独启动测试进程便于用系统工具记录各自峰值内存。批量操作基准比较 32 个账户、66 次版本读取的耗时，排除配置写入和进程启动。
+
+```sh
+node scripts/cargo-with-memory.mjs test --locked --lib upstream::dispatch::tests::measure_direct_preview -- --ignored --exact --nocapture
+node scripts/cargo-with-memory.mjs test --locked --lib upstream::dispatch::tests::measure_mixed_preview -- --ignored --exact --nocapture
+node scripts/cargo-with-memory.mjs test --locked --lib operations::batch::tests::measure_batch_revision_reads -- --ignored --exact --nocapture
+```
+
+分别运行以下用例可用系统工具对比单路和四路并发各发送 10 张合成 PNG 的峰值内存。上游在全部请求同时到达后才回复，单进程同时包含测试客户端、中转、保留请求正文的模拟上游，不涉及原生解码和真实推理。
+
+```sh
+node scripts/cargo-with-memory.mjs test --locked --test api_key_upstreams delivery::measure_one_ten_image_turn -- --ignored --exact --nocapture
+node scripts/cargo-with-memory.mjs test --locked --test api_key_upstreams delivery::measure_four_ten_image_turns -- --ignored --exact --nocapture
+```
 
 默认 `dev` 和继承它的 `test` 构建只生成本项目的行号调试信息，依赖不生成完整调试信息；保留调试断言与溢出检查。这样减少 Windows PDB 和链接成本，不改变 release 配置。需要完整断点与变量调试时运行：
 
@@ -140,13 +156,31 @@ python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe
 python scripts/probe_native_history_capabilities.py
 python scripts/probe_native_live_settings.py
 python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --explicit-compact-only
+# 十轮纯文本，检查模型侧工具目录、环境、逐轮历史、请求次数及用量
+python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --desktop-cache-only --desktop-case long_text
+# 在隔离实例检查 Astra 映射到 Sol 时的能力目录、密钥授权及音频拦截，取消映射后复验原音频
+python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --mapped-media-only
+# 需要当前安装的 GPT-6.3 Astra 声明 audio，验证本地录音、视频工具画面和音轨、回调与后续两轮历史，并检查模型侧只有一份工具目录和环境上下文
+python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --desktop-cache-only --desktop-case media
+# 原生 video_read 的 HTTP、SSE 与 WebSocket 往返，验证元数据、片段、错误恢复和上游传输
+python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --video-read-only
+# 检查临时附件归属、追加媒体、动态工具、会话内分支、队列、目标与审查
+python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --native-session-only
 # 仅在当前安装的模型目录提供 GPT-6.3 Astra 和 persistent 时执行
 python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --desktop-cache-only --desktop-case persistent
 python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --thread-reclamation-only
 python scripts/probe_native_memory_compaction.py
 ```
 
+管理台可用 `pnpm test:web account-test-chat.spec.ts key-usage.spec.ts` 检查附件、历史和音频选型。设置 `BRIDGE_TEST_VIDEO` 为本地带音轨的短 H.264 MP4 路径可运行浏览器视频转换用例，测试使用模拟 API。
+
 macOS/Linux 将 `--binary` 改为实际二进制路径，例如 `target/debug/codex-relay`。矩阵脚本可通过 `--cases` 筛选文本、工具、推理内容、参数恢复和逻辑身份用例；`--thread-reclamation-only` 调用 `scripts/test_native_thread_reclamation.py` 辅助模块，验证线程及增量字节预算、热点保留和目录轮换，辅助模块不单独运行。线程关闭确认与分页异常由 `rpc::reclamation::` 库测试覆盖。场景边界详见 [Responses 原生验收](RESPONSES.md#原生传输与兼容范围)。列出脚本或浏览器测试清单不代表已执行验收。
+
+客户端新会话回归使用 `python3 scripts/test_account_concurrency.py --binary target/release/codex-relay --client-startup-only`。需要已安装的官方 app-server、安装记录、Node 和项目依赖。测试使用管理台生成的 TOML 和本地模拟服务，在空登录目录、有合成登录的目录下分别比较 HTTP 与 WebSocket 启用加速前后的署名设置查询次数，并检查没有创建或改写登录文件、没有重放模型请求。输出的耗时仅供本机比较。
+
+工具目录重发可用矩阵脚本的 `--cases repeated_catalog repeated_tool_catalog` 单独检查。它核对多轮对话与工具续接时模型收到的目录份数、线程复用和结果顺序。
+
+百并发验收运行 `python3 scripts/test_account_concurrency.py --binary target/release/codex-relay --capacity`。使用 10 个隔离的合成账户和本地模拟上游，全部 100 个请求同时在途后再放行响应。检查每个请求仅到达一次、逐条回答对应、每账户占用及结束后的活动数和排队数。结果中的 `total_including_barrier_ms` 包含等待全部请求就绪的时间，`delivery_after_release_ms` 从统一放行开始计时，两者都不能作为真实模型首响。
 
 原生固定提示回归通过本机 app-server 和模拟上游捕获两轮独立的 JSON 请求，核对顶层 `instructions` 在初始 developer 上下文只出现一次、当前快照在后、原生线程独立。供应商实际缓存命中需看真实用量。安装 [SDK 测试依赖](RESPONSES-COMPATIBILITY.md) 后，可在 macOS/Linux 运行：
 
@@ -159,11 +193,11 @@ python scripts/test_responses_sdk.py --model-host 127.0.0.1 --relay-binary targe
 
 ## 请求原文调试
 
-在管理台「系统设置 → 环境与诊断 → 请求原文调试」开启后，新请求的正文及响应内容会随请求记录保存，在「请求详情 → 请求与响应内容」查看或复制。HTTP 保留接收的正文，SSE 保留事件流；Responses WebSocket 和原生 WebSocket 以逐行 JSON 保存消息（不保留原 JSON 的空白排版）。不采集 HTTP 认证请求头。记录的是客户端与中转之间的内容，不是原生进程内部的上游抓包。
+在管理台「系统设置 → 环境与诊断 → 请求原文调试」开启后，新请求的正文及响应内容会随请求记录保存，在「请求详情 → 请求与响应内容」查看或复制。HTTP 保留接收的正文，SSE 保留事件流；Responses WebSocket 和原生 WebSocket 以逐行 JSON 保存消息（不保证保留原 JSON 的空白排版）。不采集 HTTP 认证请求头。记录的是客户端与中转之间的内容，不是原生进程内部的上游抓包。
 
-每个请求的请求侧、响应侧分别最多保存 32 MiB；截断及未收完整会在详情标注，二进制内容以 Base64 展示。采集不会等响应完整后再交付流式内容，原文在响应结束或中断后落库。开启前已开始的请求不补录，已完成且未保存原文的请求无法恢复。
+每个请求的请求侧、响应侧分别最多保存 32 MiB；截断及未收完整会在详情标注，二进制内容以 Base64 展示。采集不会等响应完整后再交付流式内容，原文在响应结束或中断后分块写入当前服务连接的 SQLite 临时表，数据量大时可使用系统临时目录。请求记录主表只保存调试元数据。查看详情时再读取原文，二进制按需转为 Base64。开启前已开始的请求不补录，已完成且未保存原文的请求无法恢复。
 
-关闭开关立即清空数据库中的请求与响应内容，保留统计记录；在途的旧采集任务失效，即使重新开启也不会写回。重启服务默认关闭调试并清除之前保存的调试原文。此清空是数据库逻辑删除，不代表对磁盘、SQLite WAL 或外部备份进行安全擦除。原文可能包含对话、工具参数及附件，排查完成后关闭即可。
+关闭开关立即清空数据库中的请求与响应内容，保留统计记录；在途的旧采集任务失效，即使重新开启也不会写回。重启服务默认关闭调试并清除之前保存的调试原文。删除请求记录时同步删除对应的临时正文。清空属于逻辑删除，无法保证安全擦除磁盘、临时文件、SQLite WAL 或外部备份。原文可能包含对话、工具参数及附件，排查完成后关闭即可。
 
 接口为 `GET /api/settings/debug` 和 `POST /api/settings/debug`，写入参数为 `{ "enabled": true, "revision": 0 }`（revision 使用读取返回值），复用管理接口认证。不开启调试时沿用原有的失败诊断摘要。
 

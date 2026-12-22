@@ -287,13 +287,101 @@ fn quota_score(inner: &Inner, account: &AccountPolicy, now: u64) -> f64 {
                 .iter()
                 .filter(|w| w.bucket == "codex" && w.resets_at.is_none_or(|at| at > now))
                 .filter_map(|w| {
-                    w.used_percent
-                        .filter(|n| n.is_finite())
-                        .map(|used| 1.0 - used.clamp(0.0, 100.0) / 100.0)
+                    w.used_percent.filter(|n| n.is_finite()).map(|used| {
+                        let left = 1.0 - used.clamp(0.0, 100.0) / 100.0;
+                        // Favor a nearly resetting window, never spend against
+                        // an exhausted one or bypass the more restrictive bucket.
+                        if left == 0.0 || w.reached {
+                            return 0.0;
+                        }
+                        let Some((reset, minutes)) =
+                            w.resets_at.zip(w.duration_mins).filter(|(_, m)| *m > 0)
+                        else {
+                            return left;
+                        };
+                        let horizon = (minutes as f64 * 6000.0).min(3_600_000.0);
+                        let urgency = (1.0 - reset.saturating_sub(now) as f64 / horizon).max(0.0);
+                        (left + urgency * left.min(0.20)).min(1.0)
+                    })
                 })
                 .min_by(f64::total_cmp)
         })
         .unwrap_or(0.5)
+}
+
+fn components(
+    inner: &Inner,
+    account: &AccountPolicy,
+    metrics: Option<&Metrics>,
+    latency: f64,
+    now: Instant,
+) -> Components {
+    let limit = super::rate_limit::current(inner, account)
+        .and_then(|r| r.recovery_limit(account.max_concurrency))
+        .unwrap_or(account.max_concurrency);
+    Components {
+        load: (1.0
+            - Operations::active_count(inner, Some(account.id), None) as f64
+                / f64::from(limit.max(1)))
+        .clamp(0.0, 1.0),
+        quota: quota_score(inner, account, crate::now_ms()),
+        health: metrics.map_or(0.9, |m| m.health(now)),
+        latency,
+    }
+}
+
+// A snapshot has no request-specific latency cohort, so use neutral latency.
+pub(super) fn reference_score(inner: &Inner, account: &AccountPolicy) -> Option<f64> {
+    let key = MetricKey::new(account, &RoutingRequest::default())?.account_key();
+    Some(
+        components(
+            inner,
+            account,
+            inner.runtime.scheduling.metrics.get(&key),
+            0.5,
+            Instant::now(),
+        )
+        .score(),
+    )
+}
+
+/// Only the request's own native binding can defer an otherwise ready route.
+/// The group candidates already passed membership, enablement and feature checks.
+pub(super) fn busy_home(
+    inner: &Inner,
+    candidates: &[&AccountPolicy],
+    access: &ClientAccess,
+    request: &RoutingRequest,
+    alternative: &AccountPolicy,
+) -> bool {
+    let Some(digest) = request
+        .soft_affinity
+        .filter(|_| crate::native_cache::enabled())
+    else {
+        return false;
+    };
+    let key = AffinityKey::new(access, &request.model, digest);
+    let Some(entry) = inner.runtime.scheduling.affinities.get(&key) else {
+        return false;
+    };
+    if entry.account == alternative.id || entry.ambiguous || entry.expires <= Instant::now() {
+        return false;
+    }
+    let Some(home) = candidates.iter().copied().find(|a| a.id == entry.account) else {
+        return false;
+    };
+    // Maintenance, route changes, cooldown, quota and a worse capability
+    // tier must never delay spillover, even when the account is also full.
+    !inner.proxy_changes.contains_key(&home.id)
+        && !inner
+            .active
+            .values()
+            .any(|a| a.limited && a.account == Some(home.id) && a.exclusive)
+        && Operations::active_count(inner, Some(home.id), None) >= home.max_concurrency as usize
+        && affinity_current(inner, access, entry)
+        && runtime::available(inner, home, Some(&request.model))
+        && runtime::capability_rank(inner, home, request)
+            <= runtime::capability_rank(inner, alternative, request)
 }
 
 /// `available` is already in round-robin order and has passed all hard filters.
@@ -331,17 +419,10 @@ pub(super) fn choose(
             let metrics = MetricKey::new(a, request).and_then(|key| state.metrics.get(&key));
             let account_metrics =
                 MetricKey::new(a, request).and_then(|key| state.metrics.get(&key.account_key()));
-            let components = Components {
-                load: (1.0
-                    - Operations::active_count(inner, Some(a.id), None) as f64
-                        / f64::from(a.max_concurrency.max(1)))
-                .clamp(0.0, 1.0),
-                quota: quota_score(inner, a, crate::now_ms()),
-                health: account_metrics.map_or(0.9, |m| m.health(now)),
-                latency: median
-                    .zip(metrics.and_then(|m| m.latency(now)))
-                    .map_or(0.5, |(median, value)| median / (median + value).max(1.0)),
-            };
+            let latency = median
+                .zip(metrics.and_then(|m| m.latency(now)))
+                .map_or(0.5, |(median, value)| median / (median + value).max(1.0));
+            let components = components(inner, a, account_metrics, latency, now);
             (
                 *a,
                 components,
@@ -541,6 +622,9 @@ pub(super) fn finished(
                 | "BACKEND_SPAWN"
                 | "STREAM_EVENTS_LOST"
                 | "UPSTREAM_AUTH_FAILED"
+                | "UPSTREAM_ACCOUNT_DISABLED"
+                | "OAUTH_TOKEN_EXPIRED"
+                | "OAUTH_NOT_SIGNED_IN"
                 | "UPSTREAM_RATE_LIMITED"
                 | "UPSTREAM_QUOTA_EXHAUSTED"
                 | "UPSTREAM_REQUEST_FAILED"

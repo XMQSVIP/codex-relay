@@ -52,6 +52,7 @@ impl Operations {
                 );
             }
             ConsoleView::Keys => {
+                snapshot["modelMappings"] = json!(inner.settings.model_mappings);
                 snapshot["groups"] = json!(inner.settings.groups);
                 snapshot["accounts"] = Value::Array(
                     inner
@@ -61,7 +62,9 @@ impl Operations {
                         .map(|a| {
                             json!({
                                 "groupIds":a.group_ids,"enabled":a.enabled,"deleting":a.deleting,
-                                "model":a.route.as_ref().map(|route| &route.model)
+                                "model":a.route.as_ref().map(|route| &route.model),
+                                "audioModels":a.route.as_ref().and_then(|route|inner.runtime.catalogs.get(&a.id).filter(|c|!c.is_stale() && c.provider==runtime::fingerprint(route) && !a.disabled_features.contains(&crate::operations::Feature::AudioInput)))
+                                    .map(|c|c.models.iter().filter(|m|m["inputModalities"].as_array().is_some_and(|m|m.iter().any(|v|v=="audio"))).filter_map(|m|m["id"].as_str()).collect::<Vec<_>>()).unwrap_or_default()
                             })
                         })
                         .collect(),
@@ -112,7 +115,9 @@ impl Operations {
         snapshot["queueLimit"] = settings.queue_limit.into();
         snapshot["queueTimeoutSeconds"] = settings.queue_timeout_seconds.into();
         snapshot["nativeAffinityTtlHours"] = settings.native_affinity_ttl_hours.into();
+        snapshot["nativeAffinityWaitSeconds"] = settings.native_affinity_wait_seconds.into();
         snapshot["active"] = Self::active_count(inner, None, None).into();
+        snapshot["requestBodyLimitMiB"] = settings.request_body_limit_mib.into();
         snapshot["retentionDays"] = settings.retention_days.into();
     }
 

@@ -153,6 +153,12 @@ impl Operations {
             account.location = config;
         }
         Self::save(&mut inner, next, revision)?;
+        // Mark the admitted generation even if the proxy later switches back.
+        if proxy_changed {
+            for active in inner.active.values_mut().filter(|a| a.account == Some(id)) {
+                active.stale_proxy = true;
+            }
+        }
         self.locations.invalidate(id, proxy_changed);
         let generation = inner.settings.revision;
         inner.proxy_changes.insert(

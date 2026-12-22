@@ -109,6 +109,9 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Test the quality review runner
+        run: pnpm test:quality-review
+
       - name: Install test browser
         run: pnpm --filter @codex-relay/console exec playwright install --with-deps chromium
 

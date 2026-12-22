@@ -134,6 +134,7 @@ async fn unrestricted_client_models_do_not_require_per_model_configuration() {
         .unwrap();
     let key = ops
         .create_api_key(ApiKeyCreate {
+            denied_models: vec![],
             fast_mode: false,
             name: "unrestricted".into(),
             group_id: DEFAULT_GROUP,

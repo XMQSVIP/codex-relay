@@ -138,9 +138,7 @@ pub(super) async fn read_with_credential(
     rpc: &Rpc,
     cwd: &Path,
 ) -> Result<(Provider, Value, Option<crate::oauth::Credential>)> {
-    let mut config = rpc
-        .request("config/read", json!({"cwd":cwd,"includeLayers":false}))
-        .await?;
+    let mut config = rpc.provider_config(cwd).await?;
     let snapshot = config["config"].clone();
     let id = config["config"]["model_provider"]
         .as_str()

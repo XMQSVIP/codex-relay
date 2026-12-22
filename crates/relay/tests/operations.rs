@@ -51,33 +51,55 @@ fn model_mappings_validate_before_saving_and_survive_restart() {
 }
 
 #[test]
+fn request_body_limit_persists_and_rejects_stale_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let ops = Operations::open(dir.path()).unwrap();
+    assert_eq!(ops.snapshot()["requestBodyLimitMiB"], 128);
+    let rev = revision(&ops);
+    ops.set_request_body_limit(rev, 192).unwrap();
+    assert_eq!(
+        ops.set_request_body_limit(rev, 0).unwrap_err().code,
+        "CONFIG_CONFLICT"
+    );
+    drop(ops);
+    let ops = Operations::open(dir.path()).unwrap();
+    assert_eq!(ops.snapshot()["requestBodyLimitMiB"], 192);
+    ops.set_request_body_limit(revision(&ops), 0).unwrap();
+    drop(ops);
+    let ops = Operations::open(dir.path()).unwrap();
+    assert_eq!(ops.snapshot()["requestBodyLimitMiB"], 0);
+}
+
+#[test]
 fn native_affinity_setting_validates_revisions_and_survives_restart() {
     let dir = tempfile::tempdir().unwrap();
     let ops = Operations::open(dir.path()).unwrap();
     assert_eq!(ops.snapshot()["nativeAffinityTtlHours"], 24);
+    assert_eq!(ops.snapshot()["nativeAffinityWaitSeconds"], 5);
     let original = revision(&ops);
-    for minutes in [0, 721, u32::MAX] {
+    for (hours, seconds) in [(0, 5), (721, 5), (u32::MAX, 5), (30, 301), (30, u32::MAX)] {
         assert_eq!(
-            ops.set_native_affinity_ttl(original, minutes)
+            ops.set_native_affinity(original, hours, seconds)
                 .unwrap_err()
                 .code,
             "INVALID_INPUT"
         );
         assert_eq!(revision(&ops), original);
     }
-    ops.set_native_affinity_ttl(original, 30).unwrap();
+    ops.set_native_affinity(original, 30, 7).unwrap();
     assert_eq!(
-        ops.set_native_affinity_ttl(original, 720).unwrap_err().code,
+        ops.set_native_affinity(original, 720, 0).unwrap_err().code,
         "CONFIG_CONFLICT"
     );
-    assert_eq!(ops.snapshot()["nativeAffinityTtlHours"], 30);
     drop(ops);
     let ops = Operations::open(dir.path()).unwrap();
     assert_eq!(ops.snapshot()["nativeAffinityTtlHours"], 30);
-    for minutes in [1, 720, 24] {
-        ops.set_native_affinity_ttl(revision(&ops), minutes)
+    assert_eq!(ops.snapshot()["nativeAffinityWaitSeconds"], 7);
+    for (hours, seconds) in [(1, 0), (720, 300), (24, 5)] {
+        ops.set_native_affinity(revision(&ops), hours, seconds)
             .unwrap();
-        assert_eq!(ops.snapshot()["nativeAffinityTtlHours"], minutes);
+        assert_eq!(ops.snapshot()["nativeAffinityTtlHours"], hours);
+        assert_eq!(ops.snapshot()["nativeAffinityWaitSeconds"], seconds);
     }
 }
 fn query() -> StatsQuery {
@@ -111,6 +133,8 @@ fn group(ops: &Operations, name: &str) -> Uuid {
     ops.save_group(
         None,
         GroupInput {
+            models: None,
+            denied_models: None,
             revision: revision(ops),
             name: name.into(),
             enabled: true,
@@ -199,21 +223,13 @@ fn group_pause_and_membership_control_routing() {
         .unwrap()
         .complete(Ok(()))
         .unwrap();
-    assert!(
-        ops.set_account(
-            a,
-            AccountInput {
-                revision: revision(&ops),
-                group_id: DEFAULT_GROUP,
-                enabled: true,
-                max_concurrency: 1
-            }
-        )
-        .is_err()
-    );
+    assign(&ops, a, DEFAULT_GROUP, 1, true);
+    assert_eq!(ops.snapshot()["groups"][1]["active"], 1);
     ops.save_group(
         Some(g),
         GroupInput {
+            models: None,
+            denied_models: None,
             revision: revision(&ops),
             name: "pool".into(),
             enabled: false,
@@ -229,10 +245,9 @@ fn group_pause_and_membership_control_routing() {
         .complete(Ok(()))
         .unwrap();
     assert_eq!(ops.snapshot()["active"], 1);
-    drop(lease);
-    assert!(ops.delete_group(g, revision(&ops)).is_err());
-    assign(&ops, a, DEFAULT_GROUP, 1, true);
     assign(&ops, b, DEFAULT_GROUP, 1, true);
+    assert!(ops.delete_group(g, revision(&ops)).is_err());
+    drop(lease);
     ops.delete_group(g, revision(&ops)).unwrap();
     assert!(ops.delete_group(DEFAULT_GROUP, revision(&ops)).is_err());
 }

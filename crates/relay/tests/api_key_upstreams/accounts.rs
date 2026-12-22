@@ -88,6 +88,8 @@ async fn imports_are_disabled_and_http_preserves_parameters_errors_and_identity(
         serde_json::from_slice(&to_bytes(models.into_body(), 4096).await.unwrap()).unwrap();
     assert_eq!(models["data"][0]["id"], "test-model");
     for code in [401, 429, 500] {
+        // Each status is the first outcome on its own upstream identity.
+        let f = Fixture::new("http-sse").await;
         let r = f
             .request(
                 "POST",
@@ -101,6 +103,29 @@ async fn imports_are_disabled_and_http_preserves_parameters_errors_and_identity(
         let v: Value =
             serde_json::from_slice(&to_bytes(r.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(v["error"]["code"], "upstream_exact");
+        if code == 429 || code == 401 {
+            let count = f.upstream.calls.lock().unwrap().len();
+            let health = &f.state.operations.snapshot()["accounts"][0]["health"];
+            assert_eq!(health["state"], "cooling");
+            let delay = health["retryAt"].as_u64().unwrap() - codex_relay::now_ms();
+            if code == 429 {
+                assert!((5000..=7000).contains(&delay));
+            }
+            f.state.operations.set_queue(f.revision(), 64, 1).unwrap();
+            let (status, body) = f
+                .json("/v1/responses", json!({"model":"test-model","input":"x"}))
+                .await;
+            assert_eq!(status.as_u16(), if code == 429 { 429 } else { 503 });
+            assert_eq!(
+                body["error"]["code"],
+                if code == 429 {
+                    "ACCOUNT_COOLDOWN"
+                } else {
+                    "ACCOUNT_ISOLATED"
+                }
+            );
+            assert_eq!(f.upstream.calls.lock().unwrap().len(), count);
+        }
     }
 }
 

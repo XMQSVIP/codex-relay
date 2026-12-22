@@ -158,36 +158,61 @@ impl Location {
             return;
         };
         for item in items {
-            let role = item["role"].as_str().unwrap_or("").to_owned();
-            let kinds = item["internal_chat_message_metadata_passthrough"]["content_item_kinds"]
-                .as_array()
-                .cloned();
-            if let Some(parts) = item["content"].as_array_mut() {
-                for (index, part) in parts.iter_mut().enumerate() {
-                    // Explicit content classification takes precedence over text shape.
-                    if let Some(kinds) = &kinds {
-                        let expected = if role == "user" {
-                            "environments.environment_context"
-                        } else {
-                            "additional_content.codex_apps_client_time_context"
-                        };
-                        if kinds.get(index).and_then(Value::as_str) != Some(expected) {
-                            continue;
-                        }
-                    }
-                    if part["type"] == "input_text"
-                        && let Some(text) = part["text"].as_str()
-                    {
-                        part["text"] = json!(self.align_text(text, &role, now));
+            self.align_item(item, now);
+        }
+    }
+    pub(crate) fn align_borrowed_items(
+        &self,
+        items: &mut [std::borrow::Cow<'_, Value>],
+        now: DateTime<Utc>,
+    ) {
+        for item in items {
+            if item["type"] == "additional_tools"
+                || item["content"].as_array().is_some_and(|parts| {
+                    parts.iter().any(|part| {
+                        part["text"].as_str().is_some_and(|text| {
+                            let text = text.trim_start();
+                            text.starts_with("<environment_context>")
+                                || text.starts_with("<codex_apps_client_time_context>")
+                        })
+                    })
+                })
+            {
+                self.align_item(item.to_mut(), now);
+            }
+        }
+    }
+
+    fn align_item(&self, item: &mut Value, now: DateTime<Utc>) {
+        let role = item["role"].as_str().unwrap_or("").to_owned();
+        let kinds = item["internal_chat_message_metadata_passthrough"]["content_item_kinds"]
+            .as_array()
+            .cloned();
+        if let Some(parts) = item["content"].as_array_mut() {
+            for (index, part) in parts.iter_mut().enumerate() {
+                // Explicit content classification takes precedence over text shape.
+                if let Some(kinds) = &kinds {
+                    let expected = if role == "user" {
+                        "environments.environment_context"
+                    } else {
+                        "additional_content.codex_apps_client_time_context"
+                    };
+                    if kinds.get(index).and_then(Value::as_str) != Some(expected) {
+                        continue;
                     }
                 }
+                if part["type"] == "input_text"
+                    && let Some(text) = part["text"].as_str()
+                {
+                    part["text"] = json!(self.align_text(text, &role, now));
+                }
             }
-            // Native injected tool declarations bypass client option normalization.
-            if item["type"] == "additional_tools"
-                && let Some(tools) = item["tools"].as_array_mut()
-            {
-                self.align_search_tools(tools);
-            }
+        }
+        // Native injected tool declarations bypass client option normalization.
+        if item["type"] == "additional_tools"
+            && let Some(tools) = item["tools"].as_array_mut()
+        {
+            self.align_search_tools(tools);
         }
     }
     pub(crate) fn align_search_tools(&self, tools: &mut [Value]) {

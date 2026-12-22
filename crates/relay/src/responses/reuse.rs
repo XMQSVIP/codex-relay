@@ -57,8 +57,8 @@ pub(super) fn provider_digest(provider: &crate::provider::Provider) -> Result<[u
     digest(&provider.route_identity())
 }
 fn settings_value(request: &Request) -> Value {
-    let mut settings = json!({"model":request.model,"instructions":request.instructions,
-        "tools":request.declared_tools(),"toolChoice":request.tool_choice,"parallelToolCalls":request.parallel_tool_calls,"reasoning":request.reasoning,
+    let mut settings = json!({"isolatedDynamicTools":request.isolated_tools(),"model":request.model,"instructions":request.instructions,
+        "toolChoice":request.tool_choice,"parallelToolCalls":request.parallel_tool_calls,"reasoning":request.reasoning,
         "text":request.text,"serviceTier":request.service_tier,"cyberAccessProgram":request.cyber_access_program,"clientMetadata":request.client_metadata,"clientSession":request.client_session});
     if crate::native_cache::enabled() {
         // Per-response tracing, including root_turn_id, changes on every desktop
@@ -84,8 +84,22 @@ fn settings_value(request: &Request) -> Value {
     }
     settings
 }
+// "tools" sorts last in the settings map. Borrow the catalog for all three
+// digests instead of cloning its schemas and descriptions into each projection.
+fn digest_settings(request: &Request, fields: Value) -> Result<[u8; 32]> {
+    #[derive(serde::Serialize)]
+    struct Settings<'a> {
+        #[serde(flatten)]
+        fields: Value,
+        tools: &'a [Value],
+    }
+    digest(&Settings {
+        fields,
+        tools: request.declared_tools(),
+    })
+}
 pub(super) fn settings(request: &Request) -> Result<[u8; 32]> {
-    digest(&settings_value(request))
+    digest_settings(request, settings_value(request))
 }
 pub(super) fn thread_settings(request: &Request) -> Result<[u8; 32]> {
     let mut settings = settings_value(request);
@@ -106,7 +120,7 @@ pub(super) fn thread_settings(request: &Request) -> Result<[u8; 32]> {
             settings["text"].as_object_mut().unwrap().remove("format");
         }
     }
-    digest(&settings)
+    digest_settings(request, settings)
 }
 fn pending_settings(request: &Request) -> Result<[u8; 32]> {
     let mut settings = settings_value(request);
@@ -116,7 +130,7 @@ fn pending_settings(request: &Request) -> Result<[u8; 32]> {
         }
         settings.as_object_mut().unwrap().remove("serviceTier");
     }
-    digest(&settings)
+    digest_settings(request, settings)
 }
 fn requested_tier(request: &Request) -> Option<&str> {
     request
@@ -144,9 +158,8 @@ fn appended_user_turn(history: &[Value], request: &Request) -> bool {
             Some("message")
                 if enabled && matches!(item["role"].as_str(), Some("system" | "developer")) => {}
             Some("configuration_update") if enabled => {}
-            // A repeated declaration is still injected in its original position.
-            // Namespaces can affect the initial description supplements, so keep
-            // rebuilding those even if their resolved tools are unchanged.
+            // Only validated fixed catalogs may skip a repeated namespace.
+            Some("additional_tools") if enabled && request.repeated_catalog(item) => {}
             Some("additional_tools")
                 if enabled
                     && item["tools"].as_array().is_some_and(|tools| {
@@ -169,6 +182,17 @@ fn matching_sessions(
     sessions: Vec<Session>,
 ) -> Result<std::collections::HashSet<Session>> {
     Matcher::new(access, request, history).matching_sessions(sessions)
+}
+
+// A derived branch scope is only a candidate filter. Require an identifiable
+// output of this very turn inside the exact transcript, even for plain text.
+pub(super) fn has_replay_identity(request: &Request, output: &[Value]) -> bool {
+    !request.scoped_fork
+        || output.iter().any(|item| {
+            ["id", "call_id"]
+                .iter()
+                .any(|key| item[*key].as_str().is_some_and(|id| !id.trim().is_empty()))
+        })
 }
 
 impl Session {
@@ -272,7 +296,9 @@ impl Session {
         let fingerprint = transcript::fingerprint(
             history,
             output,
-            request.client_session.is_some() && request.declared_tools().is_empty(),
+            !request.scoped_fork
+                && request.client_session.is_some()
+                && request.declared_tools().is_empty(),
         )?;
         Ok(Self {
             thread,
@@ -293,7 +319,7 @@ impl Session {
             count: history.len() + output.len(),
             native_checkpoint: None,
             calls: vec![],
-            reusable: request.reuse_allowed,
+            reusable: request.reuse_allowed && has_replay_identity(request, output),
         })
     }
     pub fn continuation(
@@ -318,6 +344,8 @@ mod tests {
             return;
         }
         let access = ClientAccess {
+            group_models: vec![],
+            denied_models: vec![],
             fast_mode: false,
             key_id: Uuid::new_v4(),
             group_id: Uuid::new_v4(),
@@ -370,6 +398,8 @@ mod tests {
     #[test]
     fn exact_continuations_are_scoped_and_settings_never_leak() {
         let access = ClientAccess {
+            group_models: vec![],
+            denied_models: vec![],
             fast_mode: false,
             key_id: Uuid::new_v4(),
             group_id: Uuid::new_v4(),

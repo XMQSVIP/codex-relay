@@ -415,6 +415,8 @@ mod tests {
             .save_group(
                 Some(DEFAULT_GROUP),
                 GroupInput {
+                    models: None,
+                    denied_models: None,
                     revision: request.revision,
                     name: "default".into(),
                     enabled: false,

@@ -28,6 +28,8 @@
     "package:linux": "sh ./打包便携版.sh",
     "test": "node scripts/cargo-with-memory.mjs test",
     "check": "pnpm check:rust && pnpm test:contracts && pnpm check:web",
+    "quality:review": "node scripts/quality-review.mjs",
+    "test:quality-review": "node --test scripts/test_quality_review.mjs",
     "check:quick": "pnpm check:quick:rust && pnpm check:quick:web",
     "check:quick:rust": "pnpm test:build-memory && cargo fmt --check",
     "check:quick:web": "pnpm test:web-workers && pnpm check:format:web && pnpm typecheck",

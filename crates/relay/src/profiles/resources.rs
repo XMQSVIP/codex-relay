@@ -6,6 +6,9 @@ use crate::{
 use std::collections::HashMap;
 use uuid::Uuid;
 
+mod preconnect;
+pub(crate) use preconnect::Template;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum State {
     /// Capacity is reserved under exclusive selection, before native preparation.
@@ -37,6 +40,8 @@ struct Entry {
 }
 pub(crate) struct Ledger {
     entries: HashMap<Uuid, Entry>,
+    spare: Option<preconnect::Spare>,
+    recent_start: Option<([u8; 32], tokio::time::Instant)>,
     pub(super) limits: Limits,
     version: u64,
     clock: u64,
@@ -53,6 +58,8 @@ impl Ledger {
     fn new(limits: Limits) -> Self {
         Self {
             entries: HashMap::new(),
+            spare: None,
+            recent_start: None,
             limits,
             version: 0,
             clock: 0,
@@ -206,6 +213,11 @@ impl Ledger {
         entry.state = State::Closing;
         Some(entry.token)
     }
+    pub(super) fn release_unstarted(&mut self, token: Token) -> bool {
+        self.entry_mut(token)
+            .is_some_and(|entry| entry.thread.is_none())
+            && self.release(token)
+    }
     pub(super) fn release(&mut self, token: Token) -> bool {
         if self
             .entries
@@ -213,6 +225,9 @@ impl Ledger {
             .is_some_and(|e| e.token == token && e.state == State::Closing)
         {
             let entry = self.entries.remove(&token.id).unwrap();
+            if self.spare.as_ref().is_some_and(|s| s.token == token) {
+                self.spare = None;
+            }
             self.directories += usize::from(entry.thread.is_some());
             true
         } else {
@@ -231,7 +246,13 @@ impl Ledger {
                     other.identity == Some(identity) && other.success_version > e.success_version
                 })
             });
-            (!old, e.used, e.token.version)
+            // Discard an unused connection before any user conversation.
+            (
+                self.spare.as_ref().is_none_or(|s| s.token != e.token),
+                !old,
+                e.used,
+                e.token.version,
+            )
         });
         entries
             .into_iter()
@@ -563,6 +584,24 @@ mod tests {
         l.bind(v, t).unwrap();
         l.finish(v, true, false, true);
         v
+    }
+    #[test]
+    fn cancelled_start_releases_only_its_unbound_reservation() {
+        let mut ledger = Ledger::new(Limits {
+            threads: 2,
+            bytes: 128,
+        });
+        let live = add(&mut ledger, "live", None, 40);
+        let waiting = ledger.reserve(None, 30, None).unwrap();
+        assert!(!ledger.release_unstarted(waiting));
+        ledger.finish(waiting, false, false, false);
+        assert!(ledger.release_unstarted(waiting));
+        assert!(!ledger.release_unstarted(waiting));
+        assert_eq!(ledger.bytes(), 40);
+        let closing = ledger.closing("live").unwrap();
+        assert_eq!(closing, live);
+        assert!(!ledger.release_unstarted(closing));
+        assert!(ledger.release(closing));
     }
     #[test]
     fn counts_live_contexts_and_fences_late_cleanup() {

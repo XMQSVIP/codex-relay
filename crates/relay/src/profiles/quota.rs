@@ -156,19 +156,18 @@ async fn consume_native_reset(
         })
 }
 async fn read_native_limits(rpc: &crate::rpc::Rpc) -> Result<quota::QuotaReading> {
-    let raw = tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        rpc.request("account/rateLimits/read", json!({})),
-    )
-    .await
-    .map_err(|_| Error::new("QUOTA_TIMEOUT", "额度读取超时。"))?
-    .map_err(|e| {
-        if e.code == "RPC_METHOD_UNSUPPORTED" {
-            Error::new("QUOTA_UNSUPPORTED", "原生版本不支持额度读取。")
-        } else {
-            e
-        }
-    })?;
+    let raw = rpc
+        .request_timeout(
+            "account/rateLimits/read",
+            json!({}),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .map_err(|e| match e.code.as_str() {
+            "RPC_TIMEOUT" => Error::new("QUOTA_TIMEOUT", "额度读取超时。"),
+            "RPC_METHOD_UNSUPPORTED" => Error::new("QUOTA_UNSUPPORTED", "原生版本不支持额度读取。"),
+            _ => e,
+        })?;
     quota::normalize_reading(&raw, true)
 }
 
@@ -176,6 +175,32 @@ async fn read_native_limits(rpc: &crate::rpc::Rpc) -> Result<quota::QuotaReading
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    #[tokio::test(start_paused = true)]
+    async fn quota_read_accepts_slow_replies_and_times_out_at_thirty_seconds() {
+        use tokio::time::{Duration, Instant, sleep};
+        let (client, server) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(client);
+        let rpc = crate::rpc::Rpc::from_io(read, write);
+        let (read, mut write) = tokio::io::split(server);
+        let mut lines = BufReader::new(read).lines();
+        let (result, ()) = tokio::join!(read_native_limits(&rpc), async {
+            let request: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["method"], "account/rateLimits/read");
+            sleep(Duration::from_secs(29)).await;
+            let reply = json!({"id":request["id"],"result":{"rateLimits":{}}});
+            write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        });
+        result.unwrap();
+        let start = Instant::now();
+        let error = read_native_limits(&rpc).await.err().unwrap();
+        assert_eq!(error.code, "QUOTA_TIMEOUT");
+        assert_eq!(start.elapsed(), Duration::from_secs(30));
+        rpc.close();
+    }
     #[tokio::test]
     async fn reset_protocol_reuses_key_and_reads_limits_without_inference() {
         let key = Uuid::new_v4();

@@ -145,3 +145,163 @@ fn only_bounded_explicit_identity_is_used() {
         digest("stable")
     );
 }
+
+#[test]
+fn blocked_identity_reports_field_sources_without_values_or_hashes() {
+    let mut header = HeaderMap::new();
+    header.insert(
+        "x-codex-parent-thread-id",
+        "sensitive-header".parse().unwrap(),
+    );
+    let raw = json!({"thread_id":"sensitive-child", "forked_from_thread_id":"sensitive-child"});
+    let body = json!({"client_metadata": {
+        "session_id":"sensitive-session", "thread_id":"sensitive-child",
+        "x-codex-turn-metadata":raw.to_string()
+    }});
+    let id = Body::parse(&body).resolve(Headers::parse(&header));
+    assert!(!id.reusable);
+    assert_eq!(
+        serde_json::to_value(id.issue).unwrap(),
+        json!({
+            "reason":"child_matches_parent",
+            "sessionSource":"client_metadata",
+            "threadSource":"client_metadata",
+            "parentSource":"body_turn_metadata",
+            "parentField":"forked_from_thread_id"
+        })
+    );
+    let distinct = Body::parse(&json!({"thread_id":"child"})).resolve(Headers::parse(&header));
+    assert!(distinct.reusable && distinct.issue.is_none());
+}
+
+#[test]
+fn identity_diagnostics_distinguish_conflicts_and_missing_child_identity() {
+    for (body, reason) in [
+        (
+            json!({"session_id":"a","conversation_id":"b"}),
+            "session_conflict",
+        ),
+        (
+            json!({"parent_thread_id":"a","forked_from_id":"b"}),
+            "parent_conflict",
+        ),
+        (json!({"parent_thread_id":"p"}), "child_missing_identity"),
+        (
+            json!({"session_id":"s","subagent_kind":"worker"}),
+            "child_ambiguous_session",
+        ),
+    ] {
+        let id = Body::parse(&body).resolve(Headers::default());
+        assert!(!id.reusable);
+        assert_eq!(id.issue.unwrap().reason, reason);
+    }
+    let child = Body::parse(&json!({"parent_thread_id":"parent"})).resolve(headers());
+    assert_eq!(
+        child.issue.unwrap().reason,
+        "child_only_connection_identity"
+    );
+    let mut duplicate = HeaderMap::new();
+    duplicate.append("thread-id", "first".parse().unwrap());
+    duplicate.append("thread-id", "second".parse().unwrap());
+    let blocked = Body::default()
+        .resolve(Headers::parse(&duplicate))
+        .issue
+        .unwrap();
+    assert_eq!(blocked.reason, "thread_conflict");
+    assert_eq!(blocked.thread_source, Some("headers"));
+    let frame = Body::parse(&json!({"thread_id":"frame"})).resolve(Headers::parse(&duplicate));
+    assert!(frame.reusable && frame.issue.is_none());
+}
+
+const PARENT: &str = "01900000-0100-7000-8000-000000000001";
+const WINDOW: &str = "01900000-0101-7000-8000-000000000002";
+const CHILD: &str = "01900000-0102-7000-8000-000000000003";
+
+fn fork_turn() -> Value {
+    json!({"forked_from_thread_id":PARENT, "forked_from_ordinal_exclusive":28,
+           "context_window_id":WINDOW})
+}
+
+fn stripped_fork(key: &str, turn: &Value) -> Value {
+    json!({"prompt_cache_key":key, "client_metadata":{"x-codex-turn-metadata":turn.to_string()}})
+}
+
+#[test]
+fn scoped_fork_is_stable_but_cannot_claim_named_or_sibling_threads() {
+    let parse = |body: &Value| Body::parse(body).resolve(Headers::default());
+    let mut turn = fork_turn();
+    let mut body = stripped_fork(CHILD, &turn);
+    let fork = parse(&body);
+    assert!(fork.reusable && fork.scoped_fork && fork.issue.is_none());
+    assert_eq!(fork.parent, digest(PARENT));
+    assert!(fork.own.is_some());
+    turn["turn_id"] = json!("next");
+    assert_eq!(parse(&stripped_fork(CHILD, &turn)).own, fork.own);
+    let other = "01900000-0102-7000-8000-000000000004";
+    assert_ne!(parse(&stripped_fork(other, &turn)).own, fork.own);
+    for (key, new) in [
+        ("context_window_id", json!(other)),
+        ("forked_from_ordinal_exclusive", json!(29)),
+        ("forked_from_thread_id", json!(WINDOW)),
+    ] {
+        let mut changed = turn.clone();
+        changed[key] = new;
+        assert_ne!(parse(&stripped_fork(CHILD, &changed)).own, fork.own);
+    }
+    body["client_metadata"]["thread_id"] = json!(CHILD);
+    let named = parse(&body);
+    assert!(named.reusable && !named.scoped_fork);
+    assert_eq!(named.own, digest(CHILD));
+    assert_ne!(named.own, fork.own);
+}
+
+#[test]
+fn scoped_fork_rejects_shared_keys_incomplete_and_conflicting_evidence() {
+    let parse = |body: &Value| Body::parse(body).resolve(Headers::default());
+    let turn = fork_turn();
+    let body = stripped_fork(CHILD, &turn);
+    for key in [
+        PARENT,
+        WINDOW,
+        "01900000-0099-7000-8000-000000000001",
+        "01900000-0100-7000-8000-000000000005",
+        "01900000-0102-4000-8000-000000000005",
+        "shared",
+        "",
+    ] {
+        let id = parse(&stripped_fork(key, &turn));
+        assert!(!id.reusable && id.own.is_none() && id.parent.is_none());
+        let issue = serde_json::to_value(id.issue).unwrap();
+        assert!(issue["forkRejection"].is_string());
+        assert!(!issue.to_string().contains("01900000"));
+    }
+    for (key, value) in [
+        ("forked_from_thread_id", json!("parent")),
+        ("forked_from_ordinal_exclusive", json!(-1)),
+        ("context_window_id", Value::Null),
+        ("subagent_kind", json!("thread_spawn")),
+        ("thread_id", json!("\n")),
+        ("window_id", json!("unknown")),
+    ] {
+        let mut changed = turn.clone();
+        changed[key] = value;
+        assert!(!parse(&stripped_fork(CHILD, &changed)).reusable, "{key}");
+    }
+    let mut conflict = body.clone();
+    conflict["parent_thread_id"] = json!("other-parent");
+    assert!(!parse(&conflict).reusable);
+    let mut conflict = body.clone();
+    let mut other_turn = turn.clone();
+    other_turn["forked_from_ordinal_exclusive"] = json!(27);
+    conflict["turn_metadata"] = json!(other_turn.to_string());
+    assert_eq!(
+        parse(&conflict).issue.unwrap().fork_rejection,
+        Some("conflicting_fork_metadata")
+    );
+    assert!(!Body::parse(&body).resolve(headers()).reusable);
+    let mut header = HeaderMap::new();
+    header.insert("x-codex-turn-metadata", turn.to_string().parse().unwrap());
+    let header_only =
+        Body::parse(&json!({"prompt_cache_key":CHILD})).resolve(Headers::parse(&header));
+    assert!(!header_only.reusable && header_only.own.is_none());
+}

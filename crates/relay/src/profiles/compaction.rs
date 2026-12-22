@@ -1,4 +1,6 @@
 //! Explicit remote compaction. Payloads remain in memory; app-server supplies auth only.
+mod transport;
+
 use super::Profiles;
 use crate::{
     error::{Error, Result},
@@ -10,10 +12,10 @@ use crate::{
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-
-const LIMIT: usize = 64 * 1024 * 1024;
+pub(super) use transport::client;
 
 impl Profiles {
     #[allow(clippy::too_many_arguments)]
@@ -44,15 +46,8 @@ impl Profiles {
                 ops,
                 "responses",
                 cancel.clone(),
-                |client, url, mut headers| async move {
-                    headers.insert(
-                        reqwest::header::CONTENT_TYPE,
-                        "application/json".parse().unwrap(),
-                    );
-                    headers.insert(
-                        reqwest::header::ACCEPT,
-                        "text/event-stream".parse().unwrap(),
-                    );
+                |client, url, headers| async move {
+                    let headers = transport::prepare(job, request, &mut body.options, headers)?;
                     // One POST only. An interrupted/unknown result must never be replayed.
                     let response = client
                         .post(url)
@@ -80,11 +75,22 @@ impl Profiles {
     }
 }
 
-fn payload(request: &Request, history: &[Value]) -> Value {
+#[derive(serde::Serialize)]
+struct Payload<'a> {
+    #[serde(flatten)]
+    options: Value,
+    input: Vec<Cow<'a, Value>>,
+}
+
+fn payload<'a>(request: &Request, history: &'a [Value]) -> Payload<'a> {
     let mut body = request.compaction_body.clone().unwrap_or_else(|| json!({}));
     // Local identities/transport controls are not upstream parameters. Keep actual
     // model options (including tool schemas) instead of RPC compatibility rewrites.
-    body.as_object_mut().unwrap().retain(|key, _| {
+    body.as_object_mut().unwrap().retain(|key, value| {
+        // Keep explicit "" and [] but never add empty overrides.
+        if matches!(key.as_str(), "instructions" | "tools") && value.is_null() {
+            return false;
+        }
         [
             "model",
             "instructions",
@@ -102,13 +108,7 @@ fn payload(request: &Request, history: &[Value]) -> Value {
         .contains(&key.as_str())
     });
     body["model"] = json!(request.model);
-    if body["instructions"].is_null() {
-        body["instructions"] = json!(request.instructions.as_deref().unwrap_or(""));
-    }
-    if body["tools"].is_null() {
-        body["tools"] = json!([]);
-    }
-    let mut input = history.to_vec();
+    let mut input: Vec<_> = history.iter().map(Cow::Borrowed).collect();
     for item in &mut input {
         if matches!(
             item["type"].as_str(),
@@ -118,33 +118,36 @@ fn payload(request: &Request, history: &[Value]) -> Value {
             // Earlier translated calls retained the native function ID. These
             // optional item IDs are invalid for the translated wire type. Keep
             // call_id and all opaque fields so existing chats can still compact.
-            item.as_object_mut().unwrap().remove("id");
+            item.to_mut().as_object_mut().unwrap().remove("id");
         }
     }
     if input
         .last()
         .is_none_or(|item| item["type"] != "compaction_trigger")
     {
-        input.push(json!({"type":"compaction_trigger"}));
+        input.push(Cow::Owned(json!({"type":"compaction_trigger"})));
     }
-    body["input"] = Value::Array(input);
     body["stream"] = json!(true);
     body["store"] = json!(false);
-    body
+    Payload {
+        options: body,
+        input,
+    }
 }
 
 // Explicit compaction bypasses thread/inject_items. Align only the wire copy
 // and leave the terminal trigger last so existing history bindings stay valid.
 fn align_location(
-    body: &mut Value,
+    body: &mut Payload<'_>,
     location: &crate::account_location::Location,
     now: chrono::DateTime<chrono::Utc>,
 ) {
-    location.align_items(&mut body["input"], now);
-    if let Some(items) = body["input"].as_array_mut() {
-        items.insert(items.len().saturating_sub(1), location.time_item(now));
-    }
-    if let Some(tools) = body["tools"].as_array_mut() {
+    location.align_borrowed_items(&mut body.input, now);
+    body.input.insert(
+        body.input.len().saturating_sub(1),
+        Cow::Owned(location.time_item(now)),
+    );
+    if let Some(tools) = body.options["tools"].as_array_mut() {
         location.align_search_tools(tools);
     }
 }
@@ -223,7 +226,11 @@ async fn read(
     observed: &mut Option<StreamSummary>,
 ) -> Result<()> {
     if !response.status().is_success() {
-        return Err(crate::upstream::status_error(response.status()));
+        let mut error = crate::upstream::status_error(response.status());
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            error.retry_after = crate::upstream::retry_after(response.headers());
+        }
+        return Err(error);
     }
     let content_type = response
         .headers()
@@ -232,13 +239,9 @@ async fn read(
         .unwrap_or("");
     if crate::http_media::is_type(content_type, "application/json") {
         let mut document = Vec::new();
-        let mut stream = response.bytes_stream();
+        let mut stream = crate::upstream::compaction_chunks(response)?;
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(crate::upstream::http_error)?;
-            document.extend_from_slice(&chunk);
-            if document.len() > LIMIT {
-                return Err(invalid());
-            }
+            document.extend_from_slice(&chunk?);
         }
         let response = serde_json::from_slice::<Value>(&document).map_err(|_| invalid())?;
         let (mut event, summary) = json_compaction_event(response)?;
@@ -253,18 +256,12 @@ async fn read(
     if !content_type.is_empty() && !crate::http_media::is_type(content_type, "text/event-stream") {
         return Err(invalid());
     }
-    let mut stream = response.bytes_stream();
-    let mut parser = crate::upstream::dispatch::Events::default();
+    let mut stream = crate::upstream::compaction_chunks(response)?;
+    let mut parser = crate::upstream::dispatch::Events::responses();
     let mut collector = Collector::default();
-    let mut bytes = 0usize;
     let mut sequence = 0;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(crate::upstream::http_error)?;
-        bytes = bytes.saturating_add(chunk.len());
-        if bytes > LIMIT {
-            return Err(invalid());
-        }
-        for mut event in parser.push(&chunk)? {
+        for mut event in parser.push(&chunk?)? {
             let summary = collector.accept(&mut event)?;
             let done = summary.is_some();
             if done {
@@ -315,6 +312,61 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn compressed_json_and_sse_keep_opaque_items_and_reject_invalid_encodings() {
+        use std::io::Write;
+        let response = json!({"status":"completed", "output":[{
+            "type":"compaction","id":"cmp_a","encrypted_content":"opaque","extra":true
+        }]});
+        let sse = format!(
+            "data: {}\n\n",
+            json!({"type":"response.completed","response":response})
+        );
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(sse.as_bytes()).unwrap();
+        let zstd = zstd::encode_all(response.to_string().as_bytes(), 1).unwrap();
+        for (encoding, media_type, bytes, valid) in [
+            ("gzip", "text/event-stream", gzip.finish().unwrap(), true),
+            ("Zstd", "application/json", zstd.clone(), true),
+            (
+                "zstd",
+                "application/json",
+                zstd[..zstd.len() - 1].to_vec(),
+                false,
+            ),
+            ("gzip", "text/event-stream", sse.as_bytes().to_vec(), false),
+            (
+                "zstd,gzip",
+                "text/event-stream",
+                sse.as_bytes().to_vec(),
+                false,
+            ),
+            (
+                "br",
+                "application/json",
+                response.to_string().into_bytes(),
+                false,
+            ),
+        ] {
+            let http = axum::http::Response::builder()
+                .header("content-type", media_type)
+                .header("content-encoding", encoding)
+                .body(reqwest::Body::from(bytes))
+                .unwrap();
+            let (tx, mut rx) = mpsc::channel(2);
+            let mut observed = None;
+            let result = read(http.into(), &tx, &CancellationToken::new(), &mut observed).await;
+            if valid {
+                result.unwrap();
+                assert_eq!(rx.try_recv().unwrap()["response"], response);
+                assert!(observed.is_some());
+            } else {
+                assert_eq!(result.unwrap_err().code, "UPSTREAM_INVALID_RESPONSE");
+                assert!(observed.is_none() && rx.try_recv().is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn response_media_type_variants_preserve_compaction_results() {
         let response = json!({
             "id":"cmp_response", "status":"completed",
@@ -349,6 +401,32 @@ mod tests {
             assert_eq!(event["response"], response, "{content_type:?}");
             assert_eq!(event["sequence_number"], 0);
             assert_eq!(observed.unwrap().usage.unwrap().total_tokens, 6);
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_backoff_only_trusts_valid_rate_limit_headers() {
+        for (status, value, expected) in [
+            (429, "7", Some(7)),
+            (429, "0", None),
+            (429, "invalid", None),
+            (403, "7", None),
+        ] {
+            let http = reqwest::Response::from(
+                axum::http::Response::builder()
+                    .status(status)
+                    .header("retry-after", value)
+                    .body(reqwest::Body::from("private body"))
+                    .unwrap(),
+            );
+            let (tx, mut rx) = mpsc::channel(8);
+            let mut observed = None;
+            let error = read(http, &tx, &CancellationToken::new(), &mut observed)
+                .await
+                .unwrap_err();
+            assert_eq!(error.retry_after, expected);
+            assert!(!error.message.contains("private body"));
+            assert!(observed.is_none() && rx.try_recv().is_err());
         }
     }
 
@@ -425,6 +503,9 @@ mod tests {
         ];
         let original = history.clone();
         let body = payload(&request, &history);
+        assert!(matches!(body.input[0], Cow::Owned(_)));
+        assert!(matches!(body.input[1], Cow::Borrowed(_)));
+        let body = serde_json::to_value(body).unwrap();
         let mut expected = original.clone();
         for index in [0, 3] {
             expected[index].as_object_mut().unwrap().remove("id");
@@ -449,6 +530,8 @@ mod tests {
         let mut body = payload(&request, &request.input);
         let now = chrono::Utc::now();
         align_location(&mut body, &location, now);
+        assert!(matches!(body.input[1], Cow::Borrowed(_)));
+        let body = serde_json::to_value(body).unwrap();
         assert_eq!(body["input"][2], location.time_item(now));
         assert_eq!(body["input"][3]["type"], "compaction_trigger");
         assert_eq!(
@@ -463,14 +546,14 @@ mod tests {
     #[test]
     fn payload_keeps_history_and_options_without_duplicate_trigger_or_local_identity() {
         let request = Request::parse(json!({"model":"m","input":[{"role":"user","content":"secret"},{"type":"compaction_trigger"}],"thread_id":"local","prompt_cache_key":"routing", "store":true,"parallel_tool_calls":false,"tools":[{"type":"function","name":"f","parameters":{"type":"object"},"strict":true}]})).unwrap();
-        let body = payload(&request, &request.input);
+        let body = serde_json::to_value(payload(&request, &request.input)).unwrap();
         assert_eq!(body["input"], json!(request.input));
         assert_eq!(body["tools"][0]["strict"], true);
         assert_eq!(body["parallel_tool_calls"], false);
         assert_eq!(body["store"], false);
         assert!(body.get("thread_id").is_none() && body.get("prompt_cache_key").is_none());
         assert_eq!(
-            payload(&request, &request.input[..1])["input"],
+            serde_json::to_value(payload(&request, &request.input[..1])).unwrap()["input"],
             body["input"]
         );
     }

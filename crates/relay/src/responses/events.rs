@@ -24,10 +24,10 @@ pub(super) struct Output {
     native_searches: HashMap<String, search::NativeSearch>,
     native_images: HashMap<String, images::NativeImage>,
     usage: Option<Usage>,
+    usage_by_response: HashMap<String, Usage>,
     calls: bool,
+    raw_custom_call: bool,
     bytes: usize,
-    // Compact JSON size of items, including structural bytes and escaping.
-    encoded_bytes: usize,
     deltas: u32,
     first: Option<u64>,
     json_object: bool,
@@ -64,9 +64,10 @@ impl Output {
             native_searches: Default::default(),
             native_images: Default::default(),
             usage: None,
+            usage_by_response: HashMap::new(),
             calls: false,
+            raw_custom_call: false,
             bytes: 0,
-            encoded_bytes: 2, // []
             deltas: 0,
             first: None,
             json_object: r.json_object(),
@@ -103,21 +104,6 @@ impl Output {
             self.event(json!({"type":"response.created","response":self.response})),
             self.event(json!({"type":"response.in_progress","response":self.response})),
         ]
-    }
-    fn check_budget(&mut self) -> Result<()> {
-        // Structural changes (including opaque fields and native tool results)
-        // reset the baseline. Streaming deltas only extend existing strings.
-        self.encoded_bytes = crate::media::json_size(&self.items)?;
-        self.check_limits()
-    }
-    fn check_limits(&self) -> Result<()> {
-        if self.items.len() > crate::media::HISTORY_COUNT
-            || self.bytes > crate::media::BODY_LIMIT
-            || self.encoded_bytes > crate::media::BODY_LIMIT
-        {
-            return Err(protocol());
-        }
-        Ok(())
     }
     pub fn consume(&mut self, e: &Value, r: &Request) -> Result<Vec<Value>> {
         let p = &e["params"];
@@ -163,6 +149,24 @@ impl Output {
                 if !self.finished.insert(id.clone()) {
                     return Err(protocol());
                 }
+                // A distinct model output starts a new accounting interval.
+                // Some compatible upstreams reuse the response ID after a
+                // hosted tool executes. Its local result alone is not a step.
+                if matches!(
+                    kind,
+                    "function_call"
+                        | "custom_tool_call"
+                        | "tool_search_call"
+                        | "web_search_call"
+                        | "image_generation_call"
+                        | "reasoning"
+                        | "agent_message"
+                        | "compaction"
+                        | "context_compaction"
+                ) || (kind == "message" && raw["role"] == "assistant")
+                {
+                    self.usage_by_response.clear();
+                }
                 match kind {
                     "additional_tools" | "configuration_update" => return Ok(out),
                     "compaction" | "context_compaction" | "agent_message" | "tool_search_call"
@@ -183,7 +187,7 @@ impl Output {
                         let i = self.items.len();
                         let mut item = raw.clone();
                         item["id"] = json!(id);
-                        self.bytes += serde_json::to_vec(&item)?.len();
+                        self.bytes += crate::media::json_size(&item)?;
                         self.calls |= kind == "tool_search_call" && raw["execution"] == "client";
                         out.push(self.event(json!({"type":"response.output_item.added","output_index":i,"item":item})));
                         out.push(self.event(json!({"type":"response.output_item.done","output_index":i,"item":item})));
@@ -263,7 +267,7 @@ impl Output {
                             let result = raw["result"].as_str().ok_or_else(protocol)?;
                             crate::media::generated_image(result)?;
                         }
-                        self.bytes += serde_json::to_vec(&item)?.len();
+                        self.bytes += crate::media::json_size(&item)?;
                         let mut initial = item.clone();
                         initial["status"] = json!("in_progress");
                         if tool == "image_generation" {
@@ -281,7 +285,6 @@ impl Output {
                         ));
                     }
                 }
-                self.check_budget()?;
                 // Native tool calls can be the only output of a successful turn.
                 // Count their validated output even when no text delta was emitted.
                 if matches!(
@@ -303,6 +306,17 @@ impl Output {
             }
             "rawResponse/completed" if !p["usage"].is_null() => {
                 let u = Usage::parse(&p["usage"])?;
+                // Without new model output, repeated completions for one
+                // response must agree and contribute usage only once.
+                if let Some(id) = p["responseId"].as_str().filter(|id| !id.is_empty()) {
+                    if let Some(previous) = self.usage_by_response.get(id) {
+                        if previous != &u {
+                            return Err(protocol());
+                        }
+                        return Ok(out);
+                    }
+                    self.usage_by_response.insert(id.to_owned(), u.clone());
+                }
                 if let Some(total) = &mut self.usage {
                     total.accumulate(u)?;
                 } else {
@@ -329,7 +343,11 @@ impl Output {
                 .any(images::NativeImage::pending)
     }
     pub fn can_retain_tools(&self) -> bool {
-        !self.incomplete
+        // app-server registers JSON functions only. A raw freeform call
+        // has no matching RPC callback. Yield at the first response boundary
+        // instead of waiting for a callback while native continues generating.
+        !self.raw_custom_call
+            && !self.incomplete
             && !self.has_pending_native_tools()
             && super::continuation::eligible(&self.items)
     }
@@ -349,16 +367,15 @@ impl Output {
         self.response["incomplete_details"] = json!({"reason":"interrupted"});
     }
     pub fn failed(&mut self, error: &Error) -> Value {
-        if self.check_budget().is_err() {
-            self.items.clear();
-        }
         self.response["output"] = json!(self.items);
         self.response["status"] = json!("failed");
         self.response["error"] = json!({"code":error.code,"message":error.message});
         if let Some(usage) = &self.usage {
             self.response["usage"] = usage.responses();
         }
-        self.event(json!({"type":"response.failed","response":self.response}))
+        let mut event = json!({"type":"response.failed"});
+        event["response"] = self.response.take();
+        self.event(event)
     }
     pub fn validate_completed(&self) -> Result<()> {
         if !self.interrupted && self.has_pending_native_tools() {
@@ -402,7 +419,7 @@ impl Output {
     }
     pub fn completed(&mut self) -> Result<Value> {
         self.validate_completed()?;
-        self.response["output"] = self.items.clone().into();
+        self.response["output"] = Value::Array(std::mem::take(&mut self.items));
         self.response["status"] = json!(if self.incomplete {
             "incomplete"
         } else {
@@ -412,7 +429,10 @@ impl Output {
         if let Some(u) = &self.usage {
             self.response["usage"] = u.responses();
         }
-        Ok(self.event(json!({"type":if self.incomplete {"response.incomplete"}else{"response.completed"},"response":self.response})))
+        let mut event =
+            json!({"type":if self.incomplete {"response.incomplete"}else{"response.completed"}});
+        event["response"] = self.response.take();
+        Ok(self.event(event))
     }
     pub fn summary(&self, thread: &str, turn: &str) -> Result<StreamSummary> {
         Ok(StreamSummary {

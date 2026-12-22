@@ -48,7 +48,13 @@ async fn model(
         return StatusCode::FORBIDDEN.into_response();
     }
     s.verified.fetch_add(1, Ordering::SeqCst);
-    assert!(headers["user-agent"].to_str().unwrap().contains("codex"));
+    assert!(
+        headers["user-agent"]
+            .to_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("codex")
+    );
     assert_eq!(headers["authorization"], s.authorization);
     if s.oauth {
         assert_eq!(headers["chatgpt-account-id"], "synthetic-oauth");

@@ -50,6 +50,38 @@ impl Operations {
         Ok(live_totals(tx, now)?.1 > budget)
     }
 
+    // Keep the authorization read and fingerprint changes in one transaction.
+    // The lock also keeps the in-memory group policy stable until commit.
+    pub(crate) fn with_response_access<T>(
+        &self,
+        access: &super::ClientAccess,
+        model: &str,
+        work: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let inner = self.inner.lock().unwrap();
+        let tx = inner.db.unchecked_transaction().map_err(storage)?;
+        super::api_keys::validate_access(&inner, access)?;
+        if !access.allows(model) {
+            return Err(crate::error::Error::new(
+                "MODEL_NOT_ALLOWED",
+                "此密钥未授权该模型。",
+            ));
+        }
+        let result = work(&tx)?;
+        tx.commit().map_err(storage)?;
+        Ok(result)
+    }
+    // An in-flight upstream response must not recreate a binding after the
+    // revoke/delete trigger cleared it. Keep the check and write under one lock.
+    pub(crate) fn with_response_owner<T>(
+        &self,
+        access: &super::ClientAccess,
+        work: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
+        let mut inner = self.inner.lock().unwrap();
+        super::api_keys::validate_access(&inner, access)?;
+        work(&mut inner.db)
+    }
     pub(crate) fn with_response_db<T>(
         &self,
         work: impl FnOnce(&mut Connection) -> Result<T>,

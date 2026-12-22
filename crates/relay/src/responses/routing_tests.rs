@@ -20,6 +20,7 @@ fn default_model_changes_preserve_live_and_persisted_response_bindings() {
             .unwrap();
         let key = ops
             .create_api_key(ApiKeyCreate {
+                denied_models: vec![],
                 name: "owner".into(),
                 group_id: DEFAULT_GROUP,
                 models: vec![],
@@ -43,7 +44,7 @@ fn default_model_changes_preserve_live_and_persisted_response_bindings() {
             account,
             "requested-model",
             &provider,
-            &[],
+            vec![],
             &response,
         )
         .unwrap();
@@ -63,18 +64,19 @@ fn default_model_changes_preserve_live_and_persisted_response_bindings() {
                 .unwrap();
         }
         let history = json!({"model":"requested-model", "input":response["output"]});
+        let keys = Store::routing_keys(history["input"].as_array().unwrap());
         provider.model = "new-native-default".into();
         ops.set_inference_route(account, revision(), Some(provider.clone()))
             .unwrap();
         assert_eq!(
-            route_account(&store, &ops, &access, &history).unwrap(),
+            route_account(&store, &ops, &access, &history, &keys).unwrap(),
             Some(account)
         );
         let previous =
             json!({"model":"requested-model", "previous_response_id":"first", "input":[]});
         if !persistent {
             assert_eq!(
-                route_account(&store, &ops, &access, &previous).unwrap(),
+                route_account(&store, &ops, &access, &previous, &[]).unwrap(),
                 Some(account)
             );
         }
@@ -93,14 +95,14 @@ fn default_model_changes_preserve_live_and_persisted_response_bindings() {
         ops.set_inference_route(account, revision(), Some(provider))
             .unwrap();
         assert_eq!(
-            route_account(&store, &ops, &access, &history)
+            route_account(&store, &ops, &access, &history, &keys)
                 .unwrap_err()
                 .code,
             "RESPONSE_CHAIN_MISMATCH"
         );
         if !persistent {
             assert_eq!(
-                route_account(&store, &ops, &access, &previous)
+                route_account(&store, &ops, &access, &previous, &[])
                     .unwrap_err()
                     .code,
                 "RESPONSE_CHAIN_MISMATCH"

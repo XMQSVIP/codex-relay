@@ -47,6 +47,23 @@ pub struct QuotaSnapshot {
     pub verified: bool,
 }
 
+impl QuotaSnapshot {
+    fn record_failure(&mut self, code: &str, now: u64) {
+        self.status = match code {
+            "QUOTA_UNSUPPORTED" => "unsupported",
+            "QUOTA_TIMEOUT" | "RPC_TIMEOUT" | "RPC_CLOSED" | "RPC_REMOTE"
+                if !matches!(self.status.as_str(), "retrying" | "error") =>
+            {
+                "retrying"
+            }
+            _ => "error",
+        }
+        .into();
+        self.error_code = Some(code.into());
+        self.attempted_at = now;
+    }
+}
+
 pub fn identity(account: Uuid, credential: Option<&crate::oauth::Credential>) -> String {
     credential
         .and_then(|c| {
@@ -145,36 +162,87 @@ pub(super) fn available(inner: &Inner, account: &AccountPolicy) -> bool {
                 .is_some_and(|other| other.identity == q.identity)
         })
 }
-pub(super) fn claim(inner: &mut Inner, id: Option<Uuid>, request: Uuid) {
-    let identity = id
+// Only probe admissions need a multi-statement transaction. The journal row
+// and the shared probe reservation must become visible together.
+pub(super) fn journal(
+    inner: &mut Inner,
+    account: Option<Uuid>,
+    request: Uuid,
+    sql: &'static str,
+    params: impl rusqlite::Params,
+) -> Result<()> {
+    let identity = account
         .and_then(|id| inner.runtime.quotas.get(&id))
         .filter(|q| q.blocked)
         .map(|q| q.identity.clone());
-    if let Some(identity) = identity {
-        for q in inner
-            .runtime
-            .quotas
-            .values_mut()
-            .filter(|q| q.identity == identity)
-        {
-            q.probe_at = crate::now_ms();
-            q.probe_request = Some(request);
+    let write = |db: &rusqlite::Connection| {
+        if db.prepare_cached(sql)?.execute(params)? != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
         }
-        if persist(inner).is_err() {
-            inner.storage_healthy = false;
-        }
+        Ok(())
+    };
+    let Some(identity) = identity else {
+        return write(&inner.db).map_err(storage);
+    };
+    let now = crate::now_ms();
+    let changes = identity_changes(inner, &identity, |q| {
+        q.probe_at = now;
+        q.probe_request = Some(request);
+    });
+    let result = persist_with(inner, changes, write);
+    if result.is_err() {
+        inner.storage_healthy = false;
+        inner.changed.notify_waiters();
     }
+    result
 }
-fn persist(inner: &mut Inner) -> Result<()> {
+
+fn identity_changes(
+    inner: &Inner,
+    identity: &str,
+    edit: impl Fn(&mut QuotaSnapshot),
+) -> Vec<(Uuid, QuotaSnapshot)> {
+    inner
+        .runtime
+        .quotas
+        .iter()
+        .filter(|(_, q)| q.identity == identity)
+        .map(|(&id, q)| {
+            let mut next = q.clone();
+            edit(&mut next);
+            (id, next)
+        })
+        .collect()
+}
+
+// Stage just the affected routes. Publish the same set to readers only after
+// the database has committed, under the existing admission lock.
+fn persist(inner: &mut Inner, changes: Vec<(Uuid, QuotaSnapshot)>) -> Result<()> {
+    persist_with(inner, changes, |_| Ok(()))
+}
+
+fn persist_with(
+    inner: &mut Inner,
+    changes: Vec<(Uuid, QuotaSnapshot)>,
+    journal: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<()>,
+) -> Result<()> {
     let tx = inner.db.transaction().map_err(storage)?;
-    for (id, q) in &inner.runtime.quotas {
-        tx.execute(
-            "INSERT OR REPLACE INTO account_quotas VALUES(?1,?2)",
-            rusqlite::params![id.to_string(), serde_json::to_string(q)?],
-        )
-        .map_err(storage)?;
+    journal(&tx).map_err(storage)?;
+    {
+        let mut insert = tx
+            .prepare_cached("INSERT OR REPLACE INTO account_quotas VALUES(?1,?2)")
+            .map_err(storage)?;
+        for (id, q) in &changes {
+            let rows = insert
+                .execute(rusqlite::params![id.to_string(), serde_json::to_string(q)?])
+                .map_err(storage)?;
+            if rows != 1 {
+                return Err(storage(rusqlite::Error::QueryReturnedNoRows));
+            }
+        }
     }
     tx.commit().map_err(storage)?;
+    inner.runtime.quotas.extend(changes);
     inner.changed.notify_waiters();
     Ok(())
 }
@@ -203,7 +271,13 @@ pub(super) fn view(inner: &Inner, account: &AccountPolicy, batch: &mut UsageBatc
     let quota = current(inner, account);
     batch.capture(account.id, quota.map_or(&[], |q| q.windows.as_slice()));
     quota.map_or_else(|| json!({"status":"unknown","windows":[],"blocked":false,"stale":true}), |q| {
-        json!({"status":q.status,"checkedAt":if q.checked_at==0 {None}else{Some(q.checked_at)},"lastAttemptAt":q.attempted_at,"windows":q.windows,"errorCode":q.error_code,
+        // Keep retrying internal: cached evidence stays stale for scheduling and resets.
+        let (status, error) = match q.status.as_str() {
+            "retrying" if q.checked_at == 0 => ("unknown", None),
+            "retrying" => ("supported", None),
+            status => (status, q.error_code.as_deref()),
+        };
+        json!({"status":status,"checkedAt":if q.checked_at==0 {None}else{Some(q.checked_at)},"lastAttemptAt":q.attempted_at,"windows":q.windows,"errorCode":error,
             "credits":q.credits,"resetCredits":q.reset_credits,"resetContext":if q.verified && !q.identity.starts_with("account:") {Some(reset_context(account.id, &q.identity, &q.generation))}else{None},"blocked":q.blocked,"retryAt":q.retry_at,"stale":!q.verified || q.status!="supported" || crate::now_ms().saturating_sub(q.checked_at)>300_000})
     })
 }
@@ -247,7 +321,7 @@ impl Operations {
         id: Uuid,
         provider: &crate::provider::Provider,
         code: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut inner = self.inner.lock().unwrap();
         let generation = runtime::fingerprint(provider);
         if !inner
@@ -256,23 +330,25 @@ impl Operations {
             .iter()
             .any(|a| a.id == id && a.route.as_ref().is_some_and(|p| p.same_route(provider)))
         {
-            return Ok(());
+            return Ok(false);
         }
-        let q = inner
+        let mut q = inner
             .runtime
             .quotas
-            .entry(id)
-            .or_insert_with(|| QuotaSnapshot {
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| QuotaSnapshot {
                 identity: format!("account:{id}"),
                 generation: generation.clone(),
                 ..Default::default()
             });
-        if q.generation == generation {
-            q.status = "error".into();
-            q.error_code = Some(code.into());
-            q.attempted_at = crate::now_ms();
+        if q.generation != generation {
+            return Ok(false);
         }
-        persist(&mut inner)
+        q.record_failure(code, crate::now_ms());
+        let retrying = q.status == "retrying";
+        persist(&mut inner, vec![(id, q)])?;
+        Ok(retrying)
     }
     pub fn quota(&self, id: Uuid) -> Result<Value> {
         let inner = self.inner.lock().unwrap();
@@ -288,6 +364,13 @@ impl Operations {
         batch.fill(self, std::iter::once(&mut value));
         Ok(value)
     }
+    // The refresh cooldown also applies to manual reads of disabled routes.
+    pub(crate) fn last_quota_attempt(&self, id: Uuid) -> Option<u64> {
+        let inner = self.inner.lock().unwrap();
+        let account = inner.settings.accounts.iter().find(|a| a.id == id)?;
+        current(&inner, account).map(|q| q.attempted_at)
+    }
+
     // The maintenance loop needs only scheduling evidence, never display totals.
     pub(crate) fn quota_refresh_state(&self, id: Uuid) -> Option<Value> {
         let inner = self.inner.lock().unwrap();
@@ -353,11 +436,13 @@ impl Operations {
             );
         }
         let now = crate::now_ms();
-        let mut q = inner
+        let previous = inner
             .runtime
             .quotas
             .get(&id)
-            .filter(|q| q.generation == generation && q.identity == identity)
+            .filter(|q| q.generation == generation);
+        let mut q = previous
+            .filter(|q| q.identity == identity)
             .cloned()
             .unwrap_or_else(|| QuotaSnapshot {
                 identity: identity.clone(),
@@ -378,9 +463,9 @@ impl Operations {
             }
         }
         q.verified = true;
-        q.attempted_at = now;
         match result {
             Ok(reading) => {
+                q.attempted_at = now;
                 if reading.complete || reading.credits.is_some() {
                     q.credits = reading.credits;
                 }
@@ -388,6 +473,9 @@ impl Operations {
                     q.reset_credits = reading.reset_credits;
                 }
                 let mut windows = reading.windows;
+                // Merged windows are useful for display and preserving blocks,
+                // but a cached percentage must never confirm a second recovery.
+                let mut fresh_codex = windows.iter().any(|w| w.bucket == "codex");
                 for old in &q.windows {
                     if old.window.is_empty()
                         && windows
@@ -400,6 +488,9 @@ impl Operations {
                         .iter()
                         .any(|w| w.bucket == old.bucket && w.window == old.window)
                     {
+                        if old.bucket == "codex" {
+                            fresh_codex = false;
+                        }
                         windows.push(old.clone());
                     }
                 }
@@ -414,13 +505,12 @@ impl Operations {
                         .filter(|w| w.reached)
                         .filter_map(|w| w.resets_at)
                         .max();
-                } else if q.blocked
-                    && windows.iter().any(|w| w.bucket == "codex")
-                    && windows
-                        .iter()
-                        .filter(|w| w.bucket == "codex")
-                        .all(|w| w.used_percent.is_some_and(|p| p < 100.0))
+                } else if windows
+                    .iter()
+                    .any(|w| w.bucket == "codex" && !w.used_percent.is_some_and(|p| p < 100.0))
                 {
+                    q.candidate_at = None;
+                } else if q.blocked && fresh_codex {
                     if q.candidate_at
                         .is_some_and(|t| now.saturating_sub(t) >= 30_000)
                     {
@@ -430,38 +520,36 @@ impl Operations {
                     } else {
                         q.candidate_at.get_or_insert(now);
                     }
-                } else {
-                    q.candidate_at = None;
                 }
                 q.windows = windows;
             }
             Err(e) => {
-                q.status = if e.code == "QUOTA_UNSUPPORTED" {
-                    "unsupported"
-                } else {
-                    "error"
+                // A failed setup may precede the first confirmed identity on this route.
+                if let Some(previous) = previous.filter(|v| v.identity.starts_with("account:")) {
+                    q.status.clone_from(&previous.status);
                 }
-                .into();
-                q.error_code = Some(e.code);
+                q.record_failure(&e.code, now);
+                // A failed connection says nothing about other routes to this identity.
+                return persist(&mut inner, vec![(id, q)]);
             }
         }
-        for other in inner
-            .runtime
-            .quotas
-            .values_mut()
-            .filter(|v| v.identity == identity)
-        {
-            let generation = other.generation.clone();
-            let verified = other.verified;
-            *other = q.clone();
-            other.generation = generation;
-            other.verified = verified;
+        let mut changes = Vec::new();
+        for (&peer, other) in &inner.runtime.quotas {
+            if peer != id && other.identity == identity {
+                let mut next = q.clone();
+                next.generation.clone_from(&other.generation);
+                next.verified = other.verified;
+                changes.push((peer, next));
+            }
         }
-        inner.runtime.quotas.insert(id, q);
-        persist(&mut inner)
+        changes.push((id, q));
+        persist(&mut inner, changes)
     }
     pub(crate) fn quota_success(&self, request: Uuid) {
         let mut inner = self.inner.lock().unwrap();
+        if inner.active.get(&request).is_some_and(|a| a.stale_proxy) {
+            return;
+        }
         let identity = inner
             .runtime
             .quotas
@@ -469,17 +557,13 @@ impl Operations {
             .find(|q| q.blocked && q.probe_request == Some(request))
             .map(|q| q.identity.clone());
         if let Some(identity) = identity {
-            for q in inner
-                .runtime
-                .quotas
-                .values_mut()
-                .filter(|q| q.identity == identity)
-            {
+            let changes = identity_changes(&inner, &identity, |q| {
                 q.blocked = false;
                 q.retry_at = None;
                 q.candidate_at = None;
-            }
-            if persist(&mut inner).is_err() {
+                q.probe_request = None;
+            });
+            if persist(&mut inner, changes).is_err() {
                 inner.storage_healthy = false;
             }
         }
@@ -514,6 +598,69 @@ mod tests {
     fn raw(percent: f64, reached: bool) -> Value {
         json!({"rateLimits":{"limitId":"codex","rateLimitReachedType":if reached {Some("rate_limit_reached")}else{None},"primary":{"usedPercent":percent,"windowDurationMins":300,"resetsAt":1}}})
     }
+    #[test]
+    fn first_transient_failure_keeps_stale_evidence_until_retry_or_recovery() {
+        let (_dir, ops, id, p) = fixture();
+        let publish = |result| {
+            ops.publish_quota(id, &p, "identity".into(), result)
+                .unwrap()
+        };
+        publish(normalize(&raw(100.0, true)));
+        let cached = ops.quota(id).unwrap();
+        publish(Err(Error::new("QUOTA_TIMEOUT", "timeout")));
+        let pending = ops.quota(id).unwrap();
+        assert_eq!(pending["status"], "supported");
+        assert!(pending["errorCode"].is_null());
+        assert_eq!(pending["stale"], true);
+        assert_eq!(pending["blocked"], true);
+        assert_eq!(pending["windows"], cached["windows"]);
+        assert_eq!(pending["checkedAt"], cached["checkedAt"]);
+        let state = ops.quota_refresh_state(id).unwrap();
+        assert_eq!(state["status"], "retrying");
+        assert_eq!(state["errorCode"], "QUOTA_TIMEOUT");
+        assert_eq!(state["lastAttemptAt"], pending["lastAttemptAt"]);
+        assert!(!ops.quota_read_failed(id, &p, "RPC_CLOSED").unwrap());
+        let failed = ops.quota(id).unwrap();
+        assert_eq!(failed["status"], "error");
+        assert_eq!(failed["errorCode"], "RPC_CLOSED");
+        assert_eq!(failed["blocked"], true);
+        publish(Err(Error::new("QUOTA_TIMEOUT", "timeout")));
+        assert_eq!(ops.quota(id).unwrap()["status"], "error");
+        publish(normalize(&raw(100.0, true)));
+        assert_eq!(ops.quota(id).unwrap()["stale"], false);
+        publish(Err(Error::new("RPC_REMOTE", "remote")));
+        assert_eq!(ops.quota_refresh_state(id).unwrap()["status"], "retrying");
+        publish(normalize(&raw(100.0, true)));
+        assert_eq!(ops.quota_refresh_state(id).unwrap()["status"], "supported");
+        assert!(
+            !ops.quota_read_failed(id, &p, "OAUTH_TOKEN_EXPIRED")
+                .unwrap()
+        );
+        assert_eq!(ops.quota(id).unwrap()["status"], "error");
+    }
+
+    #[test]
+    fn setup_timeout_before_first_read_counts_across_restart_and_identity_confirmation() {
+        let (dir, ops, id, p) = fixture();
+        assert!(ops.quota_read_failed(id, &p, "RPC_TIMEOUT").unwrap());
+        let pending = ops.quota(id).unwrap();
+        assert_eq!(pending["status"], "unknown");
+        assert!(pending["checkedAt"].is_null());
+        assert!(pending["errorCode"].is_null());
+        drop(ops);
+        let ops = Operations::open(dir.path()).unwrap();
+        assert_eq!(ops.quota_refresh_state(id).unwrap()["status"], "retrying");
+        ops.publish_quota(
+            id,
+            &p,
+            "identity".into(),
+            Err(Error::new("QUOTA_TIMEOUT", "timeout")),
+        )
+        .unwrap();
+        assert_eq!(ops.quota(id).unwrap()["status"], "error");
+        assert_eq!(ops.quota(id).unwrap()["errorCode"], "QUOTA_TIMEOUT");
+    }
+
     #[test]
     fn display_totals_are_read_after_policy_capture_and_maintenance_skips_usage() {
         let (_dir, ops, id, p) = fixture();
@@ -692,6 +839,98 @@ mod tests {
         assert_eq!(ops.quota(id).unwrap()["blocked"], false);
     }
     #[test]
+    fn recovery_requires_fresh_codex_evidence_for_every_window() {
+        let (_dir, ops, id, p) = fixture();
+        let publish = |value: Value| {
+            ops.publish_quota(id, &p, "identity".into(), normalize(&value))
+                .unwrap()
+        };
+        let both = |percent, reached| {
+            let mut value = raw(percent, reached);
+            value["rateLimits"]["secondary"] = value["rateLimits"]["primary"].clone();
+            value
+        };
+        publish(both(100.0, true));
+        publish(both(5.0, false));
+        ops.inner
+            .lock()
+            .unwrap()
+            .runtime
+            .quotas
+            .get_mut(&id)
+            .unwrap()
+            .candidate_at = Some(crate::now_ms() - 31_000);
+        publish(json!({"rateLimits":{"limitId":"other","primary":{"usedPercent":1.0}}}));
+        assert_eq!(
+            ops.quota(id).unwrap()["blocked"],
+            true,
+            "another bucket is not a second observation"
+        );
+        publish(raw(6.0, false));
+        assert_eq!(
+            ops.quota(id).unwrap()["blocked"],
+            true,
+            "a missing secondary window cannot confirm recovery"
+        );
+        publish(both(8.0, false));
+        assert_eq!(ops.quota(id).unwrap()["blocked"], false);
+    }
+
+    #[test]
+    fn quota_updates_commit_only_the_affected_routes_and_fail_atomically() {
+        let (_dir, ops, id, p) = fixture();
+        let same = Uuid::new_v4();
+        let unrelated = Uuid::new_v4();
+        ops.register_accounts(&[
+            (id, "test".into()),
+            (same, "same".into()),
+            (unrelated, "other".into()),
+        ])
+        .unwrap();
+        for (account, identity) in [(same, "identity"), (unrelated, "other")] {
+            ops.set_inference_route(
+                account,
+                ops.snapshot()["revision"].as_u64().unwrap(),
+                Some(p.clone()),
+            )
+            .unwrap();
+            ops.publish_quota(account, &p, identity.into(), normalize(&raw(25.0, false)))
+                .unwrap();
+        }
+        ops.publish_quota(id, &p, "identity".into(), normalize(&raw(25.0, false)))
+            .unwrap();
+        ops.inner.lock().unwrap().db.execute_batch(&format!(
+            "CREATE TEMP TRIGGER reject_other BEFORE INSERT ON account_quotas WHEN NEW.account_id='{unrelated}' BEGIN SELECT RAISE(ABORT,'unrelated write'); END;"
+        )).unwrap();
+        ops.publish_quota(id, &p, "identity".into(), normalize(&raw(30.0, false)))
+            .unwrap();
+        assert_eq!(ops.quota(same).unwrap()["windows"][0]["usedPercent"], 30.0);
+        assert_eq!(
+            ops.quota(unrelated).unwrap()["windows"][0]["usedPercent"],
+            25.0
+        );
+        ops.inner.lock().unwrap().db.execute_batch(&format!(
+            "CREATE TEMP TRIGGER fail_peer BEFORE INSERT ON account_quotas WHEN NEW.account_id='{same}' BEGIN SELECT RAISE(ABORT,'rollback'); END;"
+        )).unwrap();
+        assert!(
+            ops.publish_quota(id, &p, "identity".into(), normalize(&raw(100.0, true)))
+                .is_err()
+        );
+        for account in [id, same] {
+            assert_eq!(ops.quota(account).unwrap()["blocked"], false);
+            assert_eq!(
+                ops.quota(account).unwrap()["windows"][0]["usedPercent"],
+                30.0
+            );
+        }
+        assert!(ops.quota_read_failed(id, &p, "RPC_TIMEOUT").unwrap());
+        assert_eq!(
+            ops.quota_refresh_state(same).unwrap()["status"],
+            "supported"
+        );
+    }
+
+    #[test]
     fn shared_identity_probe_is_reserved_once_and_only_its_success_recovers() {
         let (_dir, ops, id, p) = fixture();
         let second = Uuid::new_v4();
@@ -710,7 +949,7 @@ mod tests {
         {
             let mut inner = ops.inner.lock().unwrap();
             assert!(available(&inner, &inner.settings.accounts[0]));
-            claim(&mut inner, Some(id), request);
+            journal(&mut inner, Some(id), request, "INSERT INTO requests(id,started_at,kind,action,status) VALUES(?1,0,'inference','responses','running')", [request.to_string()]).unwrap();
             assert!(!available(&inner, &inner.settings.accounts[1]));
         }
         ops.quota_success(Uuid::new_v4());
@@ -799,5 +1038,115 @@ mod tests {
         assert!(inner.settings.accounts[0].route.is_none());
         assert!(!inner.runtime.quotas.contains_key(&id));
         assert!(!inner.runtime.subscriptions.contains_key(&id));
+    }
+
+    #[test]
+    fn deletion_rolls_back_quota_cleanup_and_readded_identity_starts_fresh() {
+        let (dir, ops, id, p) = fixture();
+        ops.publish_quota(id, &p, "same".into(), normalize(&raw(100.0, true)))
+            .unwrap();
+        ops.set_reset_automation(id, true, 1).unwrap();
+        ops.begin_account_delete(id, ops.settings_revision())
+            .unwrap();
+        ops.inner.lock().unwrap().db.execute_batch("CREATE TEMP TRIGGER fail_reset_delete BEFORE DELETE ON account_reset_automation BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+        assert_eq!(
+            ops.finish_account_delete(id).unwrap_err().code,
+            "OPERATIONS_STORAGE"
+        );
+        assert!(ops.inner.lock().unwrap().runtime.quotas.contains_key(&id));
+        assert!(ops.reset_automation(id).unwrap().enabled);
+        ops.inner
+            .lock()
+            .unwrap()
+            .db
+            .execute_batch("DROP TRIGGER fail_reset_delete")
+            .unwrap();
+        ops.finish_account_delete(id).unwrap();
+        assert!(!ops.inner.lock().unwrap().runtime.quotas.contains_key(&id));
+        drop(ops);
+        let ops = Operations::open(dir.path()).unwrap();
+        for table in ["account_quotas", "account_reset_automation"] {
+            assert_eq!(
+                ops.inner
+                    .lock()
+                    .unwrap()
+                    .db
+                    .query_row(
+                        &format!("SELECT count(*) FROM {table} WHERE account_id=?1"),
+                        [id.to_string()],
+                        |r| r.get::<_, i64>(0)
+                    )
+                    .unwrap(),
+                0
+            );
+        }
+        let next = Uuid::new_v4();
+        ops.register_accounts(&[(next, "new".into())]).unwrap();
+        ops.set_inference_route(next, ops.settings_revision(), Some(p.clone()))
+            .unwrap();
+        ops.publish_quota(next, &p, "same".into(), normalize(&raw(1.0, false)))
+            .unwrap();
+        assert_eq!(ops.quota(next).unwrap()["blocked"], false);
+    }
+
+    #[tokio::test]
+    async fn failed_probe_claim_never_activates_immediate_or_queued_requests() {
+        use crate::operations::{DEFAULT_GROUP, RoutingRequest};
+        for (queued, failure) in [
+            (false, "ABORT,'probe failure'"),
+            (true, "ABORT,'probe failure'"),
+            (false, "IGNORE"),
+            (true, "IGNORE"),
+        ] {
+            let (_dir, ops, id, p) = fixture();
+            let key = ops
+                .create_api_key(
+                    serde_json::from_value(json!({"name":"caller","groupId":DEFAULT_GROUP}))
+                        .unwrap(),
+                )
+                .unwrap();
+            let access = ops.authenticate_api_key(&key.secret).unwrap();
+            ops.set_global(ops.settings_revision(), 1).unwrap();
+            let held = queued.then(|| ops.begin(None, None, "diagnostic", "hold", true).unwrap());
+            ops.publish_quota(id, &p, "same".into(), normalize(&raw(100.0, true)))
+                .unwrap();
+            ops.inner.lock().unwrap().db.execute_batch(&format!(
+                "CREATE TEMP TRIGGER fail_probe BEFORE INSERT ON account_quotas BEGIN SELECT RAISE({failure}); END;"
+            )).unwrap();
+            let request_id = Uuid::new_v4();
+            let acquire = ops.acquire_inference(
+                &access,
+                RoutingRequest {
+                    id: request_id,
+                    model: "test".into(),
+                    ..Default::default()
+                },
+            );
+            tokio::pin!(acquire);
+            if queued {
+                assert!(futures_util::poll!(&mut acquire).is_pending());
+                assert_eq!(ops.snapshot()["queued"], 1);
+            }
+            drop(held);
+            assert!(matches!(acquire.await, Err(error) if error.code=="OPERATIONS_STORAGE"));
+            let inner = ops.inner.lock().unwrap();
+            assert!(!inner.storage_healthy);
+            assert!(inner.active.is_empty() && inner.pending.is_empty());
+            assert!(inner.runtime.quotas[&id].probe_request.is_none());
+            assert_eq!(inner.db.query_row("SELECT COUNT(*) FROM requests WHERE id=?1 AND status IN ('running','queued')",[request_id.to_string()], |r|r.get::<_,i64>(0)).unwrap(),0);
+            if queued {
+                assert_eq!(
+                    inner
+                        .db
+                        .query_row(
+                            "SELECT error_code FROM requests WHERE id=?1",
+                            [request_id.to_string()],
+                            |r| r.get::<_, String>(0)
+                        )
+                        .unwrap(),
+                    "OPERATIONS_STORAGE"
+                );
+            }
+        }
     }
 }

@@ -2,12 +2,47 @@ use super::Rpc;
 use crate::error::{Error, Result};
 use serde_json::Value;
 
+#[derive(serde::Deserialize)]
+pub(super) struct EchoHeader {
+    method: String,
+    params: Params,
+    #[serde(default, deserialize_with = "present")]
+    id: bool,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    serde::Deserialize::deserialize(d).map(|_: serde::de::IgnoredAny| true)
+}
+
+#[derive(serde::Deserialize)]
+struct Params {
+    #[serde(rename = "turnId")]
+    turn_id: String,
+}
+
+impl EchoHeader {
+    pub(super) fn is_input_echo(&self) -> bool {
+        !self.id
+            && self.method == "rawResponseItem/completed"
+            && self.params.turn_id.starts_with("auto-compact-")
+    }
+}
+
 impl Rpc {
     pub(super) fn receive(&self, text: &str) -> Result<()> {
-        if text.len() > super::MAX_BYTES {
+        if text.len() > self.inner.max_bytes {
             return Err(Error::new("RPC_SIZE", "原生消息超限。"));
         }
-        let message: Value = serde_json::from_str(text)?;
+        // Ignore only synthetic input echoes, never responses or callbacks.
+        // Serde skips the unneeded item payload without allocating its strings.
+        if text.len() > super::MAX_BYTES
+            && serde_json::from_str(text)
+                .as_ref()
+                .is_ok_and(EchoHeader::is_input_echo)
+        {
+            return Ok(());
+        }
+        let mut message: Value = serde_json::from_str(text)?;
         if !message.is_object() {
             return Err(Error::new("RPC_PROTOCOL", "原生消息无效。"));
         }
@@ -37,10 +72,10 @@ impl Rpc {
             }
             return Ok(());
         }
-        self.handle_response(&message)
+        self.handle_response(&mut message)
     }
 
-    fn handle_response(&self, message: &Value) -> Result<()> {
+    fn handle_response(&self, message: &mut Value) -> Result<()> {
         let id = message
             .get("id")
             .filter(|v| v.is_string() || v.is_number())
@@ -56,7 +91,7 @@ impl Rpc {
             let result = if message.get("error").is_some() {
                 Err(super::remote_error::from_value(&message["error"]))
             } else {
-                Ok(message["result"].clone())
+                Ok(message["result"].take())
             };
             let _ = sender.send(result);
         }

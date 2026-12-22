@@ -34,7 +34,7 @@ pub(super) async fn prepare_turn(
     }
     tokio::select! {
         _ = cancel.cancelled() => return Err(Error::new("REQUEST_CANCELLED", "请求已取消。")),
-        result = service_tier::verify(rpc, request) => result?,
+        result = service_tier::verify(rpc, request, history) => result?,
     }
     rpc.enable_client_tools();
     let previous = reuse.as_mut().and_then(|reuse| reuse.session.take());
@@ -85,7 +85,7 @@ pub(super) async fn prepare_turn(
     let replies = previous
         .as_ref()
         .filter(|s| !s.calls.is_empty())
-        .and_then(|s| continuation::replies(s, history, offset?));
+        .and_then(|s| continuation::replies(request, s, history, offset?));
     let tool_echoes: std::collections::HashSet<String> = previous
         .as_ref()
         .map(|s| s.calls.iter().map(|c| c.id.clone()).collect())
@@ -97,7 +97,7 @@ pub(super) async fn prepare_turn(
     let can_keep_tools = crate::native_cache::enabled()
         && request.reuse_allowed
         && reuse.as_ref().is_some_and(|r| r.continuation.is_some());
-    let (directory, retained_thread) = match (previous, offset) {
+    let (mut directory, retained_thread) = match (previous, offset) {
         (Some(previous), Some(_)) => (Some(previous.directory), Some(previous.thread)),
         (previous, _) => {
             if previous.is_some() {
@@ -105,20 +105,9 @@ pub(super) async fn prepare_turn(
                 // process selects that session before entering this function.
                 return Err(Error::new("NATIVE_REUSE_MISMATCH", "原生对话缓存不匹配。"));
             }
-            let directory = if reuse.is_some() {
-                Some(
-                    tempfile::Builder::new()
-                        .prefix("conversation-")
-                        .tempdir_in(cwd)?
-                        .keep(),
-                )
-            } else {
-                None
-            };
-            (directory, None)
+            (None, None)
         }
     };
-    let cwd = directory.as_deref().unwrap_or(cwd);
     // Validate provider policy on every route. Only new threads register tools.
     let dynamic = if retained_thread.is_none() {
         request.dynamic_tools()
@@ -144,7 +133,64 @@ pub(super) async fn prepare_turn(
         {
             params["config"]["features.image_generation"] = json!(true);
         }
-        let started = rpc.start_responses_thread(params).await?;
+        // Match only thread configuration on an empty, never-used slot. This
+        // path is disjoint from continuation matching and input injection.
+        let mut ready = None;
+        if can_keep_tools
+            && request.subagent_kind.is_none()
+            && std::env::var("BRIDGE_NATIVE_PRECONNECT").as_deref() == Ok("1")
+            && history
+                .first()
+                .is_some_and(|item| item["type"] == "additional_tools")
+            && let (Some(tracker), Some(reuse)) = (&tracker, reuse.as_mut())
+            && let Some(template) =
+                crate::profiles::resources::Template::new(reuse.access, provider, &params)
+        {
+            ready = tracker.take_preconnected(&template);
+            if let Some(continuation) = reuse.continuation.as_mut() {
+                continuation.preconnect = Some(template);
+            }
+        }
+        let started = if let Some((path, started)) = ready {
+            directory = Some(path);
+            if let Some(timing) = &mut timing {
+                timing.preconnected = true;
+            }
+            started
+        } else {
+            if let Some(timing) = &mut timing {
+                timing.mark("thread_parameters");
+            }
+            let admission = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(Error::new("REQUEST_CANCELLED", "请求已取消。")),
+                _ = outgoing.closed() => Err(Error::new("STREAM_CONSUMER_CLOSED", "客户端已断开。")),
+                result = rpc.response_start() => result,
+            };
+            let start = match admission {
+                Ok(start) => start,
+                Err(error) => {
+                    if !rpc.is_closed()
+                        && let Some(c) = reuse.as_mut().and_then(|r| r.continuation.as_mut())
+                    {
+                        c.cancelled_before_start = true;
+                    }
+                    return Err(error);
+                }
+            };
+            if let Some(timing) = &mut timing {
+                timing.mark("thread_start_wait");
+            }
+            if reuse.is_some() {
+                let path = tempfile::Builder::new()
+                    .prefix("conversation-")
+                    .tempdir_in(cwd)?
+                    .keep();
+                params["cwd"] = json!(path);
+                directory = Some(path);
+            }
+            start.send(params).await?
+        };
         crate::native_session::verify_policy(&started, provider)?;
         default_effort = started["reasoningEffort"].as_str().map(str::to_owned);
         default_service_tier = match started.get("serviceTier") {
@@ -169,7 +215,10 @@ pub(super) async fn prepare_turn(
     }
     let injection = if resumed_waiting.is_none() {
         let mut items = request.native_input(history, offset);
-        items.extend(rpc.location_search_item(&request.tools, request.tool_choice == "none"));
+        items.extend(
+            rpc.location_search_item(&request.tools, request.tool_choice == "none")
+                .map(std::borrow::Cow::Owned),
+        );
         compaction::inject(rpc, &thread, items).await?
     } else {
         Default::default()

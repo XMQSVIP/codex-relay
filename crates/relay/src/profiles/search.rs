@@ -87,7 +87,7 @@ impl Profiles {
         }
         let work = async {
             let config = self.upstream(job.account).await?;
-            ops.check_inference_route(job.account, &job.access, &config.provider(), &job.model)?;
+            job.check_route(ops, &config.provider(), &job.model)?;
             let client = self.account_proxy(job.account).resolved().await?.client()?;
             let mut headers = reqwest::header::HeaderMap::new();
             headers.insert(reqwest::header::AUTHORIZATION, config.authorization()?);
@@ -99,7 +99,7 @@ impl Profiles {
             tokio::select! {
                 _ = cancel.cancelled() => return Err(Error::new("REQUEST_CANCELLED", "搜索请求已取消。")),
                 result = &mut work => return result,
-                _ = checks.tick() => ops.check_inference_route(job.account, &job.access, &job.provider, &job.model)?,
+                _ = checks.tick() => job.revalidate(ops)?,
             }
         }
     }

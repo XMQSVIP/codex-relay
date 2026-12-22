@@ -1,13 +1,15 @@
-use super::{Config, Transport, bindings::Binding};
+mod idle;
+
+use super::{Config, Transport, bindings::Binding, passthrough::Payload};
 use crate::{
     error::{Error, Result},
-    operations::ClientAccess,
+    operations::{ClientAccess, Operations},
 };
 use axum::{
     body::Bytes,
     http::{HeaderMap, Method, StatusCode, header},
 };
-use futures_util::{SinkExt, Stream, StreamExt};
+use futures_util::{FutureExt, SinkExt, Stream, StreamExt};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -26,9 +28,22 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
-type Socket = WebSocketStream<reqwest::Upgraded>;
+pub(super) struct Socket<S = reqwest::Upgraded> {
+    stream: WebSocketStream<S>,
+    turns: super::wire::Turns,
+    trailers: usize,
+}
+impl<S> Socket<S> {
+    fn new(stream: WebSocketStream<S>) -> Self {
+        Self {
+            stream,
+            turns: Default::default(),
+            trailers: 0,
+        }
+    }
+}
 struct Reading<S = reqwest::Upgraded> {
-    socket: OwnedMutexGuard<Option<WebSocketStream<S>>>,
+    socket: OwnedMutexGuard<Option<Socket<S>>>,
     completed: bool,
 }
 impl<S> Drop for Reading<S> {
@@ -40,8 +55,9 @@ impl<S> Drop for Reading<S> {
 }
 
 async fn submit<S>(
-    socket: OwnedMutexGuard<Option<WebSocketStream<S>>>,
+    socket: OwnedMutexGuard<Option<Socket<S>>>,
     frame: String,
+    reused: bool,
 ) -> Result<Reading<S>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -51,10 +67,36 @@ where
         socket,
         completed: false,
     };
-    if reading
-        .socket
-        .as_mut()
-        .unwrap()
+    let socket = reading.socket.as_mut().unwrap();
+    // No request is in flight under this lock. Discard buffered trailers,
+    // including untagged errors, without waiting for an idle connection.
+    // Frames racing the write are checked by response ID on the read side.
+    if reused {
+        let mut drained = std::mem::take(&mut socket.trailers);
+        while let Some(message) = socket.stream.next().now_or_never() {
+            if !matches!(
+                message,
+                Some(Ok(Message::Text(_)
+                    | Message::Binary(_)
+                    | Message::Ping(_)
+                    | Message::Pong(_)))
+            ) {
+                return Err(Error::new(
+                    "UPSTREAM_CONNECTION_FAILED",
+                    "上游 WebSocket 已关闭，未提交请求。",
+                ));
+            }
+            drained += 1;
+            if drained > 32 {
+                return Err(Error::new(
+                    "UPSTREAM_INVALID_RESPONSE",
+                    "上游 WebSocket 残留事件过多，未提交请求。",
+                ));
+            }
+        }
+    }
+    if socket
+        .stream
         .send(Message::Text(frame.into()))
         .await
         .is_err()
@@ -67,7 +109,7 @@ where
     Ok(reading)
 }
 
-pub(super) type Link = Arc<Mutex<Option<Socket>>>;
+pub(super) type Link = Arc<idle::Session>;
 type Key = (Uuid, Uuid, Uuid, String, String);
 struct HttpClient {
     route: String,
@@ -79,7 +121,7 @@ struct HttpClient {
 #[derive(Default)]
 pub(crate) struct Connections {
     clients: Mutex<HashMap<Uuid, HttpClient>>,
-    links: Mutex<HashMap<Key, (Link, Instant)>>,
+    links: idle::Cache,
     catalogs: Mutex<HashMap<Uuid, Instant>>,
 }
 impl Connections {
@@ -130,8 +172,12 @@ impl Connections {
     }
     pub(crate) async fn invalidate(&self, account: Uuid) {
         self.clients.lock().await.remove(&account);
-        self.links.lock().await.retain(|k, _| k.0 != account);
+        self.links.lock().unwrap().retain(|k, _| k.0 != account);
         self.catalogs.lock().await.remove(&account);
+    }
+    pub(crate) fn invalidate_owner(&self, owner: Uuid) {
+        // Only release cache references. An active transfer owns its own Arc.
+        self.links.lock().unwrap().retain(|key, _| key.1 != owner);
     }
     pub(crate) async fn catalog_due(&self, account: Uuid, checked: u64) -> bool {
         if checked > 0 && crate::now_ms().saturating_sub(checked) < 300_000 {
@@ -147,17 +193,34 @@ impl Connections {
         cache.insert(account, Instant::now());
         true
     }
-    pub(super) async fn remember(
+    pub(super) fn remember(
         &self,
-        account: Uuid,
+        ops: &Operations,
         access: &ClientAccess,
-        provider: &str,
         id: &str,
-        link: Link,
-    ) {
-        let mut links = self.links.lock().await;
-        links.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(3600));
-        if links.len() >= 4096 {
+        binding: &Binding,
+        link: Option<&Link>,
+    ) -> Result<()> {
+        let Some(link) = link else {
+            return super::bindings::save(ops, access, id, binding);
+        };
+        // Serialize publication with owner eviction. Revocation releases the
+        // operations lock before evicting, so a late save either fails its
+        // owner check or is removed by the pending eviction.
+        let mut links = self.links.lock().unwrap();
+        super::bindings::save(ops, access, id, binding)?;
+        links.retain(|_, (link, at)| !link.closed() && at.elapsed() < idle::TTL);
+        if link.closed() {
+            return Ok(());
+        }
+        let key = (
+            binding.account,
+            access.key_id,
+            access.group_id,
+            binding.provider.id.clone(),
+            id.into(),
+        );
+        if links.len() >= 4096 && !links.contains_key(&key) {
             if let Some(key) = links
                 .iter()
                 .min_by_key(|(_, (_, at))| *at)
@@ -166,26 +229,19 @@ impl Connections {
                 links.remove(&key);
             }
         }
-        links.insert(
-            (
-                account,
-                access.key_id,
-                access.group_id,
-                provider.into(),
-                id.into(),
-            ),
-            (link, Instant::now()),
-        );
+        links.insert(key, (link.clone(), Instant::now()));
+        idle::trim(&mut links, link);
+        Ok(())
     }
-    async fn previous(
+    fn previous(
         &self,
         account: Uuid,
         access: &ClientAccess,
         provider: &str,
         id: &str,
     ) -> Option<Link> {
-        let mut links = self.links.lock().await;
-        links.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(3600));
+        let mut links = self.links.lock().unwrap();
+        links.retain(|_, (link, at)| !link.closed() && at.elapsed() < idle::TTL);
         links
             .get_mut(&(
                 account,
@@ -217,7 +273,10 @@ pub(crate) fn http_error(e: reqwest::Error) -> Error {
 pub(crate) fn status_error(status: StatusCode) -> Error {
     Error::new(
         match status.as_u16() {
-            401 | 403 => "UPSTREAM_AUTH_FAILED",
+            401 => "UPSTREAM_AUTH_FAILED",
+            403 => "UPSTREAM_PERMISSION_DENIED",
+            408 | 504 => "UPSTREAM_TIMEOUT",
+            502 | 503 => "UPSTREAM_UNAVAILABLE",
             429 => "UPSTREAM_RATE_LIMITED",
             400..=499 => "UPSTREAM_REQUEST_REJECTED",
             _ => "UPSTREAM_REQUEST_FAILED",
@@ -225,6 +284,53 @@ pub(crate) fn status_error(status: StatusCode) -> Error {
         &format!("上游返回 HTTP {}。", status.as_u16()),
     )
 }
+// Only trusted response fields are inspected. Never parse human-readable messages.
+pub(crate) fn response_error(status: StatusCode, body: &Value) -> Error {
+    let event_status = body["status"]
+        .as_u64()
+        .and_then(|v| u16::try_from(v).ok())
+        .and_then(|v| StatusCode::from_u16(v).ok());
+    let status = if status.is_success() {
+        event_status.unwrap_or(status)
+    } else {
+        status
+    };
+    let code = body["error"]["code"]
+        .as_str()
+        .or_else(|| body["response"]["error"]["code"].as_str())
+        .or_else(|| body["code"].as_str());
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return status_error(status);
+    }
+    match code {
+        Some("account_deactivated" | "account_disabled" | "account_suspended") => {
+            Error::new("UPSTREAM_ACCOUNT_DISABLED", "上游账户已停用。")
+        }
+        Some("model_not_found" | "model_not_allowed" | "model_access_denied") => {
+            Error::new("UPSTREAM_MODEL_DENIED", "该账户无法使用请求的模型。")
+        }
+        Some("rate_limit_exceeded" | "rate_limit_error") => {
+            Error::new("UPSTREAM_RATE_LIMITED", "上游限流。")
+        }
+        Some("invalid_api_key" | "invalid_token") => {
+            Error::new("UPSTREAM_AUTH_FAILED", "上游拒绝凭据。")
+        }
+        _ if !status.is_success() => status_error(status),
+        _ => Error::new("UPSTREAM_REQUEST_FAILED", "上游请求失败。"),
+    }
+}
+
+pub(crate) fn retry_after(headers: &HeaderMap) -> Option<u64> {
+    let raw = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if raw.bytes().all(|b| b.is_ascii_digit()) {
+        return raw.parse::<u64>().ok().filter(|n| *n > 0);
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(raw).ok()?.timestamp();
+    u64::try_from(at - chrono::Utc::now().timestamp())
+        .ok()
+        .filter(|n| *n > 0)
+}
+
 pub(super) fn headers(source: &HeaderMap) -> HeaderMap {
     let dynamic: Vec<_> = source
         .get_all(header::CONNECTION)
@@ -278,6 +384,13 @@ fn from_http(response: reqwest::Response, model_started_at: Option<u64>) -> Tran
     }
 }
 
+// reqwest can retain a reusable Bytes body until response headers arrive.
+// A one-shot body keeps the exact Content-Length and releases the frame
+// as soon as the network stack has finished sending it.
+fn upload(body: Bytes) -> reqwest::Body {
+    reqwest::Body::wrap(http_body_util::Full::new(body))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn send(
     config: &Config,
@@ -286,8 +399,8 @@ pub(super) async fn send(
     method: Method,
     path: &str,
     incoming: &HeaderMap,
-    body: Bytes,
-    value: &Value,
+    mut body: Payload,
+    mut value: Value,
     binding: &Binding,
     previous: Option<&Binding>,
     access: &ClientAccess,
@@ -310,9 +423,7 @@ pub(super) async fn send(
     if ws {
         let prior = value["previous_response_id"].as_str();
         let saved = if let Some(id) = prior {
-            connections
-                .previous(binding.account, access, &binding.provider.id, id)
-                .await
+            connections.previous(binding.account, access, &binding.provider.id, id)
         } else {
             None
         };
@@ -322,10 +433,17 @@ pub(super) async fn send(
                 "上游 WebSocket 会话已断开，请提交完整历史开始新会话。",
             ));
         }
-        let link = saved.unwrap_or_else(|| Arc::new(Mutex::new(None)));
-        let mut socket = link.clone().lock_owned().await;
+        let (link, monitor) = match saved {
+            Some(link) => (link, None),
+            None => {
+                let (link, monitor) = idle::Session::new();
+                (link, Some(monitor))
+            }
+        };
+        let mut socket = link.claim().await;
         before_send()?;
-        if socket.is_none() && previous.is_some_and(|p| p.websocket) {
+        let reused = socket.is_some();
+        if socket.is_none() && (monitor.is_none() || previous.is_some_and(|p| p.websocket)) {
             return Err(Error::new(
                 "RESPONSE_CHAIN_MISMATCH",
                 "上游 WebSocket 会话已断开，请提交完整历史开始新会话。",
@@ -365,55 +483,64 @@ pub(super) async fn send(
                     ));
                 }
                 let io = response.upgrade().await.map_err(http_error)?;
-                *socket = Some(
+                *socket = Some(Socket::new(
                     WebSocketStream::from_raw_socket(
                         io,
                         Role::Client,
                         Some(
                             WebSocketConfig::default()
-                                .max_message_size(Some(crate::media::BODY_LIMIT))
-                                .max_frame_size(Some(crate::media::BODY_LIMIT)),
+                                .read_buffer_size(idle::READ_BUFFER)
+                                .max_message_size(None)
+                                .max_frame_size(None),
                         ),
                     )
                     .await,
-                );
+                ));
             } else if ![404, 405, 426, 501].contains(&response.status().as_u16()) {
                 return Ok(from_http(response, None));
             }
         }
         if socket.is_some() {
-            let mut frame = value.clone();
-            let object = frame
-                .as_object_mut()
-                .ok_or_else(|| super::invalid("请求必须是 JSON 对象。"))?;
-            object.remove("stream");
-            object.remove("background");
-            object.insert("type".into(), Value::String("response.create".into()));
+            body.materialize(&mut value).await?;
+            // Borrow the input and tools. Only the WebSocket envelope differs.
+            let mut fields = value
+                .as_object()
+                .ok_or_else(|| super::invalid("请求必须是 JSON 对象。"))?
+                .iter()
+                .map(|(key, value)| (key.as_str(), value))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            fields.remove("stream");
+            fields.remove("background");
+            let kind = Value::String("response.create".into());
+            fields.insert("type", &kind);
             before_send()?;
-            let frame = frame.to_string();
+            let frame = serde_json::to_string(&fields)?;
+            drop(fields);
+            drop(value);
             let model_started_at = Some(crate::now_ms());
-            let reading = submit(socket, frame).await?;
+            link.charge(frame.len());
+            let reading = submit(socket, frame, reused).await?;
+            if let Some(rx) = monitor {
+                link.monitor(&connections.links, rx);
+            }
             let stream =
                 futures_util::stream::unfold(Some(reading), |slot: Option<Reading>| async move {
                     let mut slot = slot?;
                     loop {
-                        match slot.socket.as_mut()?.next().await {
-                            Some(Ok(Message::Text(text))) => {
-                                let terminal =
-                                    serde_json::from_str::<Value>(&text).ok().is_some_and(|v| {
-                                        matches!(
-                                            v["type"].as_str(),
-                                            Some(
-                                                "response.completed"
-                                                    | "response.failed"
-                                                    | "response.incomplete"
-                                                    | "error"
-                                            )
-                                        )
-                                    });
-                                slot.completed = terminal;
-                                let data = Bytes::from(format!("data: {text}\n\n"));
-                                return Some((Ok(data), if terminal { None } else { Some(slot) }));
+                        let socket = slot.socket.as_mut()?;
+                        match socket.stream.next().await {
+                            Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => {
+                                match super::wire::websocket_event(
+                                    &message.into_data(),
+                                    &mut socket.turns,
+                                ) {
+                                    Ok(None) => continue,
+                                    Ok(Some((data, terminal))) => {
+                                        slot.completed = terminal;
+                                        return Some((Ok(data), (!terminal).then_some(slot)));
+                                    }
+                                    Err(error) => return Some((Err(error), None)),
+                                }
                             }
                             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                             _ => {
@@ -445,15 +572,24 @@ pub(super) async fn send(
             ));
         }
     }
+    // Defer encoding until after the transport is known, including Upgrade fallback.
+    let body = body.encode(&value)?;
+    // Large base64 inputs must not stay live while the provider generates a
+    // non-streaming response and we wait for the first response headers.
+    drop(value);
     before_send()?;
     let request = client
         .request(method, config.url(path)?)
         .headers(forwarded)
         .timeout(Duration::from_secs(1800))
-        .body(body);
+        .body(upload(body));
     let model_started_at = Some(crate::now_ms());
     let response = request.send().await.map_err(http_error)?;
-    Ok(from_http(response, model_started_at))
+    let mut transfer = from_http(response, model_started_at);
+    if transfer.status.is_success() && (path == "responses" || path.starts_with("responses/")) {
+        super::wire::normalize_response(&mut transfer).await?;
+    }
+    Ok(transfer)
 }
 
 #[cfg(test)]
@@ -466,6 +602,47 @@ mod tests {
     };
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn http_upload_releases_bytes_before_response_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let bytes: Arc<[u8]> = vec![b'x'; 1024 * 1024].into();
+        let owner = Arc::downgrade(&bytes);
+        let app = Router::new().route(
+            "/",
+            axum::routing::post(move |headers: HeaderMap, body: Bytes| {
+                let owner = owner.clone();
+                async move {
+                    assert_eq!(body.len(), 1024 * 1024);
+                    assert!(body.iter().all(|b| *b == b'x'));
+                    assert_eq!(headers[header::CONTENT_LENGTH], "1048576");
+                    assert!(!headers.contains_key(header::TRANSFER_ENCODING));
+                    // No response headers have been produced yet.
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        while owner.upgrade().is_some() {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .expect("client still retains the upload buffer");
+                    "released"
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let request = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(url)
+            .body(upload(Bytes::from_owner(bytes)))
+            .timeout(Duration::from_secs(5));
+        assert!(request.try_clone().is_none());
+        let response = request.send().await.unwrap();
+        assert_eq!(response.text().await.unwrap(), "released");
+        server.abort();
+    }
 
     #[tokio::test]
     async fn http_pool_reuses_only_the_current_account_route_and_proxy() {
@@ -572,12 +749,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idle_socket_trailers_are_drained_before_the_next_submission() {
+        let (client, peer) = tokio::io::duplex(1024);
+        let mut server = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+        let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let link = Arc::new(Mutex::new(Some(Socket::new(client))));
+        server
+            .send(Message::Text(r#"{"type":"error"}"#.into()))
+            .await
+            .unwrap();
+        let mut reading = submit(link.lock_owned().await, "next".into(), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            server.next().await.unwrap().unwrap().into_text().unwrap(),
+            "next"
+        );
+        server
+            .send(Message::Text("new response".into()))
+            .await
+            .unwrap();
+        let next = reading
+            .socket
+            .as_mut()
+            .unwrap()
+            .stream
+            .next()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.into_text().unwrap(), "new response");
+    }
+
+    #[tokio::test]
     async fn cancelled_websocket_submission_discards_the_connection_with_unknown_outcome() {
-        use futures_util::FutureExt;
         let (client, _peer) = tokio::io::duplex(64);
         let socket = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
-        let link = Arc::new(Mutex::new(Some(socket)));
-        let submitting = submit(link.clone().lock_owned().await, "x".repeat(1024));
+        let link = Arc::new(Mutex::new(Some(Socket::new(socket))));
+        let submitting = submit(link.clone().lock_owned().await, "x".repeat(1024), false);
         assert!(
             submitting.now_or_never().is_none(),
             "the peer must apply backpressure"
@@ -623,6 +832,7 @@ mod tests {
                 .unwrap();
             let access = ops.authenticate_api_key(&key.secret).unwrap();
             let binding = Binding {
+                pending_request: None,
                 native_tools: false,
                 account,
                 model: "test".into(),
@@ -630,17 +840,11 @@ mod tests {
                 websocket: true,
             };
             let connections = Connections::default();
-            let link: Link = Arc::new(Mutex::new(None));
+            let (link, _monitor) = idle::Session::new();
             connections
-                .remember(
-                    account,
-                    &access,
-                    &binding.provider.id,
-                    "prior",
-                    link.clone(),
-                )
-                .await;
-            let held = link.lock().await;
+                .remember(&ops, &access, "prior", &binding, Some(&link))
+                .unwrap();
+            let held = link.socket.lock().await;
             let value = json!({"model":"test","previous_response_id":"prior","input":"x"});
             let headers = HeaderMap::new();
             let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -651,8 +855,8 @@ mod tests {
                 Method::POST,
                 "responses",
                 &headers,
-                Bytes::new(),
-                &value,
+                Payload::Json(0),
+                value,
                 &binding,
                 Some(&binding),
                 &access,
@@ -672,11 +876,35 @@ mod tests {
                         },
                     )
                     .unwrap();
+                    connections.invalidate_owner(key.key.id);
+                    // The socket can still have an active holder. Neither its
+                    // old ID nor a late terminal may re-register the socket.
+                    assert!(connections.links.lock().unwrap().is_empty());
+                    assert_eq!(
+                        connections
+                            .remember(&ops, &access, "late", &binding, Some(&link))
+                            .unwrap_err()
+                            .code,
+                        "INVALID_API_KEY"
+                    );
+                    assert!(connections.links.lock().unwrap().is_empty());
+                    ops.with_response_db(|db| {
+                        let count: i64 = db
+                            .query_row("SELECT count(*) FROM response_affinities", [], |row| {
+                                row.get(0)
+                            })
+                            .unwrap();
+                        assert_eq!(count, 0);
+                        Ok(())
+                    })
+                    .unwrap();
                 }
                 "pause_group" => {
                     ops.save_group(
                         Some(DEFAULT_GROUP),
                         GroupInput {
+                            models: None,
+                            denied_models: None,
                             revision: revision(),
                             name: "默认分组".into(),
                             enabled: false,
@@ -754,14 +982,18 @@ mod tests {
             }
         });
         let trusted = reqwest::Certificate::from_pem(cert.cert.pem().as_bytes()).unwrap();
-        let client = reqwest::Client::builder()
-            .no_proxy()
+        let proxy = crate::app_server_proxy::ResolvedProxy::default();
+        let client = proxy
+            .client_builder()
+            .unwrap()
             .proxy(reqwest::Proxy::https(&proxy_url).unwrap())
             .add_root_certificate(trusted)
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
         let access = ClientAccess {
+            group_models: vec![],
+            denied_models: vec![],
             fast_mode: false,
             key_id: Uuid::new_v4(),
             group_id: Uuid::nil(),
@@ -777,6 +1009,7 @@ mod tests {
             .validate(None)
             .unwrap();
             let binding = Binding {
+                pending_request: None,
                 native_tools: false,
                 account: Uuid::new_v4(),
                 model: "test".into(),
@@ -793,8 +1026,8 @@ mod tests {
                 Method::POST,
                 "responses",
                 &headers,
-                value.to_string().into(),
-                &value,
+                Payload::Json(0),
+                value,
                 &binding,
                 None,
                 &access,
@@ -817,8 +1050,9 @@ mod tests {
             );
         }
         assert!(tunnels.load(std::sync::atomic::Ordering::SeqCst) >= 1);
-        let untrusted = reqwest::Client::builder()
-            .no_proxy()
+        let untrusted = proxy
+            .client_builder()
+            .unwrap()
             .proxy(reqwest::Proxy::https(&proxy_url).unwrap())
             .timeout(Duration::from_secs(5))
             .build()
@@ -835,5 +1069,57 @@ mod tests {
         );
         server.abort();
         proxy_task.abort();
+    }
+}
+
+#[cfg(test)]
+mod scheduling_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_structured_status_or_error_fields_classify_limits_and_permissions() {
+        for (status, value, expected) in [
+            (
+                200,
+                json!({"type":"error","status":429}),
+                "UPSTREAM_RATE_LIMITED",
+            ),
+            (
+                200,
+                json!({"response":{"error":{"code":"rate_limit_exceeded"}}}),
+                "UPSTREAM_RATE_LIMITED",
+            ),
+            (
+                403,
+                json!({"error":{"message":"account_deactivated"}}),
+                "UPSTREAM_PERMISSION_DENIED",
+            ),
+            (
+                403,
+                json!({"error":{"code":"account_deactivated"}}),
+                "UPSTREAM_ACCOUNT_DISABLED",
+            ),
+            (
+                404,
+                json!({"error":{"code":"model_not_found"}}),
+                "UPSTREAM_MODEL_DENIED",
+            ),
+            (502, Value::Null, "UPSTREAM_UNAVAILABLE"),
+            (503, Value::Null, "UPSTREAM_UNAVAILABLE"),
+        ] {
+            assert_eq!(
+                response_error(StatusCode::from_u16(status).unwrap(), &value).code,
+                expected
+            );
+        }
+        let mut headers = HeaderMap::new();
+        for raw in ["0", "-4", "1.5", "soon", "Tue, 01 Jan 2019 00:00:00 GMT"] {
+            headers.insert(header::RETRY_AFTER, raw.parse().unwrap());
+            assert_eq!(retry_after(&headers), None);
+        }
+        let date = (chrono::Utc::now() + chrono::Duration::seconds(90)).to_rfc2822();
+        headers.insert(header::RETRY_AFTER, date.parse().unwrap());
+        assert!((88..=90).contains(&retry_after(&headers).unwrap()));
     }
 }

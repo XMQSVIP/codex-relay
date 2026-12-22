@@ -9,6 +9,19 @@ use tokio_util::sync::CancellationToken;
 
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 
+#[derive(Debug)]
+pub(crate) enum Frame {
+    Text(String),
+    // Only stdio uses chunks. The writer processes one complete line at a time.
+    Chunks(mpsc::Receiver<Vec<u8>>),
+}
+
+impl From<String> for Frame {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
 pub(super) type Attestation = dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send>>
     + Send
     + Sync;
@@ -27,14 +40,17 @@ impl QuotaEvent {
 }
 
 pub(super) struct Inner {
+    max_bytes: usize,
+    preparation: preparation::Preparation,
     pub(super) location: Mutex<Option<crate::account_location::Location>>,
     pub(super) pending: Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>,
-    pub(super) outgoing: mpsc::Sender<String>,
+    pub(super) outgoing: mpsc::Sender<Frame>,
     pub(super) events: broadcast::Sender<Value>,
     quota_events: broadcast::Sender<Arc<QuotaEvent>>,
     pub(super) thread_events: Mutex<HashMap<String, broadcast::Sender<Value>>>,
     pub(super) cancel: CancellationToken,
     pub(super) client_tools: AtomicBool,
+    user_questions: AtomicBool,
     pub(super) tool_calls: Mutex<HashMap<String, String>>,
     pub(super) auth_refresh: Mutex<Option<Arc<AuthRefresh>>>,
     pub(super) auth_refresh_active: AtomicBool,
@@ -59,12 +75,18 @@ impl Drop for PendingRequest {
 }
 
 impl Rpc {
-    pub(super) fn new() -> (Self, mpsc::Receiver<String>) {
+    pub(super) fn new() -> (Self, mpsc::Receiver<Frame>) {
+        Self::with_limit(MAX_BYTES)
+    }
+
+    fn with_limit(max_bytes: usize) -> (Self, mpsc::Receiver<Frame>) {
         let (outgoing, receiver) = mpsc::channel(64);
         let (events, _) = broadcast::channel(512);
         (
             Self {
                 inner: Arc::new(Inner {
+                    max_bytes,
+                    preparation: Default::default(),
                     location: Mutex::new(None),
                     pending: Mutex::new(HashMap::new()),
                     outgoing,
@@ -73,6 +95,7 @@ impl Rpc {
                     thread_events: Mutex::new(HashMap::new()),
                     cancel: CancellationToken::new(),
                     client_tools: AtomicBool::new(false),
+                    user_questions: AtomicBool::new(false),
                     tool_calls: Mutex::new(HashMap::new()),
                     auth_refresh: Mutex::new(None),
                     auth_refresh_active: AtomicBool::new(false),
@@ -169,6 +192,7 @@ mod auth_refresh;
 mod dispatch;
 mod host_callbacks;
 mod matching;
+mod preparation;
 mod reclamation;
 mod remote_error;
 mod tool_callbacks;

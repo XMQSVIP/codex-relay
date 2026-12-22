@@ -37,7 +37,7 @@ impl Rpc {
         };
         self.inner
             .outgoing
-            .try_send(reply.to_string())
+            .try_send(reply.to_string().into())
             .map_err(|_| Error::new("RPC_BACKPRESSURE", "原生发送队列已满。"))
     }
 }

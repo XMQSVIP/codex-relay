@@ -21,12 +21,12 @@ with client.responses.stream(model="<模型名>", input="写一段介绍", store
 
 ## 请求与输出
 
-管理员可配置[模型映射](CLIENT-ACCESS.md#模型映射)。两条执行路径均在选路前将客户端指定的模型 ID 替换为匹配的目标 ID，响应中的模型名不会反向改写。
+管理员可配置[模型映射](CLIENT-ACCESS.md#模型映射)。两条执行路径均在选路前将客户端指定的模型 ID 替换为匹配的目标 ID，响应中的模型名不会反向改写。如果目标只支持文字和图片，原请求模型即使支持音频也无法通过这条映射接收音频。请用当前密钥查询 `/v1/models` 的 `input_modalities`。客户端内置模型目录可能仍显示原模型的能力。密钥或分组未授权目标模型时，源模型也不会出现在这把密钥的列表中。
 
 | 接口 | 原生账户适配 | API Key 直连 |
 | --- | --- | --- |
 | `POST /v1/responses` | 省略 `stream` 或传 null 返回完整 JSON，`stream=true` 返回 SSE | 请求交给上游处理；HTTP/SSE 返回上游内容，WS 优先模式按调用方的 stream 设置转换为 SSE 或完整 JSON |
-| `GET /v1/responses` | WebSocket：支持 response.create、预热、连接内 ID 续接、多流、文本 steer 和 interrupt | WebSocket：桥接 response.create 和输出事件；ID 续接依赖上游及响应绑定，预热依赖上游 WS；steer/interrupt 尚未接入上游控制 |
+| `GET /v1/responses` | WebSocket：支持 response.create、预热、连接内 ID 续接、多流、文本、图片、音频 steer 和 interrupt | WebSocket：桥接 response.create 和输出事件；ID 续接依赖上游及响应绑定，预热依赖上游 WS；steer/interrupt 尚未接入上游控制 |
 | `POST /v1/responses/compact` | 原生账户认证后，以 HTTP 请求远程压缩，原样返回真实压缩条目；正文不落盘 | 通过 HTTP 转发到选中账户的上游 compact 接口 |
 | `POST /v1/alpha/search` | 兼容请求优先执行官方 web.run 工具会话；其余请求在发送前选择直连 | 使用上游 API Key 经 HTTP 转发；保留搜索引用与结果 |
 | `GET /v1/responses/{id}`、`DELETE /v1/responses/{id}` | 不保存响应正文，返回 404 | 存在有效的直连响应绑定时转发到原账户的上游；结果由上游决定，不保证可查询或删除 |
@@ -38,11 +38,23 @@ with client.responses.stream(model="<模型名>", input="写一段介绍", store
 
 默认 HTTP/SSE；WS 优先模式只用于 Responses 生成，`background=true` 使用 HTTP。WS 请求会去除传输控制字段 stream/background 并封装为 response.create；下游 WebSocket 的 type/stream_id/event_id 由桥接层处理。上游明确不支持 WS 握手时可在发送生成请求前回退 HTTP，认证失败、限流或发送后断线不会自动重放。独立 compact 和响应查询/删除始终使用 HTTP。
 
+上游 WebSocket 的一条 JSON 文本消息或 UTF-8 JSON 二进制消息对应一个 SSE 事件。多行 JSON 转换为单行事件，兼容开头的 UTF-8 BOM。上游 HTTP 未给出 Content-Type 时，可从开头 512 字节识别 SSE。JSON 中缺少 `type` 时使用 SSE 的 `event` 名称。中转请求 identity 编码，收到额外的 gzip 压缩时会流式解压，解压结果上限为 64 MiB。
+
+API Key 账户选择「WS 优先」时，空闲的上游 WebSocket 由独立读取任务处理心跳、关闭和尾帧。上游断开或空闲满 1 小时会释放连接及其关联的响应 ID。缓存最多保存 4,096 个 ID、64 个独立连接，按每条连接的读取缓冲和最大发送帧估算 32 MiB 预算。同一连接上的多个 ID 共用一份预算。超限时先移除最久未用的连接，单条超大请求可独占缓存。淘汰不打断在途请求。上游连接失效后，客户端应提交完整历史开始新会话。
+
+复用上游 WebSocket 时，中转在提交前清理已到达的尾帧。提交后按本连接最近 32 个已结束的响应 ID 过滤迟到事件，避免上一轮结果被再次交付或结算。同轮出现互相冲突的响应 ID 时，中转报错并停用该连接，不自动重发请求。
+
+后台任务返回 `queued` 或 `in_progress` 时只确认已受理。客户端后续查询终态时，服务在原 Key、分组、账户、路由、模型和响应 ID 范围内补记一次结果，见[统计口径与持久化](OPERATIONS.md#统计口径与持久化)。
+
 DeepSeek 官方 Responses 可用 API Key 直连账户，基础 URL 填 `https://api.deepseek.com`，传输选 HTTP/SSE。客户端使用 Relay 的 `/v1/responses`，Relay 转发到官方 `/responses`。固定 `instructions` 和上游 `usage.input_tokens_details.cached_tokens` 保留；DeepSeek 的自动缓存由上游管理，续聊时由客户端发送所需上下文。DeepSeek Chat Completions 客户端直接使用供应商的 `/chat/completions`。本地合成回归入口为 `node scripts/cargo-with-memory.mjs test --locked --test api_key_upstreams deepseek_responses_http`。见 [DeepSeek Responses](https://api-docs.deepseek.com/guides/responses_api/)。
+
+API Key 直连将上游 SSE 转给 WebSocket 客户端时，收到完成、未完成、失败、取消或错误事件即结束当前轮次并释放并发槽。同一 `stream_id` 的下一条请求无需等待上游关闭连接。HTTP 流式客户端仍接收上游事件，包括可能存在的尾部事件。中转以首个终态确定模型结果、用量和账户健康，终态之后出现矛盾的事件或断流只记告警。客户端也应按首个终态结束这一轮。上游错误事件缺少 HTTP 错误状态码时，WebSocket 桥接优先使用上游 HTTP 错误状态，缺失时使用 502。如果上游返回 HTTP 错误且 SSE 结束时没有终态，桥接会向对应的 `stream_id` 补发一条带 HTTP 状态码的错误事件。
 
 下游 WebSocket 收到上游 HTTP JSON 时，按实际状态输出完成、失败、未完成或后台排队/处理中事件；上游取消返回取消错误，无效 JSON 或缺少响应状态返回 `UPSTREAM_INVALID_RESPONSE`。HTTP 转发保留上游原始响应正文，协议错误仍记为失败，不记为模型成功，也不自动重放。
 
 `store` 按请求交给上游，不会强制改为 false；中转站保存响应归属和加密条目绑定，不保存完整响应正文，上游是否保存由其自身策略决定。`previous_response_id` 续接必须满足响应绑定及上游可用性；上游 WS 连接丢失后，不能只靠持久化的响应 ID 恢复，应完整回放历史并开始新链。查询/删除缺少有效绑定时返回 404，跨 Key、模型或账户配置变更不能绕过绑定校验。
+
+如果上游 ID 不适合本地存储、已被其他模型或路由占用，或写入本地绑定失败，中转仍会交付当前有权访问的结果，保留已有绑定。未成功绑定的结果不能依赖响应 ID 续聊，建议发送完整历史并开始新链。当前密钥失效、路由未授权或加密历史归属冲突时，仍按权限及归属规则拒绝。
 
 完整普通文字历史中的消息 ID 不构成账户硬绑定，可以正常重新选路；原生账户仍使用已有软亲和优化。加密条目在当前 Key、分组及模型下没有有效绑定时，按新请求正常选路；上游接受后记录加密输入及输出的绑定。加密条目、工具条目和仅 ID 引用的已有有效绑定仍固定原账户，账户或路由冲突继续拒绝。完整历史回放不会恢复其他作用域的线程、连接或工具回调，请求发出后也不会自动切换账户重放。
 
@@ -64,11 +76,15 @@ SDK 调用 `responses.create(...)` 时可省略 `stream`，默认读取完整 JS
 
 `max_output_tokens` 自动忽略：携带该参数不会导致请求被拒绝，也不会限制生成长度、截断回答或修改模型请求。返回的 Response 中 `max_output_tokens` 为 `null`。JSON 与 SSE 均采用此行为，实际输出仍由原生后端及上游模型决定。
 
-输入可以是字符串，也可以是 user/assistant/system/developer 消息、function_call、function_call_output 和 reasoning 条目的数组。reasoning 历史支持官方的 `content` 数组（`reasoning_text` 或 `text` 内容项）以及 `summary`/`encrypted_content`；这些字段会随历史回放保留。工具结果的 output 支持字符串或 `input_text` / 内嵌 `input_image` 内容数组；图片默认自动接入，账户可显式关闭 ImageInput，沿用相同容量限制，禁止远程 URL、服务器路径和未适配的 file_id。HTTP 多轮需回传完整历史；同一 WebSocket 连接内也可使用 previous_response_id 加增量输入。顶层 instructions 不自动继承。
+输入可以是字符串，也可以是 user/assistant/system/developer 消息、function_call、function_call_output 和 reasoning 条目的数组。reasoning 历史支持官方的 `content` 数组（`reasoning_text` 或 `text` 内容项）以及 `summary`/`encrypted_content`；这些字段会随历史回放保留。原生工具结果的 output 支持字符串或由 `input_text`、内嵌 `input_image`、内嵌 `input_audio`、`encrypted_content` 组成的有序数组。独立的 `function_call_output` 可以只带非空 `name` 和 `output`，但不能代替待答的 `call_id`。已完成的搜索、生图历史可省略 `id`，已完成的本地终端历史有 `id` 时可省略 `call_id`。回放本地终端条目不执行命令。函数工具声明可带对象类型的 `output_schema`，传给原生 `outputSchema`。视频工具可同时回传画面与音轨，详见[音频与视频工具输入](#音频与视频工具输入)。HTTP 多轮需回传完整历史；同一 WebSocket 连接内也可使用 previous_response_id 加增量输入。顶层 instructions 不自动继承。
 
-Codex 桌面发送的 `{"type":"additional_tools","role":"developer","tools":[...]}` 也可作为 input 条目，保留其历史位置和可选 id。工具定义同时用于注册原生动态工具，不会被当成普通文本或直接丢弃。续接时从完整历史（包括同一 WebSocket 连接内 previous_response_id 引用的历史）恢复工具；后续同名定义覆盖旧定义，namespace 增量仅更新对应成员，未更新成员保留。顶层 tools 不跨请求自动继承。每批定义与最终合并目录均校验，合计最多 1,024 个工具；命名空间工具默认可用，搜索和生图默认自动接入。`tool_choice=none` 禁用动态工具，并在注入原生历史时清空 additional_tools 的工具数组。
+Codex 桌面发送的 `{"type":"additional_tools","role":"developer","tools":[...]}` 也可作为 input 条目，保留其历史位置和可选 id。工具定义同时用于注册原生动态工具，不会被当成普通文本或直接丢弃。续接时从完整历史（包括同一 WebSocket 连接内 previous_response_id 引用的历史）恢复工具；后续同名定义覆盖旧定义，namespace 增量仅更新对应成员，未更新成员保留。顶层 tools 不跨请求自动继承。每批定义与最终合并目录均校验。命名空间工具默认可用，搜索和生图默认自动接入。`tool_choice=none` 禁用动态工具，并在注入原生历史时清空 additional_tools 的工具数组。
 
-app-server 禁止动态工具使用 `functions` 等保留命名空间和 `mcp__` 前缀。HTTP 适配器为这些标识生成稳定的内部别名，同步转换工具定义、历史与回调，在客户端响应中还原原始 name/namespace；不会将客户端工具指向中转站宿主工具。原生仍会在本轮加入它自己的工具上下文，因此不保证上下文逐字节等同于直接 Responses 请求。
+原生线路在 `tool_choice=auto` 且目录可以完整表达为独立函数时使用 `thread/start.isolatedDynamicTools`，避免额外加载宿主工具和环境。这适用于无工具、普通顶层函数和 custom 工具，也适用于客户端在顶层 `tools` 或第一条历史中完整声明 `functions` 和其他客户端命名空间的请求。仅由顶层提供且命名空间说明超过 1024 字符时使用常规路径，保留完整说明。固定目录由原生注册生成一次。后续用户消息或工具结果前重发的 `additional_tools` 仅在工具定义和顺序与初始完整目录完全相同时跳过注入。原始目录、ID 和历史仍参与续聊匹配，续聊偏移按客户端原始历史计算。
+
+桌面目录在原生侧使用独立函数，默认 `functions` 成员保留函数名，其他成员使用 `命名空间__函数名`，命名空间说明随首个成员发送一次。适配器对保留名和含点的函数名使用稳定别名，历史、模型输出和回调共用身份映射。客户端仍收到原来的 name 和 namespace。原生工具回调必须精确匹配已注册的身份，不会转给中转站宿主工具。
+
+不含默认 `functions` 的命名空间目录、仅在历史中途出现的目录、部分更新或中途变更的工具、延迟加载、严格参数、工具输出 Schema、映射后超过 64 字节或重名的函数、托管工具和非 auto 选择继续使用常规路径。常规路径为 `functions` 等保留命名空间和 `mcp__` 前缀生成内部别名，原生线程可能附加工具上下文。两条路径都保持账户、Key、分组授权和完整上下文校验，工具表示与上下文不保证和直连逐字节一致。
 
 Responses HTTP 和 WebSocket 共用 custom 适配：裸工具及 namespace 内均接受省略 format、`format.type=text` 或 `grammar`（lark/regex）。官方 app-server 的 DynamicToolSpec 仅支持 function/namespace，因此内部将 custom 映射为接收 `{"input":"原始文本"}` 的函数，同时转换注入的 custom 调用/结果历史；对客户端恢复 `custom_tool_call`、`custom_tool_call_output` 与 `response.custom_tool_call_input.delta/done` 事件，保留 namespace、call_id 和原始文本。工具仍由调用方执行。grammar 原文作为工具说明传递，**不提供原生 grammar 约束解码保证**。`/v1/native` 的动态工具协议保持独立。
 
@@ -85,7 +101,7 @@ Responses HTTP 和 WebSocket 共用 custom 适配：裸工具及 namespace 内�
 
 工具截图的 `auto/low/high/original` 均可在完整匹配后续接存活回调。精度保留在客户端历史和匹配摘要中。当前原生回调只传原始图片数据，无法控制模型侧图片精度。原图仍受图片数量、容量、解码及账户权限限制。
 
-远程 MCP、容器 shell、服务端工具搜索及远程图片依赖可处理它们的 API Key 直连上游。混合分组只在本组已授权直连账户中调度这些请求，保留原响应链的账户绑定，不自动改投其他账户。纯原生分组可使用客户端声明的 MCP 函数及内嵌图片。中转站不访问调用方提供的远程图片地址和 MCP 服务。
+远程 MCP、容器 shell、服务端工具搜索及远程图片或音频依赖可处理它们的 API Key 直连上游。混合分组只在本组已授权直连账户中调度这些请求，保留原响应链的账户绑定，不自动改投其他账户。纯原生分组可使用客户端声明的 MCP 函数、内嵌图片和音频。中转站不访问调用方提供的远程媒体地址和 MCP 服务。
 
 工具映射与历史回放规则见[工具协议与排障](TOOL-PROTOCOL.md)，安装版复验入口见[桌面接入说明](RESPONSES-COMPATIBILITY.md#容量诊断和验证)。回归覆盖 HTTP JSON/SSE 入口、工具目录合并和连接内续接，以及本机原生进程连接合成上游的 function/custom 工具往返。
 
@@ -101,7 +117,7 @@ Responses HTTP 和 WebSocket 共用 custom 适配：裸工具及 namespace 内�
 
 普通 Responses HTTP/SSE 和 Responses WebSocket 请求在同一账户内共享兼容的 app-server 进程，每个独立对话创建自己的原生 thread，允许多个 thread 同时推理；Key、账户、历史、指令与工具仍按请求校验，分组使用当前授权重新检查。成功请求后释放并发额度，新对话或不同 Key 不再要求重启进程。原生安装信息、代理、生图模式或有效配置变化时使用兼容的新进程；缓存优化开启时，目录内模型切换可沿用同一进程，目标模型不在已净化目录中则仅在准备阶段重建进程；在途请求不因其他对话切换而被终止。原生 `/v1/native` 长会话仍使用独占执行器；原生显式压缩复用账户认证，以 HTTP 在内存中收发上游条目。
 
-共享进程可保留多个临时线程。同一 API Key、账户路由、instructions、工具及线程设置一致，当前分组仍有权使用该账户和模型，且调用方提交的历史完整匹配上一轮输入和输出时，追加 user 消息可沿用空闲线程。优化开启时，已完成轮次之后允许修改 `reasoning.effort`、`reasoning.summary`、`service_tier` 和 JSON Schema，由下一次 `turn/start` 应用；文本与 Schema 可互换，`json_object` 涉及线程指令而需重建。新增 system/developer 消息及推理强度 `configuration_update` 可随 user 消息一起注入，显式请求强度优先于历史设置。显式客户端会话头也参与线程隔离，`prompt_cache_key` 则只参与账户选路。支持同一 WebSocket 内的 `previous_response_id` 和自行回传完整历史；分叉、修改旧历史或改变工具、顶层 instructions、verbosity 等线程设置会建立独立线程，跨 Key 不复用线程。完成轮次后切换模型时，优化开启、显式提供 `reasoning.effort`，且目标模型在进程已净化目录中，才可沿用原线程；工具待答期间切换模型或省略新模型的推理强度时按完整历史重建。官方能力及本项目边界见 [原生会话能力对照](NATIVE-CACHE-CAPABILITIES.md)。
+共享进程可保留多个临时线程。同一 API Key、账户路由、instructions、工具及线程设置一致，当前分组仍有权使用该账户和模型，且调用方提交的历史完整匹配上一轮输入和输出时，追加 user 消息可沿用空闲线程。优化开启时，已完成轮次之后允许修改 `reasoning.effort`、`reasoning.summary`、`service_tier` 和 JSON Schema，由下一次 `turn/start` 应用；文本与 Schema 可互换，`json_object` 涉及线程指令而需重建。新增 system/developer 消息及推理强度 `configuration_update` 可随 user 消息一起注入，显式请求强度优先于历史设置。显式客户端会话头也参与线程隔离，单独的 `prompt_cache_key` 只参与账户选路。支持同一 WebSocket 内的 `previous_response_id` 和自行回传完整历史；分叉、修改旧历史或改变工具、顶层 instructions、verbosity 等线程设置会建立独立线程，跨 Key 不复用线程。完成轮次后切换模型时，优化开启、显式提供 `reasoning.effort`，且目标模型在进程已净化目录中，才可沿用原线程；工具待答期间切换模型或省略新模型的推理强度时按完整历史重建。官方能力及本项目边界见 [原生会话能力对照](NATIVE-CACHE-CAPABILITIES.md)。
 
 优化开启时，先从原始请求提取逻辑线程、会话和明确父线程身份，再按原规则过滤并映射 `client_metadata` 到原生 turn。逻辑身份参与线程隔离，逐轮追踪元数据不作为线程稳定参数。历史摘要忽略 `internal_chat_message_metadata_passthrough` 中已知的消息追踪和内容来源字段（`turn_id`、`create_time`、`content_item_kinds`、`content_item_metadata`），兼容 Codex 桌面端回传历史时去除这些字段的行为。只调整匹配摘要，不改写发送的历史；正文、消息 phase、加密内容、工具调用与结果以及工具执行元数据仍需匹配，未知历史元数据变化仍回退完整历史。
 
@@ -109,7 +125,11 @@ Responses HTTP 和 WebSocket 共用 custom 适配：裸工具及 namespace 内�
 
 账户选路和原生线程隔离分别校验。当前逻辑线程 ID 优先，缺失时使用逻辑会话 ID 或会话头；相同缓存选路头不能合并不同逻辑线程。子代理、分支可以首次继承明确父线程的首选账户，但使用独立原生线程和独立账户绑定；缺少独立身份时不领取已有线程或工具回调。父身份、`prompt_cache_key` 和历史前缀都不能授权领取聊天状态。不会根据代理名称、request ID、turn ID 或 `root_turn_id` 推断身份。
 
-亲和绑定在请求成功准入时建立或续期，TTL 默认 24 小时，可在系统设置中调整（1–720 个整数小时）；临时分流保留并续期原账户，响应完成不再写回绑定。仅入队或被拒绝的请求不续期，API Key 直连不使用此机制。软亲和按 Key、模型和对话身份匹配，分组不参与匹配、换组不主动清除绑定；路由权限继续按当前分组检查，原生线程与回调不再因分组 ID 改变而失效。修改时长不立即改写已有绑定的到期时间，新建或下一次续期使用新值。设置持久化，绑定仅保存在内存中，重启后清空。详细调度规则见 [账户亲和](OPERATIONS.md#多账户智能调度)。账户亲和 TTL、工具等待的 5 分钟、进程回收条件及上游 Token 缓存有效期是不同限制，亲和续期不保证缓存命中。
+部分代理切换账户时会清除会话、线程和窗口标识。对于未声明这些标识、无子代理标记的请求，只有请求体内同一份轮次元数据提供 `forked_from_thread_id`、非负整数 `forked_from_ordinal_exclusive` 和 `context_window_id` 时，才会结合顶层 `prompt_cache_key` 计算本地分支摘要。父线程、上下文窗口和缓存键均须为规范的 UUIDv7，缓存键的时间戳须晚于父线程且键值不同于上下文窗口。仅有连接头、沿用父缓存键或分支信息冲突时不启用该匹配。
+
+该摘要和显式线程标识分开匹配。首次请求按完整历史建立独立线程，续聊仍需校验调用方 Key、账户、权限、参数及完整历史，上一轮输出还必须带有可核对的 `id` 或 `call_id`。即使是纯文本回复也不能省略原有输出标识。客户端缓存键和这个摘要都不会替换普通原生生成的上游缓存键。
+
+亲和绑定在请求成功准入时建立或续期，TTL 默认 24 小时，可在系统设置中调整（1–720 个整数小时）。原账户仅因并发已满无法执行时，默认优先等候 5 秒。等待时间可设为 0–300 个整数秒，计入排队超时，0 秒允许立即分流。临时分流保留并续期原账户，响应完成不再写回绑定。仅入队或被拒绝的请求不续期，API Key 直连不使用此机制。软亲和按 Key、模型和对话身份匹配，分组不参与匹配、换组不主动清除绑定；路由权限继续按当前分组检查，原生线程与回调不再因分组 ID 改变而失效。修改时长不立即改写已有绑定的到期时间，新建或下一次续期使用新值。设置持久化，绑定仅保存在内存中，重启后清空。详细调度规则见 [账户亲和](OPERATIONS.md#多账户智能调度)。账户亲和 TTL、工具等待的 5 分钟、进程回收条件及上游 Token 缓存有效期是不同限制，亲和续期不保证缓存命中。
 
 推理条目的 `content` 缺失、`null` 和空数组也按同一种无明文内容的形式计算匹配摘要。官方客户端可能在回传时补上 `content: null`，不应因此重建线程；非空推理内容、摘要和加密内容仍严格比较。此规则只用于优化开启时的线程匹配，不修改响应或注入的历史。
 
@@ -128,6 +148,16 @@ Responses HTTP 和 WebSocket 共用 custom 适配：裸工具及 namespace 内�
 启动环境变量 `BRIDGE_NATIVE_CACHE_REUSE=0` 可关闭上述优化，使用纯文本摘要亲和，并在工具交还后中断原生 turn；默认 `1` 启用优化。它不改变官方 app-server、不绕过响应链绑定，也不保证上游实际缓存命中。实际效果以返回的 cached tokens 和现有管理台统计为准。
 
 共享 Responses 线程设置 `thread_unload_delay_secs=0`，缓存中的线程保持订阅；资源不足时原子选中空闲线程并取消订阅。仅收到成功确认不代表资源已释放，必须等 `thread/closed` 或通过完整分页的 `thread/loaded/list` 确认不存在。清理总期限 5 秒，无法确认则安全退役进程，等待正在生成的请求完成。正在生成和等待工具结果的线程不参与普通 LRU 淘汰；工具等待的超时、超预算和资源压力取消仍通过原有所有权守卫确认中断。额外进程保留空闲 120 秒回收，常驻进程不因年龄淘汰。
+
+### 新线程预连
+
+新线程预连默认关闭。只有在启动中转站前显式设置 `BRIDGE_NATIVE_PRECONNECT=1` 并保持缓存优化开启时，使用内置 OpenAI 提供方的原生 ChatGPT 账户才可以提前建立下一条会话的连接。取消该环境变量或设为 `0` 后重启即可恢复默认。账户进程预热、正常续聊缓存和客户端“加速新会话”均不受此开关影响。
+
+预连仅对以 `additional_tools` 开头、工具配置固定、允许原生复用的独立桌面请求生效。每个常驻执行器只记录上一次符合条件的新线程配置摘要。60 秒内连续两次使用同一密钥、分组、提供方、模型和相同的线程参数后，才可能准备一个空线程。首次访问、已有会话续聊、子代理和 API Key 直连不会触发预连。
+
+- 只发送临时 `thread/start`，不注入消息、不调用工具、不发送 `turn/start`。原生客户端可能发出 `generate=false` 的连接预热。当前密钥、账户路由、模型和分组授权通过正常准入与复核后，新请求才能一次性领取同配置的空线程，并注入本次完整历史。普通续聊及工具回调仍走原有匹配流程。
+- 每个账户最多 1 个空线程，整个服务进程最多 4 个。按需触发，不按密钥数分配。预留后至少留 1 个空余线程名额，预留后的上下文字节占用不能超过进程预算的一半。存在运行、预留、关闭或等待工具的线程时跳过。空线程占用原有线程和上下文预算，空间不足优先回收，30 秒未领取则开始关闭，不自动补建。
+- 在 `request_preflight` 中，`preconnectedNativeThread=true` 表示本次使用了提前创建的空线程，`reusedNativeThread=true` 表示续用已有对话或回调。前者不保证网络连接仍然有效，实际延迟取决于原生客户端与上游网络。
 
 共享进程启动配置（修改后重启生效）：
 
@@ -152,6 +182,8 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 
 服务日志中的 `request_preflight` 按 requestId 记录收到请求到提交 `turn/start` 或工具结果前的各段准备耗时，`measurementEnd` 区分这两个终点，并记录 `nativeProcessId`、`reusedNativeProcess`、`reusedNativeThread`；`native_turn_start_ack` 仅记录新 turn 的原生确认时间。它们不以首个回答 token 为终点，也不能当作上游服务实际收到请求的时间；模拟上游的收包计时见 `native_config` 集成测试的 `synthetic_upstream_received` 输出。`wire_capture` 集成测试另验证连续轮次复用同一原生 WebSocket 连接，且每条消息只到达模型一次。
 
+排查首响时，先用请求记录中的“首响”减去“模型首响”估算提交前开销，再按请求 ID 查看 `request_preflight`。检查排队时间、`reusedNativeThread` 和 `history_injection` 中的 `items`、`batches`、`rpcMs`。进程复用并不代表会话线程也复用。模型首响包含提交后等待原生确认、网络传输和上游生成首个有效输出的时间，不能仅凭这个值判断模型计算时长。
+
 工具缓存续接验收运行 `python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --check-cache-expiry`：使用安装版 app-server 与合成上游，覆盖并行工具、连续工具轮次、custom/namespace、图片结果、并发领取 409、5 分钟真实到期后完整回放、请求占额释放及独立用量。它同时调用 `scripts/test_native_cache_websocket.mjs` 验证 Responses WebSocket 的 `previous_response_id` 工具往返和下一轮用户消息。抓包断言同一工具链的原生缓存键、会话头及历史前缀稳定，并且模型调用只发生一次；隔离测试目录的 `tool-wire.json` 保存合成请求，`result.json` 保存断言结果。启动环境变量 `BRIDGE_NATIVE_CACHE_REUSE=0` 用于关闭优化的对照测试。模拟用量只能证明统计和协议正确。
 
 桌面端续聊兼容验收运行 `python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --desktop-cache-only`。安装版 app-server 同时充当客户端和桥后的执行器，经隔离中转站访问 localhost 合成模型；真实生成三轮带有不同轮次元数据的请求，验证客户端清理消息来源元数据后仍沿用同一原生线程、缓存键和会话头，模型可见前缀不变且每轮只发送一次。`desktop-wire.json`、`desktop-result.json` 保存合成抓包及断言结果；该验收要求默认启用缓存优化，不消耗真实模型额度。
@@ -170,7 +202,7 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 
 原生适配提供标准 Responses **文本与函数工具子集**，不是官方所有能力的等价实现。未支持的可选参数在原生请求解析时自动忽略，不转发、不执行，也不因这些参数返回 400。例如 `temperature`、`top_p`、`background`、`truncation` 以及未知顶层字段。工具控制参数见下表。`reasoning`、`text`、已知 `text.format` 和已支持工具定义中的未知选项同样移除，JSON Schema 内容保持原样。
 
-自动忽略仅针对可选控制参数。`model`、`input` 等必需字段，以及已支持参数的类型和值仍需合法；不支持的音频/文件内容、其他工具类型或被明确关闭的能力仍报错，不会悄悄删除用户消息或绕过能力开关。仅提供被忽略的 `prompt`/`conversation` 不能替代 `model`/`input`。返回字段描述实际行为：`background=false`、`truncation=disabled`、`temperature/top_p/max_output_tokens=null`。JSON 与 SSE 采用相同规则。
+自动忽略仅针对可选控制参数。`model`、`input` 等必需字段，以及已支持参数的类型和值仍需合法；格式无效的媒体、未适配的文件内容、其他工具类型或被明确关闭的能力仍报错，不会悄悄删除用户消息或绕过能力开关。仅提供被忽略的 `prompt`/`conversation` 不能替代 `model`/`input`。返回字段描述实际行为：`background=false`、`truncation=disabled`、`temperature/top_p/max_output_tokens=null`。JSON 与 SSE 采用相同规则。
 
 ## 参数能力边界
 
@@ -196,7 +228,7 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 | `temperature`、`top_p`、`top_logprobs` | 忽略，不控制原生采样 |
 | `prompt`、`conversation` | 原生适配路径忽略，不加载模板或 Conversations |
 | `context_management` | 原生适配路径忽略；API Key 直连路径保留并交给上游处理，见下文 |
-| `prompt_cache_key` | 优化开启时仅作为本地账户亲和提示；不透传为原生缓存键，不控制上游缓存。关闭优化时忽略 |
+| `prompt_cache_key` | 普通原生生成将它用于本地账户亲和及辅助区分分支。[显式压缩](RESPONSES-COMPATIBILITY.md#压缩与终态)在提示与逻辑会话匹配时使用隔离后的标识。关闭优化时忽略 |
 | `prompt_cache_retention` | 忽略，不能控制原生或上游保留策略；不代表关闭缓存 |
 | `prompt_cache_options`、`prompt_cache_breakpoint` | 原生 app-server 线路在发出 turn 前返回 HTTP 400／`INVALID_INPUT`（WebSocket 返回同码错误事件）。API Key 直连将字段交给上游，是否支持由上游决定 |
 | `safety_identifier`、`user` | 忽略，不更改原生安全标识 |
@@ -204,7 +236,9 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 | `max_tool_calls` | 忽略 |
 | function `strict=true` | 交付前按 JSON Schema 校验参数。校验器只解析本地 Schema，禁止读取文件或远程引用。原生生成阶段没有强制解码开关 |
 | 未知顶层参数、已支持配置对象中的未知选项 | 忽略；不影响保留的参数、消息、metadata 或 JSON Schema 内容 |
-| 音频、文件、远程图片、其他托管工具 | 未建立对应处理及验收链路，拒绝 |
+| 内嵌音频 | user 消息和工具结果支持 `input_audio.audio_url`，原生模型须声明 audio |
+| [视频按需读取](#客户端按需读取视频) | `video_read` 和 `input_video_reference` 支持 `execution: "client"`。原生动态工具请求元数据、带时间戳的画面和音轨 |
+| 原始视频文件、通用文件、远程媒体、其他托管工具 | 原生适配拒绝。视频工具可返回图片和音频 |
 
 `python scripts/probe_native_response_options.py` 在独立原生进程和临时配置中连接本机模拟上游，记录实际发送的参数到 `.cache/native-response-options.json`，不读取真实凭据、不调用真实模型。`native_responses` 集成测试进一步覆盖 JSON 对象、verbosity/service tier 和工具图片数组的实际原生链路。
 
@@ -222,7 +256,7 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 
 - **附加输出与续聊**：`include` 被忽略不等于删除推理历史；适配器保留原生返回的受支持条目，但不会因为 include 中指定了某项就补出原生未提供的数据。普通 HTTP 续聊仍需客户端回传历史。
 - **工具并行**：响应回显调用方开关，省略时默认 true。false 时会阻止第二个客户端调用并返回失败。模型漏调必选工具、选择未注册工具或严格参数校验失败时也会报告失败，不自动重放模型请求。客户端应检查响应终态再执行工具。
-- **缓存与速度**：`prompt_cache_key` 用于本地选路。实际命中以原生报告的缓存输入 Token 为准，可查看管理台或 `usage.input_tokens_details.cached_tokens`。未报告时保留未知。需要显式缓存断点的调用方可选择确认支持该参数的 API Key 直连。用 `node scripts/cargo-with-memory.mjs test --locked --test responses_api --test api_key_upstreams` 验证原生拒绝和直连字段保留，测试使用本地合成上游。
+- **缓存与速度**：`prompt_cache_key` 用于本地选路及辅助区分分支。实际命中以原生报告的缓存读取 Token 为准，可查看管理台或 `usage.input_tokens_details.cached_tokens`。原生报告的缓存写入量单独返回为同级 `cache_write_tokens`，不计入命中。未报告时保留未知。同一轮内按模型步骤累计。没有新模型输出时，相同响应 ID 和用量的重复完成通知只计一次。执行托管工具后出现新的模型输出时，即使上游复用响应 ID，也累计新步骤的用量。需要显式缓存断点的调用方可选择确认支持该参数的 API Key 直连。用 `node scripts/cargo-with-memory.mjs test --locked --test responses_api --test api_key_upstreams` 验证原生拒绝和直连字段保留，测试使用本地合成上游。
 - **元数据与追踪**：`client_metadata` 的其他顶层字段、非字符串值及保留的身份字段不按原值转发，可能影响依赖这些字段的追踪关联。中转站本地识别子代理标记是独立逻辑，可识别的字段范围不等于转发范围，见[子代理请求标记](OPERATIONS.md#子代理请求标记)。
 - **custom 工具与 grammar**：工具仍可调用，原始输入文本交给客户端执行；grammar 仅作为工具说明，不提供约束解码。客户端仍需处理格式或解析失败，不能把出现该提示当作已经发生工具错误。所有 custom 声明都会记录这项适配说明，即使没有设置 grammar。
 
@@ -258,11 +292,13 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 
 ChatGPT/OAuth 账户的普通 Responses 生成仍通过 app-server 执行；账户认证的 HTTP 显式压缩是独立路径，不代表普通生成支持直接转发或 `context_management`。请求发出后不自动切换执行路径。
 
+原生显式压缩遇到上游 HTTP 429 时，当前账户按有效的 `Retry-After` 进入冷却，非流式 HTTP 响应也返回以秒计的等待时间。缺失或无效时沿用账户的默认退避。等待期只约束后续请求，已发送的压缩请求不会由中转自动重放。
+
 `api_key_upstreams` 回归覆盖参数保留、JSON/SSE/WS 压缩条目及扩展字段返回、压缩历史回放。这证明中转链路保留上游结果，不证明真实提供方按阈值执行了压缩；后者需对选定账户和模型另行验收。
 
 ## 保存、容量与生命周期
 
-两条路径默认只持久化响应归属、加密条目指纹与请求统计，不保存完整响应正文。启用[请求原文调试](DEVELOPMENT-CHECKS.md#请求原文调试)后，新请求的客户端正文及响应内容会限长保存到 SQLite 请求记录；这些记录供管理员排查，不用于 Responses 查询或续聊恢复。失败诊断记录的是脱敏、限长且省略请求原文的快照，不能作为会话正文恢复来源。API Key 直连的 store、查询/删除和续接行为见[API Key 直连行为](#api-key-直连行为)，其 HTTP JSON 响应累计读取和 SSE 待解析缓冲上限均为 64 MiB，上游 WS 消息/帧上限为 32 MiB；入口请求正文限制仍适用。
+两条路径默认只持久化响应归属、加密条目指纹与请求统计，不保存完整响应正文。启用[请求原文调试](DEVELOPMENT-CHECKS.md#请求原文调试)后，新请求的客户端正文及响应内容会限长保存到 SQLite 请求记录；这些记录供管理员排查，不用于 Responses 查询或续聊恢复。失败诊断记录的是脱敏、限长且省略请求原文的快照，不能作为会话正文恢复来源。API Key 直连的 store、查询/删除和续接行为见[API Key 直连行为](#api-key-直连行为)。Responses 直连和原生线路共用[请求体大小上限](CLIENT-ACCESS.md#请求体大小上限)，直连上游的响应和 SSE 事件不受此选项限制。
 
 **以下保存、缓存和原生历史预算规则仅针对原生适配路径。** `store` 省略、null、false 或 true 均正常处理，响应始终返回 `store:false`；显式 true 的保存要求被忽略。参数处理记录仅标明该选项被忽略，不记录正文。HTTP 查询/删除响应返回 404，HTTP 按 previous_response_id 续接也返回 404；客户端应保留并回传完整历史。
 
@@ -278,7 +314,7 @@ SQLite 中的续聊绑定只保存条目指纹及 Key/分组/账户/提供方/�
 
 连接缓存最多 128 条 / 128 MiB，单条响应与历史合计最多 96 MiB，TTL 1 小时；优先淘汰旧记录并保护各流最新续接点。新响应超限或没有足够可淘汰记录时跳过缓存，保留已经完成的回复；无法按该响应 ID 续接时，客户端应完整回放历史。撤销 Key 或删除账户会同步失效相关连接缓存及绑定。
 
-正文、解压后正文、合并历史及累计输出默认各 32 MiB，历史最多 16,384 项、工具目录最多 1,024 个。HTTP JSON 请求支持 `application/json` 和 `application/*+json`，媒体类型不区分大小写；支持 identity/gzip/zstd，不接受重复、叠加或无效的 Content-Encoding。原生 RPC 仍限 8 MiB，历史分批注入，单项或工具目录无法装入原生请求时明确报错。单请求最长 30 分钟；断开、撤权和停止实例回收拥有的进程树及临时数据。
+[请求体大小上限](CLIENT-ACCESS.md#请求体大小上限)默认为 128 MiB，支持自定义或按内存自动调整。该设置只检查客户端输入，不额外限制合并历史或累计输出。历史条目、输出条目和工具定义也不设额外数量上限。HTTP JSON 请求支持 `application/json` 和 `application/*+json`，媒体类型不区分大小写。支持 identity/gzip/zstd，不接受重复、叠加或无效的 Content-Encoding。大请求和压缩请求边读取边解析。中转站通过本机标准输入输出与原生 Responses 进程通信，按行收发 JSON，不设额外帧大小上限。历史通常按 8 MiB 分批注入，超过批次大小的单条文本、图文或工具结果会独立发送，保留消息边界和图文顺序。工具配置和历史可分块写入同一行。模型上下文窗口、原生自动压缩、上游限制及可用内存仍影响实际容量。单请求最长 30 分钟，断开、撤权和停止实例会回收拥有的进程树及临时数据。
 
 本机配置实例与已启用接入的 OAuth 账户使用相同 Responses 适配，OAuth 接入方式见 [OAuth 账户](OAUTH-ACCOUNTS.md)。
 
@@ -286,22 +322,94 @@ SQLite 中的续聊绑定只保存条目指纹及 Key/分组/账户/提供方/�
 
 ## 可选图片与扩展工具
 
-本节的工具转换、图片格式与额度限制描述原生适配路径。API Key 直连仍受账户关闭项和入口容量限制，但具体输入格式、工具选项及输出由上游处理，不套用原生图片解码和工具选项剥离规则。
+本节的工具转换和媒体格式描述原生适配路径。API Key 直连仍受账户关闭项和排队容量限制，但具体输入格式、工具选项及输出由上游处理，不套用原生图片解码和工具选项剥离规则。
 
-客户端 function/custom/namespace/MCP 工具默认可用；图片、搜索、生图默认自动接入。配置好账户路由和调用方 Key 后即可请求，不需要专门验证或逐项启用。新鲜能力目录中声明支持的账户优先选用；目录未知、过期、原生升级、切换模型或服务重启均不构成拒绝请求的理由。实际不支持时返回原生程序或上游模型的真实失败，不伪造成功，也不默默移除能力。
+客户端 function/custom/namespace/MCP 工具默认可用；图片、音频、搜索、生图默认自动接入。配置好账户路由和调用方 Key 后即可请求，不需要专门验证或逐项启用。新鲜能力目录中声明支持的账户优先选用；目录未知、过期、原生升级、切换模型或服务重启均不构成拒绝请求的理由。实际不支持时返回原生程序或上游模型的真实失败，不伪造成功，也不默默移除能力。
 
-“账户设置 → 高级能力 → 能力与原生版本”可手动关闭图片、搜索或生图。管理 API：
+“账户设置 → 高级能力 → 能力与原生版本”可手动关闭图片、音频、搜索或生图。管理 API：
 
 - `POST /api/accounts/{id}/features`，`{revision, disabledFeatures:["imageInput"]}`，只关闭列出的可选能力；传空数组恢复全部自动接入。namespace 客户端工具属于基础能力，不能通过此开关关闭。
-- `POST /api/accounts/{id}/features/verify`，`{feature:"imageInput"}`，仅在主动点击“运行诊断（可选）”时发送真实模型请求，消耗实际用量。诊断成功或失败均不修改能力开关。接口也接受 namespacedTools、webSearch、imageGeneration；诊断证据保留模型、安装版本和时间。
+- `POST /api/accounts/{id}/features/verify`，`{feature:"imageInput"}`，仅在主动点击“运行诊断（可选）”时发送真实模型请求，消耗实际用量。诊断成功或失败均不修改能力开关。接口也接受 audioInput、namespacedTools、webSearch、imageGeneration；诊断证据保留模型、安装版本和时间。
 
-能力策略使用 disabledFeatures，明确列出关闭的图片、搜索或生图能力；features 只表示响应中的有效能力列表。普通 Responses API 请求无需这些管理参数。刷新目录、重启和诊断不会重新开启关闭项。Key 的模型授权、分组隔离、账户启停、额度、并发及历史绑定继续生效。
+能力策略使用 disabledFeatures，明确列出关闭的图片、音频、搜索或生图能力；features 只表示响应中的有效能力列表。普通 Responses API 请求无需这些管理参数。刷新目录、重启和诊断不会重新开启关闭项。Key 的模型授权、分组隔离、账户启停、额度、并发及历史绑定继续生效。
 
-图片使用 user 消息中的 `{"type":"input_image","image_url":"data:image/png;base64,..."}`。支持 PNG、JPEG、WebP，完整解码校验；单张最多 4 MiB、合并历史最多 32 张/16 MiB，尺寸与解码内存有界。不接收服务器文件路径或远程 URL。正文与完整历史各最多 32 MiB，媒体同时受上述预算限制。在途 steer 只接受 user 文本，图片应放在下一次 response.create。
+图片使用 user 消息中的 `{"type":"input_image","image_url":"data:image/png;base64,..."}`。支持 PNG、JPEG、WebP。中转站不另设单图字节数、图片总字节数或张数上限。仍校验 Base64、文件格式和完整解码，保留解码器的内存保护。不接收服务器文件路径或远程 URL。在途 `response.steer` 支持 user 文本、图片和音频。追加媒体时复核当前 Key、分组、账户开关和目标模型输入模态。只有原生确认的内容才追加到会话历史。
 
 namespace 工具格式为 `{"type":"namespace","name":"client","description":"...","tools":[{"type":"function","name":"echo","parameters":{"type":"object"},"strict":false}]}`。返回的 function_call 保留 namespace、name 和 call_id，调用方执行真实函数后回传 function_call_output。
 
-搜索/生图分别使用 `{"type":"web_search"}`、`{"type":"image_generation"}`；搜索支持的参数见上方兼容表，其余工具参数自动忽略。输出保留原生 web_search_call / image_generation_call、引用与 base64 结果。官方程序通过 `web.run` / `image_gen.imagegen` 执行时，中转站等待工具完成通知及对应结果，再转换为标准工具条目，不当作客户端函数。搜索来源 URL 写入 `action.sources`，原生回答中的引用标注原样保留；生图校验内联数据并保留 `revised_prompt`。原生网页搜索即使缺少状态字段，也会检查对应工具输出中的 HTTP 失败信息。独立搜索的任一子调用失败时整次搜索失败，不把上游诊断正文拼接到结果中。工具失败或结果不完整时返回失败，不自动重放；与客户端函数并行时也须等服务端工具完成。原生 `savedPath` 不用于读取文件或返回给调用方；原生程序自行管理生成图片，请求工作目录在所属进程退出后清理，不开放本地文件下载接口。桌面 `image_gen` 使用的独立 Images 接口见 [图片接口](IMAGES.md)；桌面独立搜索见下节。文件、音视频、托管 MCP 与 file_search 不在此适配范围。
+搜索/生图分别使用 `{"type":"web_search"}`、`{"type":"image_generation"}`；搜索支持的参数见上方兼容表，其余工具参数自动忽略。输出保留原生 web_search_call / image_generation_call、引用与 base64 结果。官方程序通过 `web.run` / `image_gen.imagegen` 执行时，中转站等待工具完成通知及对应结果，再转换为标准工具条目，不当作客户端函数。搜索来源 URL 写入 `action.sources`，原生回答中的引用标注原样保留；生图校验内联数据并保留 `revised_prompt`。原生网页搜索即使缺少状态字段，也会检查对应工具输出中的 HTTP 失败信息。独立搜索的任一子调用失败时整次搜索失败，不把上游诊断正文拼接到结果中。工具失败或结果不完整时返回失败，不自动重放；与客户端函数并行时也须等服务端工具完成。原生 `savedPath` 不用于读取文件或返回给调用方；原生程序自行管理生成图片，请求工作目录在所属进程退出后清理，不开放本地文件下载接口。桌面 `image_gen` 使用的独立 Images 接口见 [图片接口](IMAGES.md)；桌面独立搜索见下节。通用文件上传、实时语音、托管 MCP 与 file_search 不在此适配范围。
+
+### 临时媒体文件
+
+需要多次引用同一张图片或录音时，使用同一客户端 Key 上传和请求。文件只保存在当前中转进程的内存中，按 Key 和上传时的分组隔离。中转在选路前将引用展开为内嵌内容，按展开后的大小检查请求上限，并按原有账户权限调度。共享原生账户不会接收外部文件 ID。
+
+```sh
+curl "${BRIDGE_BASE_URL:-http://127.0.0.1:4317/v1}/files" -H "Authorization: Bearer $BRIDGE_API_KEY" \
+  -F purpose=user_data -F 'file=@sample.wav;type=audio/wav'
+```
+
+- 将响应的 `id` 填入 user 消息、工具结果或在途追加消息，例如 `{"type":"input_audio","file_id":"file-relay-..."}` 或 `{"type":"input_image","file_id":"file-relay-..."}`。同一项只能使用一个来源。
+- `GET /v1/files/{id}` 查询元数据，`DELETE /v1/files/{id}` 删除附件。文件在一小时后过期，进程退出也会清空。删除只影响后续引用，已经提交的会话内容不受影响。
+- `purpose` 支持 `user_data` 和 `vision`。图片限 PNG、JPEG、WebP，单张 4 MiB，音频单文件 16 MiB。编码后每个 Key 最多 64 份、48 MiB，进程总计最多 512 份、128 MiB。无权访问、已过期和已删除的 ID 都返回 404。
+
+### 音频与视频工具输入
+
+在 Codex 中选用支持音频的模型，例如 `gpt-6.3-astra`。如果客户端使用自定义模型目录，请确认对应条目的 `input_modalities` 含 `audio`。中转站的“账户设置 → 高级能力 → 能力与原生版本”列出账户目录声明的音频模型。内嵌音频默认开启，视频工具同时返回画面和声音时需允许 `imageInput` 与 `audioInput`。
+
+`POST /v1/responses` 与 Responses WebSocket 使用相同内容格式。将示例中的省略号换成录音文件的完整 Base64。
+
+```json
+{
+  "model": "gpt-6.3-astra",
+  "input": [{
+    "role": "user",
+    "content": [
+      {"type": "input_text", "text": "请总结这段录音。"},
+      {"type": "input_audio", "audio_url": "data:audio/wav;base64,..."}
+    ]
+  }]
+}
+```
+
+- 原生账户接收内嵌 WAV、MP3、M4A、Ogg、WebM、FLAC、AAC 音频。中转校验 Base64 和容器文件头，音频解码由上游完成。正文包含媒体编码开销，受[请求体大小上限](CLIENT-ACCESS.md#请求体大小上限)约束。
+- 中转在提交原生轮次或工具结果前检查当前进程的 `model/list`，包括续聊历史中的音频。目标模型未声明 `audio` 时返回 `INVALID_INPUT`，防止原生程序以省略提示替代录音。
+- 视频工具由客户端执行，按时间顺序回传 `input_text`、`input_image` 和 `input_audio`。中转保留 `function_call_output` 和 `custom_tool_call_output` 中的顺序及媒体数据。续接原生回调时分别转换为 `inputText`、`inputImage` 和 `inputAudio`。
+- 原生入口不读取服务器文件路径、不下载远程媒体，也不直接解码整个视频。上游扩展 `input_video`、远程音频 URL 和第三方提供方的 `file_id` 仅可由已授权且支持对应格式的 API Key 直连上游处理。直连原始视频需同时允许图片和音频输入。
+
+没有视频工具的客户端可使用[本地文件示例](../examples/media_client.py)。设置 `BRIDGE_API_KEY`，按需设置 `BRIDGE_BASE_URL`（默认 `http://127.0.0.1:4317/v1`）和 `BRIDGE_MODEL`（默认 `gpt-6.3-astra`）。视频及 WebM 输入需在客户端安装 `av` 和 `Pillow`。示例从首个视频流均匀抽取最多 12 张带时间标记的画面，有声音时附加第一条音轨，转换为 16 kHz 单声道 WAV。抽样可能漏掉短暂动作，长视频建议分段。
+
+```sh
+python3 examples/media_client.py meeting.wav "总结会议决议"
+python3 -m pip install av Pillow
+python3 examples/media_client.py demo.mp4 "按时间说明演示画面和讲解内容"
+```
+
+#### 客户端按需读取视频
+
+原生账户支持 [Responses 视频理解协议](https://developers.openai.com/api/docs/guides/tools-video-understanding) 的客户端执行模式。视频保存在客户端，普通生成仍由官方 Codex app-server 连接模型。客户端若已用普通函数工具返回视频片段，可继续使用原来的工具和回调。管理台“测试对话”的抽帧数量和时长限制仅适用于该测试窗口。
+
+客户端在 `tools` 中声明一次 `video_read`，在用户消息中给每份视频分配 1 至 64 个 UTF-8 字节的 `video_id`。只允许读取对话中已引用的 ID。中转将引用和动态函数交给原生程序，并把模型发出的函数调用转换为下面两种 Responses 条目。
+
+```json
+{
+  "model": "gpt-6.3-astra",
+  "tools": [{"type": "video_read", "execution": "client"}],
+  "input": [{
+    "role": "user",
+    "content": [
+      {"type": "input_video_reference", "execution": "client", "video_id": "demo"},
+      {"type": "input_text", "text": "请确认演示中第一次报错的时间和屏幕提示。"}
+    ]
+  }]
+}
+```
+
+- 收到 `video_metadata_call` 后，回传 `video_metadata_call_output`。其 `output` 包含 `duration_seconds`、`width`、`height`、`source_fps` 和 `has_audio`。
+- 收到 `video_read_call` 后，按 `modalities` 提取画面或音频。读取从 `start_seconds` 开始，到 `end_seconds` 或视频结束为止，不包含结束时刻。按 `frames.fps` 抽帧，指定 `crop` 和 `size` 时先裁剪后缩放。回传 `video_read_call_output`，设置 `execution: "client"` 和 `status: "completed"`。在 `output.frames` 中按时间严格递增排列 `timestamp_seconds` 与内嵌 JPEG/PNG 的 `image_url`。有音轨且请求音频时，`output.audio` 包含与请求相同的 `start_seconds` 和内嵌 WAV/M4A 的 `audio_url`。无法读取片段时可用简短的诊断字符串作为 `output`。
+
+每项结果沿用原始 `call_id`，多项结果按调用顺序一起回传。保留相同模型和工具。HTTP 续聊回传完整输入和输出，保留调用 ID、时间、裁剪信息及已有的 `compression`。同一 WebSocket 可用 `previous_response_id` 追加结果。中转按实际收到的媒体检查账户权限，含音轨时校验映射后目标模型的音频能力。原生回调与历史重建都使用时间标记、图片和音频，原生程序没有公开帧间压缩控制。
+
+原生账户无法读取 OpenAI Files API 托管的视频。`execution: "server"` 和托管视频 `file_id` 在原生路径返回 `INVALID_INPUT`，不会因视频协议自动切换直连账户或重发请求。中转站的 `/v1/files` 仍只接收图片与音频。
 
 ### 桌面独立搜索
 
@@ -313,7 +421,7 @@ namespace 工具格式为 `{"type":"namespace","name":"client","description":"..
 
 原生搜索失败、超时或取消时，请求记录仍保留此前已经收到的模型用量；没有上游用量事件的部分保持未知，不估算、不重放。失败结果和清理是否确认分别记录。
 
-官方搜索会话按 Key、分组、授权模型、账户、代理、参数及完整上下文隔离；同一会话串行执行，完整上下文须相同或追加。原生进程空闲 120 秒、轮次/上下文预算耗尽、槽位被其他请求回收或重启后，旧会话返回 SEARCH_SESSION_EXPIRED，调用方须以新 id 重新搜索。不能把旧引用转交另一原生会话。直连引用生命周期仍由上游决定。请求上限 32 MiB，官方 RPC 输入另受 8 MiB 消息上限限制；超限在首请求前选择直连。结果上限 64 MiB，等待上限 300 秒。
+官方搜索会话按 Key、分组、授权模型、账户、代理、参数及完整上下文隔离；同一会话串行执行，完整上下文须相同或追加。原生进程空闲 120 秒、轮次/上下文预算耗尽、槽位被其他请求回收或重启后，旧会话返回 SEARCH_SESSION_EXPIRED，调用方须以新 id 重新搜索。不能把旧引用转交另一原生会话。直连引用生命周期仍由上游决定。请求上限 32 MiB，独立搜索的原生工具输入另受中转站 8 MiB 预算限制；超限在首请求前选择直连。结果上限 64 MiB，等待上限 300 秒。
 
 搜索会话 `id` 按 Key 和分组绑定账户、模型及提供方版本；后续引用继续使用原账户，不能静默切换账户。更换模型应使用新 `id`。数据库仅保存 ID 摘要和路由绑定，不保存搜索上下文与查询正文。Key 撤销或更换分组沿用原有绑定清理机制。
 

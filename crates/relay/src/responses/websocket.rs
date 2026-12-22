@@ -1,5 +1,7 @@
 //! Responses wire protocol on the ingress socket, sharing the HTTP execution path.
+mod ingress;
 mod steering;
+use super::RequestLimit;
 use super::{Request, Store, control::Control, storage::Continuation};
 use crate::{
     admin::AdminState,
@@ -8,10 +10,7 @@ use crate::{
     operations::ClientAccess,
 };
 use axum::{
-    extract::{
-        Extension, State,
-        ws::{Message, WebSocket, WebSocketUpgrade},
-    },
+    extract::{Extension, State, ws::WebSocketUpgrade},
     http::HeaderMap,
     response::Response,
 };
@@ -23,12 +22,27 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::mpsc, task::JoinSet};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{
+        Message,
+        handshake::derive_accept_key,
+        protocol::{Role, WebSocketConfig},
+    },
+};
 use tokio_util::sync::CancellationToken;
 
 type LaneId = Option<String>;
+struct Pending {
+    frame: Value,
+    bytes: usize,
+    limit: RequestLimit,
+    debug: Option<crate::debug_capture::WebSocketRequest>,
+}
+
 #[derive(Default)]
 struct Lane {
-    queue: VecDeque<Value>,
+    queue: VecDeque<Pending>,
     active: Option<(Arc<Control>, Option<String>)>,
 }
 enum Signal {
@@ -96,7 +110,10 @@ pub async fn endpoint(
     Extension(access): Extension<ClientAccess>,
     Extension(context): Extension<crate::execution::RequestContext>,
     headers: HeaderMap,
-    upgrade: WebSocketUpgrade,
+    // Preserve the raw upgrade handle before Axum consumes it during
+    // handshake validation. Its WebSocket wrapper exposes only static limits.
+    upgrade: Option<Extension<hyper::upgrade::OnUpgrade>>,
+    _validated: WebSocketUpgrade,
 ) -> Response {
     let cache = Arc::new(Store::default());
     if let Err(error) = state.responses.connect_cache(&cache) {
@@ -109,26 +126,37 @@ pub async fn endpoint(
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("")
         .to_owned();
-    upgrade
-        .max_message_size(crate::media::BODY_LIMIT)
-        .max_frame_size(crate::media::BODY_LIMIT)
-        .on_upgrade(move |socket| async move {
-            let task = state.tasks.clone().spawn(async move {
-                let _ = session(
-                    socket,
-                    state,
-                    access,
-                    key,
-                    client_agent,
-                    context.user_agent,
-                    context.subagent_kind,
-                    context.identity_headers,
-                    cache,
-                )
-                .await;
-            });
-            let _ = task.await;
-        })
+    let Some(Extension(upgrade)) = upgrade else {
+        return crate::client_api::client_error(super::invalid("无法建立 WebSocket 连接。"));
+    };
+    // The Responses route accepts GET upgrades only. Axum has checked the
+    // required handshake fields, including Sec-WebSocket-Key.
+    let accept = derive_accept_key(headers[axum::http::header::SEC_WEBSOCKET_KEY].as_bytes());
+    tokio::spawn(async move {
+        let Ok(upgraded) = upgrade.await else { return };
+        let task = state.tasks.clone().spawn(async move {
+            let _ = session(
+                hyper_util::rt::TokioIo::new(upgraded),
+                state,
+                access,
+                key,
+                client_agent,
+                context.user_agent,
+                context.subagent_kind,
+                context.identity_headers,
+                cache,
+            )
+            .await;
+        });
+        let _ = task.await;
+    });
+    Response::builder()
+        .status(axum::http::StatusCode::SWITCHING_PROTOCOLS)
+        .header("connection", "upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-accept", accept)
+        .body(axum::body::Body::empty())
+        .unwrap()
 }
 fn lane_id(frame: &Value) -> Result<LaneId> {
     match frame.get("stream_id") {
@@ -150,38 +178,28 @@ fn lane_id(frame: &Value) -> Result<LaneId> {
 pub(super) fn error_event(error: Error) -> Value {
     // The official client only treats an error frame as terminal when it has
     // an HTTP-style status. Without it, remote compaction waits for idle timeout.
-    let status = crate::client_api::client_error_payload(&error).0.as_u16();
-    let code = if error.code == "RESPONSE_NOT_FOUND" {
-        "previous_response_not_found"
-    } else {
-        &error.code
-    };
-    let kind = match error.code.as_str() {
-        "INVALID_API_KEY" => "authentication_error",
-        "MODEL_NOT_ALLOWED" | "API_KEY_GROUP_DISABLED" | "USER_AGENT_REJECTED" => {
-            "permission_error"
-        }
-        "QUEUE_FULL" | "CONCURRENCY_LIMIT" | "RESPONSE_STORAGE_FULL" | "UPSTREAM_RATE_LIMITED" => {
-            "rate_limit_error"
-        }
-        code if ["UPSTREAM_", "NATIVE_", "RPC_", "BACKEND_", "STREAM_"]
-            .iter()
-            .any(|p| code.starts_with(p)) =>
-        {
-            "server_error"
-        }
-        _ => "invalid_request_error",
-    };
-    json!({"type":"error","status":status,"code":code,"message":error.message,"error":{"type":kind,"code":code,"message":error.message,"param":null}})
+    let (status, mut event) = crate::client_api::client_error_payload(&error);
+    if error.code == "RESPONSE_NOT_FOUND" {
+        event["error"]["code"] = json!("previous_response_not_found");
+    }
+    event["type"] = json!("error");
+    event["status"] = json!(status.as_u16());
+    event["code"] = event["error"]["code"].clone();
+    event["message"] = Value::String(error.message);
+    event
 }
-async fn emit(tx: &mpsc::Sender<Signal>, lane: &LaneId, event: Value) -> Result<()> {
+async fn emit(tx: &mpsc::Sender<Signal>, lane: &LaneId, mut event: Value) -> Result<()> {
+    // Some providers return an error object in a successful JSON or SSE
+    // response. Downstream clients need an HTTP error status to stop waiting.
+    if event["type"] == "error" && !matches!(event["status"].as_u64(), Some(400..=599)) {
+        event["status"] = json!(502);
+    }
     let _ = DEBUG_CAPTURE.try_with(|capture| {
         if let Some(capture) = &mut *capture.lock().unwrap() {
-            let mut frame = event.clone();
             if let Some(lane) = lane {
-                frame["stream_id"] = json!(lane);
+                event["stream_id"] = json!(lane);
             }
-            capture.response_frame(&frame);
+            capture.response_frame(&event);
         }
     });
     tokio::time::timeout(
@@ -192,22 +210,6 @@ async fn emit(tx: &mpsc::Sender<Signal>, lane: &LaneId, event: Value) -> Result<
     .map_err(|_| Error::new("STREAM_BACKPRESSURE", "WebSocket 客户端读取超时。"))?
     .map_err(|_| Error::new("STREAM_CONSUMER_CLOSED", "WebSocket 已关闭。"))
 }
-fn inherit_warmup(cache: &Store, global: &Store, access: &ClientAccess, frame: &mut Value) {
-    if let Some(id) = frame["previous_response_id"].as_str() {
-        if let Ok(Some(defaults)) = cache
-            .defaults(access, id)
-            .or_else(|_| global.defaults(access, id))
-        {
-            for (name, value) in defaults.as_object().unwrap() {
-                frame
-                    .as_object_mut()
-                    .unwrap()
-                    .entry(name)
-                    .or_insert_with(|| value.clone());
-            }
-        }
-    }
-}
 tokio::task_local! {
     static DEBUG_CAPTURE: std::sync::Mutex<Option<crate::debug_capture::Capture>>;
 }
@@ -216,7 +218,7 @@ async fn execute(
     state: Arc<AdminState>,
     access: ClientAccess,
     cache: Arc<Store>,
-    frame: Value,
+    pending: Pending,
     lane: LaneId,
     control: Arc<Control>,
     tx: mpsc::Sender<Signal>,
@@ -226,10 +228,13 @@ async fn execute(
     identity_headers: super::affinity::identity::Headers,
 ) -> Result<()> {
     let id = uuid::Uuid::new_v4();
-    let mut capture = crate::debug_capture::Capture::new(state.operations.clone(), id, "websocket");
-    if let Some(capture) = &mut capture {
-        capture.request_frame(&frame);
-    }
+    let Pending {
+        frame,
+        limit: body_limit,
+        debug,
+        ..
+    } = pending;
+    let capture = debug.and_then(|debug| debug.start(state.operations.clone(), id, &frame));
     DEBUG_CAPTURE
         .scope(std::sync::Mutex::new(capture), async move {
             let debug_lane = lane.clone();
@@ -238,6 +243,7 @@ async fn execute(
                 access,
                 cache,
                 frame,
+                body_limit,
                 lane,
                 control,
                 tx,
@@ -271,6 +277,7 @@ async fn execute_inner(
     access: ClientAccess,
     cache: Arc<Store>,
     mut frame: Value,
+    body_limit: RequestLimit,
     lane: LaneId,
     control: Arc<Control>,
     tx: mpsc::Sender<Signal>,
@@ -286,14 +293,27 @@ async fn execute_inner(
         Some(Value::Bool(value)) => *value,
         _ => return Err(super::invalid("generate 必须是布尔值。")),
     };
-    let direct_candidate = crate::upstream::dispatch::has_routes(&state, &access)
-        && !frame["previous_response_id"]
-            .as_str()
-            .is_some_and(|id| cache.continuation(&access, id).is_ok());
     let original = Arc::new(crate::operations::request_content::request_snapshot(&frame));
-    if !direct_candidate {
-        inherit_warmup(&cache, &state.responses, &access, &mut frame);
-    }
+    state.files.resolve(&access, &mut frame, &body_limit)?;
+    let direct_candidate = {
+        // Merely checking whether the connection owns this response must not
+        // materialize the transcript. Admission rechecks ownership on replay.
+        let previous = frame["previous_response_id"]
+            .as_str()
+            .and_then(|id| cache.cached(&access, id).ok());
+        let direct = previous.is_none() && crate::upstream::dispatch::has_routes(&state, &access);
+        if !direct {
+            let previous = previous.or_else(|| {
+                frame["previous_response_id"]
+                    .as_str()
+                    .and_then(|id| state.responses.cached(&access, id).ok())
+            });
+            if let Some(entry) = previous {
+                entry.prepare_replay(&mut frame, &body_limit)?;
+            }
+        }
+        direct
+    };
     // Store the caller's model in warmup defaults. Every frame resolves it
     // afresh, exactly once, including when a mixed group selects native.
     let original_model = state.operations.apply_model_mapping(&access, &mut frame)?;
@@ -315,6 +335,7 @@ async fn execute_inner(
         let mut context = crate::execution::RequestContext {
             id: debug_id,
             original_model: original_model.clone(),
+            body_limit: Some(body_limit.clone()),
             endpoint: Some("/v1/responses".into()),
             websocket: true,
             identity_headers,
@@ -322,11 +343,15 @@ async fn execute_inner(
             subagent_kind: subagent_kind.clone(),
             ..Default::default()
         };
-        let mut direct_frame = frame.clone();
-        access.apply_fast_mode(&mut direct_frame);
-        direct_frame["stream"] = json!(true);
-        let raw = crate::upstream::dispatch::Raw::json("responses", direct_frame)?;
-        let lease = crate::upstream::dispatch::prepare(&state, &access, &context, &raw).await?;
+        // Admission may still choose a native route. Preserve only the fields
+        // changed for direct forwarding, not a second copy of all input images.
+        let original_stream = frame
+            .as_object_mut()
+            .unwrap()
+            .insert("stream".into(), json!(true));
+        access.apply_fast_mode(&mut frame);
+        let mut raw = crate::upstream::dispatch::Raw::json("responses", frame)?;
+        let lease = crate::upstream::dispatch::prepare(&state, &access, &context, &mut raw).await?;
         if lease
             .provider
             .as_ref()
@@ -347,37 +372,63 @@ async fn execute_inner(
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| crate::http_media::is_type(v, "text/event-stream"));
             let mut stream = response.into_body().into_data_stream();
-            let mut parser = crate::upstream::dispatch::Events::default();
+            let mut parser = crate::upstream::dispatch::Events::responses();
             let mut document = Vec::new();
+            let mut saw_terminal = false;
             loop {
                 let chunk =
                     tokio::select! {_=cancel.cancelled()=>return Ok(()),chunk=stream.next()=>chunk};
                 let Some(chunk) = chunk else {
                     break;
                 };
-                let chunk =
-                    chunk.map_err(|_| Error::new("UPSTREAM_CONNECTION_FAILED", "上游流中断。"))?;
+                let chunk = chunk.map_err(crate::upstream::dispatch::body_error)?;
                 if sse {
-                    for event in parser.push(&chunk)? {
+                    for mut event in parser.push(&chunk)? {
+                        let kind = event["type"].as_str().unwrap_or("");
+                        let terminal = crate::upstream::dispatch::response_terminal(kind);
+                        if kind == "response.cancelled" {
+                            event =
+                                error_event(Error::new("REQUEST_CANCELLED", "上游响应已取消。"));
+                        } else if kind == "error"
+                            && !status.is_success()
+                            && event["status"].is_null()
+                        {
+                            event["status"] = json!(status.as_u16());
+                        }
                         emit(&tx, &lane, event).await?;
+                        if terminal {
+                            saw_terminal = true;
+                            break;
+                        }
                     }
                 } else {
-                    if document.len() + chunk.len() > 64 * 1024 * 1024 {
-                        return Err(super::invalid("上游响应过大。"));
-                    }
                     document.extend_from_slice(&chunk);
                 }
             }
-            if !sse {
+            // HTTP can signal failure through headers alone. A WebSocket
+            // client still needs one terminal event on its own stream_id.
+            if sse && !saw_terminal {
+                if status.is_success() {
+                    return Err(Error::new(
+                        "UPSTREAM_INVALID_RESPONSE",
+                        "上游流未返回终态。",
+                    ));
+                }
+                let mut event = error_event(crate::upstream::status_error(status));
+                event["status"] = json!(status.as_u16());
+                emit(&tx, &lane, event).await?;
+            } else if !sse {
                 let event = if status.is_success() {
-                    let value: Value = serde_json::from_slice(&document).map_err(|_| {
-                        Error::new("UPSTREAM_INVALID_RESPONSE", "上游未返回有效 JSON。")
-                    })?;
+                    let mut value = crate::upstream::dispatch::parse_document(&document)?;
                     let kind = crate::upstream::dispatch::json_response_event_type(&value)?;
                     if kind == "error" {
-                        json!({"type":"error","error":value["error"]})
+                        let mut event = json!({"type":"error"});
+                        event["error"] = value["error"].take();
+                        event
                     } else {
-                        json!({"type":kind,"response":value})
+                        let mut event = json!({"type":kind});
+                        event["response"] = value;
+                        event
                     }
                 } else {
                     let value: Value = serde_json::from_slice(&document)
@@ -394,6 +445,12 @@ async fn execute_inner(
                 "预热期间路由已改变，请重新预热。",
             )));
         }
+        frame = raw.value;
+        if let Some(stream) = original_stream {
+            frame["stream"] = stream;
+        } else {
+            frame.as_object_mut().unwrap().remove("stream");
+        }
         context.admit(lease);
         admission = context.admission;
     }
@@ -401,9 +458,26 @@ async fn execute_inner(
         frame["input"] = json!([]);
     }
     // Keep client warmup defaults separate from the key's current forced tier.
-    let mut effective_frame = frame.clone();
-    access.apply_fast_mode(&mut effective_frame);
-    let mut request = Request::parse(effective_frame)?;
+    let mut defaults = serde_json::Map::new();
+    if !generate {
+        for (key, value) in frame.as_object().unwrap() {
+            if !matches!(
+                key.as_str(),
+                "type"
+                    | "generate"
+                    | "stream_id"
+                    | "previous_response_id"
+                    | "input"
+                    | "event_id"
+                    | "store"
+                    | "stream"
+            ) {
+                defaults.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    access.apply_fast_mode(&mut frame);
+    let mut request = Request::parse(frame)?;
     // Warmup defaults must not turn a later unmarked request into a subagent.
     request.subagent_kind = subagent_kind.clone();
     request.original = original;
@@ -431,7 +505,7 @@ async fn execute_inner(
             ));
         }
         let mut history = prior.history;
-        history.extend(request.input.clone());
+        history.append(&mut request.input);
         let binding = state
             .responses
             .binding_for_history(&access, &request.model, &history)?
@@ -441,45 +515,32 @@ async fn execute_inner(
         super::request::validate_history(&history)?;
         let resolved = request.with_history(&history)?;
         resolved.required_features(&history)?;
-        let mut defaults = frame.as_object().unwrap().clone();
         if let Some(model) = original_model {
             defaults.insert("model".into(), Value::String(model));
         }
-        for key in [
-            "type",
-            "generate",
-            "stream_id",
-            "previous_response_id",
-            "input",
-            "event_id",
-            "store",
-            "stream",
-        ] {
-            defaults.remove(key);
-        }
         let response = json!({"id":format!("resp_{}",uuid::Uuid::new_v4().simple()),"object":"response","created_at":crate::now_ms()/1000,"status":"completed","model":request.model,"output":[],"usage":null,"tools":request.tools,"store":request.store,"previous_response_id":request.previous});
-        cache.save_bound(&access, history, &response, binding, Some(json!(defaults)))?;
+        cache.save_bound(
+            &access,
+            history,
+            &response,
+            binding,
+            Some(Value::Object(defaults)),
+        )?;
         cache.pin_latest(lane.as_deref(), response["id"].as_str().unwrap());
-        let mut initial = response.clone();
-        initial["status"] = json!("in_progress");
-        emit(
-            &tx,
-            &lane,
-            json!({"type":"response.created","sequence_number":0,"response":initial}),
-        )
-        .await?;
-        return emit(
-            &tx,
-            &lane,
-            json!({"type":"response.completed","sequence_number":1,"response":response}),
-        )
-        .await;
+        let mut initial =
+            json!({"type":"response.created","sequence_number":0,"response":response});
+        initial["response"]["status"] = json!("in_progress");
+        emit(&tx, &lane, initial).await?;
+        let mut done = json!({"type":"response.completed","sequence_number":1});
+        done["response"] = response;
+        return emit(&tx, &lane, done).await;
     }
     request.stream = true;
     request.control = Some(control);
     let context = crate::execution::RequestContext {
         id: debug_id,
         original_model,
+        body_limit: Some(body_limit),
         endpoint: Some("/v1/responses".into()),
         websocket: true,
         identity_headers,
@@ -520,7 +581,7 @@ async fn execute_inner(
 }
 #[allow(clippy::too_many_arguments)]
 async fn session(
-    socket: WebSocket,
+    io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     state: Arc<AdminState>,
     owner: ClientAccess,
     key: String,
@@ -532,10 +593,19 @@ async fn session(
 ) -> Result<()> {
     let cancel = state.shutdown.child_token();
     let _guard = CancelOnDrop(cancel.clone());
-    let (mut sink, mut incoming) = socket.split();
     let mut lanes: HashMap<LaneId, Lane> = HashMap::new();
     let mut recent: Recent = Default::default();
     let (tx, mut rx) = mpsc::channel(32);
+    let (reader, writer) = tokio::io::split(io);
+    let frames = tokio_util::codec::FramedRead::new(
+        reader,
+        ingress::Ingress::new(state.clone(), tx.clone()),
+    );
+    let guarded = tokio::io::join(tokio_util::io::StreamReader::new(frames), writer);
+    let config = WebSocketConfig::default()
+        .max_message_size(None)
+        .max_frame_size(None);
+    let mut socket = WebSocketStream::from_raw_socket(guarded, Role::Server, Some(config)).await;
     let mut tasks = JoinSet::new();
     let (steering, worker) = steering::SteeringQueue::new(tx.clone(), cancel.clone());
     tasks.spawn(worker);
@@ -550,10 +620,10 @@ async fn session(
             if lane.active.is_some() {
                 continue;
             }
-            let Some(frame) = lane.queue.pop_front() else {
+            let Some(pending) = lane.queue.pop_front() else {
                 continue;
             };
-            queued_bytes = queued_bytes.saturating_sub(serde_json::to_vec(&frame)?.len());
+            queued_bytes = queued_bytes.saturating_sub(pending.bytes);
             let access = match state.operations.authenticate_api_key(&key) {
                 Ok(access) if access.key_id == owner.key_id => access,
                 _ => {
@@ -578,7 +648,7 @@ async fn session(
                     state,
                     access,
                     cache,
-                    frame,
+                    pending,
                     id.clone(),
                     control.clone(),
                     tx.clone(),
@@ -588,7 +658,7 @@ async fn session(
                     identity_headers,
                 )
                 .await;
-                control.finish();
+                control.retire();
                 if let Err(error) = result {
                     let _ = emit(&tx, &id, error_event(error)).await;
                 }
@@ -621,18 +691,34 @@ async fn session(
                     None=>break,
                 }
             },
-            frame=incoming.next()=>{
-                let Some(Ok(frame))=frame else {break;};
+            frame=socket.next()=>{
+                let frame = match frame {
+                    Some(Ok(frame)) => frame,
+                    Some(Err(tokio_tungstenite::tungstenite::Error::Io(e))) => {
+                        if let Some(error) = e.get_ref().and_then(|e| e.downcast_ref::<Error>()) {
+                            let msg = Message::Text(error_event(error.clone()).to_string().into());
+                            let _ = tokio::time::timeout(Duration::from_secs(5),socket.send(msg)).await;
+                        }
+                        break;
+                    }
+                    _ => break,
+                };
                 let text=match frame {Message::Text(text)=>text,Message::Ping(bytes)=>{
-                    if !tokio::time::timeout(Duration::from_secs(5),sink.send(Message::Pong(bytes))).await.is_ok_and(|r|r.is_ok()){break;}continue;
+                    if !tokio::time::timeout(Duration::from_secs(5),socket.send(Message::Pong(bytes))).await.is_ok_and(|r|r.is_ok()){break;}continue;
                 },Message::Pong(_)=>continue,Message::Close(_)=>break,_=>{
+                    // Binary messages are rejected but still acquired a reservation.
+                    drop(socket.get_mut().reader_mut().get_mut().decoder_mut().take_limit());
                     let message=Message::Text(error_event(super::invalid("Responses WebSocket 仅接受 JSON 文本消息。")).to_string().into());
-                    if !tokio::time::timeout(Duration::from_secs(5),sink.send(message)).await.is_ok_and(|r|r.is_ok()){break;}continue;
+                    if !tokio::time::timeout(Duration::from_secs(5),socket.send(message)).await.is_ok_and(|r|r.is_ok()){break;}continue;
                 }};
+                let limit = socket.get_mut().reader_mut().get_mut().decoder_mut().take_limit();
+                let mut error_lane = None;
                 let result=async {
                     let access=state.operations.authenticate_api_key(&key)?;
                     if access.key_id!=owner.key_id{return Err(Error::new("INVALID_API_KEY","连接的密钥身份已变化。"));}
-                    let frame:Value=serde_json::from_str(&text).map_err(|_|super::invalid("WebSocket 消息必须是 JSON。"))?;
+                    let mut frame:Value=serde_json::from_str(&text).map_err(|_|super::invalid("WebSocket 消息必须是 JSON。"))?;
+                    let lane=lane_id(&frame);
+                    error_lane=lane.as_ref().ok().cloned().flatten();
                     if frame["type"]=="response.interrupt" {
                         if tasks.len()>=96 {return Err(Error::new("QUEUE_FULL","WebSocket 控制请求达到容量上限。"));}
                         let event=interrupt_event(&frame,&lanes,&recent);
@@ -640,35 +726,44 @@ async fn session(
                         tasks.spawn(async move {let _=emit(&tx,&None,event.await).await;});
                         return Ok(None);
                     }
-                    let id=lane_id(&frame)?;
+                    let id=lane?;
                     // Recheck new work on existing sockets. Interrupts remain available.
                     state.access.check_user_agent(client_agent.as_deref())?;
                     match frame["type"].as_str() {
                         Some("response.create")=>{
                             if !lanes.contains_key(&id) && id.is_some() && lanes.keys().filter(|id|id.is_some()).count()>=32 {return Err(super::invalid("单连接最多 32 个命名 stream_id。"));}
                             let bytes=text.len();
-                            if queued_bytes+bytes>64*1024*1024 || lanes.values().map(|l|l.queue.len()).sum::<usize>()>=64 {return Err(Error::new("QUEUE_FULL","WebSocket 待处理请求达到容量上限。"));}
+                            if (queued_bytes != 0 && queued_bytes.saturating_add(bytes)>64*1024*1024) || lanes.values().map(|l|l.queue.len()).sum::<usize>()>=64 {return Err(Error::new("QUEUE_FULL","WebSocket 待处理请求达到容量上限。"));}
                             if let Some(event_id)=frame["event_id"].as_str(){if event_id.len()>256 || event_ids.len()>=4096 || !event_ids.insert(event_id.to_owned()){return Err(super::invalid("event_id 重复或达到连接容量上限。"));}}
-                            // Use serialized size consistently for queue accounting.
-                            queued_bytes+=serde_json::to_vec(&frame)?.len();lanes.entry(id).or_default().queue.push_back(frame);Ok(None)
+                            // Charge each queued frame once. An empty queue can take a single large frame.
+                            let lane = lanes.entry(id).or_default();
+                            let immediate = lane.active.is_none() && lane.queue.is_empty();
+                            let debug = crate::debug_capture::WebSocketRequest::received(&state.operations, text.into(), immediate);
+                            queued_bytes += bytes;
+                            lane.queue.push_back(Pending { frame, bytes, limit, debug });
+                            Ok(None)
                         },
                         Some("response.steer")=>{
                             let (control,response)=lanes.get(&id).and_then(|l|l.active.as_ref()).ok_or_else(||Error::new("RESPONSE_NOT_ACTIVE","该 stream_id 没有进行中的响应。"))?;
                             if frame["response_id"].as_str().is_some_and(|id|response.as_deref()!=Some(id)){return Err(Error::new("RESPONSE_CHAIN_MISMATCH","追加输入的 response_id 不匹配。"));}
-                            steering.enqueue(control.clone(), id.clone(), frame["input"].clone(), text.len())?;Ok(None)
+                            let bytes=if crate::attachments::references(&frame) {
+                                state.files.resolve(&access,&mut frame,&limit)?;
+                                crate::media::json_size(&frame)?
+                            }else{text.len()};
+                            steering.enqueue(control.clone(), id.clone(), frame["input"].take(), bytes,limit)?;Ok(None)
                         },
                         _=>Err(super::invalid("不支持的 Responses WebSocket 消息类型。")),
                     }
                 }.await;
                 match result {Ok(value)=>value,Err(error)=>{
                     let mut event=error_event(error);
-                    if let Ok(frame)=serde_json::from_str::<Value>(&text){if let Ok(Some(id))=lane_id(&frame){event["stream_id"]=json!(id);}}
+                    if let Some(id)=error_lane {event["stream_id"]=json!(id);}
                     Some(Message::Text(event.to_string().into()))
                 }}
             }
         };
         if let Some(message) = outbound {
-            if !tokio::time::timeout(Duration::from_secs(5), sink.send(message))
+            if !tokio::time::timeout(Duration::from_secs(5), socket.send(message))
                 .await
                 .is_ok_and(|r| r.is_ok())
             {
@@ -678,7 +773,7 @@ async fn session(
     }
     cancel.cancel();
     tasks.shutdown().await;
-    let _ = tokio::time::timeout(Duration::from_secs(2), sink.close()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), socket.close(None)).await;
     Ok(())
 }
 
@@ -763,6 +858,17 @@ mod tests {
             error_event(Error::new("RESPONSE_NOT_FOUND", "missing"))["error"]["code"],
             "previous_response_not_found"
         );
+        for (code, status, kind) in [
+            ("REQUEST_MEMORY_PRESSURE", 503, "server_error"),
+            ("PAYLOAD_TOO_LARGE", 413, "invalid_request_error"),
+            ("QUEUE_TIMEOUT", 504, "server_error"),
+        ] {
+            let event = error_event(Error::new(code, "failed"));
+            assert_eq!(event["status"], status);
+            assert_eq!(event["error"]["type"], kind);
+            assert_eq!(event["error"]["code"], code);
+            assert_eq!(event["code"], code);
+        }
         for (code, status) in [
             ("INVALID_INPUT", 400),
             ("RESPONSE_NOT_FOUND", 404),

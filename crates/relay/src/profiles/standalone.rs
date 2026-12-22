@@ -67,7 +67,7 @@ impl Profiles {
                         },
                     )
                     .await?;
-                ops.check_inference_route(job.account, &job.access, &provider, &job.model)?;
+                job.check_route(ops, &provider, &job.model)?;
                 let selected = &config["model_providers"][&provider.id];
                 let openai_auth =
                     provider.id == "openai" || selected["requires_openai_auth"] == true;
@@ -91,7 +91,12 @@ impl Profiles {
                     &backend.client_info.name,
                     backend.user_agent.as_deref(),
                 )?;
-                let client = proxy.resolved().await?.client()?;
+                let proxy = proxy.resolved().await?;
+                let client = if path == "responses" {
+                    super::compaction::client(&proxy).await?
+                } else {
+                    proxy.client()?
+                };
                 send(client, url, headers).await
             };
             tokio::pin!(work);
@@ -100,7 +105,7 @@ impl Profiles {
                 tokio::select! {
                     _ = cancel.cancelled() => break Err(cancelled()),
                     result = &mut work => break result,
-                    _ = checks.tick() => if let Err(error) = ops.check_inference_route(job.account, &job.access, &job.provider, &job.model) { break Err(error); }
+                    _ = checks.tick() => if let Err(error) = job.revalidate(ops) { break Err(error); }
                 }
             }
         };

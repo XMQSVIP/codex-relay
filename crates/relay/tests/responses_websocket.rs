@@ -126,6 +126,7 @@ async fn prewarm_lanes_replay_errors_and_key_isolation_without_native_or_desktop
     let key = state
         .operations
         .create_api_key(ApiKeyCreate {
+            denied_models: vec![],
             fast_mode: false,
             name: "ordinary API client".into(),
             group_id: DEFAULT_GROUP,
@@ -163,6 +164,50 @@ async fn prewarm_lanes_replay_errors_and_key_isolation_without_native_or_desktop
             .unwrap();
         serde_json::from_str(message.to_text().unwrap()).unwrap()
     }
+    // Change the setting without reconnecting. Reject before parsing JSON,
+    // drain the oversized payload and keep the socket usable.
+    let set_limit = |mib| {
+        state
+            .operations
+            .set_request_body_limit(
+                state.operations.snapshot()["revision"].as_u64().unwrap(),
+                mib,
+            )
+            .unwrap()
+    };
+    set_limit(1);
+    socket
+        .send(Message::Text("x".repeat(1024 * 1024 + 1).into()))
+        .await
+        .unwrap();
+    let rejection = receive(&mut socket).await;
+    assert_eq!(rejection["status"], 413);
+    assert_eq!(rejection["code"], "PAYLOAD_TOO_LARGE");
+    assert!(rejection["message"].as_str().unwrap().contains("1 MiB"));
+    set_limit(0);
+    socket
+        .send(Message::Text(
+            json!({"type":"response.create","model":"m","generate":false,"input":"adaptive"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(receive(&mut socket).await["type"], "response.created");
+    assert_eq!(receive(&mut socket).await["type"], "response.completed");
+    set_limit(128);
+    // One valid frame can exceed both the former 32 MiB frame limit and
+    // the waiting queue's 64 MiB budget. No upstream/model is needed.
+    let mut large = json!({"type":"response.create","model":"m","generate":false,"input":"large"})
+        .to_string()
+        .into_bytes();
+    large.resize(64 * 1024 * 1024 + 1, b' ');
+    socket
+        .send(Message::Text(String::from_utf8(large).unwrap().into()))
+        .await
+        .unwrap();
+    assert_eq!(receive(&mut socket).await["type"], "response.created");
+    assert_eq!(receive(&mut socket).await["type"], "response.completed");
     state
         .operations
         .set_model_mappings(

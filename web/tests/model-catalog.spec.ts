@@ -8,7 +8,10 @@ for (const restricted of [false, true]) {
     page,
   }) => {
     const state = await mockConsole(page, { emptyKeys: !restricted });
-    if (restricted) state.keys[0].models = ['second-model', 'custom'];
+    if (restricted) {
+      state.keys[0].models = ['test-model', 'second-model', 'custom'];
+      state.data.operations.groups[0].deniedModels = ['test-model'];
+    }
     const calls: string[] = [];
     page.on('request', (request) => {
       const url = new URL(request.url());

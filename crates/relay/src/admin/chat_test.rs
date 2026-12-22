@@ -1,5 +1,10 @@
 use super::AdminState;
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    media,
+    operations::Feature,
+    provider::valid_model_id,
+};
 use axum::{
     Json,
     extract::{Path, State},
@@ -30,9 +35,22 @@ pub(super) struct Input {
 struct Message {
     role: String,
     content: String,
+    #[serde(default)]
+    attachments: Vec<Value>,
+}
+impl Message {
+    fn into_history(self) -> Value {
+        let mut message = json!({"role":self.role,"content":self.content});
+        if !self.attachments.is_empty() {
+            let mut parts = vec![json!({"type":"input_text","text":message["content"]})];
+            parts.extend(self.attachments);
+            message["content"] = Value::Array(parts);
+        }
+        message
+    }
 }
 impl Input {
-    fn validate(&self) -> Result<()> {
+    fn validate(&self) -> Result<Vec<Feature>> {
         if self
             .reasoning_effort
             .as_deref()
@@ -40,13 +58,7 @@ impl Input {
         {
             return Err(Error::new("INVALID_INPUT", "测试推理强度无效。"));
         }
-        if self.model.as_ref().is_some_and(|m| {
-            m.is_empty()
-                || m.len() > 128
-                || !m
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
-        }) {
+        if self.model.as_ref().is_some_and(|m| !valid_model_id(m)) {
             return Err(Error::new("INVALID_INPUT", "测试模型 ID 格式无效。"));
         }
         if self.messages.is_empty()
@@ -64,7 +76,41 @@ impl Input {
                 "请提交交替的用户与助手文本，最后一条为用户消息；最多 16 轮、单条 32 KiB、合计 48 KiB。",
             ));
         }
-        Ok(())
+        let mut features = Vec::new();
+        let mut bytes = 0;
+        let mut count = 0;
+        for message in &self.messages {
+            for part in &message.attachments {
+                let invalid =
+                    || Error::new("INVALID_INPUT", "测试附件只允许用户提交内嵌的图片或音频。");
+                if message.role != "user" || !part.as_object().is_some_and(|o| o.len() == 2) {
+                    return Err(invalid());
+                }
+                let (feature, size) = match part["type"].as_str() {
+                    Some("input_image") => (
+                        Feature::ImageInput,
+                        media::inline_image(part["image_url"].as_str().ok_or_else(invalid)?)?,
+                    ),
+                    Some("input_audio") => (
+                        Feature::AudioInput,
+                        media::inline_audio(part["audio_url"].as_str().ok_or_else(invalid)?)?,
+                    ),
+                    _ => return Err(invalid()),
+                };
+                bytes += size;
+                count += 1;
+                if count > 32 || bytes > media::MEDIA_LIMIT {
+                    return Err(Error::new(
+                        "PAYLOAD_TOO_LARGE",
+                        "测试对话最多 32 个附件，合计 16 MiB。",
+                    ));
+                }
+                if !features.contains(&feature) {
+                    features.push(feature);
+                }
+            }
+        }
+        Ok(features)
     }
 }
 
@@ -73,7 +119,11 @@ pub(super) async fn start(
     Path(id): Path<Uuid>,
     Json(input): Json<Input>,
 ) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
-    input.validate()?;
+    let (input, features) =
+        tokio::task::spawn_blocking(move || input.validate().map(|f| (input, f)))
+            .await
+            .map_err(|_| Error::new("INVALID_INPUT", "测试附件校验失败。"))??;
+    state.operations.check_test_media(id, &features)?;
     if input
         .reasoning_effort
         .as_deref()
@@ -139,7 +189,7 @@ async fn run(
     let history = input
         .messages
         .into_iter()
-        .map(|m| json!({"role":m.role,"content":m.content}))
+        .map(Message::into_history)
         .collect();
     let (native_tx, mut native_rx) = mpsc::channel(32);
     let execution = state.profiles.test_chat(
@@ -181,20 +231,31 @@ async fn run(
     let (outcome, forwarded) = tokio::join!(execution, forward);
     let forwarding_error = match &forwarded {
         Err(error) => Some(error.clone()),
-        Ok(None) if outcome.error().is_none() => Some(Error::new(
-            "EMPTY_RESPONSE",
-            "请求结束，但没有收到文本回复。",
-        )),
+        Ok(None)
+            if outcome
+                .model
+                .as_ref()
+                .is_ok_and(|s| s.outcome == "completed") =>
+        {
+            Some(Error::new(
+                "EMPTY_RESPONSE",
+                "请求结束，但没有收到文本回复。",
+            ))
+        }
         _ => None,
     };
-    let settled = lease.finish_execution(&outcome, forwarding_error.as_ref());
+    let _ = lease.finish_execution(&outcome, forwarding_error.as_ref());
     let _ = state
         .operations
         .record_delivery(request_id, !tx.is_closed());
-    if let Some(error) = outcome.error() {
+    if !outcome
+        .model
+        .as_ref()
+        .is_ok_and(|s| s.outcome == "completed")
+        && let Some(error) = outcome.error()
+    {
         return Err(error);
     }
-    settled?;
     if let Some(error) = forwarding_error {
         return Err(error);
     }
@@ -213,7 +274,7 @@ async fn run(
 mod tests {
     use super::*;
     #[test]
-    fn only_bounded_plain_text_turns_are_accepted() {
+    fn only_bounded_chat_turns_are_accepted() {
         for value in [
             json!({"messages":[]}),
             json!({"messages":[{"role":"system","content":"x"}]}),

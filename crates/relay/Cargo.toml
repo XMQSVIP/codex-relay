@@ -9,12 +9,15 @@ axum = { version = "0.8", features = ["ws", "json"] }
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { version = "1", features = ["full"] }
-tokio-util = { version = "0.7", features = ["codec", "rt"] }
+tokio-util = { version = "0.7", features = ["codec", "io-util", "rt"] }
 tokio-stream = "0.1"
 tokio-tungstenite = "0.30"
+http-body-util = "0.1"
+hyper = "1"
+hyper-util = { version = "0.1", features = ["tokio"] }
 futures-util = { version = "0.3", features = ["sink"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 regex = "1"
 jsonschema = { version = "0.66.1", default-features = false }
 clap = { version = "4", features = ["derive"] }
@@ -28,10 +31,10 @@ multer = "3"
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
 zstd = "0.13"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "http2"] }
 tower-http = { version = "0.6", features = ["fs", "set-header"] }
 url = "2"
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite = { version = "0.40.2", features = ["bundled", "blob"] }
 fs2 = "0.4.3"
 if-addrs = "0.15"
 tempfile = "3"
@@ -41,10 +44,12 @@ chrono-tz = "0.10"
 roxmltree = "0.21"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Networking_WinHttp"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_Networking_WinHttp"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation-sys = "0.8"
+# Explicit Codex compaction can use the system TLS backend on macOS.
+reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

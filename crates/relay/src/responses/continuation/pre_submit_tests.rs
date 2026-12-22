@@ -111,6 +111,8 @@ async fn queued_invalidation_during_resume_preflight_never_answers_old_callbacks
             let first = Request::parse(json!({"model":"m","input":"first","tools":tools})).unwrap();
             let call = json!({"type":"function_call","id":"fc","call_id":"call","name":"echo","arguments":"{}","status":"completed"});
             let owner = ClientAccess {
+                group_models: vec![],
+                denied_models: vec![],
                 fast_mode: false,
                 key_id: uuid::Uuid::new_v4(),
                 group_id: uuid::Uuid::new_v4(),

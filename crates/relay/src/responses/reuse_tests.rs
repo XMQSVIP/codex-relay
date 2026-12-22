@@ -3,6 +3,8 @@ use crate::responses::ReservationPlan;
 
 fn access() -> ClientAccess {
     ClientAccess {
+        group_models: vec![],
+        denied_models: vec![],
         fast_mode: false,
         key_id: Uuid::new_v4(),
         group_id: Uuid::new_v4(),
@@ -728,6 +730,9 @@ fn identical_catalog_can_be_appended_in_place_but_a_replacement_rebuilds() {
             (!changed && crate::native_cache::enabled()).then_some(2)
         );
         if offset.is_some() {
+            assert!(next.isolated_tools());
+            assert_eq!(next.native_input(&next.input, offset).len(), 1);
+            assert_eq!(next.input[2]["type"], "additional_tools");
             assert_eq!(
                 next.native_input(&next.input, offset),
                 next.native_input(&next.input, None)[2..]
@@ -785,4 +790,223 @@ fn compact_tool_replay_requires_the_same_call_and_result_identity() {
         changed[key] = json!("different");
         check(changed, "c1", false);
     }
+}
+
+#[test]
+fn desktop_projection_counts_registration_once_and_keeps_the_original_ledger() {
+    let owner = access();
+    let input = json!([
+        {"type":"additional_tools","role":"developer","tools":[
+            {"type":"namespace","name":"functions","description":"","tools":[{"type":"function","name":"video_view"}]}
+        ]},
+        {"role":"user","content":"first"}
+    ]);
+    let first = Request::parse(json!({"model":"m","input":input})).unwrap();
+    assert!(first.isolated_tools());
+    let initial = ReservationPlan::new(&owner, &first, &first.input)
+        .bytes(None, None)
+        .unwrap();
+    assert_eq!(
+        initial,
+        crate::media::json_size(&first.dynamic_tools()).unwrap()
+            + crate::media::json_size(&first.input[1]).unwrap()
+    );
+    let session = Session::new(
+        "native".into(),
+        "fixture".into(),
+        &owner,
+        &first,
+        &first.input,
+        &[output()],
+    )
+    .unwrap();
+    let mut history = first.input.clone();
+    history.extend([output(), json!({"role":"user","content":"next"})]);
+    let next = Request::parse(json!({"model":"m","input":history})).unwrap();
+    if crate::native_cache::enabled() {
+        assert_eq!(
+            session.continuation(&owner, &next, &next.input).unwrap(),
+            Some(3)
+        );
+        assert_eq!(
+            ReservationPlan::new(&owner, &next, &next.input)
+                .bytes(None, Some(&session))
+                .unwrap(),
+            crate::media::json_size(&next.input[3]).unwrap()
+        );
+    }
+    let other_key = ClientAccess {
+        key_id: Uuid::new_v4(),
+        ..owner.clone()
+    };
+    assert!(
+        session
+            .continuation(&other_key, &next, &next.input)
+            .unwrap()
+            .is_none()
+    );
+    history.insert(3, first.input[0].clone());
+    history[3]["id"] = json!("repeated-catalog");
+    let repeated = Request::parse(json!({"model":"m","input":history})).unwrap();
+    assert!(repeated.isolated_tools());
+    assert_eq!(repeated.input[3]["id"], "repeated-catalog");
+    assert_eq!(repeated.native_input(&repeated.input, Some(3)).len(), 1);
+    assert_eq!(
+        session
+            .continuation(&owner, &repeated, &repeated.input)
+            .unwrap(),
+        crate::native_cache::enabled().then_some(3)
+    );
+    assert!(
+        session
+            .continuation(&other_key, &repeated, &repeated.input)
+            .unwrap()
+            .is_none()
+    );
+    // A different earlier definition cannot be skipped even when the final
+    // merged catalog is byte-for-byte identical to the original one.
+    history[0]["tools"][0]["description"] = json!("older description");
+    let updated = Request::parse(json!({"model":"m","input":history})).unwrap();
+    assert_eq!(updated.tools, first.tools);
+    assert!(!updated.isolated_tools());
+    assert_ne!(
+        thread_settings(&first).unwrap(),
+        thread_settings(&updated).unwrap()
+    );
+    assert!(
+        session
+            .continuation(&owner, &updated, &updated.input)
+            .unwrap()
+            .is_none()
+    );
+}
+
+const FORK_PARENT: &str = "01900000-0100-7000-8000-000000000001";
+const FORK_LEFT: &str = "01900000-0102-7000-8000-000000000003";
+const FORK_RIGHT: &str = "01900000-0102-7000-8000-000000000004";
+
+fn stripped_fork(key: &str, tools: Value) -> Request {
+    let turn = json!({"forked_from_thread_id":FORK_PARENT, "forked_from_ordinal_exclusive":28,
+        "context_window_id":"01900000-0101-7000-8000-000000000002"});
+    let mut request = Request::parse(json!({"model":"m","input":"first","tools":tools,
+        "prompt_cache_key":key, "client_metadata":{"x-codex-turn-metadata":turn.to_string()}}))
+    .unwrap();
+    crate::responses::affinity::apply(&mut request, Default::default());
+    request
+}
+
+#[test]
+fn scoped_fork_requires_same_key_branch_and_exact_identifiable_output() {
+    if !crate::native_cache::enabled() {
+        return;
+    }
+    let owner = access();
+    let first = stripped_fork(FORK_LEFT, json!([]));
+    let sibling = stripped_fork(FORK_RIGHT, json!([]));
+    let inherited = stripped_fork(FORK_PARENT, json!([]));
+    assert!(first.scoped_fork && sibling.scoped_fork && !inherited.reuse_allowed);
+    let session = |reply| {
+        Session::new(
+            "native".into(),
+            "fixture".into(),
+            &owner,
+            &first,
+            &first.input,
+            &[reply],
+        )
+        .unwrap()
+    };
+    let saved = session(output());
+    let mut history = first.input.clone();
+    history.extend([
+        output(),
+        json!({"type":"message","role":"user","content":"next"}),
+    ]);
+    assert_eq!(
+        saved.continuation(&owner, &first, &history).unwrap(),
+        Some(2)
+    );
+    for branch in [&sibling, &inherited] {
+        assert!(
+            matching_sessions(&owner, branch, &history, vec![saved.clone()])
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert!(
+        saved
+            .continuation(&access(), &first, &history)
+            .unwrap()
+            .is_none()
+    );
+    history[1]["id"] = json!("msg_other_branch");
+    assert!(
+        saved
+            .continuation(&owner, &first, &history)
+            .unwrap()
+            .is_none()
+    );
+    history[1].as_object_mut().unwrap().remove("id");
+    assert!(
+        saved
+            .continuation(&owner, &first, &history)
+            .unwrap()
+            .is_none()
+    );
+    let unmarked = session(history[1].clone());
+    assert!(
+        unmarked
+            .continuation(&owner, &first, &history)
+            .unwrap()
+            .is_none()
+    );
+    history[1] = output();
+    history[0] = json!({"type":"message","role":"user","content":"changed"});
+    assert!(
+        saved
+            .continuation(&owner, &first, &history)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn scoped_fork_tool_callback_is_exclusive_even_with_identical_history() {
+    if !crate::native_cache::enabled() {
+        return;
+    }
+    let owner = access();
+    let tools = json!([{"type":"function","name":"lookup"}]);
+    let first = stripped_fork(FORK_LEFT, tools.clone());
+    let sibling = stripped_fork(FORK_RIGHT, tools);
+    let call = json!({"type":"function_call","name":"lookup","call_id":"c1","arguments":"{}"});
+    let mut session = Session::new(
+        "native".into(),
+        "fixture".into(),
+        &owner,
+        &first,
+        &first.input,
+        std::slice::from_ref(&call),
+    )
+    .unwrap();
+    session.calls.push(crate::responses::continuation::Call {
+        id: "c1".into(),
+        rpc_id: "1".into(),
+        name: "lookup".into(),
+        namespace: None,
+        custom: false,
+        arguments: [1; 32],
+    });
+    let mut history = first.input.clone();
+    history.extend([
+        call,
+        json!({"type":"function_call_output","call_id":"c1","output":"ok"}),
+    ]);
+    let matches = |branch: &Request, history: &[Value]| {
+        session.continuation(&owner, branch, history).unwrap()
+    };
+    assert_eq!(matches(&first, &history), Some(2));
+    assert_eq!(matches(&sibling, &history), None);
+    history[2]["call_id"] = json!("c2");
+    assert_eq!(matches(&first, &history), None);
 }

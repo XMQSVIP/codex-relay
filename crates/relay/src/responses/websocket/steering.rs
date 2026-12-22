@@ -12,6 +12,7 @@ struct Command {
     lane: LaneId,
     input: Value,
     _bytes: OwnedSemaphorePermit,
+    limit: super::RequestLimit,
 }
 pub(super) struct SteeringQueue {
     sender: mpsc::Sender<Command>,
@@ -35,7 +36,7 @@ impl SteeringQueue {
                 };
                 let result = tokio::select! {
                     _ = cancel.cancelled() => break,
-                    result = command.control.steer(command.input) => result,
+                    result = command.control.steer(command.input, command.limit) => result,
                 };
                 if let Err(error) = result {
                     tokio::select! {
@@ -53,16 +54,15 @@ impl SteeringQueue {
         lane: LaneId,
         input: Value,
         bytes: usize,
+        limit: super::RequestLimit,
     ) -> Result<()> {
         control.check_authorization()?;
         let full = || Error::new("QUEUE_FULL", "WebSocket 追加输入队列已满，请稍后重试。");
-        if bytes > MAX_BYTES {
-            return Err(full());
-        }
+        // A single large input may occupy the whole waiting queue.
         let permit = self
             .budget
             .clone()
-            .try_acquire_many_owned(bytes.max(1) as u32)
+            .try_acquire_many_owned(bytes.clamp(1, MAX_BYTES) as u32)
             .map_err(|_| full())?;
         self.sender
             .try_send(Command {
@@ -70,6 +70,7 @@ impl SteeringQueue {
                 lane,
                 input,
                 _bytes: permit,
+                limit,
             })
             .map_err(|_| full())
     }
@@ -79,6 +80,9 @@ impl SteeringQueue {
 mod tests {
     use super::*;
     use serde_json::json;
+    fn fixed() -> crate::responses::RequestLimit {
+        crate::responses::RequestMemory::default().begin(128)
+    }
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     #[tokio::test]
     async fn delayed_steering_preserves_fifo_without_blocking_model_events() {
@@ -92,10 +96,10 @@ mod tests {
         let (queue, work) = SteeringQueue::new(events.clone(), cancel.clone());
         let worker = tokio::spawn(work);
         queue
-            .enqueue(control.clone(), None, json!("first"), 20)
+            .enqueue(control.clone(), None, json!("first"), 20, fixed())
             .unwrap();
         queue
-            .enqueue(control.clone(), None, json!("second"), 20)
+            .enqueue(control.clone(), None, json!("second"), 20, fixed())
             .unwrap();
         let (reader, mut writer) = tokio::io::split(server);
         let mut lines = BufReader::new(reader).lines();
@@ -122,6 +126,13 @@ mod tests {
         assert_eq!(second["params"]["input"][0]["text"], "second");
         cancel.cancel();
         worker.await.unwrap();
+        control.finish();
+        assert!(!control.cache_reusable());
+        let (items, limits) = control.take_additions();
+        assert_eq!(items[0]["content"][0]["text"], "first");
+        assert_eq!(limits.len(), 1);
+        control.retire();
+        assert!(control.take_additions().0.is_empty());
         rpc.close();
     }
     #[test]
@@ -130,9 +141,13 @@ mod tests {
         let (queue, worker) = SteeringQueue::new(events, CancellationToken::new());
         let control = Arc::new(Control::default());
         queue
-            .enqueue(control.clone(), None, Value::Null, MAX_BYTES)
+            .enqueue(control.clone(), None, Value::Null, MAX_BYTES + 1, fixed())
             .unwrap();
-        assert!(queue.enqueue(control, None, Value::Null, 1).is_err());
+        assert!(
+            queue
+                .enqueue(control, None, Value::Null, 1, fixed())
+                .is_err()
+        );
         let budget = queue.budget.clone();
         drop(queue);
         drop(worker);

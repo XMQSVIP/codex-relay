@@ -1,8 +1,13 @@
 //! Native client sessions: RPC only. Model HTTP/TLS/WebSocket traffic is owned by app-server.
+mod callback;
+mod goals;
+mod history;
+mod options;
+mod queue;
 use crate::{
     admin::AdminState,
     error::{Error, Result},
-    operations::ClientAccess,
+    operations::{ClientAccess, Feature},
     provider::Provider,
     rpc::Rpc,
     streaming::StreamSummary,
@@ -17,7 +22,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -31,6 +36,8 @@ struct Start {
     features: Vec<crate::operations::Feature>,
     #[serde(default, rename = "developerInstructions")]
     instructions: Option<String>,
+    #[serde(default, rename = "requestUserInput")]
+    questions: bool,
 }
 fn invalid() -> Error {
     Error::new("INVALID_INPUT", "原生会话消息格式或操作不支持。")
@@ -52,22 +59,76 @@ fn start_params(value: &Value) -> Result<Start> {
     {
         s.features.push(crate::operations::Feature::NamespacedTools);
     }
-    if s.features.iter().any(|f| {
-        matches!(
-            f,
-            crate::operations::Feature::WebSearch | crate::operations::Feature::ImageGeneration
-        )
-    }) {
-        return Err(Error::new(
-            "INVALID_INPUT",
-            "原生 WebSocket 的搜索和生图暂未开放，请使用 Responses 工具入口。",
-        ));
-    }
     Ok(s)
 }
 pub(crate) fn required_features(start: &Value) -> Result<Vec<crate::operations::Feature>> {
     Ok(start_params(start)?.features)
 }
+
+fn validate_parts(parts: &Value, features: &[Feature], tool: bool) -> Result<()> {
+    let items = parts.as_array().ok_or_else(invalid)?;
+    if !tool && (items.is_empty() || items.len() > 1024) {
+        return Err(invalid());
+    }
+    for item in items {
+        let allowed: &[&str] = match (tool, item["type"].as_str()) {
+            (false, Some("text")) if item["text"].is_string() => &["type", "text", "text_elements"],
+            (true, Some("inputText")) if item["text"].is_string() => &["type", "text"],
+            (false, Some("image"))
+                if features.contains(&Feature::ImageInput) && item["url"].is_string() =>
+            {
+                &["type", "url", "detail"]
+            }
+            (true, Some("inputImage"))
+                if features.contains(&Feature::ImageInput) && item["imageUrl"].is_string() =>
+            {
+                &["type", "imageUrl"]
+            }
+            (false, Some("audio"))
+                if features.contains(&Feature::AudioInput) && item["url"].is_string() =>
+            {
+                &["type", "url"]
+            }
+            (true, Some("inputAudio"))
+                if features.contains(&Feature::AudioInput) && item["audioUrl"].is_string() =>
+            {
+                &["type", "audioUrl"]
+            }
+            _ => return Err(invalid()),
+        };
+        if item
+            .as_object()
+            .is_none_or(|m| m.keys().any(|k| !allowed.contains(&k.as_str())))
+        {
+            return Err(invalid());
+        }
+    }
+    // Validates all media URLs and counts decoded bytes separately from text.
+    crate::media::budget(
+        parts,
+        if tool {
+            crate::media::BODY_LIMIT
+        } else {
+            1024 * 1024
+        },
+    )?;
+    Ok(())
+}
+fn validate_reply(result: &Value, features: &[Feature]) -> Result<()> {
+    let fields = result
+        .as_object()
+        .filter(|m| m.len() == 2)
+        .ok_or_else(invalid)?;
+    match result["success"].as_bool() {
+        Some(_) if fields.contains_key("contentItems") => {
+            validate_parts(&result["contentItems"], features, true)
+        }
+        Some(true) if fields.contains_key("structuredContent") => Ok(()),
+        Some(false) if result["errorMessage"].is_string() => Ok(()),
+        _ => Err(invalid()),
+    }
+}
+
 pub async fn endpoint(
     State(state): State<Arc<AdminState>>,
     Extension(access): Extension<ClientAccess>,
@@ -110,7 +171,7 @@ async fn socket_session(
     let cancel = state.shutdown.child_token();
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<Value>(16);
-    let (in_tx, mut incoming) = mpsc::channel::<Value>(16);
+    let (in_tx, mut incoming) = mpsc::channel::<Value>(2);
     let debug = std::sync::Arc::new(std::sync::Mutex::new(crate::debug_capture::Capture::new(
         state.operations.clone(),
         context.id,
@@ -120,14 +181,21 @@ async fn socket_session(
     let policy = state.access.clone();
     let errors = tx.clone();
     let read_cancel = cancel.clone();
+    let files = state.files.clone();
+    let ops = state.operations.clone();
+    let caller = access.clone();
     let reader = tokio::spawn(async move {
         while let Some(Ok(message)) = stream.next().await {
             match message {
                 Message::Text(text) => match serde_json::from_str::<Value>(&text) {
-                    Ok(v) => {
+                    Ok(mut v) => {
                         // A changed allowlist applies to new turns, without blocking
                         // interrupts or client tool results for a turn already running.
-                        if matches!(v["method"].as_str(), Some("thread/start" | "turn/start"))
+                        if v["method"].is_string()
+                            && !matches!(
+                                v["method"].as_str(),
+                                Some("turn/interrupt" | "session/close")
+                            )
                             && let Err(error) = policy.check_user_agent(client_agent.as_deref())
                         {
                             if emit(&errors, bridge_error(context.id, &error))
@@ -143,6 +211,30 @@ async fn socket_session(
                         }
                         #[cfg(test)]
                         crate::wire_capture::record_native_frame("received", &v);
+                        if matches!(
+                            v["method"].as_str(),
+                            Some("turn/start" | "turn/settings/update")
+                        ) && v["params"].is_object()
+                        {
+                            if let Err(err) = ops.apply_model_mapping(&caller, &mut v["params"]) {
+                                if emit(&errors, bridge_error(context.id, &err)).await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if caller.fast_mode {
+                                v["params"]["serviceTier"] = json!("priority");
+                                if v["method"] == "turn/start" {
+                                    v["params"]["serviceTierForTurn"] = json!("priority");
+                                }
+                            }
+                        }
+                        if let Err(err) = files.native(&caller, &mut v) {
+                            if emit(&errors, bridge_error(context.id, &err)).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
                         if in_tx.send(v).await.is_err() {
                             break;
                         }
@@ -189,9 +281,9 @@ async fn socket_session(
         let lease=tokio::select! { _=cancel.cancelled()=>return Err(Error::new("STREAM_CANCELLED","会话已取消。")), r=state.operations.acquire_inference(&access,crate::operations::RoutingRequest{id:context.id,original_model,model:s.model.clone(),streaming:true,endpoint:context.endpoint.clone(),client_transport:Some("ws".into()),reasoning_effort:None,service_tier:None,user_agent:context.user_agent.clone(),subagent_kind:context.subagent_kind.clone(),features:s.features.clone(),class:crate::operations::RequestClass::NativeSession,soft_affinity:None,parent_affinity:None})=>r? };
         let account=lease.account_id.ok_or_else(invalid)?;
         let provider=lease.provider.clone().ok_or_else(invalid)?;
-        if let Err(e)=state.operations.check_inference_route(account,&access,&provider,&s.model){return lease.complete(Err(e));}
+        if let Err(e)=state.operations.check_active_inference_route(lease.request_id(),account,&access,&provider,&s.model){return lease.complete(Err(e));}
         let _registration = state.profiles.register_inference(account,cancel.clone())?;
-        let job=crate::inference::RequestJob{account,access,provider,model:s.model,prompt:String::new(),client_payload:None};
+        let job=crate::inference::RequestJob{request_id:lease.request_id(),account,access,provider,model:s.model,prompt:String::new(),client_payload:None};
         let result=state.profiles.direct_session(&job,&state.operations,start,&mut incoming,tx.clone(),cancel.clone()).await;
         let error=result.error();
         lease.finish_execution(&result,None)?;
@@ -229,21 +321,74 @@ pub async fn run(
     outgoing: mpsc::Sender<Value>,
     cancel: CancellationToken,
 ) -> Result<StreamSummary> {
+    run_with_turn_check(
+        rpc,
+        provider,
+        cwd,
+        start,
+        incoming,
+        outgoing,
+        cancel,
+        |target| {
+            if target == provider.model {
+                Ok(())
+            } else {
+                Err(invalid())
+            }
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_with_turn_check(
+    rpc: &Rpc,
+    provider: &Provider,
+    cwd: &Path,
+    start: Value,
+    incoming: &mut mpsc::Receiver<Value>,
+    outgoing: mpsc::Sender<Value>,
+    cancel: CancellationToken,
+    check_turn: impl Fn(&str) -> Result<()> + Sync,
+) -> Result<StreamSummary> {
     let request = start_params(&start)?;
+    if request.features.contains(&Feature::AudioInput) {
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(Error::new("STREAM_CANCELLED","会话已取消。")),
+            check = crate::responses::verify_audio(rpc, &request.model) => check?,
+        }
+    }
     let dynamic = crate::protocol_tools::native(&request.tools);
-    let params = thread_params(provider, cwd, dynamic, request.instructions.as_deref())?;
+    let mut params = thread_params(provider, cwd, dynamic, request.instructions.as_deref())?;
+    params["config"]["features.step_model_switching"] = json!(true);
+    params["config"]["review_model"] = json!(provider.model);
+    let mut model = request.model.clone();
+    let mut queue = queue::Queue::default();
+    let mut history = history::History::default();
+    let mut goals = goals::Goals::default();
     let mut events = rpc.subscribe();
     rpc.enable_client_tools();
-    let started = rpc.request("thread/start", params).await?;
+    if request.questions {
+        rpc.enable_user_questions();
+        params["config"]["tools.experimental_request_user_input.enabled"] = json!(true);
+    }
+    if request.features.contains(&Feature::WebSearch) {
+        params["config"]["web_search"] = json!("live");
+    }
+    if request.features.contains(&Feature::ImageGeneration) {
+        params["config"]["features.image_generation"] = json!(true);
+    }
+    let started = rpc.request("thread/start", params.clone()).await?;
     verify_policy(&started, provider)?;
-    let thread = started["thread"]["id"]
+    let mut thread = started["thread"]["id"]
         .as_str()
         .ok_or_else(invalid)?
         .to_owned();
     emit(&outgoing,json!({"id":start["id"],"result":{"thread":{"id":thread},"model":started["model"],"modelProvider":started["modelProvider"],"transport":"native-direct"}})).await?;
+    history.open(&thread, &model);
     let mut active: Option<String> = None;
     let mut last_turn = String::new();
-    let mut pending = HashSet::new();
+    let mut pending = HashMap::new();
     let mut usage = None;
     let mut response_model = None;
     let mut failed = false;
@@ -258,57 +403,159 @@ pub async fn run(
                 _=outgoing.closed()=>return Err(Error::new("STREAM_CONSUMER_CLOSED","客户端已断开。")),
                 _=tokio::time::sleep_until(deadline)=>return Err(Error::new("NATIVE_SESSION_TIMEOUT","原生会话达到 30 分钟上限。")),
                 event=events.recv()=>{
-                    let event=event.map_err(|_|Error::new("STREAM_EVENTS_LOST","原生事件中断。"))?;
+                    let mut event=event.map_err(|_|Error::new("STREAM_EVENTS_LOST","原生事件中断。"))?;
+                    if event["params"]["item"]["type"]=="imageGeneration" && let Some(item)=event["params"]["item"].as_object_mut(){item.remove("savedPath");}
                     let method=event["method"].as_str().unwrap_or("");
                     if method=="bridge/callbackRejected" {return Err(Error::new("NATIVE_CALLBACK_DENIED","原生后端请求了未开放的服务器能力。"));}
                     if event["params"]["threadId"]!=thread {continue;}
-                    if method=="item/tool/call" {
+                    if let Some(turn)=active.as_deref(){history.record(&thread,turn,&model,&event);}
+                    if matches!(method,"item/tool/call"|"item/tool/requestUserInput") {
                         let p=&event["params"];
-                        if !crate::protocol_tools::allows(&request.tools,p["namespace"].as_str(),p["tool"].as_str().unwrap_or("")) || p["turnId"].as_str()!=active.as_deref() || pending.len()>=128 {return Err(Error::new("NATIVE_TOOL_SCOPE","原生工具回调不属于当前会话。"));}
-                        pending.insert(event["id"].to_string());
+                        if active.is_none() || p["turnId"].as_str()!=active.as_deref() || pending.len()>=128 {return Err(Error::new("NATIVE_TOOL_SCOPE","原生工具回调不属于当前会话。"));}
+                        let callback=match method{
+                            "item/tool/call" if crate::protocol_tools::allows(&request.tools,p["namespace"].as_str(),p["tool"].as_str().unwrap_or(""))=>callback::Callback::Tool,
+                            "item/tool/requestUserInput" if request.questions=>callback::Callback::questions(p)?,
+                            _=>return Err(Error::new("NATIVE_TOOL_SCOPE","当前会话没有声明该回调。")),
+                        };
+                        if pending.insert(event["id"].to_string(),callback).is_some(){return Err(invalid());}
                     }
                     if method=="model/rerouted" && event["params"]["turnId"].as_str()==active.as_deref() {
                         if let Some(model)=crate::streaming::reported_model(&event["params"]["toModel"]) {response_model=Some(model);}
                     }
-                    if method=="thread/tokenUsage/updated" {usage=Some(crate::streaming::Usage::parse(&event["params"]["tokenUsage"]["total"])?);}
+                    if method=="thread/tokenUsage/updated" {
+                        let total=crate::streaming::Usage::parse(&event["params"]["tokenUsage"]["total"])?;
+                        goals.usage(&thread,total.total_tokens);
+                        usage=Some(history.usage(&thread,total)?);
+                    }
                     if method=="turn/completed" {
                         if event["params"]["turn"]["id"].as_str()!=active.as_deref(){return Err(invalid());}
                         failed |= event["params"]["turn"]["status"]=="failed";
                         if event["params"]["turn"]["status"]=="failed"{native_error=Some(crate::execution::native_failure(&event["params"]["turn"]["error"]).code);}
                         interrupted |= event["params"]["turn"]["status"]=="interrupted";
                         active=None;pending.clear();rpc.clear_tool_callbacks();
+                        if let Some(goal)=goals.finish(&thread){emit(&outgoing,json!({"method":"thread/goal/updated","params":{"threadId":thread,"goal":goal}})).await?;}
                     }
                     emit(&outgoing,event).await?;
-                    if provider.is_chatgpt_account() && native_error.as_deref() == Some("UPSTREAM_RATE_LIMITED") {
+                    if native_error.as_deref() == Some("UPSTREAM_RATE_LIMITED") {
                         return Err(Error::new("UPSTREAM_RATE_LIMITED", "原生账户已限流，请等待冷却后重建会话。"));
                     }
                 },
                 message=incoming.recv()=>{
                     let message=message.ok_or_else(||Error::new("STREAM_CONSUMER_CLOSED","客户端已断开。"))?;
                     if message.get("method").is_none() {
-                        if !pending.remove(&message["id"].to_string()){return Err(Error::new("NATIVE_TOOL_ID","工具回复标识不属于当前待处理回调。"));}
+                        let callback=pending.remove(&message["id"].to_string()).ok_or_else(||Error::new("NATIVE_TOOL_ID","工具回复标识不属于当前待处理回调。"))?;
                         let result=&message["result"];
-                        if !result["success"].is_boolean() || !result["contentItems"].as_array().is_some_and(|a|a.iter().all(|v|v["type"]=="inputText" && v["text"].is_string())) {return Err(invalid());}
+                        callback.validate(result,&request.features)?;
                         rpc.answer_tool(message["id"].clone(),result.clone()).await?;
                         continue;
                     }
                     let id=&message["id"];
                     if !(id.is_string()||id.is_number()){return Err(invalid());}
-                    match message["method"].as_str().unwrap_or("") {
+                    let method=message["method"].as_str().unwrap_or("");
+                    let p=&message["params"];
+                    if !matches!(method,"thread/resume"|"thread/archive"|"thread/unarchive") && !p["threadId"].is_null() && p["threadId"]!=thread{return Err(invalid());}
+                    if history.archived(&thread) && !matches!(method,"session/close"|"thread/list"|"thread/resume"|"thread/unarchive"){return Err(invalid());}
+                    match method {
                         "session/close"=>{emit(&outgoing,json!({"id":id,"result":{}})).await?;return Ok(());},
-                        "turn/start"=>{
-                            if active.is_some(){return Err(Error::new("NATIVE_TURN_ACTIVE","请先完成当前轮次。"));}
-                            let p=&message["params"];
-                            if p.as_object().is_none_or(|m|m.keys().any(|k|k!="input")) {return Err(invalid());}
-                            let input=p["input"].as_array().filter(|a|!a.is_empty()&&a.len()<=1024).ok_or_else(invalid)?;
-                            for item in input {
-                                let allowed=if item["type"]=="text" && item["text"].is_string(){&["type","text","text_elements"][..]}
-                                else if item["type"]=="image" && request.features.contains(&crate::operations::Feature::ImageInput){crate::media::inline_image(item["url"].as_str().ok_or_else(invalid)?)?;&["type","url","detail"][..]}
-                                else{return Err(invalid());};
-                                if item.as_object().is_none_or(|m|m.keys().any(|k|!allowed.contains(&k.as_str()))){return Err(invalid());}
+                        "thread/archive"|"thread/unarchive"=>{
+                            if active.is_some()||!queue.empty(){return Err(invalid());}
+                            options::fields(p,&[])?;
+                            let target=p["threadId"].as_str().ok_or_else(invalid)?;
+                            check_turn(&model)?;
+                            check_turn(&history.model(target)?)?;
+                            let result=history.archive(target,method=="thread/archive")?;
+                            emit(&outgoing,json!({"id":id,"result":result})).await?;
+                        }
+                        "thread/list"|"thread/turns/list"|"thread/items/list"=>{
+                            check_turn(&model)?;
+                            let result=history.list(method,&thread,p)?;
+                            emit(&outgoing,json!({"id":id,"result":result})).await?;
+                        }
+                        "thread/resume" | "thread/fork" | "thread/revert" | "thread/read"=>{
+                            if active.is_some() || !queue.empty(){return Err(invalid());}
+                            check_turn(&model)?;
+                            if method=="thread/resume" {
+                                options::fields(p,&["excludeTurns"])?;
+                                let target=p["threadId"].as_str().ok_or_else(invalid)?;
+                                let old=history.resume(target)?;
+                                check_turn(&old)?;
+                                model=old;
+                                thread=target.to_owned();
+                            }else if method=="thread/read" {options::fields(p,&["includeTurns"])?;}else {
+                                options::fields(p,&["lastTurnId","beforeTurnId","ephemeral","excludeTurns"])?;
+                                if p["ephemeral"]==false{return Err(invalid());}
+                                thread=history.branch(rpc,provider,params.clone(),&thread,p,method=="thread/revert").await?;
                             }
-                            crate::media::budget(&p["input"],1024*1024)?;
-                            let turn=rpc.request("turn/start",json!({"threadId":thread,"input":p["input"]})).await?;
+                            let mut branch=history.summary(&thread)?;
+                            if p["excludeTurns"]==true || method=="thread/read" && p["includeTurns"]!=true {branch["turns"]=json!([]);}
+                            emit(&outgoing,json!({"id":id,"result":{"thread":branch,"model":model,"modelProvider":provider.id}})).await?;
+                        }
+                        "thread/goal/get"|"thread/goal/set"|"thread/goal/clear"=>{
+                            if active.is_some()&&method!="thread/goal/get"{return Err(invalid());}
+                            check_turn(&model)?;
+                            let result=goals.edit(method,&thread,p)?;
+                            emit(&outgoing,json!({"id":id,"result":result})).await?;
+                            if method!="thread/goal/get" {
+                                let update=if method=="thread/goal/set" {json!({"method":"thread/goal/updated","params":{"threadId":thread,"goal":result["goal"]}})}
+                                  else{json!({"method":"thread/goal/cleared","params":{"threadId":thread}})};
+                                emit(&outgoing,update).await?;
+                            }
+                        }
+                        "thread/queue/add"|"thread/queue/list"|"thread/queue/update"|"thread/queue/delete"|"thread/queue/reorder"=>{
+                            check_turn(&model)?;
+                            let result=queue.edit(method,p,&request.features)?;
+                            emit(&outgoing,json!({"id":id,"result":result})).await?;
+                            if method!="thread/queue/list"{emit(&outgoing,json!({"method":"thread/queue/changed","params":{"threadId":thread}})).await?;}
+                        }
+                        "turn/steer"|"turn/settings/update"=>{
+                            let turn=active.as_ref().ok_or_else(invalid)?;
+                            let mut input=p.clone();
+                            if method=="turn/steer"{
+                                options::fields(p,&["expectedTurnId","input","clientUserMessageId"])?;
+                                if !p["expectedTurnId"].is_null() && p["expectedTurnId"]!=*turn{return Err(invalid());}
+                                validate_parts(&p["input"],&request.features,false)?;
+                                input["expectedTurnId"]=json!(turn);
+                            }else{
+                                options::fields(p,&["turnId","effort","summary","serviceTier","model"])?;
+                                if !p["turnId"].is_null() && p["turnId"]!=*turn{return Err(invalid());}
+                                input["turnId"]=json!(turn);
+                            }
+                            let target=p["model"].as_str().unwrap_or(&model).to_owned();
+                            check_turn(&target)?;
+                            options::settings(rpc,p,&target,&request.features,target!=model).await?;
+                            input["threadId"]=json!(thread);
+                            let result=rpc.request_checked(method,input,||check_turn(&target)).await?;
+                            if method=="turn/settings/update" && result["status"]=="applied"{model=target;}
+                            emit(&outgoing,json!({"id":id,"result":result})).await?;
+                        }
+                        "turn/start"|"thread/queue/start"|"review/start"=>{
+                            if active.is_some(){return Err(Error::new("NATIVE_TURN_ACTIVE","请先完成当前轮次。"));}
+                            let review=method=="review/start";
+                            let mut input=if method=="thread/queue/start"{queue.start(p)?}else{p.clone()};
+                            let target=input["model"].as_str().unwrap_or(&model).to_owned();
+                            check_turn(&target)?;
+                            if review{
+                                options::fields(&input,&["target","delivery"])?;
+                                if model!=provider.model || input["target"]["type"]!="custom" || !input["target"]["instructions"].as_str().is_some_and(|s|!s.trim().is_empty()&&s.len()<=1024*1024)
+                                    || !(input["delivery"].is_null()||input["delivery"]=="inline"){return Err(invalid());}
+                                input=json!({"target":{"type":"custom","instructions":input["target"]["instructions"]},"delivery":"inline"});
+                            }else{
+                                options::fields(&input,&["input","toolOutput","model","effort","summary","outputSchema","serviceTier","serviceTierForTurn","clientUserMessageId"])?;
+                                let standalone=!input["toolOutput"].is_null();
+                                if standalone{
+                                    options::tool_output(&input["toolOutput"],&request.features)?;
+                                    crate::media::budget(&input,crate::media::BODY_LIMIT)?;
+                                }
+                                if !standalone || !input["input"].as_array().is_some_and(Vec::is_empty){
+                                    validate_parts(&input["input"], &request.features, false)?;
+                                }
+                                options::settings(rpc,&input,&target,&request.features,target!=model).await?;
+                                goals.apply(&thread,&mut input);
+                            }
+                            input["threadId"]=json!(thread);
+                            let turn=rpc.request_checked(if review{"review/start"}else{"turn/start"},input,||check_turn(&target)).await?;
+                            if review && turn["reviewThreadId"]!=thread{return Err(invalid());}
+                            model=target;
                             let turn_id=turn["turn"]["id"].as_str().ok_or_else(invalid)?.to_owned();
                             last_turn=turn_id.clone();active=Some(turn_id);
                             emit(&outgoing,json!({"id":id,"result":turn})).await?;
@@ -401,7 +648,8 @@ pub(crate) fn thread_params(
     direct_namespaces.sort();
     direct_namespaces.dedup();
     config.insert("features.code_mode".into(), json!({"enabled":false,"direct_only_tool_namespaces":direct_namespaces,"excluded_tool_namespaces":["collaboration","clock"]}));
-    let mut params = json!({"model":provider.model,"modelProvider":provider.id,"allowProviderModelFallback":false,"cwd":cwd,"ephemeral":true,"approvalPolicy":"untrusted","sandbox":"read-only","dynamicTools":dynamic,"environments":[],"runtimeWorkspaceRoots":[],"selectedCapabilityRoots":[],"experimentalRawEvents":true,"config":config});
+    let mut params = json!({"model":provider.model,"modelProvider":provider.id,"allowProviderModelFallback":false,"cwd":cwd,"ephemeral":true,"approvalPolicy":"untrusted","sandbox":"read-only","environments":[],"runtimeWorkspaceRoots":[],"selectedCapabilityRoots":[],"experimentalRawEvents":true,"config":config});
+    params["dynamicTools"] = Value::Array(dynamic);
     if let Some(instructions) = instructions {
         params["developerInstructions"] = instructions.into();
     }

@@ -156,11 +156,16 @@ pub(super) async fn delete_account(
 ) -> Result<Json<Value>> {
     let _setup = state.account_setup.edit(id).await;
     state.operations.begin_account_delete(id, input.revision)?;
-    state.profiles.delete(id).await?;
-    state.upstream_connections.invalidate(id).await;
-    state.operations.finish_account_delete(id)?;
-    state.responses.invalidate_account(id);
+    finish_delete(&state, id).await?;
     Ok(Json(json!({"ok":true})))
+}
+
+// All callers have already persisted the deletion intent under the account setup lock.
+pub(super) async fn finish_delete(state: &AdminState, id: uuid::Uuid) -> Result<()> {
+    state.upstream_connections.invalidate(id).await;
+    state.responses.invalidate_account(id);
+    state.profiles.delete(id).await?;
+    state.operations.finish_account_delete(id)
 }
 pub(super) async fn start_account(
     State(state): State<Arc<AdminState>>,

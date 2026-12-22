@@ -10,6 +10,18 @@ fn unsupported() -> Error {
     )
 }
 
+// The deletion boundary and the rows it filters must come from the same WAL
+// snapshot. Keep active and waiting records visible through every batch.
+pub(super) fn initialize_history_view(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("history/view.sql"))
+        .map_err(storage)
+}
+
+pub(super) fn initialize_debug_storage(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("debug/schema.sql"))
+        .map_err(storage)
+}
+
 pub(super) fn initialize(db: &Connection) -> Result<()> {
     let version: u32 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))

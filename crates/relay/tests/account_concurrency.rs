@@ -25,6 +25,7 @@ fn limit(ops: &Operations, id: Uuid, count: u32) {
 fn key(ops: &Operations, name: &str, limit: u32) -> ClientAccess {
     let key = ops
         .create_api_key(ApiKeyCreate {
+            denied_models: vec![],
             fast_mode: false,
             name: name.into(),
             group_id: DEFAULT_GROUP,

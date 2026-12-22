@@ -13,6 +13,8 @@ async fn group_member_changes_are_atomic_and_preserve_other_memberships() {
         .save_group(
             None,
             GroupInput {
+                models: None,
+                denied_models: None,
                 revision: revision(),
                 name: "team".into(),
                 enabled: true,
@@ -39,16 +41,10 @@ async fn group_member_changes_are_atomic_and_preserve_other_memberships() {
         .acquire(Some(b), None, "management", "check")
         .await
         .unwrap();
-    assert_eq!(
-        ops.update_group_members(group, base, &[a, b], &[])
-            .unwrap_err()
-            .code,
-        "BUSY"
-    );
-    assert_eq!(ops.snapshot()["groups"][1]["memberCount"], 0);
-    drop(busy);
     ops.update_group_members(group, base, &[a, b], &[]).unwrap();
     assert_eq!(revision(), base + 1);
+    assert_eq!(ops.snapshot()["groups"][1]["memberCount"], 2);
+    drop(busy);
     assert_eq!(
         ops.update_group_members(group, base, &[], &[a])
             .unwrap_err()
@@ -64,6 +60,16 @@ async fn group_member_changes_are_atomic_and_preserve_other_memberships() {
     assert_eq!(ops.snapshot()["groups"][0]["memberCount"], 3);
     ops.update_group_members(group, revision(), &[c], &[a, b])
         .unwrap();
+    ops.begin_account_delete(b, revision()).unwrap();
+    let base = revision();
+    assert_eq!(
+        ops.update_group_members(group, base, &[a, b], &[])
+            .unwrap_err()
+            .code,
+        "BUSY"
+    );
+    assert_eq!(revision(), base);
+    assert_eq!(ops.snapshot()["groups"][1]["memberCount"], 1);
     drop(ops);
     let saved = Operations::open(dir.path()).unwrap().snapshot();
     assert_eq!(saved["accounts"][0]["groupIds"], json!([DEFAULT_GROUP]));

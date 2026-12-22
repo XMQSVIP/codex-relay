@@ -1,5 +1,5 @@
-//! Account-local recovery after a native ChatGPT rate limit. API accounts are excluded.
-use super::{AccountPolicy, Inner, Operations, runtime};
+//! Account-local recovery for native and direct upstream rate limits.
+use super::{AccountPolicy, Inner, Operations, Settings, runtime};
 use crate::provider::Provider;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -7,102 +7,161 @@ use uuid::Uuid;
 
 pub(super) struct Cooldown {
     generation: String,
-    pub failures: u32,
-    pub until: Instant,
-    probe: Option<Uuid>,
+    // Width to use after a successful probe. The configured ceiling is never changed.
+    limit: u32,
+    phase: Phase,
+}
+
+enum Phase {
+    Cooling {
+        until: Instant,
+        failures: u32,
+        probe: Option<Uuid>,
+    },
+    Ramping {
+        successes: u32,
+    },
+}
+
+impl Cooldown {
+    pub(super) fn until(&self) -> Option<Instant> {
+        match self.phase {
+            Phase::Cooling { until, .. } => Some(until),
+            Phase::Ramping { .. } => None,
+        }
+    }
+
+    pub(super) fn failures(&self) -> u32 {
+        match self.phase {
+            Phase::Cooling { failures, .. } => failures,
+            Phase::Ramping { .. } => 0,
+        }
+    }
+
+    pub(super) fn recovery_limit(&self, configured: u32) -> Option<u32> {
+        (matches!(self.phase, Phase::Ramping { .. }) && self.limit < configured)
+            .then_some(self.limit)
+    }
 }
 
 pub(super) fn current<'a>(inner: &'a Inner, account: &AccountPolicy) -> Option<&'a Cooldown> {
-    let provider = account.route.as_ref().filter(|p| p.is_chatgpt_account())?;
-    inner
-        .runtime
-        .rate_limits
-        .get(&account.id)
-        .filter(|state| state.generation == runtime::fingerprint(provider))
+    let state = inner.runtime.rate_limits.get(&account.id)?;
+    let provider = account.route.as_ref()?;
+    (state.generation == runtime::fingerprint(provider)).then_some(state)
+}
+
+// A removed route must not regain stale recovery state if the same credentials return.
+pub(super) fn invalidate(inner: &mut Inner, next: &Settings) {
+    inner.runtime.rate_limits.retain(|id, state| {
+        next.accounts.iter().any(|a| {
+            a.id == *id
+                && a.route
+                    .as_ref()
+                    .is_some_and(|p| runtime::fingerprint(p) == state.generation)
+        })
+    });
 }
 
 pub(super) fn available(inner: &Inner, account: &AccountPolicy) -> bool {
     current(inner, account).is_none_or(|state| {
-        state.until <= Instant::now()
-            && state.probe.is_none()
-            && Operations::active_count(inner, Some(account.id), None) == 0
+        let limit = match state.phase {
+            Phase::Cooling { until, probe, .. } => {
+                if until > Instant::now() || probe.is_some() {
+                    return false;
+                }
+                1
+            }
+            Phase::Ramping { .. } => state.limit.min(account.max_concurrency),
+        };
+        Operations::active_count(inner, Some(account.id), None) < limit as usize
     })
 }
 
-// Called under the same admission lock as selection and capacity reservation.
+// Called after availability and journal success under the same admission lock.
 pub(super) fn claim(inner: &mut Inner, account: Option<Uuid>, request: Uuid) {
-    let Some(account) = account else { return };
-    let eligible = inner
-        .settings
-        .accounts
-        .iter()
-        .find(|a| a.id == account)
-        .is_some_and(|a| current(inner, a).is_some() && available(inner, a));
-    if eligible {
-        inner.runtime.rate_limits.get_mut(&account).unwrap().probe = Some(request);
+    if let Some(state) = account.and_then(|id| inner.runtime.rate_limits.get_mut(&id))
+        && let Phase::Cooling { probe, .. } = &mut state.phase
+    {
+        *probe = Some(request);
     }
 }
 
 pub(super) fn finished(
     inner: &mut Inner,
-    account: Option<Uuid>,
-    provider: Option<&Provider>,
-    request: Uuid,
+    account: Uuid,
+    provider: &Provider,
+    lease: &super::Lease,
     success: bool,
     code: Option<&str>,
 ) {
-    let (Some(account), Some(provider)) = (account, provider) else {
-        return;
-    };
-    if !provider.is_chatgpt_account()
-        || !inner
-            .settings
-            .accounts
-            .iter()
-            .any(|a| a.id == account && a.route.as_ref().is_some_and(|p| p.same_route(provider)))
-    {
-        return;
-    }
-    let generation = runtime::fingerprint(provider);
+    let request = lease.id;
+    let policy = inner
+        .settings
+        .accounts
+        .iter()
+        .find(|a| a.id == account)
+        .expect("validated route");
+    let configured = policy.max_concurrency;
     if code == Some("UPSTREAM_RATE_LIMITED") {
         let now = Instant::now();
-        let state = inner
-            .runtime
-            .rate_limits
-            .entry(account)
-            .or_insert_with(|| Cooldown {
-                generation: generation.clone(),
-                failures: 0,
-                until: now,
-                probe: None,
-            });
-        if state.generation != generation {
-            *state = Cooldown {
-                generation,
-                failures: 0,
-                until: now,
-                probe: None,
-            };
+        let previous = current(inner, policy);
+        // Multiple in-flight 429s extend one window, without repeatedly halving capacity.
+        let same_window = previous
+            .and_then(Cooldown::until)
+            .is_some_and(|until| until > now);
+        let mut failures = previous.map_or(0, Cooldown::failures);
+        let mut limit = previous.map_or(configured, |s| s.limit.min(configured));
+        if !same_window {
+            failures = failures.saturating_add(1);
+            limit = (limit / 2).max(1);
         }
-        // A burst of sibling 429s counts as one cooldown, not one exponent per caller.
-        if state.until <= now || state.probe == Some(request) {
-            state.failures = state.failures.saturating_add(1);
+        let fallback = (30u64 << failures.saturating_sub(1).min(4)).min(300);
+        let seconds = lease.retry_after.unwrap_or(fallback).clamp(1, 3600);
+        let until = (now + Duration::from_secs(seconds))
+            .max(previous.and_then(Cooldown::until).unwrap_or(now));
+        inner.runtime.rate_limits.insert(
+            account,
+            Cooldown {
+                generation: runtime::fingerprint(provider),
+                limit,
+                phase: Phase::Cooling {
+                    until,
+                    failures,
+                    probe: None,
+                },
+            },
+        );
+        super::runtime::wake_affected(inner, account);
+        return;
+    }
+    let Some(state) = inner.runtime.rate_limits.get_mut(&account) else {
+        return;
+    };
+    match &mut state.phase {
+        Phase::Cooling { probe, .. } => {
+            if *probe != Some(request) {
+                return;
+            }
+            if !success {
+                *probe = None;
+                return;
+            }
+            state.phase = Phase::Ramping { successes: 0 };
         }
-        let seconds = (30u64 << state.failures.saturating_sub(1).min(4)).min(300);
-        state.until = state.until.max(now + Duration::from_secs(seconds));
-        state.probe = None;
-    } else if let Some(state) = inner
-        .runtime
-        .rate_limits
-        .get_mut(&account)
-        .filter(|state| state.generation == generation && state.probe == Some(request))
-    {
-        if success {
-            inner.runtime.rate_limits.remove(&account);
-        } else {
-            // Cancellation, drop and unrelated errors must release the sole probe.
-            state.probe = None;
+        Phase::Ramping { successes } => {
+            if !success {
+                return;
+            }
+            // Add one slot per successful window of work, not per completion.
+            *successes += 1;
+            if *successes >= state.limit {
+                state.limit += 1;
+                *successes = 0;
+            }
         }
+    }
+    if state.limit >= configured {
+        inner.runtime.rate_limits.remove(&account);
     }
 }
 

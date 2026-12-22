@@ -1,16 +1,16 @@
-.key-edit-dialog {
+.key-create-dialog {
   width: min(640px, calc(100vw - 32px));
 }
-.key-edit-dialog > .section-heading {
+.key-create-dialog > .section-heading {
   align-items: flex-start;
   padding-bottom: 24px;
 }
-.key-edit-dialog .key-dialog-close {
+.key-create-dialog .key-dialog-close {
   min-width: 44px;
   min-height: 44px;
   padding: 8px;
 }
-.key-edit-dialog .key-form {
+.key-create-dialog .key-form {
   gap: 20px;
 }
 .key-edit-field {
@@ -33,11 +33,11 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 20px;
 }
-.key-edit-dialog .key-fast-setting {
+.key-create-dialog .key-fast-setting {
   border-top: 1px solid var(--line);
   padding-top: 12px;
 }
-.key-edit-dialog .key-fast-setting .checkbox-label {
+.key-create-dialog .key-fast-setting .checkbox-label {
   display: flex;
   flex-direction: row-reverse;
   justify-content: space-between;
@@ -45,12 +45,12 @@
   min-height: 44px;
   margin: 0;
 }
-.key-edit-dialog .key-fast-setting .helper {
+.key-create-dialog .key-fast-setting .helper {
   margin: 0;
   padding-right: 58px;
   font-size: 12px;
 }
-.key-edit-dialog .key-fast-setting input {
+.key-create-dialog .key-fast-setting input {
   appearance: none;
   position: relative;
   width: 40px;
@@ -62,7 +62,7 @@
   border: 1px solid var(--control-border);
   cursor: pointer;
 }
-.key-edit-dialog .key-fast-setting input::before {
+.key-create-dialog .key-fast-setting input::before {
   content: '';
   display: block;
   width: 18px;
@@ -70,23 +70,23 @@
   border-radius: 50%;
   background: var(--surface);
 }
-.key-edit-dialog .key-fast-setting input:checked {
+.key-create-dialog .key-fast-setting input:checked {
   background: var(--accent);
   border-color: var(--accent);
 }
-.key-edit-dialog .key-fast-setting input:checked::before {
+.key-create-dialog .key-fast-setting input:checked::before {
   transform: translateX(16px);
   background: var(--on-accent);
 }
-.key-edit-dialog .key-fast-setting input:disabled {
+.key-create-dialog .key-fast-setting input:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
-.key-edit-dialog .key-dialog-actions {
+.key-create-dialog .key-dialog-actions {
   margin-top: 0;
   padding-top: 16px;
 }
-.key-edit-dialog .key-dialog-actions .button {
+.key-create-dialog .key-dialog-actions .button {
   min-height: 44px;
 }
 @media (max-width: 560px) {
@@ -94,18 +94,79 @@
     grid-template-columns: minmax(0, 1fr);
     gap: 18px;
   }
-  .key-edit-dialog .key-form {
+  .key-create-dialog .key-form {
     gap: 18px;
   }
-  .key-edit-dialog .key-fast-setting .helper {
+  .key-create-dialog .key-fast-setting .helper {
     padding-right: 0;
   }
 }
 @media (forced-colors: active) {
-  .key-edit-dialog .key-fast-setting input {
+  .key-create-dialog .key-fast-setting input {
     appearance: auto;
   }
-  .key-edit-dialog .key-fast-setting input::before {
+  .key-create-dialog .key-fast-setting input::before {
     display: none;
+  }
+}
+
+.model-lists {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.model-list-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 218px), 1fr));
+  gap: 12px;
+}
+.model-list-fields textarea {
+  width: 100%;
+  min-height: 80px;
+  resize: vertical;
+}
+.model-lists .helper,
+.model-group-scope {
+  margin: 8px 0 0;
+  font-size: 12px;
+}
+.model-group-scope {
+  max-height: 100px;
+  overflow: auto;
+  padding: 8px 12px;
+  border-left: 2px solid var(--accent);
+}
+
+.key-create-dialog .helper {
+  text-wrap: balance;
+}
+.key-create-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 128px;
+  gap: 8px 12px;
+}
+.key-create-fields > .helper {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: 12px;
+}
+.key-create-dialog > .key-dialog-actions {
+  flex-shrink: 0;
+  margin-top: 16px;
+}
+@media (max-width: 560px) {
+  .key-create-fields {
+    grid-template-columns: minmax(0, 1fr) 112px;
+  }
+  .key-create-fields > :first-child {
+    grid-column: 1 / -1;
+    margin-bottom: 8px;
+  }
+}
+@media (max-width: 360px) {
+  .key-create-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .key-create-fields > .key-edit-field:nth-child(2) {
+    margin-bottom: 8px;
   }
 }

@@ -1,5 +1,21 @@
 import { test, expect } from '@playwright/test';
-import { mockConsole, nativeId } from './fixtures';
+import { mockConsole, nativeCapabilities, nativeId } from './fixtures';
+
+test('audio models are listed and audio policy is independent of images', async ({ page }) => {
+  const state = await mockConsole(page);
+  const caps = nativeCapabilities();
+  caps.models[0].model = 'gpt-6.3-astra';
+  caps.models.push({ ...caps.models[0], model: 'other', inputModalities: ['text', 'image'] });
+  state.data.operations.accounts[0].capabilities = caps;
+  await page.goto(`/?view=accounts&account=${nativeId}&section=advanced`);
+  await page.getByText('能力与原生版本', { exact: true }).click();
+  await expect(page.getByText('目录中支持音频输入的模型有 gpt-6.3-astra。')).toBeVisible();
+  const checkbox = page.getByRole('checkbox', { name: '内嵌音频输入', exact: true });
+  await checkbox.click();
+  await expect(checkbox).not.toBeChecked();
+  await expect(page.getByRole('checkbox', { name: '内嵌图片输入', exact: true })).toBeChecked();
+  expect(state.writes.at(-1)).toEqual({ path: `/accounts/${nativeId}/features`, body: { revision: 1, disabledFeatures: ['audioInput'] } });
+});
 
 for (const stale of [false, true]) {
   test(`imported accounts automatically allow capabilities with ${stale ? 'stale' : 'missing'} metadata`, async ({ page }) => {
@@ -17,7 +33,7 @@ for (const stale of [false, true]) {
     await expect(trigger.getByText('展开设置', { exact: true })).toBeVisible();
     await trigger.click();
     await expect(page.getByText('客户端 function、custom、namespace 和 MCP 工具默认可用，无需验证。')).toBeVisible();
-    for (const name of ['内嵌图片输入', '搜索', '生图']) {
+    for (const name of ['内嵌图片输入', '内嵌音频输入', '搜索', '生图']) {
       await expect(page.getByRole('checkbox', { name, exact: true })).toBeChecked();
       await expect(page.getByRole('checkbox', { name, exact: true })).toBeEnabled();
     }

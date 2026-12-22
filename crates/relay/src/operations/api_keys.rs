@@ -1,5 +1,6 @@
 use super::{Operations, storage, valid_name};
 use crate::error::{Error, Result};
+use crate::provider::valid_model_id;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -25,6 +26,8 @@ pub struct ApiKeyCreate {
     pub group_id: Uuid,
     #[serde(default)]
     pub models: Vec<String>,
+    #[serde(default)]
+    pub denied_models: Vec<String>,
     #[serde(default)]
     pub expires_in_days: Option<u32>,
     #[serde(default)]
@@ -52,6 +55,7 @@ pub struct ApiKeyUpdate {
     pub name: Option<String>,
     pub group_id: Option<Uuid>,
     pub models: Option<Vec<String>>,
+    pub denied_models: Option<Vec<String>>,
     pub max_concurrency: Option<u32>,
     pub fast_mode: Option<bool>,
 }
@@ -65,6 +69,7 @@ pub struct ApiKeyView {
     pub secret: Option<String>,
     pub group_id: Uuid,
     pub models: Vec<String>,
+    pub denied_models: Vec<String>,
     pub state: String,
     pub created_at: u64,
     pub expires_at: Option<u64>,
@@ -84,6 +89,8 @@ pub struct ClientAccess {
     pub key_id: Uuid,
     pub group_id: Uuid,
     pub models: Vec<String>,
+    pub group_models: Vec<String>,
+    pub denied_models: Vec<String>,
     pub fast_mode: bool,
 }
 impl ClientAccess {
@@ -100,8 +107,30 @@ impl ClientAccess {
     }
 
     pub fn allows(&self, model: &str) -> bool {
-        self.models.is_empty() || self.models.iter().any(|allowed| allowed == model)
+        // Keep the allowlists separate. An empty intersection must deny everything.
+        (self.models.is_empty() || self.models.iter().any(|id| id == model))
+            && (self.group_models.is_empty() || self.group_models.iter().any(|id| id == model))
+            && !self.denied_models.iter().any(|id| id == model)
     }
+}
+// The models column stores an allowlist alone or both lists together.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum StoredModels {
+    Allow(Vec<String>),
+    Lists {
+        models: Vec<String>,
+        #[serde(rename = "deniedModels")]
+        denied_models: Vec<String>,
+    },
+}
+fn encode_models(models: &[String], denied: &[String]) -> Result<String> {
+    if denied.is_empty() {
+        return Ok(serde_json::to_string(models)?);
+    }
+    Ok(serde_json::to_string(
+        &serde_json::json!({"models": models, "deniedModels": denied}),
+    )?)
 }
 fn decode(row: &Row<'_>) -> rusqlite::Result<ApiKeyView> {
     let invalid = |index| {
@@ -112,13 +141,22 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<ApiKeyView> {
     };
     let expires_at = number(7)?;
     let state: String = row.get(5)?;
+    let (models, denied_models) =
+        match serde_json::from_str(&row.get::<_, String>(4)?).map_err(|_| invalid(4))? {
+            StoredModels::Allow(models) => (models, vec![]),
+            StoredModels::Lists {
+                models,
+                denied_models,
+            } => (models, denied_models),
+        };
     Ok(ApiKeyView {
         id: Uuid::parse_str(&row.get::<_, String>(0)?).map_err(|_| invalid(0))?,
         name: row.get(1)?,
         prefix: row.get(2)?,
         secret: None,
         group_id: Uuid::parse_str(&row.get::<_, String>(3)?).map_err(|_| invalid(3))?,
-        models: serde_json::from_str(&row.get::<_, String>(4)?).map_err(|_| invalid(4))?,
+        models,
+        denied_models,
         state: if state != "revoked" && expires_at <= crate::now_ms() {
             "expired".into()
         } else {
@@ -146,15 +184,11 @@ fn valid_secret(secret: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-pub(super) fn model_name(model: &str) -> bool {
-    !model.is_empty()
-        && model.len() <= 128
-        && model
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.:/".contains(&b))
+fn valid_model_list(models: &[String]) -> bool {
+    models.len() <= 32 && models.iter().all(|model| valid_model_id(model))
 }
-fn normalize_models(mut models: Vec<String>) -> Result<Vec<String>> {
-    if models.len() > 32 || models.iter().any(|model| !model_name(model)) {
+pub(super) fn normalize_models(mut models: Vec<String>) -> Result<Vec<String>> {
+    if !valid_model_list(&models) {
         return Err(Error::new(
             "INVALID_INPUT",
             "模型范围可留空，最多 32 个确切 ID，每个 ID 只能包含英文字母、数字和 -_.:/，长度为 1–128 个字符。",
@@ -165,14 +199,23 @@ fn normalize_models(mut models: Vec<String>) -> Result<Vec<String>> {
     Ok(models)
 }
 pub(super) fn validate_access(inner: &super::Inner, access: &ClientAccess) -> Result<ApiKeyView> {
-    active_key(inner, access.key_id, Some(access))
+    let key = active_key(inner, access.key_id)?;
+    let group = enabled_group(inner, key.group_id)?;
+    if key.group_id != access.group_id
+        || key.models != access.models
+        || group.models != access.group_models
+        || !key
+            .denied_models
+            .iter()
+            .chain(&group.denied_models)
+            .eq(&access.denied_models)
+    {
+        return Err(invalid_key());
+    }
+    Ok(key)
 }
 
-fn active_key(
-    inner: &super::Inner,
-    id: Uuid,
-    expected: Option<&ClientAccess>,
-) -> Result<ApiKeyView> {
+fn active_key(inner: &super::Inner, id: Uuid) -> Result<ApiKeyView> {
     let key = inner
         .db
         .prepare_cached(&format!("SELECT {COLUMNS} FROM api_keys WHERE id=?1"))
@@ -180,36 +223,39 @@ fn active_key(
         .optional()
         .map_err(storage)?
         .ok_or_else(invalid_key)?;
-    if key.state != "active"
-        || expected.is_some_and(|a| key.group_id != a.group_id || key.models != a.models)
-        || key.expires_at.is_some_and(|at| at <= crate::now_ms())
-    {
+    if key.state != "active" || key.expires_at.is_some_and(|at| at <= crate::now_ms()) {
         return Err(invalid_key());
     }
     if inner.draining {
         return Err(Error::new("SERVICE_DRAINING", "服务正在退出。"));
     }
-    if !inner
+    Ok(key)
+}
+fn enabled_group(inner: &super::Inner, id: Uuid) -> Result<&super::settings::Group> {
+    inner
         .settings
         .groups
         .iter()
-        .any(|g| g.id == key.group_id && g.enabled)
-    {
-        return Err(Error::new("API_KEY_GROUP_DISABLED", "授权分组不可用。"));
-    }
-    Ok(key)
+        .find(|g| g.id == id && g.enabled)
+        .ok_or_else(|| Error::new("API_KEY_GROUP_DISABLED", "授权分组不可用。"))
+}
+fn access_for(inner: &super::Inner, key: ApiKeyView) -> Result<ClientAccess> {
+    let group = enabled_group(inner, key.group_id)?;
+    let mut denied_models = key.denied_models;
+    denied_models.extend_from_slice(&group.denied_models);
+    Ok(ClientAccess {
+        key_id: key.id,
+        group_id: key.group_id,
+        models: key.models,
+        group_models: group.models.clone(),
+        denied_models,
+        fast_mode: key.fast_mode,
+    })
 }
 // Only parked turns use a fresh authorization snapshot. Queued and running
 // requests must still reject changes to the access under which they were admitted.
 pub(super) fn current_access(inner: &super::Inner, id: Uuid) -> Result<ClientAccess> {
-    let key = active_key(inner, id, None)?;
-    let access = ClientAccess {
-        key_id: key.id,
-        group_id: key.group_id,
-        models: key.models,
-        fast_mode: key.fast_mode,
-    };
-    Ok(access)
+    access_for(inner, active_key(inner, id)?)
 }
 impl Operations {
     pub fn revalidate_api_key(&self, access: &ClientAccess) -> Result<()> {
@@ -228,6 +274,7 @@ impl Operations {
             ));
         }
         let models = normalize_models(input.models)?;
+        let denied_models = normalize_models(input.denied_models)?;
         let mut inner = self.inner.lock().unwrap();
         if !inner
             .settings
@@ -255,6 +302,7 @@ impl Operations {
             secret: None,
             group_id: input.group_id,
             models,
+            denied_models,
             state: "active".into(),
             created_at: crate::now_ms(),
             expires_at: input
@@ -267,7 +315,7 @@ impl Operations {
         };
         let hash = Sha256::digest(secret.as_bytes());
         let saved = inner.db.execute("INSERT INTO api_keys(id,name,prefix,secret_hash,group_id,models,state,created_at,expires_at,revision,max_concurrency,secret,fast_mode) VALUES(?1,?2,?3,?4,?5,?6,'active',?7,?8,1,?9,?10,?11)",
-            params![key.id.to_string(), key.name, key.prefix, hash.as_slice(), key.group_id.to_string(), serde_json::to_string(&key.models)?, key.created_at as i64, key.expires_at.unwrap_or(NEVER_EXPIRES) as i64, key.max_concurrency, secret, key.fast_mode]);
+            params![key.id.to_string(), key.name, key.prefix, hash.as_slice(), key.group_id.to_string(), encode_models(&key.models, &key.denied_models)?, key.created_at as i64, key.expires_at.unwrap_or(NEVER_EXPIRES) as i64, key.max_concurrency, secret, key.fast_mode]);
         if let Err(error) = saved {
             inner.storage_healthy = false;
             return Err(storage(error));
@@ -338,9 +386,11 @@ impl Operations {
             ));
         }
         let models = input.models.map(normalize_models).transpose()?;
+        let denied_models = input.denied_models.map(normalize_models).transpose()?;
         let settings_changed = input.name.is_some()
             || input.group_id.is_some()
             || models.is_some()
+            || denied_models.is_some()
             || input.max_concurrency.is_some()
             || input.fast_mode.is_some();
         if input.state.is_none() && !settings_changed {
@@ -392,12 +442,14 @@ impl Operations {
             .unwrap_or_else(|| key.name.clone());
         // Omitting models preserves the scope. An explicit empty array clears it.
         let models = models.unwrap_or_else(|| key.models.clone());
+        let denied_models = denied_models.unwrap_or_else(|| key.denied_models.clone());
         let max_concurrency = input.max_concurrency.unwrap_or(key.max_concurrency);
         let fast_mode = input.fast_mode.unwrap_or(key.fast_mode);
         if key.state == state
             && key.name == name
             && key.group_id == group_id
             && key.models == models
+            && key.denied_models == denied_models
             && key.max_concurrency == max_concurrency
             && key.fast_mode == fast_mode
         {
@@ -413,7 +465,7 @@ impl Operations {
                 group_id.to_string(),
                 max_concurrency,
                 fast_mode,
-                serde_json::to_string(&models)?,
+                encode_models(&models, &denied_models)?,
                 id.to_string(),
                 input.revision as i64
             ],
@@ -429,6 +481,7 @@ impl Operations {
         key.state = state;
         key.group_id = group_id;
         key.models = models;
+        key.denied_models = denied_models;
         key.max_concurrency = max_concurrency;
         key.fast_mode = fast_mode;
         key.revision += 1;
@@ -572,40 +625,23 @@ impl Operations {
         if key.state != "active" {
             return Err(invalid_key());
         }
-        if !inner
-            .settings
-            .groups
-            .iter()
-            .any(|g| g.id == key.group_id && g.enabled)
-        {
-            return Err(Error::new(
-                "API_KEY_GROUP_DISABLED",
-                "此 API Key 的分组不可用。",
-            ));
-        }
+        let last_authenticated_at = key.last_authenticated_at;
+        let access = access_for(&inner, key)?;
         if inner.draining {
             return Err(Error::new("SERVICE_DRAINING", "服务正在停止。"));
         }
         let now = crate::now_ms();
         // Coalesce metadata writes without caching permission decisions.
-        if key
-            .last_authenticated_at
-            .is_none_or(|last| now.saturating_sub(last) >= 60_000)
-        {
+        if last_authenticated_at.is_none_or(|last| now.saturating_sub(last) >= 60_000) {
             if let Err(error) = inner.db.execute(
                 "UPDATE api_keys SET last_authenticated_at=?1 WHERE id=?2",
-                params![now as i64, key.id.to_string()],
+                params![now as i64, access.key_id.to_string()],
             ) {
                 inner.storage_healthy = false;
                 return Err(storage(error));
             }
         }
-        Ok(ClientAccess {
-            key_id: key.id,
-            group_id: key.group_id,
-            models: key.models,
-            fast_mode: key.fast_mode,
-        })
+        Ok(access)
     }
 }
 
@@ -617,6 +653,8 @@ mod fast_mode_tests {
     #[test]
     fn forced_fast_tier_overrides_only_the_top_level_and_reaches_native_turns() {
         let mut access = ClientAccess {
+            group_models: vec![],
+            denied_models: vec![],
             key_id: Uuid::nil(),
             group_id: Uuid::nil(),
             models: vec![],

@@ -104,9 +104,10 @@ test('console mocks obey the same account, quota and statistics contracts as Rus
   );
   expect(installationErrorSchema.parse(responses[0].installationError)).toBeNull();
   expect(installationCheckedAtSchema.parse(responses[0].installationCheckedAt)).toBeGreaterThan(0);
-  expect(nativeAffinitySettingsSchema.parse(responses[0].operations).nativeAffinityTtlHours).toBe(
-    24,
-  );
+  expect(nativeAffinitySettingsSchema.parse(responses[0].operations)).toEqual({
+    nativeAffinityTtlHours: 24,
+    nativeAffinityWaitSeconds: 5,
+  });
   expect(accounts).toHaveLength(3);
   for (const account of accounts) accountSchema.parse(account);
   for (const policy of responses[0].operations.accounts) accountMembershipSchema.parse(policy);
@@ -171,9 +172,20 @@ test('contracts reject missing fields, invalid states and numeric strings', () =
     }).success,
   ).toBe(false);
   for (const value of [undefined, '24', 0, 1.5, 721]) {
-    expect(nativeAffinitySettingsSchema.safeParse({ nativeAffinityTtlHours: value }).success).toBe(
-      false,
-    );
+    expect(
+      nativeAffinitySettingsSchema.safeParse({
+        nativeAffinityTtlHours: value,
+        nativeAffinityWaitSeconds: 5,
+      }).success,
+    ).toBe(false);
+  }
+  for (const value of [undefined, '5', -1, 1.5, 301]) {
+    expect(
+      nativeAffinitySettingsSchema.safeParse({
+        nativeAffinityTtlHours: 24,
+        nativeAffinityWaitSeconds: value,
+      }).success,
+    ).toBe(false);
   }
   const account = overview().accounts[0];
   expect(accountSchema.safeParse({ ...account, pid: undefined }).success).toBe(false);

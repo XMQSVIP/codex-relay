@@ -1,6 +1,8 @@
 //! HTTP Responses adapter. Explicit compaction uses account-authenticated HTTP.
 pub(crate) mod affinity;
 mod body;
+mod body_limit;
+pub(crate) use body_limit::{RequestLimit, RequestMemory};
 mod client_actions;
 mod compaction;
 mod compatibility;
@@ -13,13 +15,16 @@ mod tool_policy;
 pub use execute::run;
 pub(crate) use execute::run_profiled;
 mod request;
+pub(crate) use request::tool_output;
 pub(crate) mod reuse;
 #[cfg(test)]
 mod routing_tests;
 mod search;
 mod service_tier;
+pub(crate) use service_tier::{verify_audio, verify_model};
 mod storage;
 mod tool_catalog;
+mod video;
 pub mod websocket;
 use crate::{
     admin::AdminState,
@@ -37,7 +42,7 @@ use axum::{
         sse::{Event, KeepAlive},
     },
 };
-pub(crate) use body::decode as decode_body;
+pub(crate) use body::{JsonBody, decode_bounded as decode_body, read_body};
 pub use request::Request;
 pub(crate) use request::{standard_effort, valid_effort};
 use serde_json::{Value, json};
@@ -62,13 +67,14 @@ pub(crate) fn admission_reasoning_effort(
     {
         value["previous_response_id"]
             .as_str()
-            .and_then(|id| store.continuation(access, id).ok())
+            .and_then(|id| store.cached(access, id).ok())
     } else {
         None
     };
     let history = previous
         .as_ref()
-        .map_or(input, |previous| previous.history.as_slice());
+        .and_then(|previous| previous.last_configuration())
+        .map_or(input, std::slice::from_ref);
     request::effective_effort(&value["reasoning"], history, all_turns)
         .as_str()
         .map(str::to_owned)
@@ -78,16 +84,29 @@ pub(crate) fn route_account(
     ops: &crate::operations::Operations,
     access: &ClientAccess,
     value: &Value,
+    keys: &[String],
 ) -> Result<Option<uuid::Uuid>> {
-    let binding = if let Some(id) = value["previous_response_id"].as_str() {
-        store.continuation(access, id)?.binding
-    } else {
-        store.binding_for_history(
-            access,
-            value["model"].as_str().unwrap_or(""),
-            value["input"].as_array().map(Vec::as_slice).unwrap_or(&[]),
-        )?
-    };
+    if let Some(id) = value["previous_response_id"].as_str() {
+        return verify_binding(ops, store.binding(access, id)?);
+    }
+    history_account(store, ops, access, value, keys)
+}
+
+pub(crate) fn history_account(
+    store: &Store,
+    ops: &crate::operations::Operations,
+    access: &ClientAccess,
+    value: &Value,
+    keys: &[String],
+) -> Result<Option<uuid::Uuid>> {
+    let binding = store.binding_for_keys(access, value["model"].as_str().unwrap_or(""), keys)?;
+    verify_binding(ops, binding)
+}
+
+fn verify_binding(
+    ops: &crate::operations::Operations,
+    binding: Option<storage::Binding>,
+) -> Result<Option<uuid::Uuid>> {
     if let Some(binding) = &binding {
         if ops
             .configured_provider(binding.account)
@@ -110,12 +129,12 @@ pub(crate) fn remember_upstream_output(
     account: uuid::Uuid,
     model: &str,
     provider: &Provider,
-    history: &[Value],
+    encrypted_keys: Vec<String>,
     response: &Value,
 ) -> Result<()> {
-    store.remember_exchange(
+    store.remember_output(
         access,
-        history,
+        encrypted_keys,
         response,
         &storage::Binding {
             account,
@@ -202,8 +221,9 @@ impl<'a> ReservationPlan<'a> {
             .transpose()?
             .flatten();
         if let Some(session) = session.filter(|s| !s.calls.is_empty()) {
-            let replies = continuation::replies(session, self.history, offset.unwrap_or(0))
-                .ok_or_else(|| invalid("工具结果与待答线程不匹配。"))?;
+            let replies =
+                continuation::replies(request, session, self.history, offset.unwrap_or(0))
+                    .ok_or_else(|| invalid("工具结果与待答线程不匹配。"))?;
             return replies.iter().try_fold(0usize, |sum, (_, value)| {
                 Ok(sum.saturating_add(crate::media::json_size(value)?))
             });
@@ -229,6 +249,9 @@ fn apply_http_settings(
 ) -> Result<()> {
     // A mixed group already resolved the model in upstream::dispatch.
     if context.admission.is_none() {
+        if let Some(limit) = &context.body_limit {
+            state.files.resolve(access, value, limit)?;
+        }
         context.original_model = state.operations.apply_model_mapping(access, value)?;
         access.apply_fast_mode(value);
     }
@@ -262,7 +285,7 @@ pub async fn compact(
     }
     value["stream"] = json!(false);
     value["store"] = json!(false);
-    let compaction_body = value.clone();
+    let compaction_body = request::compaction_options(&value);
     let mut request = match Request::parse(value) {
         Ok(request) => request,
         Err(error) => return crate::client_api::client_error(error),
@@ -299,17 +322,21 @@ async fn respond(
             .into_response()
     } else {
         let mut terminal = None;
-        while let Some(v) = rx.recv().await {
+        while let Some(mut v) = rx.recv().await {
             match v["type"].as_str() {
                 Some("response.completed" | "response.failed" | "response.incomplete") => {
-                    terminal = Some(Json(v["response"].clone()).into_response());
+                    terminal = Some(Json(v["response"].take()).into_response());
                     break;
                 }
                 Some("error") => {
-                    terminal = Some(crate::client_api::client_error(Error::new(
+                    let mut error = Error::new(
                         v["code"].as_str().unwrap_or("UPSTREAM_INVALID_RESPONSE"),
                         v["message"].as_str().unwrap_or("原生响应失败。"),
-                    )));
+                    );
+                    if error.code == "UPSTREAM_RATE_LIMITED" {
+                        error.retry_after = v["retry_after"].as_u64();
+                    }
+                    terminal = Some(crate::client_api::client_error(error));
                     break;
                 }
                 _ => {}
@@ -422,16 +449,10 @@ async fn start_inner(
     request.resolve_history(&history)?;
     if request.compact {
         request.parameter_handling = vec![
-            json!({"path":"*","action":"adapted","reason":"显式压缩通过原生账户认证的 HTTP 传输执行；支持的模型参数和工具定义直接传给上游，本地身份仅用于选路"}),
+            json!({"path":"*","action":"adapted","reason":"显式压缩使用原生账户认证发送一次 HTTP 请求。保留模型参数和工具定义，按密钥、分组、账户路由和模型隔离会话标识，不透传本地身份。"}),
         ];
     }
-    if let Some(control) = &request.control {
-        control.prepare(&history);
-    }
     let history_bytes = crate::media::json_size(&history)?;
-    if history_bytes > crate::media::BODY_LIMIT {
-        return Err(invalid("会话历史超过 32 MiB；请精简历史后重试。"));
-    }
     state
         .profiles
         .check_continuation_busy(&access, &request, &history)?;
@@ -468,6 +489,7 @@ async fn start_inner(
                     matches!(
                         f,
                         crate::operations::Feature::ImageInput
+                            | crate::operations::Feature::AudioInput
                             | crate::operations::Feature::ImageGeneration
                     )
                 }) {
@@ -514,12 +536,17 @@ async fn start_inner(
             "原响应账户或路由已变化；请重新开始会话。",
         )));
     }
-    if let Err(e) =
-        state
-            .operations
-            .check_inference_route(account, &access, &provider, &request.model)
-    {
+    if let Err(e) = state.operations.check_active_inference_route(
+        lease.request_id(),
+        account,
+        &access,
+        &provider,
+        &request.model,
+    ) {
         return lease.complete(Err(e));
+    }
+    if let Some(control) = &request.control {
+        control.bind_account(account, &request.model);
     }
     if let Err(error) = state.operations.record_upstream_transport(
         lease.request_id(),
@@ -544,6 +571,7 @@ async fn start_inner(
     let guard = CancelOnDrop(cancel.clone());
     let registration = state.profiles.register_inference(account, cancel.clone())?;
     let job = RequestJob {
+        request_id: lease.request_id(),
         account,
         access: access.clone(),
         provider,
@@ -565,12 +593,7 @@ async fn start_inner(
                     event["response"]["object"] = json!("response.compaction");
                 }
                 sequence = event["sequence_number"].as_u64().unwrap_or(sequence) + 1;
-                if let Err(error) = state.operations.check_inference_route(
-                    account,
-                    &access,
-                    &job.provider,
-                    &request.model,
-                ) {
+                if let Err(error) = job.revalidate(&state.operations) {
                     access_error = Some(error);
                     execution_cancel.cancel();
                     break;
@@ -599,24 +622,23 @@ async fn start_inner(
             &context,
         );
         let (result, (terminal, sequence, access_error)) = tokio::join!(work, pump);
-        let mut response_error = access_error.or_else(|| {
-            state
-                .operations
-                .check_inference_route(account, &access, &job.provider, &request.model)
-                .err()
-        });
+        let mut response_error = access_error.or_else(|| job.revalidate(&state.operations).err());
         let access_denied = response_error.is_some();
         let incomplete = result
             .model
             .as_ref()
             .is_ok_and(|s| s.outcome == "incomplete")
             && result.cleanup_error.is_none();
+        let completed = result.model.as_ref().is_ok_and(|s| s.outcome == "completed")
+            && terminal.as_ref().is_some_and(|event| event["type"] == "response.completed");
         let mut completed_affinity = None;
-        if !access_denied && (result.error().is_none() || incomplete) {
+        if !access_denied && (completed || result.error().is_none() || incomplete) {
             if let Some(event) = &terminal {
-                if let Some(control) = &request.control {
-                    history.extend(control.additions());
-                }
+                let _steer_limits = request.control.as_ref().map(|control| {
+                    let (items, limits) = control.take_additions();
+                    history.extend(items);
+                    limits
+                });
                 response_error = state
                     .responses
                     .remember_exchange(&access, &history, &event["response"], &current_binding)
@@ -655,7 +677,21 @@ async fn start_inner(
                 ));
             }
         }
-        let settled = lease.finish_execution(&result, response_error.as_ref());
+        // Refuse a revoked route or a conflicting encrypted history even if
+        // generation finished. An optional cache write cannot undo completion.
+        let notice = if completed && !access_denied && response_error.as_ref()
+            .is_some_and(|e| matches!(e.code.as_str(),"RESPONSE_STORAGE"|"RESPONSE_STORAGE_FULL")) {
+            response_error.take()
+        } else { None };
+        // Explicit compaction receives HTTP rate-limit headers even though
+        // ordinary native RPC turns do not. Keep backoff on this account only.
+        let mut lease = lease;
+        if let Err(error) = &result.model
+            && error.code == "UPSTREAM_RATE_LIMITED"
+        {
+            lease.retry_after = error.retry_after;
+        }
+        let settled = lease.finish_observed(&result, response_error.as_ref(), notice.as_ref());
         if settled.is_ok() && response_error.is_none() && result.error().is_none() {
             if let Some(digest) = completed_affinity {
                 state.operations.remember_soft_affinity(
@@ -668,8 +704,8 @@ async fn start_inner(
             }
         }
         let failure = response_error
-            .or(if incomplete { None } else { result.error() })
-            .or_else(|| settled.err());
+            .or_else(|| if completed || incomplete { None } else { result.error() })
+            .or_else(|| if completed { None } else { settled.err() });
         let output = if let Some(e) = failure {
             if e.code == "NATIVE_TOOL_SCOPE" {
                 eprintln!(
@@ -686,7 +722,14 @@ async fn start_inner(
                 event["response"]["error"] = json!({"code":e.code,"message":e.message});
                 event
             } else {
-                json!({"type":"error","sequence_number":sequence,"code":e.code,"message":e.message,"param":null,"request_id":context.id})
+                let mut event = json!({"type":"error","sequence_number":sequence,"code":e.code,"message":e.message,"param":null,"request_id":context.id});
+                // Only nonstream HTTP turns this internal field into a header.
+                if !request.stream && cache.is_none()
+                    && let Some(seconds) = e.retry_after
+                {
+                    event["retry_after"] = seconds.into();
+                }
+                event
             }
         } else {
             terminal.unwrap()
@@ -736,6 +779,7 @@ async fn start_inner(
         // must still receive its failure terminal. Disconnected consumers fail
         // the bounded send immediately; service shutdown cancels delivery too.
         let keep_native = output["type"] == "response.completed"
+            && result.cleanup_error.is_none()
             && !cancel.is_cancelled()
             && !execution_cancel.is_cancelled();
         if keep_native {

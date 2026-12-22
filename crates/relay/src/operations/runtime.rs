@@ -14,15 +14,22 @@ use uuid::Uuid;
 #[serde(rename_all = "camelCase")]
 pub enum Feature {
     ImageInput,
+    AudioInput,
     NamespacedTools,
     WebSearch,
     ImageGeneration,
 }
 impl Feature {
-    pub const OPTIONAL: [Self; 3] = [Self::ImageInput, Self::WebSearch, Self::ImageGeneration];
+    pub const OPTIONAL: [Self; 4] = [
+        Self::ImageInput,
+        Self::AudioInput,
+        Self::WebSearch,
+        Self::ImageGeneration,
+    ];
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::ImageInput => "imageInput（图片输入）",
+            Self::AudioInput => "audioInput（音频输入）",
             Self::NamespacedTools => "namespacedTools（客户端工具）",
             Self::WebSearch => "webSearch（搜索）",
             Self::ImageGeneration => "imageGeneration（生图）",
@@ -56,7 +63,7 @@ impl NativeCapabilities {
         self.verification_errors.clear();
     }
 
-    fn is_stale(&self) -> bool {
+    pub(super) fn is_stale(&self) -> bool {
         self.stale || crate::now_ms().saturating_sub(self.checked_at) > 3_600_000
     }
     pub fn supports(&self, feature: Feature, model: &str) -> Option<bool> {
@@ -67,12 +74,19 @@ impl NativeCapabilities {
             return None;
         }
         match feature {
-            Feature::ImageInput => self
+            Feature::ImageInput | Feature::AudioInput => self
                 .models
                 .iter()
                 .find(|v| v["model"] == model || v["id"] == model)
                 .and_then(|v| v["inputModalities"].as_array())
-                .map(|a| a.iter().any(|v| v == "image")),
+                .map(|a| {
+                    let modality = if feature == Feature::AudioInput {
+                        "audio"
+                    } else {
+                        "image"
+                    };
+                    a.iter().any(|v| v == modality)
+                }),
             Feature::WebSearch => self.web_search,
             Feature::ImageGeneration => self.image_generation,
             // Namespace support is validated when the native thread is opened.
@@ -107,7 +121,7 @@ pub async fn discover(rpc: &Rpc, provider: &Provider, installation: &str) -> Nat
                     .filter(|id| id.len() <= 128)
                 {
                     result.models.push(json!({"id":id,"model":id,"inputModalities":model["inputModalities"],"supportedReasoningEfforts":model["supportedReasoningEfforts"],
-                        "serviceTiers":model["serviceTiers"],"defaultServiceTier":model["defaultServiceTier"]}));
+                        "defaultReasoningEffort":model["defaultReasoningEffort"],"serviceTiers":model["serviceTiers"],"defaultServiceTier":model["defaultServiceTier"]}));
                 }
             }
             cursor = page["nextCursor"].clone();
@@ -155,6 +169,7 @@ pub(super) struct Runtime {
     pub quotas: HashMap<Uuid, super::quota::QuotaSnapshot>,
     pub catalogs: HashMap<Uuid, NativeCapabilities>,
     health: HashMap<Uuid, Health>,
+    pub isolation: HashMap<Uuid, super::isolation::State>,
     pub rate_limits: HashMap<Uuid, super::rate_limit::Cooldown>,
     pub verified: HashMap<Uuid, u64>,
 }
@@ -169,13 +184,60 @@ pub(super) fn catalog_view(inner: &Inner, account: Uuid) -> Value {
             value
         })
 }
+pub(super) fn wake_affected(inner: &Inner, id: Uuid) {
+    let Some(policy) = inner.settings.accounts.iter().find(|a| a.id == id) else {
+        return;
+    };
+    for pending in &inner.pending {
+        if pending.client.is_some()
+            && pending.account.map_or_else(
+                || pending.group.is_some_and(|g| policy.belongs_to(g)),
+                |bound| bound == id,
+            )
+        {
+            pending.wake.notify_one();
+        }
+    }
+}
+
+pub(super) fn finished(inner: &mut Inner, lease: &super::Lease, success: bool, code: Option<&str>) {
+    let (Some(id), Some(provider)) = (lease.account_id, lease.provider.as_ref()) else {
+        return;
+    };
+    if inner.active.get(&lease.id).and_then(|a| a.key_id).is_none()
+        || !inner
+            .settings
+            .accounts
+            .iter()
+            .any(|a| a.id == id && a.route.as_ref().is_some_and(|p| p.same_route(provider)))
+    {
+        return;
+    }
+    if inner.active.get(&lease.id).is_some_and(|a| a.stale_proxy) {
+        // Release a previously claimed rate-limit probe without advancing it.
+        if inner.runtime.rate_limits.contains_key(&id) {
+            super::rate_limit::finished(inner, id, provider, lease, false, None);
+        }
+        return;
+    }
+    super::isolation::finished(inner, id, lease, success, code);
+    if code == Some("UPSTREAM_RATE_LIMITED") || inner.runtime.rate_limits.contains_key(&id) {
+        super::rate_limit::finished(inner, id, provider, lease, success, code);
+    }
+}
+
 // When recovery depends on wall time, retain the original short fallback.
 pub(super) fn recovering(inner: &Inner) -> bool {
-    inner.runtime.health.values().any(|h| h.until.is_some())
-        || !inner.runtime.rate_limits.is_empty()
+    inner.runtime.isolation.values().any(|s| s.timed())
+        || inner.runtime.health.values().any(|h| h.until.is_some())
+        || inner
+            .runtime
+            .rate_limits
+            .values()
+            .any(|s| s.until().is_some())
         || inner.runtime.quotas.values().any(|q| q.blocked)
 }
-pub(super) fn available(inner: &Inner, account: &AccountPolicy) -> bool {
+pub(super) fn available(inner: &Inner, account: &AccountPolicy, model: Option<&str>) -> bool {
     let now = tokio::time::Instant::now();
     let healthy = inner
         .runtime
@@ -189,6 +251,11 @@ pub(super) fn available(inner: &Inner, account: &AccountPolicy) -> bool {
         .get(&account.id)
         .is_some_and(|h| h.failures >= 3);
     healthy
+        && inner
+            .runtime
+            .isolation
+            .get(&account.id)
+            .is_none_or(|s| s.available(inner, account.id, model))
         && super::rate_limit::available(inner, account)
         && super::quota::available(inner, account)
         && (!recovering || Operations::active_count(inner, Some(account.id), None) == 0)
@@ -197,16 +264,35 @@ pub(super) fn health_view(inner: &Inner, account: &AccountPolicy) -> Value {
     let now = tokio::time::Instant::now();
     let local = inner.runtime.health.get(&account.id);
     let rate_limit = super::rate_limit::current(inner, account);
-    let until = rate_limit
-        .map(|state| state.until)
-        .max(local.and_then(|h| h.until));
+    let rate_until = rate_limit.and_then(|r| r.until());
+    let isolation = inner.runtime.isolation.get(&account.id);
+    let stop = isolation.and_then(|s| s.stop());
+    let (until, reason) = [
+        local.and_then(|h| h.until.zip(h.reason.as_deref())),
+        rate_until.map(|t| (t, "UPSTREAM_RATE_LIMITED")),
+        stop,
+    ]
+    .into_iter()
+    .flatten()
+    .max_by_key(|(t, _)| *t)
+    .unzip();
     let remaining = until
         .map(|t| t.saturating_duration_since(now).as_millis() as u64)
         .unwrap_or(0);
-    json!({"state":if remaining > 0 {"cooling"} else if rate_limit.is_some() || local.is_some_and(|h| h.failures >= 3) {"halfOpen"} else {"available"},
+    let state = if remaining > 0 {
+        "cooling"
+    } else if until.is_some() {
+        "halfOpen"
+    } else {
+        "available"
+    };
+    json!({"state":state,
         "consecutiveFailures":local.map(|h|h.failures).unwrap_or(0),"retryAt":if remaining>0 {Some(crate::now_ms()+remaining)}else{None},
-        "reason":if rate_limit.is_some_and(|r| Some(r.until) == until) {Some("UPSTREAM_RATE_LIMITED")} else {local.and_then(|h|h.reason.as_deref())},"sharedUpstream":false,
-        "rateLimitFailures":rate_limit.map(|r|r.failures).unwrap_or(0),
+        "reason":reason.or_else(||local.and_then(|h|h.reason.as_deref())),"sharedUpstream":false,
+        "blockedModels":isolation.map(|s|s.models(now)).unwrap_or_default(),
+        "referenceScore":super::scheduler::reference_score(inner,account),
+        "rateLimitFailures":rate_limit.map_or(0, |r| r.failures()),
+        "recoveryConcurrency":rate_limit.and_then(|r| r.recovery_limit(account.max_concurrency)),
         "lastVerifiedAt":inner.runtime.verified.get(&account.id)})
 }
 pub(super) fn requirements(
@@ -357,7 +443,7 @@ impl Operations {
     pub fn capabilities(&self) -> Value {
         let inner = self.inner.lock().unwrap();
         json!({"automaticCapabilities":true,"accounts":inner.settings.accounts.iter().filter(|a| a.id!=super::DESKTOP_ACCOUNT).map(|a|json!({"id":a.id,"name":a.name,"enabledFeatures":a.allowed_features(),"disabledFeatures":a.disabled_features,"health":health_view(&inner,a),"capabilities":catalog_view(&inner,a.id),"oauthInference":{"enabled":a.enabled&&a.route.as_ref().is_some_and(|p|p.auth.starts_with(crate::oauth::AUTH)),"requiresNativeVerification":false}})).collect::<Vec<_>>(),
-            "unsupported":["fileInput","audioInput","videoInput","standaloneImages","standaloneSearch","hostedMcp","fileSearch","codeInterpreter"]})
+            "unsupported":["fileInput","videoInput","hostedMcp","fileSearch","codeInterpreter"]})
     }
     pub fn record_feature_verification(
         &self,
@@ -460,7 +546,7 @@ impl Operations {
         {
             return Err(Error::new(
                 "INVALID_INPUT",
-                "仅图片、搜索和生图可以通过能力策略关闭；客户端工具默认可用。",
+                "仅图片、音频、搜索和生图可以通过能力策略关闭；客户端工具默认可用。",
             ));
         }
         let mut inner = self.inner.lock().unwrap();

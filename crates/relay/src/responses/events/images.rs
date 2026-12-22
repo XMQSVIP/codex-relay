@@ -34,7 +34,6 @@ impl Output {
             },
         );
         self.bytes += arguments.len();
-        self.check_budget()?;
         self.first.get_or_insert(crate::now_ms());
         out.push(
             self.event(
@@ -85,7 +84,7 @@ impl Output {
             return Err(protocol());
         }
         image.output_received = true;
-        self.bytes += serde_json::to_vec(&raw["output"])?.len();
+        self.bytes += crate::media::json_size(&raw["output"])?;
         self.finish_native_image(call, out)
     }
 
@@ -101,7 +100,7 @@ impl Output {
                 json!({"type":"response.output_item.done","output_index":index,"item":item}),
             ));
         }
-        self.check_budget()
+        Ok(())
     }
 }
 

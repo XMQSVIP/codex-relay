@@ -126,7 +126,7 @@ fn interrupted_response_drops_partial_items_and_is_not_success() {
     assert!(event["response"]["usage"].is_null());
 }
 #[test]
-fn incremental_size_matches_json_across_interleaved_items_and_escapes() {
+fn interleaved_items_preserve_escaped_text_and_unicode() {
     let request = Request::parse(json!({"model":"m","input":"hi"})).unwrap();
     let mut output = Output::new(&request);
     let delta = |id: &str, n: usize, text: &str| {
@@ -147,21 +147,9 @@ fn incremental_size_matches_json_across_interleaved_items_and_escapes() {
         delta("r", 1, "\r"),
     ] {
         output.consume(&event, &request).unwrap();
-        assert_eq!(
-            output.encoded_bytes,
-            serde_json::to_vec(output.items()).unwrap().len()
-        );
     }
-    // A newline adds two encoded bytes, even if only one raw byte remains.
-    output.encoded_bytes = crate::media::BODY_LIMIT - 2;
-    output.consume(&delta("r", 1, "\n"), &request).unwrap();
-    assert_eq!(
-        output
-            .consume(&delta("r", 1, "a"), &request)
-            .unwrap_err()
-            .code,
-        "UPSTREAM_INVALID_RESPONSE"
-    );
+    assert_eq!(output.items()[0]["summary"][0]["text"], "中文🚀tail");
+    assert_eq!(output.items()[1]["content"][0]["text"], "a\n\tb");
 }
 #[test]
 fn reasoning_deltas_are_not_repeated_and_native_fields_survive() {
@@ -187,11 +175,17 @@ fn reasoning_deltas_are_not_repeated_and_native_fields_survive() {
     assert_eq!(response["response"]["output"][0], raw);
 }
 #[test]
-fn opaque_output_obeys_the_same_budget_as_visible_text() {
+fn opaque_output_can_exceed_the_old_body_limit() {
     let request = Request::parse(json!({"model":"m","input":"hello"})).unwrap();
     let mut output = Output::new(&request);
-    let error=output.consume(&json!({"method":"rawResponseItem/completed","params":{"item":{"type":"message","id":"large","role":"assistant","encrypted_content":"x".repeat(crate::media::BODY_LIMIT),"content":[{"type":"output_text","text":"small"}]}}}),&request).unwrap_err();
-    assert_eq!(output.failed(&error)["response"]["output"], json!([]));
+    output.consume(&json!({"method":"rawResponseItem/completed","params":{"item":{"type":"message","id":"large","role":"assistant","encrypted_content":"x".repeat(crate::media::BODY_LIMIT),"content":[{"type":"output_text","text":"small"}]}}}),&request).unwrap();
+    assert_eq!(
+        output.items()[0]["encrypted_content"]
+            .as_str()
+            .unwrap()
+            .len(),
+        crate::media::BODY_LIMIT
+    );
 }
 #[test]
 fn incomplete_items_and_opaque_metadata_are_never_reported_as_success() {
@@ -600,6 +594,10 @@ fn native_custom_calls_yield_exact_client_image_code_and_preserve_identity() {
             output.has_calls(),
             "must yield control at the model response boundary"
         );
+        assert!(
+            !output.can_retain_tools(),
+            "freeform calls have no function callback"
+        );
         assert_eq!(
             events
                 .iter()
@@ -672,10 +670,70 @@ fn native_custom_calls_cannot_bypass_tool_scope_or_output_limits() {
             .code,
         "UPSTREAM_INVALID_RESPONSE"
     );
-    let mut excessive = event;
-    excessive["params"]["item"]["input"] = json!("x".repeat(crate::media::BODY_LIMIT + 1));
+    let mut large = event;
+    large["params"]["item"]["input"] = Value::String("x".repeat(crate::media::BODY_LIMIT + 1));
     let mut output = Output::new(&request);
-    let error = output.consume(&excessive, &request).unwrap_err();
-    assert_eq!(output.failed(&error)["response"]["status"], "failed");
-    assert_eq!(output.failed(&error)["response"]["output"], json!([]));
+    output.consume(&large, &request).unwrap();
+    assert_eq!(
+        output.items()[0]["input"].as_str().unwrap().len(),
+        crate::media::BODY_LIMIT + 1
+    );
+}
+
+#[test]
+fn new_model_output_counts_even_when_a_provider_reuses_response_ids() {
+    let request = Request::parse(json!({"model":"m","input":"hello"})).unwrap();
+    let mut output = Output::new(&request);
+    let completed = json!({"method":"rawResponse/completed",
+        "params":{"responseId":"fixed","usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12}}});
+    for id in ["a", "b"] {
+        output
+            .consume(
+                &json!({"method":"rawResponseItem/completed","params":{"item":{
+                    "type":"message","id":id,"role":"assistant","status":"completed",
+                    "content":[{"type":"output_text","text":"answer"}]
+                }}}),
+                &request,
+            )
+            .unwrap();
+        output.consume(&completed, &request).unwrap();
+        output.consume(&completed, &request).unwrap();
+    }
+    assert_eq!(
+        output
+            .summary("t", "turn")
+            .unwrap()
+            .usage
+            .unwrap()
+            .total_tokens,
+        24
+    );
+}
+
+#[test]
+fn usage_counts_distinct_model_steps_and_rejects_conflicting_duplicates() {
+    let request = Request::parse(json!({"model":"m","input":"hello"})).unwrap();
+    let mut output = Output::new(&request);
+    let usage_event = |id: &str, cached: u64| {
+        json!({"method":"rawResponse/completed",
+        "params":{"responseId":id,"usage":{"inputTokens":100,"outputTokens":5,"totalTokens":105,
+        "cachedInputTokens":cached,"cacheWriteInputTokens":10}}})
+    };
+    for id in ["first", "first", "second", "first"] {
+        output.consume(&usage_event(id, 40), &request).unwrap();
+    }
+    assert!(
+        output
+            .consume(&usage_event("second", 30), &request)
+            .is_err()
+    );
+    let usage = output.summary("t", "turn").unwrap().usage.unwrap();
+    assert_eq!(usage.input_tokens, 200);
+    assert_eq!(usage.cached_input_tokens, Some(80));
+    assert_eq!(usage.cache_write_input_tokens, Some(20));
+    let failed = output.failed(&protocol());
+    assert_eq!(
+        failed["response"]["usage"]["input_tokens_details"],
+        json!({"cached_tokens":80,"cache_write_tokens":20})
+    );
 }

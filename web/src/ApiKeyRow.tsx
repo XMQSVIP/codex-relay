@@ -1,5 +1,6 @@
 import { Copy, Pencil, Pause, Play, Trash2, Terminal, Zap } from 'lucide-react';
 import type { ClientKey, KeyOperations } from './api';
+import { modelSummary } from './KeyModels';
 import { keyUsageBlock } from './codexConfig';
 
 export const keyStateLabels = {
@@ -25,7 +26,7 @@ export function ApiKeyRow({
   value: key,
   group,
   busy,
-  confirming,
+  confirmedRevision,
   onUse,
   onEdit,
   onConfirm,
@@ -36,7 +37,7 @@ export function ApiKeyRow({
   value: ClientKey;
   group?: KeyOperations['groups'][number];
   busy: boolean;
-  confirming: boolean;
+  confirmedRevision?: number;
   onUse: (button: HTMLButtonElement) => void;
   onEdit: (button: HTMLButtonElement) => void;
   onConfirm: (open: boolean) => void;
@@ -44,6 +45,8 @@ export function ApiKeyRow({
   remove: (key: ClientKey) => Promise<void>;
   copy: (text: string, label: string) => Promise<void>;
 }) {
+  const scope = modelSummary(key, group);
+  const stale = confirmedRevision !== undefined && confirmedRevision !== key.revision;
   const block = keyUsageBlock(key);
   const usageUnavailable = block?.message;
   return (
@@ -63,9 +66,7 @@ export function ApiKeyRow({
               </span>
             ) : null}
           </strong>
-          <small title={key.models.join('、')}>
-            {key.models.length ? key.models.join('、') : '不限制模型 ID'}
-          </small>
+          <small title={scope}>{scope || '不限制模型 ID'}</small>
           {key.expiresAt !== null ? <small>到期：{time(key.expiresAt)}</small> : null}
         </td>
         <td data-label="API Key" className="key-secret-cell">
@@ -160,7 +161,7 @@ export function ApiKeyRow({
           ) : null}
         </td>
       </tr>
-      {confirming ? (
+      {confirmedRevision !== undefined ? (
         <tr className="key-expanded-row">
           <td colSpan={8}>
             <div className="key-delete-confirm" role="alert">
@@ -168,6 +169,7 @@ export function ApiKeyRow({
                 删除“{key.name}
                 ”后无法恢复，使用它的客户端需要换用新密钥。历史请求统计保留。
               </p>
+              {stale && <p className="field-error">密钥设置已变化，请重新确认删除。</p>}
               <div className="key-actions">
                 <button
                   className="button secondary"
@@ -176,7 +178,11 @@ export function ApiKeyRow({
                 >
                   保留密钥
                 </button>
-                <button className="button danger" disabled={busy} onClick={() => void remove(key)}>
+                <button
+                  className="button danger"
+                  disabled={busy || stale}
+                  onClick={() => void remove(key)}
+                >
                   确认删除
                 </button>
               </div>

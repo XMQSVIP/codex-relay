@@ -1,6 +1,7 @@
 //! Admission occurs once, before native-only validation. Direct traffic keeps upstream semantics.
 use super::{
     bindings::{self, Binding},
+    passthrough::{self, Payload},
     transport,
 };
 use crate::{
@@ -26,9 +27,10 @@ pub(crate) struct Raw {
     pub method: Method,
     pub path: String,
     query: Option<String>,
+    pending_request: Option<uuid::Uuid>,
+    encrypted_keys: Vec<String>,
     pub headers: HeaderMap,
-    // Only multipart and bodyless methods retain wire bytes while queued.
-    body: Option<Bytes>,
+    body: Payload,
     pub value: Value,
 }
 pub(crate) fn has_routes(state: &AdminState, access: &ClientAccess) -> bool {
@@ -47,8 +49,10 @@ impl Raw {
             method: Method::POST,
             path: path.into(),
             query: None,
+            pending_request: None,
+            encrypted_keys: Vec::new(),
             headers,
-            body: None,
+            body: Payload::Json(0),
             value,
         })
     }
@@ -62,31 +66,31 @@ impl Raw {
             return Ok(());
         };
         if let Some(target) = state.operations.mapped_model(access, source)? {
-            if let Some(body) = self.body.take() {
+            let original = source.to_owned();
+            self.body.materialize(&mut self.value).await?;
+            if let Payload::Other(body) = &mut self.body {
                 let content_type = self
                     .headers
                     .get(header::CONTENT_TYPE)
                     .and_then(|value| value.to_str().ok())
                     .ok_or_else(|| super::invalid("缺少图片编辑 Content-Type。"))?;
-                self.body = Some(crate::images::map_multipart(body, content_type, &target).await?);
+                *body = crate::images::map_multipart(std::mem::take(body), content_type, &target)
+                    .await?;
                 self.headers.remove(header::CONTENT_LENGTH);
             }
-            context.original_model = Some(source.to_owned());
+            context.original_model = Some(original);
             self.value["model"] = Value::String(target);
         }
         Ok(())
     }
-    fn take_body(&mut self) -> Result<Bytes> {
-        match self.body.take() {
-            Some(bytes) => Ok(bytes),
-            None => Ok(serde_json::to_vec(&self.value)?.into()),
-        }
-    }
-    async fn read(request: Request, path: String) -> Result<Self> {
+    async fn read(request: Request, path: String, direct: bool) -> Result<Self> {
         let (parts, body) = request.into_parts();
-        let body = to_bytes(body, crate::media::BODY_LIMIT)
-            .await
-            .map_err(|_| Error::new("PAYLOAD_TOO_LARGE", "请求正文超过 32 MiB。"))?;
+        let responses = matches!(path.as_str(), "responses" | "responses/compact");
+        let bounded_body = |body| async move {
+            to_bytes(body, crate::media::BODY_LIMIT)
+                .await
+                .map_err(|_| Error::new("PAYLOAD_TOO_LARGE", "请求正文超过 32 MiB。"))
+        };
         let mut headers = parts.headers;
         let encoding = crate::http_media::content_encoding(&headers)?;
         let ct = headers
@@ -95,10 +99,25 @@ impl Raw {
             .unwrap_or("")
             .to_owned();
         let (body, value) = if crate::http_media::is_json(&ct) {
-            let value = crate::responses::decode_body(&body, encoding)?;
+            let parsed = if responses {
+                let limit = crate::responses::RequestLimit::from_request(&parts.extensions);
+                if direct && passthrough::eligible(&body, encoding) {
+                    passthrough::read(body, limit).await?
+                } else {
+                    (
+                        Payload::Json(0),
+                        crate::responses::read_body(body, encoding, limit).await?,
+                    )
+                }
+            } else {
+                (
+                    Payload::Json(0),
+                    crate::responses::decode_body(&bounded_body(body).await?, encoding)?,
+                )
+            };
             headers.remove(header::CONTENT_ENCODING);
             headers.remove(header::CONTENT_LENGTH);
-            (None, value)
+            parsed
         } else if path == "images/edits" {
             if !encoding.trim().is_empty() && !encoding.trim().eq_ignore_ascii_case("identity") {
                 return Err(Error::new(
@@ -106,6 +125,7 @@ impl Raw {
                     "multipart 图片编辑暂不接受压缩请求体。",
                 ));
             }
+            let body = bounded_body(body).await?;
             let boundary = multer::parse_boundary(&ct)
                 .map_err(|_| super::invalid("图片编辑须为 JSON 或 multipart/form-data。"))?;
             let stream = futures_util::stream::once(std::future::ready(Ok::<
@@ -136,7 +156,7 @@ impl Raw {
                     };
                 }
             }
-            (Some(body), value)
+            (Payload::Other(body), value)
         } else {
             return Err(Error::new("UNSUPPORTED_MEDIA_TYPE", "请求须为 JSON。"));
         };
@@ -144,6 +164,8 @@ impl Raw {
             method: parts.method,
             path,
             query: None,
+            pending_request: None,
+            encrypted_keys: Vec::new(),
             headers,
             body,
             value,
@@ -155,7 +177,13 @@ fn bound_account(
     access: &ClientAccess,
     value: &Value,
     model: &str,
-) -> Result<Option<uuid::Uuid>> {
+) -> Result<(Option<uuid::Uuid>, Vec<String>)> {
+    let mut keys = crate::responses::Store::routing_keys(
+        value["input"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+    );
     let previous = value["previous_response_id"]
         .as_str()
         .map(|id| bindings::lookup(&state.operations, access, id))
@@ -174,13 +202,14 @@ fn bound_account(
             &previous.provider,
             model,
         )?;
-        let mut history = value.clone();
-        history
-            .as_object_mut()
-            .unwrap()
-            .remove("previous_response_id");
-        if crate::responses::route_account(&state.responses, &state.operations, access, &history)?
-            .is_some_and(|id| id != previous.account)
+        if crate::responses::history_account(
+            &state.responses,
+            &state.operations,
+            access,
+            value,
+            &keys,
+        )?
+        .is_some_and(|id| id != previous.account)
         {
             return Err(Error::new(
                 "RESPONSE_CHAIN_MISMATCH",
@@ -189,9 +218,12 @@ fn bound_account(
         }
         Some(previous.account)
     } else {
-        crate::responses::route_account(&state.responses, &state.operations, access, value)?
+        crate::responses::route_account(&state.responses, &state.operations, access, value, &keys)?
     };
-    Ok(pinned)
+    // Direct delivery only binds accepted encrypted inputs, never IDs supplied
+    // by the client. Reuse the immutable digests computed before admission.
+    keys.retain(|key| key.starts_with("encrypted:"));
+    Ok((pinned, keys))
 }
 
 /// Local prewarm has no model work and must not occupy a scheduling lease.
@@ -210,7 +242,7 @@ pub(crate) fn native_prewarm_route(
     if super::requirements::requires_direct(value) {
         return Ok(None);
     }
-    let selected = if let Some(account) = bound_account(state, access, value, model)? {
+    let selected = if let Some(account) = bound_account(state, access, value, model)?.0 {
         let provider = state
             .operations
             .configured_provider(account)
@@ -235,17 +267,40 @@ pub(crate) fn native_prewarm_route(
     Ok(Some(selected))
 }
 
+// A group with only direct routes has no native continuation to match.
+// Keep just the original JSON while queued. If routes change, native execution
+// still parses the full request and checks the continuation before submission.
+fn native_preview(
+    ops: &crate::operations::Operations,
+    group: uuid::Uuid,
+    value: &Value,
+) -> Option<crate::responses::Request> {
+    if !ops.has_native_routes(group) {
+        return None;
+    }
+    crate::responses::Request::parse(value.clone()).ok()
+}
+
 pub(crate) async fn prepare(
     state: &Arc<AdminState>,
     access: &ClientAccess,
     context: &RequestContext,
-    raw: &Raw,
+    raw: &mut Raw,
 ) -> Result<Lease> {
+    // Recheck after the upload in case a native route was enabled meanwhile.
+    if matches!(raw.body, Payload::Wire(..)) && state.operations.has_native_routes(access.group_id)
+    {
+        raw.body.materialize(&mut raw.value).await?;
+    }
     let model = raw.value["model"]
         .as_str()
         .filter(|s| !s.is_empty() && s.len() <= 256)
         .ok_or_else(|| super::invalid("请提供有效的 model。"))?;
-    let pinned = bound_account(state, access, &raw.value, model)?;
+    if !access.allows(model) {
+        return Err(Error::new("MODEL_NOT_ALLOWED", "此密钥未授权该模型。"));
+    }
+    let (pinned, keys) = bound_account(state, access, &raw.value, model)?;
+    raw.encrypted_keys = keys;
     let mut features = vec![];
     let mut class = if raw.value["tools"].as_array().is_some_and(|v| !v.is_empty()) {
         RequestClass::Tools
@@ -271,24 +326,28 @@ pub(crate) async fn prepare(
     } else {
         raw.value["reasoning"]["effort"].as_str().map(str::to_owned)
     };
-    let native_request = if raw.path == "responses" && crate::native_cache::enabled() {
-        crate::responses::Request::parse(raw.value.clone())
-            .ok()
-            .map(|mut request| {
-                if let Some(effort) = &reasoning_effort {
-                    request.reasoning["effort"] = json!(effort);
-                }
-                crate::responses::affinity::apply(&mut request, context.identity_headers);
-                request.native_observation = context.native_observation.clone();
-                request
-            })
+    let native_request = if raw.path == "responses"
+        && !matches!(raw.body, Payload::Wire(..))
+        && crate::native_cache::enabled()
+    {
+        native_preview(&state.operations, access.group_id, &raw.value).map(|mut request| {
+            if let Some(effort) = &reasoning_effort {
+                request.reasoning["effort"] = json!(effort);
+            }
+            crate::responses::affinity::apply(&mut request, context.identity_headers);
+            request.native_observation = context.native_observation.clone();
+            request
+        })
     } else {
         None
     };
-    let bytes = match (&raw.body, &native_request) {
-        (Some(body), _) => body.len(),
+    let bytes = match (&mut raw.body, &native_request) {
+        (Payload::Wire(body, _) | Payload::Other(body), _) => body.len(),
         (_, Some(request)) => request.body_bytes,
-        _ => crate::media::json_size(&raw.value)?,
+        (Payload::Json(size), None) => {
+            *size = crate::media::json_size(&raw.value)?;
+            *size
+        }
     };
     let admission = state.operations.acquire_sized(
         access,
@@ -383,11 +442,26 @@ pub(crate) async fn middleware(
     }
     let uri = request.uri().clone();
     let version = request.version();
-    let extensions = request.extensions().clone();
-    let mut raw = match Raw::read(request, path).await {
+    let mut extensions = request.extensions().clone();
+    let direct = !access.fast_mode && !state.operations.has_native_routes(access.group_id);
+    let mut raw = match Raw::read(request, path, direct).await {
         Ok(v) => v,
         Err(e) => return crate::client_api::client_error(e),
     };
+    if matches!(raw.path.as_str(), "responses" | "responses/compact")
+        && crate::attachments::references(&raw.value)
+    {
+        if let Err(error) = raw.body.materialize(&mut raw.value).await {
+            return crate::client_api::client_error(error);
+        }
+        if let Err(error) = state.files.resolve(
+            &access,
+            &mut raw.value,
+            &crate::responses::RequestLimit::from_request(&extensions),
+        ) {
+            return crate::client_api::client_error(error);
+        }
+    }
     if let Err(error) = raw.map_model(&state, &access, &mut context).await {
         let operation = match raw.path.as_str() {
             "images/generations" => crate::images::Operation::Generate,
@@ -406,7 +480,7 @@ pub(crate) async fn middleware(
     if ["responses", "responses/compact"].contains(&raw.path.as_str()) {
         access.apply_fast_mode(&mut raw.value);
     }
-    let lease = match prepare(&state, &access, &context, &raw).await {
+    let lease = match prepare(&state, &access, &context, &mut raw).await {
         Ok(v) => v,
         Err(e) => return crate::client_api::client_error(e),
     };
@@ -417,9 +491,17 @@ pub(crate) async fn middleware(
     {
         return forward(state, access, context, raw, lease).await;
     }
-    let body = match raw.take_body() {
-        Ok(body) => body,
-        Err(error) => return crate::client_api::client_error(error),
+    let body = if matches!(raw.path.as_str(), "responses" | "responses/compact") {
+        if let Err(e) = raw.body.materialize(&mut raw.value).await {
+            return crate::client_api::client_error(e);
+        }
+        extensions.insert(crate::responses::JsonBody(raw.value.take()));
+        Bytes::new()
+    } else {
+        match raw.body.take().encode(&raw.value) {
+            Ok(body) => body,
+            Err(error) => return crate::client_api::client_error(error),
+        }
     };
     let mut forwarded = Request::new(Body::from(body));
     *forwarded.method_mut() = raw.method;
@@ -444,6 +526,12 @@ async fn retrieve(
     path: String,
     binding: Binding,
 ) -> Response {
+    let delete = request.method() == Method::DELETE;
+    let streaming = !delete
+        && request.uri().query().is_some_and(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .any(|(key, value)| key == "stream" && value == "true")
+        });
     let work = async {
         state.operations.check_inference_route(
             binding.account,
@@ -453,16 +541,18 @@ async fn retrieve(
         )?;
         let lease = state
             .operations
-            .acquire_inference_on(
+            .acquire_response_access(
                 &access,
                 RoutingRequest {
                     id: context.id,
                     model: binding.model.clone(),
                     endpoint: context.endpoint.clone(),
-                    client_transport: Some("http".into()),
+                    client_transport: Some(if streaming { "sse" } else { "http" }.into()),
+                    streaming,
                     ..Default::default()
                 },
-                Some(binding.account),
+                binding.account,
+                delete,
             )
             .await?;
         Ok(lease)
@@ -479,8 +569,10 @@ async fn retrieve(
                     method: parts.method,
                     path,
                     query: parts.uri.query().map(str::to_owned),
+                    pending_request: binding.pending_request,
+                    encrypted_keys: Vec::new(),
                     headers: parts.headers,
-                    body: Some(Bytes::new()),
+                    body: Payload::Other(Bytes::new()),
                     value: json!({"model":binding.model}),
                 },
                 lease,
@@ -495,25 +587,57 @@ async fn retrieve(
 #[derive(Default)]
 pub(crate) struct Events {
     frames: crate::sse::Frames,
+    responses: bool,
 }
 impl Events {
+    pub(crate) fn responses() -> Self {
+        Self {
+            responses: true,
+            ..Self::default()
+        }
+    }
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<Vec<Value>> {
         let frames = self
             .frames
-            .push(bytes, 64 * 1024 * 1024)
+            .push(
+                bytes,
+                if self.responses {
+                    usize::MAX
+                } else {
+                    64 * 1024 * 1024
+                },
+            )
             .map_err(|_| Error::new("UPSTREAM_INVALID_RESPONSE", "上游事件过大。"))?;
         let mut out = vec![];
         for chunk in frames {
             if let Ok(text) = std::str::from_utf8(&chunk) {
-                let data = text
-                    .lines()
-                    .filter_map(|line| {
-                        line.strip_prefix("data:")
-                            .map(|v| v.strip_prefix(' ').unwrap_or(v))
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if let Ok(v) = serde_json::from_str(&data) {
+                let mut lines = text.lines().filter_map(|line| {
+                    line.strip_prefix("data:")
+                        .map(|v| v.strip_prefix(' ').unwrap_or(v))
+                });
+                let Some(first) = lines.next() else { continue };
+                let mut data = std::borrow::Cow::Borrowed(first);
+                for line in lines {
+                    data.to_mut().push('\n');
+                    data.to_mut().push_str(line);
+                }
+                if let Ok(mut v) = parse_document(data.as_bytes()) {
+                    // Some SSE producers carry the event type only in the
+                    // event field. Explicit JSON types always take precedence.
+                    if let Some(object) = v.as_object_mut()
+                        && !object.contains_key("type")
+                        && let Some(name) =
+                            text.lines().rev().find_map(|s| s.strip_prefix("event:"))
+                    {
+                        let name = name.trim();
+                        if name.starts_with("response.")
+                            || name.starts_with("image_generation.")
+                            || name.starts_with("image_edit.")
+                            || name == "error"
+                        {
+                            object.insert("type".into(), name.into());
+                        }
+                    }
                     out.push(v);
                 }
             }
@@ -521,6 +645,55 @@ impl Events {
         Ok(out)
     }
 }
+pub(crate) fn parse_document(bytes: &[u8]) -> Result<Value> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    // A deeply nested vendor value can fit by itself but exceed serde's depth
+    // budget inside event/response envelopes. Split only the outer containers,
+    // preserving the normal recursion guard on every child, with a fixed bound.
+    fn parse(bytes: &[u8], envelopes: u8) -> serde_json::Result<Value> {
+        use serde_json::value::RawValue;
+        let error = match serde_json::from_slice(bytes) {
+            Ok(v) => return Ok(v),
+            Err(e) if envelopes > 0 && e.to_string().starts_with("recursion limit exceeded") => e,
+            Err(e) => return Err(e),
+        };
+        match bytes.trim_ascii_start().first() {
+            Some(b'{') => {
+                let fields: std::collections::BTreeMap<String, &RawValue> =
+                    serde_json::from_slice(bytes)?;
+                let mut result = serde_json::Map::new();
+                for (key, value) in fields {
+                    result.insert(key, parse(value.get().as_bytes(), envelopes - 1)?);
+                }
+                Ok(Value::Object(result))
+            }
+            Some(b'[') => {
+                let items: Vec<&RawValue> = serde_json::from_slice(bytes)?;
+                items
+                    .into_iter()
+                    .map(|item| parse(item.get().as_bytes(), envelopes - 1))
+                    .collect::<serde_json::Result<Vec<_>>>()
+                    .map(Value::Array)
+            }
+            _ => Err(error),
+        }
+    }
+    parse(bytes, 8)
+        .map_err(|_| Error::new("UPSTREAM_INVALID_RESPONSE", "上游 JSON 无效或嵌套过深。"))
+}
+
+pub(crate) fn body_error(error: axum::Error) -> Error {
+    let mut source: &(dyn std::error::Error + 'static) = &error;
+    loop {
+        if let Some(e) = source.downcast_ref::<Error>() {
+            return e.clone();
+        }
+        let Some(next) = source.source() else { break };
+        source = next;
+    }
+    Error::new("UPSTREAM_CONNECTION_FAILED", "上游响应中断；请求未重放。")
+}
+
 pub(crate) async fn forward(
     state: Arc<AdminState>,
     access: ClientAccess,
@@ -535,9 +708,12 @@ pub(crate) async fn forward(
         Ok(r) => r,
         Err(e) => return crate::client_api::client_error(e),
     };
+    let streaming = raw.value["stream"] == true;
+    let encrypted_keys = std::mem::take(&mut raw.encrypted_keys);
     let setup = async {
         state.check_route_loop(&provider.base_url).await?;
-        state.operations.check_inference_route(
+        state.operations.check_active_inference_route(
+            lease.request_id(),
             account,
             &access,
             &provider,
@@ -553,6 +729,7 @@ pub(crate) async fn forward(
             .client(account, &provider, &proxy)
             .await?;
         let binding = Binding {
+            pending_request: raw.pending_request,
             native_tools: false,
             account,
             model: raw.value["model"].as_str().unwrap_or("").into(),
@@ -568,7 +745,7 @@ pub(crate) async fn forward(
             .query
             .as_ref()
             .map(|query| format!("{}?{query}", raw.path));
-        let body = raw.take_body()?;
+        let body = raw.body.take();
         let transfer = transport::send(
             &config,
             &client,
@@ -577,7 +754,7 @@ pub(crate) async fn forward(
             path_with_query.as_deref().unwrap_or(&raw.path),
             &raw.headers,
             body,
-            &raw.value,
+            raw.value.take(),
             &binding,
             previous.as_ref(),
             &access,
@@ -586,9 +763,13 @@ pub(crate) async fn forward(
                 if cancel.is_cancelled() {
                     return Err(Error::new("REQUEST_CANCELLED", "请求已取消。"));
                 }
-                state
-                    .operations
-                    .check_inference_route(account, &access, &provider, &binding.model)
+                state.operations.check_active_inference_route(
+                    lease.request_id(),
+                    account,
+                    &access,
+                    &provider,
+                    &binding.model,
+                )
             },
         )
         .await?;
@@ -624,7 +805,7 @@ pub(crate) async fn forward(
     if let Some(id) = response_headers.get("x-request-id").cloned() {
         response_headers.insert("x-upstream-request-id", id);
     }
-    let aggregate = binding.websocket && raw.value["stream"] != true;
+    let aggregate = binding.websocket && !streaming;
     if aggregate {
         response_headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
     }
@@ -634,7 +815,10 @@ pub(crate) async fn forward(
         state: state.clone(),
         access,
         context,
-        raw,
+        path: raw.path,
+        method: raw.method,
+        aggregate,
+        encrypted_keys,
         binding,
         transfer,
         lease,
@@ -646,11 +830,11 @@ pub(crate) async fn forward(
         (rx, crate::inference::CancelOnDrop(stream_cancel)),
         |(mut rx, guard)| async move { rx.recv().await.map(|v| (v, (rx, guard))) },
     );
-    let body = Body::from_stream(stream.map(|r| r.map_err(|e| std::io::Error::other(e.code))));
+    let body = Body::from_stream(stream);
     let mut response = if aggregate {
-        match to_bytes(body, 64 * 1024 * 1024).await {
+        match to_bytes(body, usize::MAX).await {
             Ok(bytes) => {
-                let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+                let value = parse_document(&bytes).unwrap_or(Value::Null);
                 let status = if value["type"] == "error" {
                     value["status"]
                         .as_u64()
@@ -663,12 +847,7 @@ pub(crate) async fn forward(
                 };
                 (status, bytes).into_response()
             }
-            Err(_) => {
-                return crate::client_api::client_error(Error::new(
-                    "UPSTREAM_CONNECTION_FAILED",
-                    "上游响应中断；请求未重放。",
-                ));
-            }
+            Err(error) => return crate::client_api::client_error(body_error(error)),
         }
     } else {
         (status, body).into_response()
@@ -680,12 +859,26 @@ struct Delivery {
     state: Arc<AdminState>,
     access: ClientAccess,
     context: RequestContext,
-    raw: Raw,
+    path: String,
+    method: Method,
+    aggregate: bool,
+    encrypted_keys: Vec<String>,
     binding: Binding,
     transfer: transport::Transfer,
     lease: Lease,
     cancel: tokio_util::sync::CancellationToken,
     _registration: crate::profiles::InferenceRegistration,
+}
+
+pub(crate) fn response_terminal(kind: &str) -> bool {
+    matches!(
+        kind,
+        "response.completed"
+            | "response.incomplete"
+            | "response.failed"
+            | "response.cancelled"
+            | "error"
+    )
 }
 
 pub(crate) fn json_response_event_type(response: &Value) -> Result<&'static str> {
@@ -717,14 +910,21 @@ impl Delivery {
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| crate::http_media::is_type(v, "text/event-stream"));
-        let aggregate = self.binding.websocket && self.raw.value["stream"] != true;
-        let mut parser = Events::default();
+        let aggregate = self.aggregate;
+        let responses = self.path == "responses" || self.path.starts_with("responses/");
+        let access_only = self.method != Method::POST;
+        let mut parser = if responses {
+            Events::responses()
+        } else {
+            Events::default()
+        };
         let mut document = Vec::new();
         let mut last = Value::Null;
         let mut first = None;
         let mut terminal = false;
         let mut complete = false;
         let mut event_error = None;
+        let mut notice = None;
         let deadline = tokio::time::sleep(Duration::from_secs(1800));
         tokio::pin!(deadline);
         let mut authorization = tokio::time::interval(Duration::from_secs(1));
@@ -732,35 +932,60 @@ impl Delivery {
             loop {
                 let chunk=tokio::select! {
                     _=self.cancel.cancelled()=>return Err(Error::new("REQUEST_CANCELLED","请求已取消。")),
-                    _=&mut deadline=>return Err(Error::new("UPSTREAM_TIMEOUT","上游请求超过 30 分钟。")),
+                    _=&mut deadline=>Some(Err(Error::new("UPSTREAM_TIMEOUT","上游请求超过 30 分钟。"))),
                     _=tx.closed()=>return Err(Error::new("STREAM_CONSUMER_CLOSED","客户端已断开。")),
                     _=authorization.tick()=>{self.state.operations.revalidate_api_key(&self.access)?;continue;},
                     chunk=self.transfer.chunks.next()=>chunk,
                 };
                 let Some(chunk)=chunk else {break;};
-                let chunk=chunk?;
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(_) if terminal && status.is_success() => {
+                        notice.get_or_insert_with(trailer_error);
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                };
                 if sse {
-                    for value in parser.push(&chunk)? {
+                    for mut value in parser.push(&chunk)? {
                         let kind=value["type"].as_str().unwrap_or("");
-                        if first.is_none() && kind.ends_with(".delta") {first=Some(crate::now_ms());}
-                        if matches!(kind,"response.completed"|"response.incomplete"|"response.failed"|"error"|"image_generation.completed"|"image_edit.completed") {
-                            terminal=true;
-                            last=if value["response"].is_object(){value["response"].clone()}else{value.clone()};
+                        if terminal {
+                            if response_terminal(kind) {
+                                notice.get_or_insert_with(trailer_error);
+                            }
+                            continue;
                         }
-                        if matches!(kind,"response.failed"|"error") {event_error=Some(Error::new("UPSTREAM_REQUEST_FAILED","上游返回失败事件。"));}
+                        if first.is_none() && kind.ends_with(".delta") {first=Some(crate::now_ms());}
+                        if matches!(kind,"response.failed"|"error") {event_error=Some(transport::response_error(status,&value));}
                         if kind=="response.incomplete" {event_error=Some(Error::new("UPSTREAM_INCOMPLETE","上游响应未完成。"));}
-                        if value["response"].is_object() {self.remember(&value["response"],matches!(kind,"response.completed"|"response.incomplete")).await?;}
+                        if kind=="response.cancelled" {event_error=Some(Error::new("REQUEST_CANCELLED","上游响应已取消。"));}
+                        let accepted = matches!(kind,"response.completed"|"response.incomplete");
+                        if response_terminal(kind) || (!responses && matches!(kind,"image_generation.completed"|"image_edit.completed")) {
+                            // Capture the model result before any fallible local work.
+                            terminal=true;
+                            let has_response = value["response"].is_object();
+                            last=if has_response {value["response"].take()}else{value};
+                            if !access_only && has_response && status.is_success() {
+                                self.remember(&last,accepted,&mut notice).await?;
+                            }
+                            if self.context.websocket {break;}
+                        } else if !access_only && value["response"].is_object() && status.is_success() {
+                            self.remember(&value["response"],false,&mut notice).await?;
+                        }
                     }
                 } else {
-                    if document.len()+chunk.len()>64*1024*1024 {return Err(Error::new("PAYLOAD_TOO_LARGE","上游响应超过 64 MiB。"));}
+                    if !responses && document.len()+chunk.len()>64*1024*1024 {return Err(Error::new("PAYLOAD_TOO_LARGE","上游响应超过 64 MiB。"));}
                     document.extend_from_slice(&chunk);
                 }
                 if !aggregate {send(&tx,Ok(chunk)).await?;}
+                // A downstream WebSocket turn ends at the terminal event. HTTP
+                // clients still receive the complete original stream and trailers.
+                if terminal && self.context.websocket {break;}
             }
             if !sse {
-                last=match serde_json::from_slice(&document) {
+                last=match parse_document(&document) {
                     Ok(value)=>value,
-                    Err(_) if status.is_success() && self.raw.method!=Method::DELETE=>{
+                    Err(_) if status.is_success() && self.method!=Method::DELETE=>{
                         // HTTP has already forwarded the original body. Record the
                         // protocol failure without replacing it or replaying work.
                         complete=true;
@@ -768,26 +993,43 @@ impl Delivery {
                     },
                     Err(_)=>Value::Null,
                 };
-                if status.is_success() && self.raw.method==Method::POST && self.raw.path=="responses" {
+                if status.is_success() && self.method==Method::POST && self.path=="responses" {
                     if let Err(error)=json_response_event_type(&last) {
                         complete=true;
                         return Err(error);
                     }
                 }
-                if status.is_success() && self.raw.method==Method::POST {
+                if status.is_success() && self.method==Method::POST {
+                    if self.path == "responses" && matches!(last["status"].as_str(),Some("queued"|"in_progress")) && last["error"].is_null() {
+                        self.binding.pending_request = Some(self.context.id);
+                    }
                     let accepted=matches!(last["status"].as_str(),Some("completed"|"incomplete")) || (last["object"]=="response.compaction" && last["error"].is_null());
-                    self.remember(&last,accepted).await?;
+                    terminal = accepted;
+                    self.remember(&last,accepted,&mut notice).await?;
                 }
-                if last["status"]=="failed" || last["error"].is_object() {event_error=Some(Error::new("UPSTREAM_REQUEST_FAILED","上游响应失败。"));}
+                if last["status"]=="failed" || last["error"].is_object() {event_error=Some(transport::response_error(status,&last));}
                 if last["status"]=="incomplete" {event_error=Some(Error::new("UPSTREAM_INCOMPLETE","上游响应未完成。"));}
             }
-            if status.is_success() && self.raw.method==Method::DELETE {
-                bindings::delete(&self.state.operations,&self.access,self.raw.path.trim_start_matches("responses/"))?;
+            if status.is_success() && self.method==Method::DELETE {
+                bindings::delete(&self.state.operations,&self.access,self.path.trim_start_matches("responses/"))?;
             }
             if aggregate {send(&tx,Ok(serde_json::to_vec(&last)?.into())).await?;}
             complete=!status.is_success() || !sse || terminal;
-            if !status.is_success(){return Err(transport::status_error(status));}
+            if !status.is_success(){return Err(transport::response_error(status,&last));}
             if sse && !terminal{return Err(Error::new("UPSTREAM_INVALID_RESPONSE","上游流未返回终态。"));}
+            if access_only {
+                // A standalone error envelope reports a failed lookup. A stored
+                // response.failed event instead describes the original generation.
+                if last["type"] == "error" || (last["status"].is_null() && last["error"].is_object()) {
+                    return Err(transport::response_error(status, &last));
+                }
+                if self.method == Method::GET && self.binding.pending_request.is_some() {
+                    bindings::reconcile_background(&self.state.operations, &self.access,
+                        self.path.trim_start_matches("responses/"), &self.binding, &last)?;
+                }
+                // The retrieved object's historical error is not an error of the lookup.
+                return Ok(());
+            }
             if let Some(error)=&event_error{return Err(error.clone());}
             Ok(())
         }.await;
@@ -796,7 +1038,23 @@ impl Delivery {
                 let _ = send(&tx, Err(error.clone())).await;
             }
         }
+        if access_only {
+            self.lease.retry_after = transport::retry_after(&self.transfer.headers);
+            let _ = self.lease.finish_response_access(result);
+            let _ = self
+                .state
+                .operations
+                .record_delivery(self.context.id, !tx.is_closed());
+            return;
+        }
         let mut summary = super::summary(&last, first);
+        if self.binding.pending_request.is_some()
+            && result.is_ok()
+            && let Some(status @ ("queued" | "in_progress")) = last["status"].as_str()
+        {
+            summary.outcome = status.to_owned();
+            summary.usage = None;
+        }
         summary.model_started_at = self.transfer.model_started_at;
         // A later delivery failure cannot overwrite an observed model terminal.
         let model_error = if terminal && status.is_success() {
@@ -823,49 +1081,97 @@ impl Delivery {
             model: Ok(summary),
             cleanup_error: None,
         };
-        let _ = self.lease.finish_execution(&outcome, response_error);
+        self.lease.retry_after = transport::retry_after(&self.transfer.headers);
+        let _ = self
+            .lease
+            .finish_observed(&outcome, response_error, notice.as_ref());
         let _ = self
             .state
             .operations
             .record_delivery(self.context.id, !tx.is_closed());
     }
-    async fn remember(&mut self, response: &Value, accepted: bool) -> Result<()> {
-        if self.raw.path == "responses" {
-            if let Some(id) = response["id"].as_str() {
-                bindings::save(&self.state.operations, &self.access, id, &self.binding)?;
-                if let Some(link) = &self.transfer.link {
-                    self.state
-                        .upstream_connections
-                        .remember(
-                            self.binding.account,
-                            &self.access,
-                            &self.binding.provider.id,
-                            id,
-                            link.clone(),
-                        )
-                        .await;
+    async fn remember(
+        &mut self,
+        response: &Value,
+        accepted: bool,
+        notice: &mut Option<Error>,
+    ) -> Result<()> {
+        let _slot = if accepted {
+            self.state
+                .responses
+                .publication_slot(self.encrypted_keys.len())
+                .await
+        } else {
+            None
+        };
+        if self.path == "responses"
+            && let Some(id) = response["id"].as_str()
+        {
+            match self.state.upstream_connections.remember(
+                &self.state.operations,
+                &self.access,
+                id,
+                &self.binding,
+                self.transfer.link.as_ref(),
+            ) {
+                Ok(()) => {}
+                // Keep an existing owner intact and never publish a socket for an
+                // unsaved id. The current caller still owns this generation.
+                Err(e)
+                    if matches!(
+                        e.code.as_str(),
+                        "RESPONSE_STORAGE"
+                            | "RESPONSE_STORAGE_FULL"
+                            | "RESPONSE_CHAIN_MISMATCH"
+                            | "RESPONSE_ID_UNSUPPORTED"
+                    ) =>
+                {
+                    notice.get_or_insert(e);
                 }
+                Err(e) => return Err(e),
             }
         }
-        crate::responses::remember_upstream_output(
+        let outcome = crate::responses::remember_upstream_output(
             &self.state.responses,
             &self.access,
             self.binding.account,
             &self.binding.model,
             &self.binding.provider,
             if accepted {
-                self.raw.value["input"]
-                    .as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[])
+                std::mem::take(&mut self.encrypted_keys)
             } else {
-                &[]
+                vec![]
             },
             response,
-        )
+        );
+        match outcome {
+            Err(e)
+                if matches!(
+                    e.code.as_str(),
+                    "RESPONSE_STORAGE" | "RESPONSE_STORAGE_FULL"
+                ) =>
+            {
+                // Access, route and encrypted-history conflicts must remain fatal.
+                self.state.operations.check_active_inference_route(
+                    self.lease.request_id(),
+                    self.binding.account,
+                    &self.access,
+                    &self.binding.provider,
+                    &self.binding.model,
+                )?;
+                notice.get_or_insert(e);
+                Ok(())
+            }
+            other => other,
+        }
     }
 }
-async fn send(tx: &mpsc::Sender<Result<Bytes>>, value: Result<Bytes>) -> Result<()> {
+
+fn trailer_error() -> Error {
+    Error::new("UPSTREAM_TRAILER_ERROR", "上游已返回终态，后续数据流异常。")
+}
+
+pub(crate) async fn send(tx: &mpsc::Sender<Result<Bytes>>, value: Result<Bytes>) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(5), tx.send(value))
         .await
         .map_err(|_| Error::new("STREAM_BACKPRESSURE", "客户端读取超时。"))?
@@ -903,5 +1209,81 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    fn configure_preview_routes(
+        ops: &crate::operations::Operations,
+    ) -> (uuid::Uuid, crate::provider::Provider) {
+        let direct = uuid::Uuid::new_v4();
+        let native = uuid::Uuid::new_v4();
+        ops.register_accounts(&[(direct, "direct".into()), (native, "native".into())])
+            .unwrap();
+        let p: crate::provider::Provider = serde_json::from_value(serde_json::json!({
+            "id":"test","model":"model","baseUrl":"http://127.0.0.1:9/v1","auth":"none",
+            "forwardHeaders":[],"requiredHeaders":[],"mcpServers":[]
+        }))
+        .unwrap();
+        let mut api = p.clone();
+        api.execution = crate::provider::Execution::ApiKey;
+        ops.set_inference_route(direct, ops.settings_revision(), Some(api))
+            .unwrap();
+        (native, p)
+    }
+
+    #[test]
+    fn direct_only_admission_skips_native_input_copy_but_mixed_groups_keep_matching() {
+        use crate::operations::{DEFAULT_GROUP, Operations};
+        let root = tempfile::tempdir().unwrap();
+        let ops = Operations::open(root.path()).unwrap();
+        let (native, p) = configure_preview_routes(&ops);
+        let body = serde_json::json!({"model":"model","input":"x".repeat(1024*1024)});
+        assert!(super::native_preview(&ops, DEFAULT_GROUP, &body).is_none());
+        ops.set_inference_route(native, ops.settings_revision(), Some(p))
+            .unwrap();
+        assert!(super::native_preview(&ops, DEFAULT_GROUP, &body).is_some());
+        assert!(super::native_preview(&ops, uuid::Uuid::new_v4(), &body).is_none());
+    }
+
+    // Run each path in its own test process to compare peak resident memory.
+    fn measure_preview(mixed: bool) {
+        use crate::operations::{DEFAULT_GROUP, Operations};
+        let root = tempfile::tempdir().unwrap();
+        let ops = Operations::open(root.path()).unwrap();
+        let (native, provider) = configure_preview_routes(&ops);
+        if mixed {
+            ops.set_inference_route(native, ops.settings_revision(), Some(provider))
+                .unwrap();
+        }
+        for mib in [1, 16, 64] {
+            // Supply the native defaults explicitly so both paths measure
+            // and charge the same serialized size.
+            let mut body =
+                serde_json::json!({"model":"model","input":"","tools":[],"tool_choice":"auto"});
+            let expected = crate::media::json_size(&body).unwrap() + mib * 1024 * 1024;
+            body["input"] = serde_json::Value::String("x".repeat(mib * 1024 * 1024));
+            let start = std::time::Instant::now();
+            let request = super::native_preview(&ops, DEFAULT_GROUP, &body);
+            let bytes = match &request {
+                Some(preview) => preview.body_bytes,
+                None => crate::media::json_size(&body).unwrap(),
+            };
+            let elapsed = start.elapsed();
+            assert_eq!(request.is_some(), mixed);
+            assert_eq!(bytes, expected);
+            eprintln!("mixed={mixed} input={mib}MiB bytes={bytes} preparation={elapsed:?}");
+            std::hint::black_box((&body, &request));
+        }
+    }
+
+    #[test]
+    #[ignore = "synthetic direct-only request preparation with up to 64 MiB of input"]
+    fn measure_direct_preview() {
+        measure_preview(false);
+    }
+
+    #[test]
+    #[ignore = "synthetic control with the same input and native continuation matching enabled"]
+    fn measure_mixed_preview() {
+        measure_preview(true);
     }
 }

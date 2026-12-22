@@ -6,7 +6,9 @@ pub(crate) mod identity;
 pub(crate) fn apply(request: &mut Request, headers: identity::Headers) {
     let identity = request.identity.resolve(headers);
     request.client_session = identity.own;
+    request.scoped_fork = identity.scoped_fork;
     request.reuse_allowed = identity.reusable;
+    request.identity_issue = identity.issue;
 }
 
 pub(crate) fn parent(
@@ -43,18 +45,26 @@ pub(crate) fn routing(
     let first = history
         .iter()
         .position(|item| item["type"] == "message" && item["role"] == "user")?;
-    crate::profiles::warm::digest(&serde_json::json!({
-        "kind":"native-prefix-v1", "settings":super::reuse::thread_settings(request).ok()?,
-        "prefix":&history[..=first],
-    }))
+    // Preserve the sorted JSON key order of the original routing digest.
+    #[derive(serde::Serialize)]
+    struct Prefix<'a> {
+        kind: &'static str,
+        prefix: &'a [Value],
+        settings: [u8; 32],
+    }
+    crate::profiles::warm::digest(&Prefix {
+        kind: "native-prefix-v1",
+        prefix: &history[..=first],
+        settings: super::reuse::thread_settings(request).ok()?,
+    })
     .ok()
 }
 
-fn digest(request: &Request, history: &[Value]) -> Option<[u8; 32]> {
+fn digest<'a>(request: &Request, history: impl IntoIterator<Item = &'a Value>) -> Option<[u8; 32]> {
     if request.compact || !request.tools.is_empty() {
         return None;
     }
-    let mut messages = Vec::with_capacity(history.len());
+    let mut messages = Vec::new();
     let mut assistant = false;
     for item in history {
         if item["type"] != "message" {
@@ -64,12 +74,17 @@ fn digest(request: &Request, history: &[Value]) -> Option<[u8; 32]> {
         if !matches!(role, "user" | "assistant" | "system" | "developer") {
             return None;
         }
-        let mut text = String::new();
+        let mut text = std::borrow::Cow::Borrowed("");
         for part in item["content"].as_array()? {
             if !matches!(part["type"].as_str(), Some("input_text" | "output_text")) {
                 return None;
             }
-            text.push_str(part["text"].as_str()?);
+            let part = part["text"].as_str()?;
+            if text.is_empty() {
+                text = std::borrow::Cow::Borrowed(part);
+            } else {
+                text.to_mut().push_str(part);
+            }
         }
         assistant |= role == "assistant" && !text.is_empty();
         messages.push((role, text));
@@ -110,14 +125,12 @@ pub(super) fn completed(
     }
     // Plain-text clients send public assistant text back, without opaque reasoning.
     // Re-submitted opaque items are handled by the response-chain binding first.
-    let mut all = history.to_vec();
-    all.extend(
-        output
+    digest(
+        request,
+        history
             .iter()
-            .filter(|item| item["type"] == "message")
-            .cloned(),
-    );
-    digest(request, &all)
+            .chain(output.iter().filter(|item| item["type"] == "message")),
+    )
 }
 
 #[cfg(test)]

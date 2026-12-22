@@ -73,6 +73,8 @@ async fn namespace_supplements_are_injected_once_per_native_thread() {
             };
             let directory = tempfile::tempdir().unwrap();
             let owner = crate::operations::ClientAccess {
+                group_models: vec![],
+                denied_models: vec![],
                 fast_mode: false,
                 key_id: uuid::Uuid::new_v4(),
                 group_id: uuid::Uuid::new_v4(),
@@ -151,10 +153,11 @@ async fn fork_thread_start_failure_preserves_safe_diagnostics_without_submitting
             let frame: Value = serde_json::from_str(&line).unwrap();
             methods.push(frame["method"].as_str().unwrap().to_owned());
             assert_eq!(frame["method"], "thread/start");
-            assert_eq!(
-                frame["params"]["dynamicTools"][0]["tools"][0]["name"],
-                "echo"
-            );
+            assert_eq!(frame["params"]["isolatedDynamicTools"], true);
+            let echo = &frame["params"]["dynamicTools"][0];
+            assert_eq!(echo["name"], "echo");
+            assert_eq!(echo["type"], "function");
+            assert_eq!(echo["inputSchema"]["type"], "object");
             let reply = json!({"id":frame["id"],"error":{
                 "code":-32600,
                 "message":"dynamic tool input schema is not supported for secret: private prompt",
@@ -393,6 +396,8 @@ async fn terminal_delivery_backpressure_keeps_usage_and_releases_tool_waits() {
         };
         let directory = tempfile::tempdir().unwrap();
         let owner = crate::operations::ClientAccess {
+            group_models: vec![],
+            denied_models: vec![],
             fast_mode: false,
             key_id: uuid::Uuid::new_v4(),
             group_id: uuid::Uuid::new_v4(),
@@ -612,6 +617,8 @@ async fn unusable_tool_output_is_interrupted_instead_of_parked() {
         };
         let directory = tempfile::tempdir().unwrap();
         let owner = crate::operations::ClientAccess {
+            group_models: vec![],
+            denied_models: vec![],
             fast_mode: false,
             key_id: uuid::Uuid::new_v4(),
             group_id: uuid::Uuid::new_v4(),

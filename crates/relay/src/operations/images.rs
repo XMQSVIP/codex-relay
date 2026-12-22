@@ -2,11 +2,11 @@
 use super::{ClientAccess, Lease, Operations, storage};
 use crate::{
     error::{Error, Result},
-    execution::RequestContext,
+    execution::{RequestContext, cancelled, failure_stage},
     images::ImageResponse,
 };
 use rusqlite::params;
-use serde_json::json;
+use serde_json::{Value, json};
 
 impl Operations {
     pub(crate) fn record_client_rejection(
@@ -31,16 +31,38 @@ impl Operations {
     }
 }
 impl Lease {
-    pub(crate) fn finish_image(mut self, result: &Result<ImageResponse>) -> Result<()> {
+    pub(crate) fn finish_image(
+        mut self,
+        result: &Result<ImageResponse>,
+        completed_usage: Option<&Value>,
+    ) -> Result<()> {
         let error = match result {
             Ok(response) => response.error(),
             Err(error) => Some(error.clone()),
         };
-        let usage = result
+        self.retry_after = result
             .as_ref()
             .ok()
-            .filter(|response| response.status.is_success())
-            .map(|r| &r.value["usage"]);
+            .and_then(|response| crate::upstream::retry_after(&response.headers));
+        let (status, outcome, stage, usage) = match error.as_ref() {
+            Some(e) if cancelled(&e.code) => (
+                "cancelled",
+                if completed_usage.is_some() {
+                    "completed"
+                } else {
+                    "cancelled"
+                },
+                Some(failure_stage(&e.code)),
+                completed_usage,
+            ),
+            Some(_) => ("failed", "failed", Some("image_http"), None),
+            None => (
+                "succeeded",
+                "completed",
+                None,
+                result.as_ref().ok().map(|r| &r.value["usage"]),
+            ),
+        };
         let count = |name: &str| {
             usage
                 .and_then(|u| u[name].as_u64())
@@ -49,22 +71,12 @@ impl Lease {
         {
             let mut inner = self.owner.inner.lock().unwrap();
             let saved = inner.db.execute("UPDATE requests SET input_tokens=?2,output_tokens=?3,model_outcome=?4,failure_stage=?5,delivery_status='terminal_pending' WHERE id=?1",
-                params![self.id.to_string(),count("input_tokens"),count("output_tokens"),if error.is_some(){"failed"}else{"completed"},error.as_ref().map(|_| "image_http")]);
+                params![self.id.to_string(),count("input_tokens"),count("output_tokens"),outcome,stage]);
             if saved.is_err() {
                 inner.storage_healthy = false;
             }
             saved.map_err(storage)?;
         }
-        let status = if error
-            .as_ref()
-            .is_some_and(|e| crate::execution::cancelled(&e.code))
-        {
-            "cancelled"
-        } else if error.is_some() {
-            "failed"
-        } else {
-            "succeeded"
-        };
         self.settle(status, error.as_ref().map(|e| e.code.as_str()))?;
         if let Some(error) = error {
             let (status, body) = match result {

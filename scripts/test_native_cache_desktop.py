@@ -3,7 +3,9 @@
 Called by test_account_concurrency.py --desktop-cache-only. All homes, keys,
 messages and upstreams are isolated fixtures; no real model is contacted.
 """
+import base64
 import json
+import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 import time
@@ -12,6 +14,112 @@ import urllib.request
 
 from probe_native_output_limit import INSTALL, Native
 from native_cache_audit_cases import FALLBACK_CASES, TOOL_CASES
+
+
+def audio_fixture(recording):
+    with wave.open(str(recording), "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", "NONE"))
+        wav.writeframes(b"\0\0" * 8000)
+    return "data:audio/wav;base64," + base64.b64encode(recording.read_bytes()).decode()
+
+
+def check_mapped_media(work, group, key, request, model_wire):
+    source, target = "gpt-6.3-astra", "gpt-6.1-sol"
+    restricted = request("/api/api-keys", {"name": "only-source", "groupId": group, "models": [source]})["secret"]
+
+    def catalog(token):
+        return {m["id"]: m.get("input_modalities", []) for m in request("/v1/models", key=token)["data"]}
+
+    def mappings(rules):
+        request("/api/settings/model-mappings", {"revision": request("/api/operations")["revision"], "modelMappings": rules})
+
+    def send(token, content):
+        return request("/v1/responses", {"model": source, "input": content}, token)
+
+    assert "audio" in catalog(restricted)[source]
+    assert "audio" not in catalog(key)[target]
+    audio = audio_fixture(work / "mapped.wav")
+    prompt = [{"role": "user", "content": [{"type": "input_text", "text": "concurrency-desktop"},
+                                            {"type": "input_audio", "audio_url": audio}]}]
+    mappings([{"source": source, "target": target}])
+    mapped = catalog(key)
+    assert mapped[source] == mapped[target] and "audio" not in mapped[source]
+    assert source not in catalog(restricted)
+    for token, content, status, code in [(restricted, "concurrency-desktop", 403, "MODEL_NOT_ALLOWED"),
+                                         (key, prompt, 400, "INVALID_INPUT")]:
+        try:
+            send(token, content)
+        except urllib.error.HTTPError as error:
+            assert error.code == status and json.load(error)["error"]["code"] == code
+        else:
+            raise AssertionError("forbidden or unsupported mapped request succeeded")
+        assert not model_wire, "rejected requests must not reach the model"
+    assert send(key, "concurrency-desktop")["status"] == "completed"
+    mappings([])
+    assert send(restricted, prompt)["status"] == "completed"
+    assert [entry["body"]["model"] for entry in model_wire] == [target, source]
+    assert audio in json.dumps(model_wire[1]["body"]["input"])
+    return {"mapped_modalities": mapped[source], "unauthorized_blocked": True, "unsupported_audio_blocked": True,
+            "unmapped_audio_preserved": True}
+
+
+def strip_fork_identity(body, headers):
+    # Simulate codex-proxy-rs cross-account cleanup on an actual client request.
+    metadata = body["client_metadata"]
+    field = "x-codex-turn-metadata"
+    turn = json.loads(metadata[field])
+    if "forked_from_thread_id" not in turn:
+        return
+    assert turn["thread_id"] == metadata["thread_id"] == body["prompt_cache_key"]
+    assert turn["session_id"] == metadata["session_id"]
+    for obj in (body, metadata, turn):
+        for name in ("thread_id", "session_id", "window_id", "codexWindowId", "x-codex-window-id"):
+            obj.pop(name, None)
+    metadata[field] = json.dumps(turn)
+    for name in list(headers):
+        if name.lower().replace("_", "-") in ("thread-id", "session-id", "x-codex-window-id"):
+            del headers[name]
+        elif name.lower() == field:
+            headers[name] = metadata[field]
+
+
+def check_scoped_forks(native, parent, work, ingress, model_wire):
+    from probe_native_context_management import finish_turn
+
+    def send(thread, text):
+        result = native.call("turn/start", {"threadId": thread, "effort": "xhigh", "input": [
+            {"type": "text", "text": "concurrency-desktop " + text, "text_elements": []}]})
+        assert "result" in result, result
+        finish_turn(native, thread)
+
+    send(parent, "shared")
+    children = []
+    for _ in range(2):
+        fork = native.call("thread/fork", {"threadId": parent, "excludeTurns": True, "ephemeral": False})
+        children.append(fork["result"]["thread"]["id"])
+    for suffix in ("first", "next"):
+        for index, child in enumerate(children):
+            send(child, f"sibling-{index}-{suffix}")
+    events = [json.loads(line) for line in (work / "gateway.log").read_text(encoding="utf-8").splitlines()
+              if '"event":"request_preflight"' in line]
+    reused = [event["reusedNativeThread"] for event in events]
+    assert len(ingress) == len(model_wire) == len(events) == 5
+    assert all(event.get("nativeIdentitySource") == "scoped_fork" for event in events[1:]), [
+        event.get("nativeIdentityIssue") for event in events]
+    assert reused == [False, False, False, True, True], reused
+    keys = [entry["body"]["prompt_cache_key"] for entry in model_wire]
+    assert len(set(keys[:3])) == 3 and keys[1:3] == keys[3:]
+    assert set(keys).isdisjoint(entry["body"]["prompt_cache_key"] for entry in ingress)
+    for i, entry in enumerate(model_wire[3:]):
+        prefix = model_wire[i + 1]["body"]["input"]
+        assert entry["body"]["input"][:len(prefix)] == prefix
+        history = json.dumps(entry["body"]["input"])
+        assert f"sibling-{i}-first" in history and f"sibling-{i}-next" in history
+        assert f"sibling-{1-i}-" not in history
+    evidence = {"case": "scoped_fork", "model_requests": len(model_wire), "reused_threads": reused,
+                "isolated_siblings": True}
+    (work / "desktop-result.json").write_text(json.dumps(evidence), encoding="utf-8")
+    return evidence
 
 
 def check_desktop(work, base, key, request, model_wire, first_reasoning=False, case="text"):
@@ -30,6 +138,18 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
             body = json.loads(data)
             # Controlled wire variants prove native-equivalent settings also
             # match. Response/history cases use the unmodified official client.
+            if case in ("repeated_catalog", "repeated_tool_catalog"):
+                # A client can repeat its full catalog between turns or in front of
+                # a pending tool result. Keep past repetitions in the next request.
+                catalog = body["input"][0]
+                assert catalog["type"] == "additional_tools"
+                expanded = []
+                for index, item in enumerate(body["input"]):
+                    if item.get("role") == "assistant" or item["type"] == "function_call":
+                        expanded.extend([item, {**catalog, "id": f"catalog_{index}"}])
+                    else:
+                        expanded.append(item)
+                body["input"] = expanded
             if case in ("parallel", "serial_violation"):
                 # The installed client may default to false. Send the same two
                 # model calls with each policy and verify both outcomes.
@@ -83,9 +203,11 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
                         turn_metadata.pop(field, None)
                     turn_metadata["subagent_kind"] = "thread_spawn"
                     metadata["x-codex-turn-metadata"] = json.dumps(turn_metadata)
-            data = json.dumps(body).encode()
             headers = {name: value for name, value in self.headers.items()
                        if name.lower() not in ("authorization", "host", "content-length", "connection")}
+            if case == "scoped_fork":
+                strip_fork_identity(body, headers)
+            data = json.dumps(body).encode()
             if case == "identity_header_rotation":
                 headers = {name: value for name, value in headers.items()
                            if name.lower() not in ("session-id", "session_id")}
@@ -112,6 +234,10 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
     threading.Thread(target=proxy.serve_forever, daemon=True).start()
     root = work / "desktop-client"
     root.mkdir()
+    if case == "media":
+        recording = root / "attachment.wav"
+        audio_url = audio_fixture(recording)
+
     class Client(Native):
         def receive(self, timeout=30):
             message = self.messages.get(timeout=timeout)
@@ -120,10 +246,14 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
             if "id" in message and "method" in message:
                 assert message["method"] == "item/tool/call" and case in TOOL_CASES, message
                 assert message["params"]["tool"] == "unused_fixture_tool", message
+                if case == "namespace":
+                    assert message["params"]["namespace"] == "audit_ns", message
                 callbacks.append(message["params"]["callId"])
                 content = [{"type": "inputText", "text": "Error: synthetic tool result" if case == "error_result" else "Synthetic tool result"}]
-                if case == "image_result":
+                if case in ("image_result", "media"):
                     content.append({"type": "inputImage", "imageUrl": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFUlEQVR4nGNgYPhPIhrVMKph2GoAAJLb/wFh5Z4RAAAAAElFTkSuQmCC"})
+                if case == "media":
+                    content.append({"type": "inputAudio", "audioUrl": audio_url})
                 self.send({"id": message["id"], "result": {"contentItems": content, "success": True}})
             return message
 
@@ -137,16 +267,20 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
                   "inputSchema": {"type": "object", "properties": {"case": {"type": "string"}}}}]
         if case == "namespace":
             tools = [{"type": "namespace", "name": "audit_ns", "description": "Synthetic namespace", "tools": [{"type": "function", **tools[0]}]}]
-        model = "gpt-6.3-astra" if case == "persistent" else "gpt-6.1-sol"
+        model = "gpt-6.3-astra" if case in ("persistent", "media") else "gpt-6.1-sol"
         started = native.call("thread/start", {"model": model, "modelProvider": "synthetic",
-            "cwd": str(native.cwd), "ephemeral": True, "approvalPolicy": "never", "sandbox": "read-only",
+            "cwd": str(native.cwd), "ephemeral": case != "scoped_fork", "approvalPolicy": "never", "sandbox": "read-only",
             "baseInstructions": "Answer the synthetic fixture without using tools.", "developerInstructions": "",
             "dynamicTools": tools,
             "config": {"features.code_mode": {"direct_only_tool_namespaces": ["functions", "audit_ns"]}} if case in TOOL_CASES - {"custom"} else {},
             "environments": [], "runtimeWorkspaceRoots": [], "selectedCapabilityRoots": []})
         assert "result" in started, started
         thread = started["result"]["thread"]["id"]
-        for index in range(3):
+        if case == "scoped_fork":
+            return check_scoped_forks(native, thread, work, ingress, model_wire)
+        turns = 10 if case == "long_text" else 3
+        prompts = []
+        for index in range(turns):
             overrides = {"effort": ["low", "high", "low"][index]} if case in {"turn_effort", "tool_turn_settings"} else {"effort": "low"}
             if case == "persistent":
                 overrides["effort"] = "persistent"
@@ -154,8 +288,14 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
                 overrides["model"] = ["gpt-6.1-sol", "gpt-6-luna", "gpt-6.1-sol"][index]
             if case in {"turn_tier", "tool_turn_settings"}:
                 overrides["serviceTierForTurn"] = ["priority", "default", "priority"][index]
-            turn = native.call("turn/start", {"threadId": thread, **overrides, "input": [
-                {"type": "text", "text": "concurrency-desktop", "text_elements": []}]})
+            prompt = "concurrency-desktop"
+            if case == "long_text":
+                prompt += f" chapter-{index:02d} " + ("The quick brown fox jumps over the lazy dog. " * 160) + f"end-{index:02d}"
+                prompts.append(prompt)
+            parts = [{"type": "text", "text": prompt, "text_elements": []}]
+            if case == "media" and index == 0:
+                parts.append({"type": "localAudio", "path": str(recording)})
+            turn = native.call("turn/start", {"threadId": thread, **overrides, "input": parts})
             assert "result" in turn, turn
             deadline = time.monotonic() + 90
             while time.monotonic() < deadline:
@@ -191,8 +331,40 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
                     "reused_threads": [event["reusedNativeThread"] for event in preflights]}
         (work / "desktop-result.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")
         print(json.dumps(evidence), flush=True)
-        expected_calls = 4 if case in TOOL_CASES else 3
+        expected_calls = 4 if case in TOOL_CASES else turns
         assert len(ingress) == len(model_wire) == len(records) == expected_calls, evidence
+        if case == "long_text":
+            for index, wire in enumerate(model_wire):
+                items = wire["body"]["input"]
+                user_texts = [part["text"] for item in items if item.get("role") == "user"
+                              for part in item["content"] if part.get("type") == "input_text"
+                              and "chapter-" in part["text"]]
+                assert user_texts == prompts[:index + 1], f"lost, reordered or repeated text at turn {index + 1}"
+                assert sum(item.get("role") == "assistant" for item in items) == index
+            evidence.update(exact_user_history=True, text_characters=sum(map(len, prompts)))
+        if case in ("repeated_catalog", "repeated_tool_catalog"):
+            assert sum(item["type"] == "additional_tools" for item in ingress[-1]["body"]["input"]) >= 3
+            counts = [sum(item["type"] == "additional_tools" for item in wire["body"]["input"])
+                      for wire in model_wire]
+            assert counts == [1] * expected_calls, counts
+            if case == "repeated_tool_catalog":
+                assert preflights[1]["nativeReuseReason"] == "reused_tool"
+            evidence.update(single_tool_catalog=True)
+        if case in ("text", "long_text", "media", "namespace", "custom", "function", "parallel"):
+            for client, server in zip(ingress, model_wire):
+                counts = []
+                for body in (client["body"], server["body"]):
+                    catalogs = [item for item in body["input"] if item["type"] == "additional_tools"]
+                    assert len(catalogs) == 1, "expected one desktop tool catalog"
+                    members = [tool for group in catalogs[0]["tools"] for tool in group["tools"]]
+                    counts.append(len(members))
+                    if case == "media":
+                        assert sum(tool["name"] == "unused_fixture_tool" for tool in members) == 1
+                    environments = [part for item in body["input"] if item.get("role") == "user"
+                                    for part in item["content"] if "<environment_context>" in part.get("text", "")]
+                    assert len(environments) == 1, "expected one desktop environment"
+                assert counts[0] == counts[1] > 0, counts
+            evidence.update(single_tool_catalog=True, single_environment=True)
         if case == "compact_replay":
             assert [event["nativeReuseReason"] for event in preflights] == [
                 "no_candidate", "reused_tool", "reused_thread", "reused_thread"]
@@ -237,6 +409,22 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
             assert "Synthetic tool result" in json.dumps(results) or "Error: synthetic tool result" in json.dumps(results)
             if case == "image_result":
                 assert any(part["type"] == "input_image" for item in results for part in item["output"])
+            if case == "media":
+                for index, (client, server) in enumerate(zip(ingress, model_wire)):
+                    for body in (client["body"], server["body"]):
+                        assert body["model"] == model
+                        attachments = [part for item in body["input"] if item.get("role") == "user"
+                                       for part in item["content"] if part["type"] == "input_audio"]
+                        assert attachments == [{"type": "input_audio", "audio_url": audio_url}]
+                    if index:
+                        def media_result(body):
+                            return next(item["output"] for item in body["input"]
+                                        if item["type"] == "function_call_output" and item["call_id"] == "audit-call")
+                        received = media_result(server["body"])
+                        assert received == media_result(client["body"])
+                        assert [part["type"] for part in received] == ["input_text", "input_image", "input_audio"]
+                        assert received[-1]["audio_url"] == audio_url
+                evidence.update(attachment_preserved=True, video_tool_media_preserved=True)
             if case == "error_result":
                 assert results[0]["output"] == "Error: synthetic tool result"
         if first_reasoning:
@@ -247,11 +435,14 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
             assert "content" not in original and "content" in replay and replay["content"] is None
             assert original["encrypted_content"] == replay["encrypted_content"] == "synthetic-reasoning-state"
         metadata = [json.loads(entry["body"]["client_metadata"]["x-codex-turn-metadata"]) for entry in ingress]
-        assert len({entry["root_turn_id"] for entry in metadata}) == 3, "native client must vary its turn identity"
+        assert len({entry["root_turn_id"] for entry in metadata}) == turns, "native client must vary its turn identity"
         assert len({entry["body"]["prompt_cache_key"] for entry in ingress}) == 1
-        for row, wire in zip(records, model_wire):
+        for client, row, wire in zip(ingress, records, model_wire):
             cached = 8 if any(item["type"] == "function_call_output" for item in wire["body"]["input"]) else 0
             assert (row["inputTokens"], row["outputTokens"], row["cachedInputTokens"]) == (10, 2, cached)
+            events = [json.loads(line[6:]) for line in client["response"].splitlines() if line.startswith("data: {")]
+            usage = next(event["response"]["usage"] for event in events if event["type"] == "response.completed")
+            assert usage["input_tokens_details"] == {"cached_tokens": cached, "cache_write_tokens": 1}, usage
         if case in ("identity_conflict", "identity_anonymous_child"):
             assert evidence["reused_threads"] == [False] * expected_calls, evidence
             assert len({row["nativeThreadId"] for row in records}) == expected_calls, evidence

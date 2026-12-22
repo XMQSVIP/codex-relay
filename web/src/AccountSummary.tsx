@@ -1,4 +1,4 @@
-import { ArrowRight } from 'lucide-react';
+import { ArrowRight, CircleAlert, Info, TriangleAlert } from 'lucide-react';
 import type { Account, AccountPolicy, AccountOverview, Group } from './api';
 import { accountStatus, type AccountStatus } from './accountStatus';
 import { nativeAuthLabel } from './nativeAuth';
@@ -38,12 +38,16 @@ export const accountSettingsUrl = (account: Account, section?: string) => {
   return `?${params}`;
 };
 
-export function loginStatus(account: Account, policy?: AccountPolicy): Status {
+export function loginStatus(
+  account: Account,
+  policy?: AccountPolicy,
+  access?: AccountStatus,
+): Status {
   if (account.source === 'api-key')
     return {
       label: 'API Key',
       detail: account.upstream?.baseUrl ?? '直接连接上游',
-      tone: 'success',
+      tone: access?.tone === 'critical' ? 'neutral' : 'success',
     };
   if (account.source === 'native-config')
     return {
@@ -53,6 +57,8 @@ export function loginStatus(account: Account, policy?: AccountPolicy): Status {
     };
   if (account.source === 'shared-desktop')
     return { label: '桌面登录', detail: '仅用于本机调试', tone: 'neutral' };
+  if (access?.tone === 'critical')
+    return { label: '登录待确认', detail: access.detail, tone: 'neutral' };
   if (account.account)
     return { label: '已登录', detail: account.account.email ?? '独立账户已登录', tone: 'success' };
   if (account.credentialSource)
@@ -94,10 +100,22 @@ function runtimeStatus(account: Account, policy?: AccountPolicy): Status {
     : { label: '未启动', detail: '启用账户后自动启动一个实例', tone: 'neutral' };
 }
 
-export function StatusBadge({ status }: { status: Status }) {
+export function StatusBadge({ status, ariaLabel }: { status: Status; ariaLabel?: string }) {
+  const Icon =
+    status.tone === 'critical'
+      ? CircleAlert
+      : status.tone === 'temporary'
+        ? TriangleAlert
+        : status.tone === 'caution'
+          ? Info
+          : null;
   return (
-    <span className={`badge ${status.tone}`}>
-      <span className="status-dot" aria-hidden="true" />
+    <span className={`badge ${status.tone}`} aria-label={ariaLabel} title={status.detail}>
+      {Icon ? (
+        <Icon size={14} aria-hidden="true" />
+      ) : (
+        <span className="status-dot" aria-hidden="true" />
+      )}
       {status.label}
     </span>
   );
@@ -112,9 +130,9 @@ export function AccountSummary({
   policy?: AccountPolicy;
   group?: Group;
 }) {
-  const login = loginStatus(account, policy);
-  const runtime = runtimeStatus(account, policy);
   const access = accountStatus(account, policy, group);
+  const login = loginStatus(account, policy, access);
+  const runtime = runtimeStatus(account, policy);
   if (account.source === 'native-config')
     return (
       <div className="native-status-strip" aria-label="账户状态">

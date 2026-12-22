@@ -354,10 +354,7 @@ pub(crate) async fn provider_with_config(
     model: Option<&str>,
     identity: &Identity,
 ) -> Result<(Provider, Value)> {
-    let config = backend
-        .rpc
-        .request("config/read", json!({"cwd":cwd,"includeLayers":false}))
-        .await?;
+    let config = backend.rpc.provider_config(cwd).await?;
     if config["config"]["model_provider"]
         .as_str()
         .is_some_and(|p| p != "openai")
@@ -408,12 +405,7 @@ pub(crate) async fn provider_with_config(
             })?
             .to_owned()
     };
-    if model.is_empty()
-        || model.len() > 128
-        || !model
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
-    {
+    if !crate::provider::valid_model_id(&model) {
         return Err(Error::new("INVALID_INPUT", "模型 ID 格式无效。"));
     }
     Ok((

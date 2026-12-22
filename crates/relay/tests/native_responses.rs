@@ -43,7 +43,11 @@ async fn model(
         return StatusCode::FORBIDDEN.into_response();
     }
     s.verified.fetch_add(1, Ordering::SeqCst);
-    assert!(headers["user-agent"].to_str().unwrap().contains("codex"));
+    let user_agent = headers["user-agent"].to_str().unwrap();
+    assert!(
+        user_agent.to_ascii_lowercase().contains("codex"),
+        "{user_agent}"
+    );
     assert_eq!(headers["authorization"], "Bearer SYNTHETIC_NATIVE_ONLY");
     let value: Value = serde_json::from_slice(&body).unwrap();
     let n = s.count.fetch_add(1, Ordering::SeqCst);
@@ -62,19 +66,21 @@ async fn model(
     } else if n == 9 {
         json!({"type":"function_call","id":"fc_search","call_id":"find_tools","name":"__relay_tool_search","arguments":"{\"query\":\"echo\"}"})
     } else if n == 7 || n == 13 {
-        let namespace = value["input"]
+        let catalogs: Vec<_> = value["input"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|item| item["type"] == "additional_tools")
-            .flat_map(|item| item["tools"].as_array().unwrap())
-            .find(|tool| {
-                tool["name"]
-                    .as_str()
-                    .is_some_and(|s| s.starts_with("relay_"))
-            })
-            .expect("reserved namespace must be escaped for native registration")["name"]
-            .clone();
+            .collect();
+        assert_eq!(catalogs.len(), 1);
+        let group = &catalogs[0]["tools"][0];
+        assert_eq!(group["name"], "functions");
+        assert_eq!(group["tools"][0]["name"], "exec");
+        assert_eq!(
+            group["tools"][0]["parameters"]["required"],
+            json!(["input"])
+        );
+        let namespace = group["name"].clone();
         if n == 13 {
             json!({"type":"custom_tool_call","id":"native_custom","call_id":"native_image_call","namespace":namespace,"name":"exec","input":"const image = await tools.image_gen__imagegen({prompt: \"blue whale\"});\ngeneratedImage(image);\n"})
         } else {

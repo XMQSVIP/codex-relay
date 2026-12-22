@@ -27,6 +27,10 @@
   flex-wrap: wrap;
   margin: 20px 0 14px;
 }
+.key-usage-dialog .key-usage-login-help {
+  margin: 0 0 14px;
+  line-height: 1.6;
+}
 .key-usage-preview {
   border: 1px solid var(--line);
   border-radius: 6px;

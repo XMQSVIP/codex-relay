@@ -255,6 +255,18 @@ async fn response_retrieval_preserves_queries_and_safe_headers_without_changing_
         .await;
     assert_eq!(deleted.status(), StatusCode::NOT_FOUND);
     assert_eq!(f.upstream.retrievals.lock().unwrap().len(), 2);
+    let stats = f.state.operations.statistics(Default::default()).unwrap();
+    assert_eq!(stats["summary"]["inferenceRequests"], 1);
+    assert_eq!(stats["summary"]["totalTokens"], 6);
+    let lookup = stats["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["action"] == "responses.retrieve")
+        .unwrap();
+    assert_eq!(lookup["upstreamTransport"], "sse");
+    assert_eq!(lookup["clientTransport"], "sse");
+    assert!(lookup["inputTokens"].is_null());
 }
 
 #[tokio::test]
@@ -467,4 +479,163 @@ async fn encrypted_history_retains_account_binding_until_configuration_changes()
     let (s, _) = f.json("/v1/responses", continuation).await;
     assert_eq!(s, StatusCode::CONFLICT);
     assert_eq!(f.upstream.calls.lock().unwrap().len(), calls);
+}
+
+async fn read_saved(f: &Fixture, method: &str, id: &str) -> Value {
+    let response = f
+        .request(
+            method,
+            &format!("/v1/responses/{id}"),
+            Body::empty(),
+            "application/json",
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn repeated_retrieval_and_delete_have_separate_journal_rows_and_no_model_usage() {
+    let f = Fixture::new("http-sse").await;
+    let (status, v) = f
+        .json(
+            "/v1/responses",
+            json!({"model":"test-model","input":"hello","store":true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let id = v["id"].as_str().unwrap();
+    let ops = &f.state.operations;
+    let key = ops.authenticate_api_key(&f.key).unwrap();
+    *f.upstream.response_override.lock().unwrap() = Some(v.to_string());
+    for method in ["GET", "GET", "DELETE"] {
+        assert_eq!(read_saved(&f, method, id).await, v);
+    }
+    let stats = ops.statistics(StatsQuery::default()).unwrap();
+    assert_eq!(stats["summary"]["inferenceRequests"], 1);
+    assert_eq!(stats["summary"]["totalTokens"], 6);
+    assert_eq!(stats["modelUsage"][0]["requestCount"], 1);
+    let usage = ops.client_usage(&key).unwrap();
+    assert_eq!(usage["summary"]["inputTokens"], 4);
+    assert_eq!(usage["summary"]["outputTokens"], 2);
+    let reads = ops
+        .statistics(StatsQuery {
+            kind: Some("response_access".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(reads["summary"]["total"], 3);
+    assert!(
+        reads["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["modelOutcome"].is_null() && r["inputTokens"].is_null())
+    );
+    assert_eq!(ops.snapshot()["active"], 0);
+}
+
+#[tokio::test]
+async fn background_terminal_updates_only_the_original_once_without_cooling_on_historical_errors() {
+    for (initial, terminal) in [("queued", "completed"), ("in_progress", "failed")] {
+        let f = Fixture::new("http-sse").await;
+        let ops = &f.state.operations;
+        let respond =
+            |v: Value| *f.upstream.response_override.lock().unwrap() = Some(v.to_string());
+        respond(json!({"id":"resp_job","object":"response","status":initial,"output":[]}));
+        let (status, v) = f
+            .json(
+                "/v1/responses",
+                json!({"model":"test-model","input":"queued","background":true}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let stats = || {
+            ops.statistics(StatsQuery {
+                kind: Some("inference".into()),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let before = stats();
+        assert_eq!(before["records"][0]["modelOutcome"], initial);
+        assert_eq!(before["summary"]["inferenceSucceeded"], 0);
+        assert_eq!(before["summary"]["inferenceFailed"], 0);
+        respond(
+            json!({"id":"wrong_id","status":"completed","usage":{"input_tokens":6,"output_tokens":2,"total_tokens":8}}),
+        );
+        read_saved(&f, "GET", "resp_job").await;
+        assert_eq!(stats()["records"][0]["modelOutcome"], initial);
+        let mut result = json!({"id":"resp_job","object":"response","status":terminal,"usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6}});
+        if terminal == "failed" {
+            result["error"] = json!({"code":"rate_limit_exceeded"});
+        }
+        if terminal == "completed" {
+            respond(json!({"id":"resp_job","status":"completed"}));
+            read_saved(&f, "GET", "resp_job").await;
+            let no_usage = stats();
+            assert_eq!(no_usage["summary"]["inferenceSucceeded"], 1);
+            assert!(no_usage["summary"]["totalTokens"].is_null());
+            respond(
+                json!({"id":"resp_job","status":"failed","error":{"code":"rate_limit_exceeded"}}),
+            );
+            read_saved(&f, "GET", "resp_job").await;
+            assert_eq!(stats()["records"][0]["modelOutcome"], "completed");
+        }
+        respond(result);
+        tokio::join!(
+            read_saved(&f, "GET", "resp_job"),
+            read_saved(&f, "GET", "resp_job")
+        );
+        respond(
+            json!({"id":"resp_job","status":"completed","usage":{"input_tokens":9,"output_tokens":2,"total_tokens":11}}),
+        );
+        read_saved(&f, "GET", "resp_job").await;
+        let after = stats();
+        assert_eq!(after["summary"]["total"], 1);
+        assert_eq!(after["summary"]["totalTokens"], 6);
+        assert_eq!(after["records"][0]["modelOutcome"], terminal);
+        assert_eq!(after["records"][0]["id"], before["records"][0]["id"]);
+        assert_eq!(
+            after["summary"]["inferenceSucceeded"],
+            u32::from(terminal == "completed")
+        );
+        assert_eq!(
+            ops.snapshot()["accounts"][0]["health"]["state"],
+            "available"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_rate_limit_on_lookup_is_current_and_cools_the_account() {
+    let f = Fixture::new("http-sse").await;
+    let (status, v) = f
+        .json(
+            "/v1/responses",
+            json!({"model":"test-model","input":"hello","store":true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    f.upstream.limit_lookups.store(true, Ordering::SeqCst);
+    let response = f
+        .request(
+            "GET",
+            &format!("/v1/responses/{}", v["id"].as_str().unwrap()),
+            Body::empty(),
+            "application/json",
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    to_bytes(response.into_body(), 4096).await.unwrap();
+    let ops = &f.state.operations;
+    let stats = ops
+        .statistics(StatsQuery {
+            kind: Some("response_access".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(stats["records"][0]["errorCode"], "UPSTREAM_RATE_LIMITED");
+    assert_eq!(stats["summary"]["inferenceRequests"], 0);
+    assert_eq!(ops.snapshot()["accounts"][0]["health"]["state"], "cooling");
 }

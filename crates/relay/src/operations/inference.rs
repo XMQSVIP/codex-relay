@@ -26,6 +26,22 @@ impl Operations {
             })
     }
 
+    // Include disabled native routes: they can be enabled while a waiter is queued.
+    pub(crate) fn has_native_routes(&self, group: Uuid) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .settings
+            .accounts
+            .iter()
+            .any(|a| {
+                a.belongs_to(group)
+                    && a.route
+                        .as_ref()
+                        .is_some_and(|p| p.execution == crate::provider::Execution::Native)
+            })
+    }
+
     // Model discovery only needs authorized endpoints and their last catalog check.
     pub(crate) fn catalog_candidates(&self, group: Uuid) -> Vec<(Uuid, String, u64)> {
         let inner = self.inner.lock().unwrap();
@@ -196,12 +212,7 @@ impl Operations {
         {
             return Err(Error::new("API_KEY_GROUP_DISABLED", "授权分组不可用。"));
         }
-        if model.is_empty()
-            || model.len() > 128
-            || !model
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
-        {
+        if !crate::provider::valid_model_id(model) {
             return Err(Error::new("INVALID_INPUT", "模型 ID 格式无效。"));
         }
         let candidates: Vec<_> = inner
@@ -246,8 +257,107 @@ impl Operations {
     ) -> Result<()> {
         let inner = self.inner.lock().unwrap();
         super::api_keys::validate_access(&inner, access)?;
-        Self::check_route(&inner, account, access, provider, model)
+        Self::check_route(&inner, account, access, provider, model, None)
     }
+
+    // Membership is fixed at admission, including for waiters promoted by the queue.
+    // An active request never grants its former membership to another call.
+    pub(crate) fn check_active_inference_route(
+        &self,
+        request: Uuid,
+        account: Uuid,
+        access: &ClientAccess,
+        provider: &Provider,
+        model: &str,
+    ) -> Result<()> {
+        let inner = self.inner.lock().unwrap();
+        super::api_keys::validate_access(&inner, access)?;
+        Self::check_route(&inner, account, access, provider, model, Some(request))
+    }
+
+    // A steer can be queued before selection. Check again when the worker sends it.
+    pub(crate) fn check_steering_access(
+        &self,
+        access: &ClientAccess,
+        account: Option<Uuid>,
+    ) -> Result<()> {
+        let inner = self.inner.lock().unwrap();
+        super::api_keys::validate_access(&inner, access)?;
+        if let Some(account) = account
+            && !inner
+                .settings
+                .accounts
+                .iter()
+                .any(|a| a.id == account && a.enabled && a.belongs_to(access.group_id))
+        {
+            return Err(Error::new(
+                "ROUTE_CHANGED",
+                "当前分组已无权向此账户追加输入。",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_test_media(&self, id: Uuid, features: &[super::Feature]) -> Result<()> {
+        let inner = self.inner.lock().unwrap();
+        if let Some(policy) = inner.settings.accounts.iter().find(|p| p.id == id)
+            && let Some(feature) = features
+                .iter()
+                .find(|f| policy.disabled_features.contains(f))
+        {
+            return Err(Error::new(
+                "CAPABILITY_UNAVAILABLE",
+                &format!("账户已关闭{}。", feature.label()),
+            ));
+        }
+        Ok(())
+    }
+    pub(crate) fn check_switch_target(&self, account: Uuid, model: &str) -> Result<()> {
+        let inner = self.inner.lock().unwrap();
+        if inner
+            .runtime
+            .isolation
+            .get(&account)
+            .is_some_and(|v| !v.available(&inner, account, Some(model)))
+        {
+            return Err(Error::new("ACCOUNT_ISOLATED", "目标模型或账户正在隔离。"));
+        }
+        Ok(())
+    }
+    pub(crate) fn check_steering_media(
+        &self,
+        access: &ClientAccess,
+        account: Uuid,
+        model: &str,
+        features: &[super::Feature],
+    ) -> Result<()> {
+        let inner = self.inner.lock().unwrap();
+        super::api_keys::validate_access(&inner, access)?;
+        let policy = inner
+            .settings
+            .accounts
+            .iter()
+            .find(|a| {
+                a.id == account
+                    && a.enabled
+                    && !a.deleting
+                    && a.route.is_some()
+                    && a.belongs_to(access.group_id)
+                    && access.allows(model)
+            })
+            .ok_or_else(|| Error::new("ROUTE_CHANGED", "当前账户或模型不允许追加输入。"))?;
+        if let Some(feature) = features
+            .iter()
+            .find(|f| policy.disabled_features.contains(f))
+        {
+            return Err(Error::new(
+                "CAPABILITY_UNAVAILABLE",
+                &format!("账户已关闭{}。", feature.label()),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_retained_inference_route(
         &self,
         account: Uuid,
@@ -257,7 +367,7 @@ impl Operations {
     ) -> Result<()> {
         let inner = self.inner.lock().unwrap();
         let access = super::api_keys::current_access(&inner, owner)?;
-        Self::check_route(&inner, account, &access, provider, model)
+        Self::check_route(&inner, account, &access, provider, model, None)
     }
     fn check_route(
         inner: &super::Inner,
@@ -265,13 +375,21 @@ impl Operations {
         access: &ClientAccess,
         provider: &Provider,
         model: &str,
+        request: Option<Uuid>,
     ) -> Result<()> {
         if !access.allows(model)
             || !inner.settings.accounts.iter().any(|a| {
                 a.id == account
-                    && a.belongs_to(access.group_id)
                     && a.enabled
                     && a.route.as_ref().is_some_and(|p| p.same_route(provider))
+                    && match request {
+                        None => a.belongs_to(access.group_id),
+                        Some(id) => inner.active.get(&id).is_some_and(|active| {
+                            active.account == Some(account)
+                                && active.key_id == Some(access.key_id)
+                                && active.group == Some(access.group_id)
+                        }),
+                    }
             })
         {
             return Err(Error::new(
@@ -336,6 +454,92 @@ impl Operations {
 
     pub fn inference_models(&self, access: Option<&ClientAccess>) -> Vec<String> {
         let inner = self.inner.lock().unwrap();
+        Self::model_ids(&inner, access)
+    }
+    pub(crate) fn client_models(&self, access: &ClientAccess) -> Result<Vec<Value>> {
+        let inner = self.inner.lock().unwrap();
+        super::api_keys::validate_access(&inner, access)?;
+        let mut known = std::collections::HashMap::<&str, Value>::new();
+        for policy in inner.settings.accounts.iter().filter(|a| {
+            a.enabled
+                && !a.deleting
+                && a.id != super::DESKTOP_ACCOUNT
+                && a.belongs_to(access.group_id)
+        }) {
+            let Some(route) = &policy.route else {
+                continue;
+            };
+            let Some(catalog) = inner
+                .runtime
+                .catalogs
+                .get(&policy.id)
+                .filter(|c| !c.is_stale() && c.provider == super::runtime::fingerprint(route))
+            else {
+                continue;
+            };
+            for entry in &catalog.models {
+                let Some(id) = entry["id"].as_str().filter(|id| access.allows(id)) else {
+                    continue;
+                };
+                let model = known.entry(id).or_insert_with(|| json!({}));
+                for (from, to) in [
+                    ("inputModalities", "input_modalities"),
+                    ("supportedReasoningEfforts", "supported_reasoning_efforts"),
+                    ("serviceTiers", "service_tiers"),
+                ] {
+                    if let Some(items) = entry[from].as_array() {
+                        if model[to].is_null() {
+                            model[to] = json!([]);
+                        }
+                        let list = model[to].as_array_mut().unwrap();
+                        for item in items {
+                            if from == "inputModalities"
+                                && (item == "audio"
+                                    && policy
+                                        .disabled_features
+                                        .contains(&super::Feature::AudioInput)
+                                    || item == "image"
+                                        && policy
+                                            .disabled_features
+                                            .contains(&super::Feature::ImageInput))
+                            {
+                                continue;
+                            }
+                            if !list.contains(item) {
+                                list.push(item.clone());
+                            }
+                        }
+                    }
+                }
+                for (from, to) in [
+                    ("defaultReasoningEffort", "default_reasoning_effort"),
+                    ("defaultServiceTier", "default_service_tier"),
+                ] {
+                    if entry[from].is_string() && model[to].is_null() {
+                        model[to] = entry[from].clone();
+                    }
+                }
+            }
+        }
+        Ok(Self::model_ids(&inner, Some(access))
+            .into_iter()
+            .map(|id| {
+                let target = inner
+                    .settings
+                    .model_mappings
+                    .iter()
+                    .find(|m| m.source == id)
+                    .map_or(id.as_str(), |m| m.target.as_str());
+                let mut detail = known.get(target).cloned().unwrap_or_else(|| json!({}));
+                detail["id"] = json!(id);
+                detail["object"] = json!("model");
+                detail["created"] = json!(0);
+                detail["owned_by"] = json!("native-provider");
+                detail
+            })
+            .collect())
+    }
+    fn model_ids(inner: &super::Inner, access: Option<&ClientAccess>) -> Vec<String> {
         let mut has_route = false;
         let mut models: Vec<_> = inner
             .settings
@@ -343,6 +547,7 @@ impl Operations {
             .iter()
             .filter(|a| {
                 a.id != super::DESKTOP_ACCOUNT
+                    && !a.deleting
                     && a.enabled
                     && inner
                         .settings
@@ -371,15 +576,20 @@ impl Operations {
                         if !p.model.is_empty() {
                             available.push(p.model.clone());
                         }
-                        if let Some(key) = access.filter(|k| !k.models.is_empty()) {
-                            available = key.models.clone();
-                        }
                         available
                     })
                     .unwrap_or_default()
             })
             .collect();
         if has_route {
+            if let Some(key) = access {
+                if !key.models.is_empty() {
+                    models.clone_from(&key.models);
+                } else if !key.group_models.is_empty() {
+                    models.clone_from(&key.group_models);
+                }
+                models.retain(|id| key.allows(id));
+            }
             for rule in &inner.settings.model_mappings {
                 if access.is_none_or(|key| key.allows(&rule.source) && key.allows(&rule.target)) {
                     models.push(rule.source.clone());
@@ -465,7 +675,7 @@ impl Lease {
 }
 
 pub(super) fn usage(db: &Connection, filter: &str, bind: &[&dyn rusqlite::ToSql]) -> Result<Value> {
-    db.query_row(&format!("SELECT SUM(input_tokens),SUM(output_tokens),COUNT(input_tokens),SUM(cached_input_tokens),SUM(CASE WHEN cached_input_tokens IS NOT NULL THEN input_tokens END),COUNT(cached_input_tokens) FROM requests WHERE {filter}"),bind,|row| {
+    db.query_row(&format!("SELECT SUM(input_tokens),SUM(output_tokens),COUNT(input_tokens),SUM(cached_input_tokens),SUM(CASE WHEN cached_input_tokens IS NOT NULL THEN input_tokens END),COUNT(cached_input_tokens) FROM retained_requests WHERE {filter}"),bind,|row| {
         let cached = row.get::<_,Option<i64>>(3)?;
         let known_input = row.get::<_,Option<i64>>(4)?;
         let rate = cached.zip(known_input).filter(|(_,input)|*input>0).map(|(cache,input)|cache as f64/input as f64);
@@ -479,6 +689,169 @@ mod retained_route_tests {
     use crate::operations::{AccountInput, ApiKeyGroup, DEFAULT_GROUP, GroupInput};
 
     #[test]
+    fn client_model_hints_respect_scope_age_and_disabled_media() {
+        use crate::operations::{Feature, NativeCapabilities};
+        let root = tempfile::tempdir().unwrap();
+        let ops = Operations::open(root.path()).unwrap();
+        let revision = || ops.snapshot()["revision"].as_u64().unwrap();
+        let account = Uuid::new_v4();
+        ops.register_accounts(&[(account, "test".into())]).unwrap();
+        let route:Provider=serde_json::from_value(json!({"id":"private-provider","model":"m","baseUrl":"http://127.0.0.1:9/v1","auth":"none","requiredHeaders":[],"forwardHeaders":[],"mcpServers":[]})).unwrap();
+        ops.set_inference_route(account, revision(), Some(route.clone()))
+            .unwrap();
+        let key = ops
+            .create_api_key(
+                serde_json::from_value(
+                    json!({"name":"model hints","groupId":DEFAULT_GROUP,"models":["m"]}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let access = ops.authenticate_api_key(&key.secret).unwrap();
+        let mut catalog = NativeCapabilities {
+            checked_at: crate::now_ms(),
+            provider: crate::operations::runtime::fingerprint(&route),
+            models: vec![
+                json!({"id":"m","inputModalities":["text","image","audio"],"defaultReasoningEffort":"medium","serviceTiers":[{"id":"priority"}]}),
+                json!({"id":"not-permitted","inputModalities":["audio"]}),
+            ],
+            ..Default::default()
+        };
+        ops.publish_capabilities(account, catalog.clone()).unwrap();
+        let data = ops.client_models(&access).unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!(
+            data[0]["input_modalities"],
+            json!(["text", "image", "audio"])
+        );
+        assert_eq!(data[0]["default_reasoning_effort"], "medium");
+        assert!(!data[0].to_string().contains("private-provider"));
+        ops.set_disabled_features(account, revision(), vec![Feature::AudioInput])
+            .unwrap();
+        assert!(
+            ops.check_steering_media(&access, account, "m", &[Feature::AudioInput])
+                .is_err()
+        );
+        assert_eq!(
+            ops.client_models(&access).unwrap()[0]["input_modalities"],
+            json!(["text", "image"])
+        );
+        catalog.stale = true;
+        ops.publish_capabilities(account, catalog).unwrap();
+        assert!(
+            ops.client_models(&access).unwrap()[0]
+                .get("input_modalities")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_admitted_request_keeps_membership_until_settlement() {
+        let root = tempfile::tempdir().unwrap();
+        let ops = Operations::open(root.path()).unwrap();
+        let revision = || ops.snapshot()["revision"].as_u64().unwrap();
+        let account = Uuid::new_v4();
+        ops.register_accounts(&[(account, "shared".into())])
+            .unwrap();
+        let provider: Provider = serde_json::from_value(json!({
+            "id":"fixture","model":"m","baseUrl":"http://127.0.0.1:9/v1",
+            "auth":"none","requiredHeaders":[],"forwardHeaders":[],"mcpServers":[]
+        }))
+        .unwrap();
+        ops.set_inference_route(account, revision(), Some(provider.clone()))
+            .unwrap();
+        let group = ops
+            .save_group(
+                None,
+                serde_json::from_value(json!({
+                    "revision":revision(),"name":"target","enabled":true
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        ops.update_group_members(group, revision(), &[account], &[])
+            .unwrap();
+        let key = |name, group| {
+            let created = ops
+                .create_api_key(
+                    serde_json::from_value(json!({
+                        "name":name,"groupId":group,"models":["m"]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            ops.authenticate_api_key(&created.secret).unwrap()
+        };
+        let access = key("original", DEFAULT_GROUP);
+        let sibling = key("other", DEFAULT_GROUP);
+        let target = key("target", group);
+        ops.set_global(revision(), 1).unwrap();
+        let first = ops.acquire_client(account, &access).await.unwrap();
+        let next = ops.acquire_client(account, &access);
+        tokio::pin!(next);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        first.complete(Ok(())).unwrap();
+        let lease = next.await.unwrap();
+        let id = lease.request_id();
+        let job = crate::inference::RequestJob {
+            request_id: id,
+            account,
+            access: access.clone(),
+            provider: provider.clone(),
+            model: "m".into(),
+            prompt: String::new(),
+            client_payload: None,
+        };
+        ops.update_group_members(DEFAULT_GROUP, revision(), &[], &[account])
+            .unwrap();
+        job.revalidate(&ops).unwrap();
+        assert!(
+            ops.check_inference_route(account, &access, &provider, "m")
+                .is_err()
+        );
+        assert!(
+            ops.check_retained_inference_route(account, access.key_id, &provider, "m")
+                .is_err()
+        );
+        assert!(ops.check_steering_access(&access, Some(account)).is_err());
+        assert!(
+            ops.check_active_inference_route(id, account, &sibling, &provider, "m")
+                .is_err()
+        );
+        assert!(
+            ops.check_active_inference_route(id, account, &target, &provider, "m")
+                .is_err()
+        );
+        assert!(job.check_route(&ops, &provider, "forbidden").is_err());
+        let mut changed = provider.clone();
+        changed.base_url.push_str("/changed");
+        assert!(job.check_route(&ops, &changed, "m").is_err());
+        assert_eq!(
+            ops.acquire_client(account, &access)
+                .await
+                .err()
+                .unwrap()
+                .code,
+            "ROUTE_CHANGED"
+        );
+        job.revalidate(&ops).unwrap();
+        lease.complete(Ok(())).unwrap();
+        assert_eq!(job.revalidate(&ops).unwrap_err().code, "ROUTE_CHANGED");
+        let fresh = ops.acquire_client(account, &target).await.unwrap();
+        ops.check_active_inference_route(fresh.request_id(), account, &target, &provider, "m")
+            .unwrap();
+        ops.delete_api_key(target.key_id, 1).unwrap();
+        assert_eq!(
+            ops.check_active_inference_route(fresh.request_id(), account, &target, &provider, "m")
+                .unwrap_err()
+                .code,
+            "INVALID_API_KEY"
+        );
+        drop(fresh);
+        assert_eq!(ops.snapshot()["active"], 0);
+    }
+
+    #[test]
     fn parked_turns_follow_current_permissions_without_relaxing_admitted_requests() {
         let root = tempfile::tempdir().unwrap();
         let ops = Operations::open(root.path()).unwrap();
@@ -487,6 +860,8 @@ mod retained_route_tests {
             .save_group(
                 None,
                 GroupInput {
+                    models: None,
+                    denied_models: None,
                     revision: revision(),
                     name: "target".into(),
                     enabled: true,
@@ -566,6 +941,8 @@ mod retained_route_tests {
             ops.save_group(
                 Some(target),
                 GroupInput {
+                    models: None,
+                    denied_models: None,
                     revision: revision(),
                     name: "target".into(),
                     enabled,

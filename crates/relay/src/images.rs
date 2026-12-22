@@ -45,6 +45,7 @@ impl Operation {
     }
 }
 pub(crate) struct ImageRequest {
+    pub stream: bool,
     pub operation: Operation,
     pub model: String,
     pub content_type: String,
@@ -58,17 +59,8 @@ pub(crate) struct ImageResponse {
 }
 impl ImageResponse {
     pub(crate) fn error(&self) -> Option<Error> {
-        (!self.status.is_success()).then(|| {
-            Error::new(
-                match self.status.as_u16() {
-                    400 | 404 | 405 | 413 | 415 | 422 => "UPSTREAM_REQUEST_REJECTED",
-                    401 | 403 => "UPSTREAM_AUTH_FAILED",
-                    429 => "UPSTREAM_RATE_LIMITED",
-                    _ => "UPSTREAM_REQUEST_FAILED",
-                },
-                &format!("上游图片服务返回 HTTP {}。", self.status.as_u16()),
-            )
-        })
+        (!self.status.is_success())
+            .then(|| crate::upstream::response_error(self.status, &self.value))
     }
     fn response(self) -> Response {
         let mut response = (self.status, self.body).into_response();
@@ -250,12 +242,7 @@ impl ImageRequest {
         let model = fields
             .get("model")
             .and_then(Value::as_str)
-            .filter(|s| {
-                !s.is_empty()
-                    && s.len() <= 128
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
-            })
+            .filter(|model| crate::provider::valid_model_id(model))
             .ok_or_else(|| invalid("请提供有效的图片 model。"))?
             .to_owned();
         if !fields
@@ -265,18 +252,16 @@ impl ImageRequest {
         {
             return Err(invalid("prompt 须为 1–32000 字符的文本。"));
         }
-        if fields
-            .get("stream")
-            .is_some_and(|v| !v.is_null() && *v != false)
-        {
-            return Err(invalid(
-                "图片接口当前支持完整 JSON 结果，请使用 stream=false。",
-            ));
-        }
+        let stream = match fields.get("stream") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(value)) => *value,
+            _ => return Err(invalid("stream 必须为布尔值。")),
+        };
         if matches!(operation, Operation::Edit) && images == 0 {
             return Err(invalid("图片编辑缺少输入图片。"));
         }
         Ok(Self {
+            stream,
             operation,
             model,
             content_type,
@@ -351,7 +336,8 @@ async fn handle(
                 RoutingRequest {
                     id: context.id,
                     endpoint: context.endpoint.clone(),
-                    client_transport: Some("http".into()),
+                    client_transport: Some(if request.stream { "sse" } else { "http" }.into()),
+                    streaming: request.stream,
                     model: model.clone(),
                     original_model: context.original_model.clone(),
                     user_agent: context.user_agent.clone(),
@@ -396,6 +382,7 @@ async fn handle(
         }
     };
     let job = RequestJob {
+        request_id: lease.request_id(),
         account,
         access,
         provider,
@@ -406,31 +393,143 @@ async fn handle(
     let (tx, rx) = tokio::sync::oneshot::channel();
     state.tasks.clone().spawn(async move {
         let _registration = registration;
+        let mut output = ImageOutput {
+            head: Some(tx),
+            stream: None,
+            completed_usage: None,
+        };
         let work = async {
             state.check_route_loop(&job.provider.base_url).await?;
             state
                 .profiles
-                .image_request(&job, &state.operations, &request, cancel.clone())
+                .image_request(
+                    &job,
+                    &state.operations,
+                    &request,
+                    cancel.clone(),
+                    &mut output,
+                )
                 .await
         };
         let result = work.await;
-        let settled = lease.finish_image(&result);
-        let result = settled.and(result);
-        let response = match result {
-            Ok(response) => response.response(),
-            Err(error) => crate::client_api::client_error(error),
-        };
-        let delivered = tx.send(response).is_ok();
+        let _ = lease.finish_image(&result, output.completed_usage.as_ref());
+        let delivered = output.finish(result).await;
         let _ = state.operations.record_delivery(context.id, delivered);
     });
-    let response = rx.await.unwrap_or_else(|_| {
-        crate::client_api::client_error(Error::new(
+    match rx.await {
+        Ok(Delivery::Full(response)) => response,
+        Ok(Delivery::Stream(headers, rx)) => {
+            let stream = futures_util::stream::unfold((rx, guard), |(mut rx, guard)| async move {
+                rx.recv().await.map(|value| (value, (rx, guard)))
+            });
+            (headers, axum::body::Body::from_stream(stream)).into_response()
+        }
+        Err(_) => crate::client_api::client_error(Error::new(
             "UPSTREAM_REQUEST_FAILED",
             "图片请求没有返回终态。",
-        ))
-    });
-    drop(guard);
-    response
+        )),
+    }
+}
+type Chunk = Result<Bytes>;
+enum Delivery {
+    Full(Response),
+    Stream(HeaderMap, tokio::sync::mpsc::Receiver<Chunk>),
+}
+pub(crate) struct ImageOutput {
+    head: Option<tokio::sync::oneshot::Sender<Delivery>>,
+    stream: Option<tokio::sync::mpsc::Sender<Chunk>>,
+    // Survives cancellation of forward() between the terminal event and EOF.
+    // Some(null) means the image completed without reporting token counts.
+    completed_usage: Option<Value>,
+}
+impl ImageOutput {
+    pub(crate) async fn forward(
+        &mut self,
+        mut response: reqwest::Response,
+        operation: Operation,
+    ) -> Result<ImageResponse> {
+        if !response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|s| crate::http_media::is_type(s, "text/event-stream"))
+        {
+            return Err(Error::new(
+                "UPSTREAM_INVALID_RESPONSE",
+                "图片上游没有返回 SSE。",
+            ));
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("text/event-stream"),
+        );
+        headers.insert(
+            "x-codex-relay-upstream-transport",
+            header::HeaderValue::from_static("direct-http"),
+        );
+        if let Some(id) = response.headers().get("x-codex-imagegen-request-id") {
+            headers.insert("x-codex-imagegen-request-id", id.clone());
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        self.stream = Some(tx.clone());
+        self.head
+            .take()
+            .expect("single image response")
+            .send(Delivery::Stream(headers, rx))
+            .map_err(|_| Error::new("STREAM_CONSUMER_CLOSED", "客户端已断开。"))?;
+        let mut events = crate::upstream::dispatch::Events::default();
+        let mut total = 0usize;
+        let expected = match operation {
+            Operation::Edit => "image_edit.completed",
+            Operation::Generate => "image_generation.completed",
+        };
+        while let Some(chunk) = response.chunk().await.map_err(http_error)? {
+            total = total.saturating_add(chunk.len());
+            if total > RESPONSE_LIMIT {
+                return Err(Error::new("PAYLOAD_TOO_LARGE", "上游图片流超过 64 MiB。"));
+            }
+            let mut failed = false;
+            for mut event in events.push(&chunk)? {
+                if event["type"] == expected
+                    && event["b64_json"].as_str().is_some_and(|v| !v.is_empty())
+                    && event["error"].is_null()
+                {
+                    self.completed_usage = Some(event["usage"].take());
+                }
+                failed |= event["type"] == "error" || !event["error"].is_null();
+            }
+            crate::upstream::dispatch::send(&tx, Ok(chunk)).await?;
+            if failed {
+                return Err(Error::new("UPSTREAM_IMAGE_FAILED", "上游图片流返回错误。"));
+            }
+        }
+        let usage = self.completed_usage.take().ok_or_else(|| {
+            Error::new("UPSTREAM_INVALID_RESPONSE", "上游图片流缺少完整图片终态。")
+        })?;
+        Ok(ImageResponse {
+            status: response.status(),
+            headers: response.headers().clone(),
+            body: Bytes::new(),
+            value: json!({"usage":usage}),
+        })
+    }
+    async fn finish(self, result: Result<ImageResponse>) -> bool {
+        if let Some(head) = self.head {
+            let response = match result {
+                Ok(response) => response.response(),
+                Err(error) => crate::client_api::client_error(error),
+            };
+            return head.send(Delivery::Full(response)).is_ok();
+        }
+        if let Some(tx) = self.stream {
+            if let Err(error) = result {
+                let _ = crate::upstream::dispatch::send(&tx, Err(error)).await;
+            }
+            return !tx.is_closed();
+        }
+        false
+    }
 }
 
 pub(crate) async fn read_response(mut response: reqwest::Response) -> Result<ImageResponse> {
@@ -484,6 +583,85 @@ pub(crate) const TIMEOUT: Duration = Duration::from_secs(1800);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn disconnect_before_image_eof_preserves_only_confirmed_completion_and_usage() {
+        for (operation, event, outcome, tokens) in [
+            (
+                Operation::Generate,
+                json!({"type":"image_generation.partial_image","b64_json":"abc"}),
+                "cancelled",
+                None,
+            ),
+            (
+                Operation::Generate,
+                json!({"type":"image_generation.completed","b64_json":"abc","usage":{"input_tokens":13,"output_tokens":7}}),
+                "completed",
+                Some((13, 7)),
+            ),
+            (
+                Operation::Edit,
+                json!({"type":"image_edit.completed","b64_json":"abc"}),
+                "completed",
+                None,
+            ),
+            (
+                Operation::Edit,
+                json!({"type":"image_edit.completed","b64_json":""}),
+                "cancelled",
+                None,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ops = crate::operations::Operations::open(dir.path()).unwrap();
+            let lease = ops
+                .begin(None, None, "inference", operation.action(), true)
+                .unwrap();
+            let (head, mut client) = tokio::sync::oneshot::channel();
+            let mut output = ImageOutput {
+                head: Some(head),
+                stream: None,
+                completed_usage: None,
+            };
+            let (sender, chunks) = tokio::sync::mpsc::channel(1);
+            let bytes = Bytes::from(format!("data: {event}\n\n"));
+            sender
+                .try_send(Ok::<_, std::io::Error>(bytes.clone()))
+                .unwrap();
+            let body =
+                reqwest::Body::wrap_stream(tokio_stream::wrappers::ReceiverStream::new(chunks));
+            let response = axum::http::Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(body)
+                .unwrap();
+            {
+                // Model the cancellation branch in standalone_request dropping the
+                // HTTP future while the sender is deliberately keeping SSE open.
+                let work = output.forward(reqwest::Response::from(response), operation);
+                tokio::pin!(work);
+                assert!(futures_util::poll!(&mut work).is_pending());
+                let Delivery::Stream(_, mut rx) = client.try_recv().unwrap() else {
+                    panic!()
+                };
+                assert_eq!(rx.try_recv().unwrap().unwrap(), bytes);
+            }
+            assert!(sender.is_closed());
+            let result = Err(Error::new("REQUEST_CANCELLED", "cancel"));
+            lease
+                .finish_image(&result, output.completed_usage.as_ref())
+                .unwrap();
+            assert!(!output.finish(result).await);
+            let stats = ops.statistics(Default::default()).unwrap();
+            let record = &stats["records"][0];
+            assert_eq!(record["status"], "cancelled");
+            assert_eq!(record["modelOutcome"], outcome);
+            assert_eq!(record["failureStage"], "cancellation");
+            assert_eq!(record["inputTokens"], json!(tokens.map(|v| v.0)));
+            assert_eq!(record["outputTokens"], json!(tokens.map(|v| v.1)));
+            assert_eq!(ops.snapshot()["active"], 0);
+        }
+    }
+
     fn request(content_type: &str, body: impl Into<axum::body::Body>) -> Request {
         Request::builder()
             .header(header::CONTENT_TYPE, content_type)
@@ -528,7 +706,7 @@ mod tests {
         for value in [
             json!({}),
             json!({"model":"gpt-image-2","prompt":""}),
-            json!({"model":"gpt-image-2","prompt":"puppy","stream":true}),
+            json!({"model":"gpt-image-2","prompt":"puppy","stream":42}),
             json!({"model":"gpt-image-2","prompt":"puppy","stream":"false"}),
         ] {
             assert!(

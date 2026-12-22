@@ -16,7 +16,7 @@ SDK/curl 所在机器无需安装 Codex，不需要桌面会话或专有请求�
 
 服务端账户的原生配置必须指向真实模型提供方。如果客户端与服务端在同一台机器，应使用服务端独立账户配置，避免修改桌面配置时同时改变服务端模型地址。接入检测及请求调度会检查自身监听地址、配置的公开地址和本地 DNS 别名，指回本中转站时返回 `RELAY_LOOP`。无法识别外部反向代理的任意多跳回环，部署时仍需检查代理拓扑。
 
-桌面通常会提交 namespace 工具，默认直接可用。图片、原生搜索、生图也默认自动接入，不要求验证记录、目录新鲜度或绑定默认模型；实际支持情况由原生程序和模型决定。账户“高级能力”允许显式关闭图片、搜索、生图，此类策略导致拒绝时会列出具体能力。管理端使用 disabledFeatures 保存明确关闭项。动态 MCP/插件函数通过客户端工具目录传入并由客户端执行，不会启用服务器上的同名 MCP 插件。
+桌面通常会提交 namespace 工具，默认直接可用。图片、音频、原生搜索、生图也默认自动接入，不要求验证记录、目录新鲜度或绑定默认模型；实际支持情况由原生程序和模型决定。账户“高级能力”允许显式关闭图片、音频、搜索、生图，此类策略导致拒绝时会列出具体能力。管理端使用 disabledFeatures 保存明确关闭项。动态 MCP/插件函数通过客户端工具目录传入并由客户端执行，不会启用服务器上的同名 MCP 插件。
 
 ## 普通 API 示例
 
@@ -37,12 +37,15 @@ curl "$BRIDGE_BASE_URL/responses" \
 | --- | --- |
 | 初始化 | 已检测版本的 `clientInfo`，`initialize` 确认后发 `initialized` |
 | 指令、工具、线程 | `thread/start`，顶层 `instructions` → `developerInstructions`，`baseInstructions` 设为空；`dynamicTools` 由合并目录注册 |
+| [临时附件](RESPONSES.md#临时媒体文件) | `/v1/files` 支持上传图片与音频、查看元数据及删除。引用按 Key 和分组隔离，在路由前转为内嵌数据 |
+| [录音和视频工具](RESPONSES.md#音频与视频工具输入) | 用户录音以 `input_audio.audio_url` 注入。工具返回的画面和音轨按顺序映射为 `inputImage` 和 `inputAudio`，含音频时提交前校验当前模型的 `inputModalities` |
+| [客户端视频读取](RESPONSES.md#客户端按需读取视频) | `video_read` 和 `input_video_reference` 的 client 模式映射到原生动态函数，支持元数据、按时间段读取、完整回放和 WebSocket 增量续接。原生账户不读取托管视频文件 |
 | 历史及扩展输入 | 按顺序 `thread/inject_items`；按 RPC 字节预算分批 |
 | 模型生成 | `turn/start`；reasoning、service tier、JSON Schema 映射到原生轮次参数 |
 | 已完成轮次的参数变化 | 同一 thread 的下一 turn 可调整强度、摘要、服务等级和 JSON Schema；省略覆盖值时恢复已确认默认值 |
 | 已完成轮次的模型切换 | 完整历史和所有权匹配、显式提供 `reasoning.effort`，且新模型在进程已净化目录内时，通过 `turn/start.model` 继续同一 thread；否则重建，缓存用量仍以上游报告为准 |
 | 工具待答时的参数变化 | 开启 `step_model_switching`，校验整批结果后 `turn/settings/update`，确认 applied 才回复回调；只允许强度、摘要和服务等级 |
-| 在途 user 文本 | `turn/steer`，携带 expectedTurnId；仅记录原生已确认的输入 |
+| 在途 user 文本、图片、音频 | `turn/steer`，携带 expectedTurnId；仅记录原生已确认的输入 |
 | 客户端函数/custom/搜索 | 在真实上游响应边界向调用方返回全部工具调用；匹配等待状态时回复原生回调，其他情况按完整历史执行，不在中转站执行业务工具 |
 | 断开、取消、撤权 | 共享取消 token、turn/interrupt 与拥有的进程树清理；不伪造成功 |
 | 显式压缩 | 复用原生认证，以 HTTP 发送远程压缩；真实条目只经过内存 |
@@ -69,8 +72,8 @@ curl "$BRIDGE_BASE_URL/responses" \
 - `generate:false` 预热只验证并保存输入/默认参数，返回空 completed 响应，不发模型推理。后续 previous_response_id 引用预热响应时可继承缺失参数；它不是上游 GPU 预热。
 - 同一连接的响应可以通过 previous_response_id 续接；HTTP 查询仍返回 404。服务最多接受 32 个 Responses WebSocket 连接，每个连接缓存最多 128 条/128 MiB、每条响应及历史合计 96 MiB、TTL 1 小时；淘汰旧记录并保护各流最新续接点。缺失返回 `previous_response_not_found`，客户端重新连接后应省略 previous_response_id 并完整回放。HTTP 查询/删除不暴露连接内缓存；客户端负责保留历史。
 - 同一 Key 改分组不清空连接历史；后续 `response.create` 重新检查当前分组对账户与模型的授权，并按新分组准入和结算。原账户仍获授权时，可继续使用存活的原生线程和工具回调。`response.steer` 在入队和实际执行时复核该轮准入时的权限；换组后不能向按旧分组记账的在途轮次追加输入，新轮次须重新准入。
-- `stream_id` 可省略，或为 1–256 个字母、数字、`_-.`。最多 32 个命名流和一个默认流；每个流 FIFO，不同流共用账户/Key/全局并发调度。待处理队列最多 64 项/64 MiB。
-- `response.steer` 包含同一 stream_id、可选匹配的 response_id、user 文本 input；转为 turn/steer。图片及工具结果通过下一轮提交。
+- `stream_id` 可省略，或为 1–256 个字母、数字、`_-.`。最多 32 个命名流和一个默认流；每个流 FIFO，不同流共用账户/Key/全局并发调度。待处理队列最多 64 项，按 64 MiB 预算排队。空队列可以接受单条超出预算的请求，在它出队前暂停接纳其他排队请求。
+- `response.steer` 包含同一 stream_id、可选匹配的 response_id、user 文本、图片或音频 input，转为 `turn/steer`。工具回调结果仍按原调用标识配对。
 - `response.interrupt` 必须包含 response_id 和 `mode:"discard_partial_items"`，可选 stream_id 必须匹配。第二层 turn/interrupt 确认后发 response.interrupt.accepted；失败发 response.interrupt.failed，重复已接受的中断幂等。原生实际中断产生 response.incomplete，incomplete_details.reason 为 interrupted，只将完整条目加入续接历史；用量缺失时为 null。正常完成与中断竞争以实际终态为准。中断不关闭连接，其他流继续工作。
 - 可选 event_id 在连接内最多记录 4096 个，重复值拒绝；不提供跨连接或 HTTP 重试的全局 exactly-once 保证。
 - 连接最长 1 小时；每条消息和定时检查重新鉴权。关闭连接取消正在执行的请求并丢弃排队请求，恢复需完整回放。
@@ -82,6 +85,12 @@ curl "$BRIDGE_BASE_URL/responses" \
 ## 压缩与终态
 
 原生账户的显式压缩复用 `profiles/standalone.rs` 的账户认证、代理、槽位与取消清理，通过 HTTP 向官方 Responses 上游提交唯一的 `compaction_trigger`。正文和返回条目仅保存在请求内存，不创建压缩线程或 rollout；加密条目及其字段原样返回，不合成密文。上游失败或断线不重放请求，终态用量单独结算，未知缓存用量保持未知。
+
+显式压缩保留客户端明确给出的 `instructions` 和 `tools`，缺省时省略。中转站使用 app-server 提供的 UA 和来源，按当前请求生成追踪 ID，只从客户端的压缩元数据中取已识别的压缩选项和窗口编号。客户端安装标识、内部功能头、路由提示和认证头不透传。
+
+启用原生缓存优化并能明确识别逻辑会话时，中转站按接入 Key、分组、账户、提供方路由、模型及逻辑会话生成独立的上游标识。请求头和 `client_metadata` 使用同一标识。只有客户端的 `prompt_cache_key` 与该逻辑身份匹配时，显式压缩才使用这个隔离后的值作为上游缓存提示。它不授予线程复用权限，也不保证与普通生成共享缓存。
+
+[显式压缩连接](../crates/relay/src/profiles/compaction/transport.rs)在 macOS 默认使用系统 TLS，其他平台使用 rustls。设置了 `CODEX_CA_CERTIFICATE` 或 `SSL_CERT_FILE` 时使用 rustls 加载额外的 PEM 证书，前者优先，空值跳过，证书文件最大 1 MiB。所有路径均校验证书。支持流式解码 gzip 和 zstd 响应，解压后上限为 64 MiB。
 
 `POST /v1/responses/compact` 返回 `response.compaction` 对象；普通 Responses 的 JSON/SSE 及 WebSocket `compaction_trigger` 返回 Responses 事件。加密条目沿用原有 Key、分组、模型、账户及路由代次绑定。普通生成与内部自动压缩仍由官方 app-server 执行。导出配置启用 `capabilities.remote_compaction = "v2"`；API Key 直连 compact 保持原行为。
 
@@ -95,9 +104,9 @@ curl "$BRIDGE_BASE_URL/responses" \
 
 ## 容量、诊断和验证
 
-正文、解压后正文、合并历史和累计输出各最多 32 MiB，历史/输出最多 16,384 项；原生帧最多 8 MiB，历史分批注入。工具目录最多 1,024 个，函数名最多 128 字符、命名空间最多 64 字符。图片与工具数量限制见 [Responses 接口](RESPONSES.md)。HTTP 支持 identity/gzip/zstd，并限制解压窗口与膨胀后的字节数。
+Responses 的 HTTP 正文、解压后正文和单条 WebSocket 消息受[请求体大小上限](CLIENT-ACCESS.md#请求体大小上限)控制。默认为自定义 128 MiB，可改为按内存自动调整。合并历史、累计输出和原生标准输入输出帧不受该设置限制。历史通常按 8 MiB 分批，单条大消息独立发送。历史条目、输出条目和工具数量不设额外上限。函数名最多 128 字符、命名空间最多 64 字符。HTTP 支持 identity/gzip/zstd，保留 zstd 解压窗口保护。图片格式、缓存预算和上游能力边界见 [Responses 接口](RESPONSES.md)。
 
-`GET /api/capabilities` 的 automaticCapabilities 为 true，账户记录有效 enabledFeatures 和明确 disabledFeatures。模型目录只辅助选路，付费能力诊断是可选排障工具，不改变开关。`responsesAdapter` 记录已检测原生版本、SHA-256、对照源码 revision，以及 `native`（原生支持）、`adapted`（适配支持）、`unsupported`、`unverified`。升级成未核验的二进制后，支持项变为 unverified，应重新执行协议兼容测试；此诊断状态不会成为客户端调用的验证门禁。
+`GET /api/capabilities` 的 automaticCapabilities 为 true，账户记录有效 enabledFeatures 和明确 disabledFeatures。缓存目录辅助选路，付费能力诊断是可选排障工具，不改变开关。`responsesAdapter` 记录已检测原生版本、SHA-256、对照源码 revision，以及 `native`（原生支持）、`adapted`（适配支持）、`unsupported`、`unverified`。升级成未核验的二进制后，支持项变为 unverified，应重新执行协议兼容测试；此诊断状态不会成为客户端调用的验证门禁。
 
 原生安装版本、二进制摘要和适配诊断由 `responsesAdapter` 提供；线程复用、模型切换和设置更新的当前边界见 [原生会话能力对照](NATIVE-CACHE-CAPABILITIES.md)。升级后应使用实际安装版本复验。日常按实际改动选择后端快速检查及相关目标，例如：
 
@@ -123,4 +132,4 @@ python scripts/test_responses_sdk.py --model-host <本机私有IPv4>
 
 原生集成验证模型连接 PID 确实属于官方二进制。SDK 脚本覆盖普通 Python/JavaScript、原始压缩 HTTP、JSON/SSE、工具往返/并行、压缩恢复、WS 预热/多流/重连/追加输入/撤权，并启动第一份官方程序按桌面 RPC 发起编程流程，对比直连与经过第二份官方程序的结果。覆盖项还包括官方 turn/steer 触发 response.interrupt、重复中断与流隔离、notify 多次输出、裸延迟工具往返及多工具、多图片输入。HTTP 查询/ID 续接检查预期为 404；文本与加密历史检查完整回放。其他原生测试覆盖图片、namespace/custom、工具搜索、结构化输出。GUI 中的真实账户、真实模型与完整插件生态验收仍需单独执行，自动测试不宣称已覆盖它们。
 
-桌面现场验收可依次进行：连接配置 → 文本对话 → 编辑临时项目并运行测试 → 图片 → MCP/插件工具 → 压缩后续聊 → 停止生成 → 重连恢复。观察控制台请求记录和客户端实际工具执行结果。Chat Completions、实时语音、托管 MCP/file_search、远程图片和文件输入不在本次支持范围。
+桌面现场验收可依次进行：连接配置 → 文本对话 → 编辑临时项目并运行测试 → 图片与录音 → 视频和其他 MCP/插件工具 → 压缩后续聊 → 停止生成 → 重连恢复。观察控制台请求记录和客户端实际工具执行结果。Chat Completions、实时语音、托管 MCP/file_search、原生远程媒体和通用文件输入不在支持范围。

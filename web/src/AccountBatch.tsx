@@ -109,25 +109,37 @@ export function AccountBatch({
   disabled: boolean;
 }) {
   const notify = useToast();
-  const [dialog, setDialog] = useState<'configure' | 'delete' | 'export' | null>(null);
+  type Action = 'configure' | 'delete' | 'export';
+  const [confirmation, setConfirmation] = useState<{
+    action: Action;
+    revision: number;
+    ids: string[];
+  } | null>(null);
+  const dialog = confirmation?.action;
+  const stale =
+    !!confirmation &&
+    dialog !== 'export' &&
+    (confirmation.revision !== operations.revision ||
+      confirmation.ids.length !== selected.length ||
+      confirmation.ids.some((id) => !selected.includes(id)));
   const [result, setResult] = useState<BatchResult | null>(null);
   const [pending, setPending] = useState(false);
   const [enabled, setEnabled] = useState('preserve'),
     [groupIds, setGroupIds] = useState<string[] | null>(null),
     [limit, setLimit] = useState('');
-  const open = (next: typeof dialog) => {
-    setDialog(next);
+  const open = (next: Action) => {
+    setConfirmation({ action: next, ids: [...selected], revision: operations.revision });
     if (next === 'configure') {
       setEnabled('preserve');
       setGroupIds(null);
       setLimit('');
     }
   };
-  const close = () => setDialog(null);
-  const ids = selected;
+  const close = () => setConfirmation(null);
+  const ids = confirmation?.ids ?? [];
   const names = ids.map((id) => accounts.find((a) => a.id === id)?.name ?? id);
   const submit = async (action: 'configure' | 'delete') => {
-    if (pending) return;
+    if (pending || !confirmation || stale) return;
     setPending(true);
     setResult(null);
     try {
@@ -141,7 +153,7 @@ export function AccountBatch({
           : {};
       const payload = { accountIds: ids, ...changes };
       const response = await api<BatchResult>(token, '/accounts/batch', {
-        revision: operations.revision,
+        revision: confirmation.revision,
         action,
         ...payload,
       });
@@ -160,7 +172,7 @@ export function AccountBatch({
         })),
       });
       clear();
-      setDialog(null);
+      setConfirmation(null);
       try {
         await reload();
       } catch {
@@ -238,6 +250,11 @@ export function AccountBatch({
           busy={pending}
           close={close}
         >
+          {stale && !pending && (
+            <p className="field-error" role="alert">
+              账户配置或选择已变化，请关闭弹窗并重新确认。
+            </p>
+          )}
           {dialog === 'configure' ? (
             <form
               onSubmit={(event) => {
@@ -289,10 +306,12 @@ export function AccountBatch({
                   onChange={(e) => setLimit(e.target.value)}
                 />
               </label>
-              <p className="helper">忙碌账号不能改分组；停用与降低并发不会打断现有请求。</p>
+              <p className="helper">停用与降低并发不会打断现有请求。</p>
               <button
                 className="button primary"
-                disabled={pending || (enabled === 'preserve' && !groupIds && !limit)}
+                disabled={
+                  pending || stale || !ids.length || (enabled === 'preserve' && !groupIds && !limit)
+                }
               >
                 提交配置
               </button>
@@ -312,7 +331,7 @@ export function AccountBatch({
               </p>
               <button
                 className={`button ${dialog === 'delete' ? 'danger' : 'primary'}`}
-                disabled={pending || !ids.length}
+                disabled={pending || stale || !ids.length}
                 onClick={() => void (dialog === 'delete' ? submit('delete') : exportSelected())}
               >
                 {dialog === 'delete' ? '确认删除空闲账号' : '确认下载账户备份'}

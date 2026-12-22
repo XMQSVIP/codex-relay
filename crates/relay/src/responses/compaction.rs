@@ -1,9 +1,7 @@
 //! Bounded native history injection; explicit compaction is handled by authenticated HTTP.
-use crate::{
-    error::{Error, Result},
-    rpc::Rpc,
-};
+use crate::{error::Result, rpc::Rpc};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 #[derive(Debug, Default)]
 pub(super) struct Injection {
@@ -15,19 +13,21 @@ pub(super) struct Injection {
 async fn inject_batch(
     rpc: &Rpc,
     thread: &str,
-    batch: Vec<Value>,
+    batch: Vec<Cow<'_, Value>>,
     stats: &mut Injection,
 ) -> Result<()> {
-    let mut params = json!({"threadId":thread});
-    params["items"] = Value::Array(batch);
     let start = std::time::Instant::now();
-    rpc.request("thread/inject_items", params).await?;
+    rpc.inject_items(thread, batch).await?;
     stats.rpc_time += start.elapsed();
     stats.batches += 1;
     Ok(())
 }
 
-pub(super) async fn inject(rpc: &Rpc, thread: &str, items: Vec<Value>) -> Result<Injection> {
+pub(super) async fn inject(
+    rpc: &Rpc,
+    thread: &str,
+    items: Vec<Cow<'_, Value>>,
+) -> Result<Injection> {
     let mut stats = Injection {
         items: items.len(),
         ..Default::default()
@@ -42,15 +42,8 @@ pub(super) async fn inject(rpc: &Rpc, thread: &str, items: Vec<Value>) -> Result
     let mut size = envelope;
     for item in items {
         let bytes = crate::media::json_size(&item)?;
-        if bytes + envelope > crate::rpc::MAX_BYTES {
-            return Err(Error::new(
-                "PAYLOAD_TOO_LARGE",
-                &format!(
-                    "单条历史及 RPC 封装为 {} 字节，超过原生 8 MiB 帧上限。",
-                    bytes + envelope
-                ),
-            ));
-        }
+        // The threshold only groups small items. A single large message
+        // travels intact on its own line.
         if !batch.is_empty() && size + bytes + 1 > crate::rpc::MAX_BYTES {
             inject_batch(rpc, thread, std::mem::take(&mut batch), &mut stats).await?;
             size = envelope;
@@ -128,8 +121,91 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ten_inline_images_keep_one_message_between_ordered_history_batches() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+        use image::{ExtendedColorType, ImageEncoder};
+
+        // Exceed the former 32 MiB body and 33 MiB line budgets, including
+        // one PNG over the former 4 MiB per-image budget.
+        let mut parts = Vec::new();
+        for index in 0..10 {
+            let mut png = Vec::new();
+            let width = if index == 0 { 2100 } else { 1650 };
+            PngEncoder::new_with_quality(
+                &mut png,
+                CompressionType::Uncompressed,
+                FilterType::NoFilter,
+            )
+            .write_image(
+                &vec![index; width * width],
+                width as u32,
+                width as u32,
+                ExtendedColorType::L8,
+            )
+            .unwrap();
+            parts.push(json!({"type":"input_text","text":format!("image {index}")}));
+            parts.push(json!({"type":"input_image","image_url":format!("data:image/png;base64,{}", STANDARD.encode(png)),"detail":"high"}));
+        }
+        let mut body = json!({"model":"m","input":[
+            {"role":"developer","content":"before"},
+            {"role":"user","content":[]},
+            {"role":"user","content":"after"}
+        ]});
+        body["input"][1]["content"] = Value::Array(parts);
+        let request = crate::responses::Request::parse(body).unwrap();
+        assert!(crate::media::history_has(&request.input, "input_image"));
+        let items = request.native_input(&request.input, None);
+        assert!(matches!(items[1], Cow::Borrowed(_)));
+        let expected_items: Vec<_> = request
+            .input
+            .iter()
+            .map(|item| crate::profiles::warm::digest(item).unwrap())
+            .collect();
+        let (client, peer) = tokio::io::duplex(65536);
+        let (read, write) = tokio::io::split(client);
+        let rpc = Rpc::from_io(read, write);
+        let mut notifications = rpc.subscribe_thread("thread");
+        let receiver = tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(peer);
+            let mut lines = BufReader::new(read).lines();
+            for (index, expected) in expected_items.iter().enumerate() {
+                let line = lines.next_line().await.unwrap().unwrap();
+                assert_eq!(line.len() > 33 * 1024 * 1024, index == 1);
+                let mut frame: Value = serde_json::from_str(&line).unwrap();
+                drop(line);
+                assert_eq!(frame["method"], "thread/inject_items");
+                let batch = frame["params"]["items"].as_array().unwrap();
+                assert_eq!(batch.len(), 1);
+                assert_eq!(
+                    &crate::profiles::warm::digest(&batch[0]).unwrap(),
+                    expected,
+                    "history item {index} changed"
+                );
+                write
+                    .write_all(format!("{}\n", json!({"id":frame["id"],"result":{}})).as_bytes())
+                    .await
+                    .unwrap();
+                if index == 1 {
+                    let mut echo = json!({"method":"rawResponseItem/completed","params":{
+                        "threadId":"thread","turnId":"auto-compact-0"
+                    }});
+                    echo["params"]["item"] = frame["params"]["items"][0].take();
+                    write.write_all(echo.to_string().as_bytes()).await.unwrap();
+                    write.write_all(b"\n").await.unwrap();
+                }
+            }
+        });
+        let stats = inject(&rpc, "thread", items).await.unwrap();
+        assert_eq!((stats.items, stats.batches), (3, 3));
+        receiver.await.unwrap();
+        assert!(notifications.try_recv().is_err());
+        rpc.close();
+    }
+
     #[tokio::test]
-    async fn large_history_is_batched_in_order_and_oversize_items_are_rejected() {
+    async fn large_history_is_batched_in_order() {
         let (client, peer) = tokio::io::duplex(65536);
         let (read, write) = tokio::io::split(client);
         let rpc = Rpc::from_io(read, write);
@@ -157,21 +233,13 @@ mod tests {
             }
             batches
         });
-        let items = (0..3).map(|n|json!({"id":format!("item-{n}"),"type":"message","role":"user","content":[{"type":"input_text","text":"x".repeat(3*1024*1024)}]})).collect();
+        let items = (0..3).map(|n|json!({"id":format!("item-{n}"),"type":"message","role":"user","content":[{"type":"input_text","text":"x".repeat(3*1024*1024)}]})).map(Cow::Owned).collect();
         let stats = inject(&rpc, "escaped-\"thread", items).await.unwrap();
         assert_eq!((stats.items, stats.batches), (3, 2));
         assert_eq!(
             receiver.await.unwrap(),
             vec![vec!["item-0", "item-1"], vec!["item-2"]]
         );
-        let error = inject(
-            &rpc,
-            "t",
-            vec![json!({"text":"x".repeat(crate::rpc::MAX_BYTES)})],
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.code, "PAYLOAD_TOO_LARGE");
         rpc.close();
     }
 }

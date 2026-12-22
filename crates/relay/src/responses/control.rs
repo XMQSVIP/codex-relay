@@ -9,14 +9,20 @@ use std::sync::{
 };
 
 #[derive(Default)]
+struct Additions {
+    items: Vec<Value>,
+    limits: Vec<super::RequestLimit>,
+}
+
+#[derive(Default)]
 pub(super) struct Control {
     active: Mutex<Option<(Rpc, String, String)>>,
-    history: Mutex<Vec<Value>>,
-    base: Mutex<Vec<Value>>,
+    history: Mutex<Option<Additions>>,
     interrupt_requested: AtomicBool,
     interrupt_accepted: AtomicBool,
     operation: tokio::sync::Mutex<()>,
     tracker: Mutex<Option<crate::profiles::resources::Tracker>>,
+    account: std::sync::OnceLock<(uuid::Uuid, String)>,
     authorization: Mutex<
         Option<(
             Arc<crate::operations::Operations>,
@@ -33,32 +39,46 @@ impl Control {
     ) {
         *self.authorization.lock().unwrap() = Some((ops, access));
     }
+    pub(super) fn bind_account(&self, account: uuid::Uuid, model: &str) {
+        self.account.get_or_init(|| (account, model.to_owned()));
+    }
     pub(super) fn check_authorization(&self) -> Result<()> {
         if let Some((ops, access)) = self.authorization.lock().unwrap().as_ref() {
-            ops.revalidate_api_key(access)?;
+            ops.check_steering_access(access, self.account.get().map(|v| v.0))?;
         }
         Ok(())
     }
     pub(super) fn set_tracker(&self, tracker: Option<crate::profiles::resources::Tracker>) {
         *self.tracker.lock().unwrap() = tracker;
     }
-    pub fn prepare(&self, history: &[Value]) {
-        *self.base.lock().unwrap() = history.to_vec();
-    }
     pub fn activate(&self, rpc: &Rpc, thread: &str, turn: &str) {
+        self.history.lock().unwrap().get_or_insert_default();
         *self.active.lock().unwrap() = Some((rpc.clone(), thread.into(), turn.into()));
     }
     pub fn finish(&self) {
         self.active.lock().unwrap().take();
     }
-    pub fn additions(&self) -> Vec<Value> {
-        self.history.lock().unwrap().clone()
+    pub fn take_additions(&self) -> (Vec<Value>, Vec<super::RequestLimit>) {
+        let additions = self.history.lock().unwrap().take().unwrap_or_default();
+        (additions.items, additions.limits)
+    }
+    pub fn retire(&self) {
+        // Recent responses only need interrupt state, even after a failed turn.
+        self.finish();
+        self.history.lock().unwrap().take();
+        self.tracker.lock().unwrap().take();
     }
     pub fn cache_reusable(&self) -> bool {
         // Called after finish(): no new steering can acquire an active turn.
         // An outstanding steer may already have reached native before its
         // history acknowledgement, so it also prevents prefix reuse.
-        self.operation.try_lock().is_ok() && self.history.lock().unwrap().is_empty()
+        self.operation.try_lock().is_ok()
+            && self
+                .history
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|h| h.items.is_empty())
     }
     pub fn interrupt_requested(&self) -> bool {
         self.interrupt_requested.load(Ordering::SeqCst)
@@ -89,9 +109,8 @@ impl Control {
         }
         result.map(|_| ())
     }
-    pub async fn steer(&self, input: Value) -> Result<()> {
+    pub async fn steer(&self, input: Value, limit: super::RequestLimit) -> Result<()> {
         let _operation = self.operation.lock().await;
-        self.check_authorization()?;
         if self.interrupt_requested() {
             return Err(Error::new(
                 "RESPONSE_NOT_ACTIVE",
@@ -100,6 +119,8 @@ impl Control {
         }
         let items = super::request::normalize_input(input)?;
         let mut native = vec![];
+        let mut features = vec![];
+        use crate::operations::Feature;
         for item in &items {
             if item["type"] != "message" || item["role"] != "user" {
                 return Err(super::invalid("追加输入仅接受 user 消息。"));
@@ -109,9 +130,23 @@ impl Control {
                     Some("input_text") => {
                         native.push(json!({"type":"text","text":part["text"],"text_elements":[]}))
                     }
-                    // Media requires the route capability check done at admission; a
-                    // mid-turn request cannot silently broaden that route's permissions.
-                    _ => return Err(super::invalid("在途追加图片请在下一轮提交。")),
+                    Some("input_audio") => {
+                        if !features.contains(&Feature::AudioInput) {
+                            features.push(Feature::AudioInput);
+                        }
+                        native.push(json!({"type":"audio","url":part["audio_url"]}));
+                    }
+                    Some("input_image") => {
+                        if !features.contains(&Feature::ImageInput) {
+                            features.push(Feature::ImageInput);
+                        }
+                        let mut image = json!({"type":"image","url":part["image_url"]});
+                        if !part["detail"].is_null() {
+                            image["detail"] = part["detail"].clone();
+                        }
+                        native.push(image);
+                    }
+                    _ => return Err(super::invalid("追加输入只接受用户文本、图片和音频。")),
                 }
             }
         }
@@ -121,20 +156,47 @@ impl Control {
             .unwrap()
             .clone()
             .ok_or_else(|| Error::new("RESPONSE_NOT_ACTIVE", "响应尚未开始或已经结束。"))?;
-        let mut all = self.base.lock().unwrap().clone();
-        all.extend(self.additions());
-        all.extend(items.clone());
-        super::request::validate_history(&all)?;
-        crate::media::history_budget(&all)?;
+        let check = || {
+            if self.active.lock().unwrap().is_none() {
+                return Err(Error::new("RESPONSE_NOT_ACTIVE", "响应已结束。"));
+            }
+            if features.is_empty() {
+                return self.check_authorization();
+            }
+            let (account, model) = self
+                .account
+                .get()
+                .ok_or_else(|| super::invalid("追加媒体缺少账户。"))?;
+            let auth = self.authorization.lock().unwrap();
+            let (ops, access) = auth
+                .as_ref()
+                .ok_or_else(|| super::invalid("追加媒体缺少授权。"))?;
+            ops.check_steering_media(access, *account, model, &features)
+        };
+        check()?;
+        if let Some((_, model)) = self.account.get().filter(|_| !features.is_empty()) {
+            super::service_tier::verify_model(
+                &rpc,
+                model,
+                false,
+                None,
+                features.contains(&Feature::AudioInput),
+                features.contains(&Feature::ImageInput),
+            )
+            .await?;
+        }
+        check()?;
         if let Some(tracker) = self.tracker.lock().unwrap().as_ref() {
             tracker.reserve_input(crate::media::json_size(&native)?)?;
         }
-        rpc.request(
-            "turn/steer",
-            json!({"threadId":thread,"expectedTurnId":turn,"input":native}),
-        )
-        .await?;
-        self.history.lock().unwrap().extend(items);
+        let mut params = json!({"threadId":thread,"expectedTurnId":turn});
+        params["input"] = Value::Array(native);
+        rpc.request_checked("turn/steer", params, check).await?;
+        // Acknowledgement can race completion. Never repopulate a retired turn.
+        if let Some(history) = self.history.lock().unwrap().as_mut() {
+            history.items.extend(items);
+            history.limits.push(limit);
+        }
         Ok(())
     }
 }
@@ -174,7 +236,14 @@ mod tests {
         let held = control.operation.lock().await;
         let pending = {
             let control = control.clone();
-            tokio::spawn(async move { control.steer(json!("late input")).await })
+            tokio::spawn(async move {
+                control
+                    .steer(
+                        json!("late input"),
+                        crate::responses::RequestMemory::default().begin(128),
+                    )
+                    .await
+            })
         };
         ops.set_api_key_group(
             access.key_id,

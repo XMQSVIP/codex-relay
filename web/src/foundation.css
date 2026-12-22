@@ -87,6 +87,9 @@ input,
 textarea {
   width: 100%;
 }
+input[type='number'] {
+  max-width: min(100%, 120px);
+}
 textarea {
   resize: vertical;
   line-height: 1.6;

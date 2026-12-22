@@ -103,6 +103,20 @@ class Images(http.server.BaseHTTPRequestHandler):
             if self.path.endswith("generations"):
                 assert body["background"] == "transparent" and body["quality"] == "auto"
         seen.append({"path":self.path, "prompt":prompt})
+        if prompt == "STREAM":
+            edit = self.path.endswith("edits")
+            assert fields["stream"] == b"true" if edit else body["stream"] is True
+            kind = "image_edit" if edit else "image_generation"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for phase in ("partial_image", "completed"):
+                event = {"b64_json": base64.b64encode(PNG).decode(), "usage":{"input_tokens":9,"output_tokens":12}}
+                if not edit:
+                    event["type"] = f"{kind}.{phase}"
+                self.wfile.write(f"event: {kind}.{phase}\r\ndata: {json.dumps(event)}\r\n\r\n".encode())
+                self.wfile.flush()
+            return
         if prompt == "SLOW":
             slow_entered.set()
             slow_release.wait(40)
@@ -142,7 +156,7 @@ def main():
         (root / "web").mkdir()
         (root / "web/index.html").write_text("Isolated Images integration", encoding="utf-8")
         shutil.copyfile(ROOT / ".cache/launch-config.json", root / ".cache/launch-config.json")
-        shutil.copy(args.relay_binary, root / "codex-relay.exe")
+        shutil.copy2(args.relay_binary, root / "codex-relay.exe")
         env = {key:value for key,value in os.environ.items() if not key.upper().startswith(
             ("CODEX_", "OPENAI_", "CHATGPT_", "ANTHROPIC_", "AZURE_OPENAI_"))}
         env["NO_PROXY"] = "127.0.0.1,localhost"
@@ -214,6 +228,14 @@ X-Image-Fixture="native-config-header"
                     assert edited.status_code == 200, edited.text[:1000]
                     assert base64.b64decode(edited.json()["data"][0]["b64_json"]) == PNG
                     edit_id = edited.headers["x-request-id"]
+                    streams = [
+                        admin.post("/v1/images/generations", json={**body,"stream":True,"prompt":"STREAM"},headers=headers),
+                        admin.post("/v1/images/edits",data={"model":"gpt-image-2","prompt":"STREAM","stream":"true"},
+                            files=[("image[]",("puppy.png",PNG,"image/png")),("mask",("mask.png",PNG,"image/png"))],headers=headers)]
+                    for stream,kind in zip(streams, ("image_generation","image_edit")):
+                        assert stream.status_code == 200,stream.text[:1000]
+                        assert stream.headers["content-type"].startswith("text/event-stream")
+                        assert stream.text.index(kind+".partial_image") < stream.text.index(kind+".completed")
                     invalid = admin.post("/v1/images/generations",json={"prompt":"PRIVATE_PROMPT"},headers=headers)
                     assert invalid.status_code == 400
                     assert admin.get(f"/api/requests/{invalid.headers['x-request-id']}/content").status_code == 200
@@ -223,6 +245,10 @@ X-Image-Fixture="native-config-header"
                     assert admin.get(f"/api/requests/{denied.headers['x-request-id']}/content").status_code == 200
                     stats = admin.get("/api/statistics").json()
                     records = {record["id"]:record for record in stats["records"]}
+                    for stream in streams:
+                        record = records[stream.headers["x-request-id"]]
+                        assert record["inputTokens"] == 9 and record["outputTokens"] == 12
+                    print("PASS: streamed generation and multipart edit with usage",flush=True)
                     assert records[generation_id]["action"] == "images.generations"
                     assert records[generation_id]["inputTokens"] == 7 and records[generation_id]["outputTokens"] == 11
                     assert records[edit_id]["action"] == "images.edits"

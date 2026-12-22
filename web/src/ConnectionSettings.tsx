@@ -1,7 +1,9 @@
 import { useId, useState } from 'react';
+import { SettingConflict, useSettingDraft } from './useSettingDraft';
 import type { ReactNode } from 'react';
 import { ArrowRight, ChevronDown, Clock3, Gauge, Link2, Save } from 'lucide-react';
 import type { ConnectionOperations } from './api';
+import { RequestBodyLimit } from './RequestBodyLimit';
 import { ModelMappings } from './ModelMappings';
 
 export function ConnectionSettings({
@@ -31,7 +33,7 @@ export function ConnectionSettings({
               <Gauge size={17} aria-hidden="true" />
               服务总并发
             </h3>
-            <p className="helper">自动汇总账户并发，或手动设置服务上限。新账户默认 5 并发。</p>
+            <p className="helper">自动汇总账户并发，或手动设置服务上限。</p>
             <div className="connection-setting-status">
               <span>
                 <strong>{ops.active}</strong> / {ops.globalLimit}
@@ -67,15 +69,26 @@ export function ConnectionSettings({
         <AffinitySettings
           operations={ops}
           disabled={disabled}
-          save={(nativeAffinityTtlHours) =>
+          save={(nativeAffinityTtlHours, nativeAffinityWaitSeconds) =>
             save(
               '/settings/native-affinity',
-              { nativeAffinityTtlHours },
-              '账户亲和时间已保存，将用于新绑定及下一次续期。',
+              { nativeAffinityTtlHours, nativeAffinityWaitSeconds },
+              '账户亲和设置已保存，等待时间对新请求生效。',
             )
           }
         />
         {children}
+        <RequestBodyLimit
+          value={ops.requestBodyLimitMiB}
+          disabled={disabled}
+          save={(requestBodyLimitMiB) =>
+            save(
+              '/settings/request-body-limit',
+              { requestBodyLimitMiB },
+              '请求体大小上限已保存，对新请求立即生效。',
+            )
+          }
+        />
         <ModelMappings
           rules={ops.modelMappings}
           disabled={disabled}
@@ -104,6 +117,10 @@ export function ConnectionSettings({
           <li>
             降低并发不打断正在执行的请求，缩短队列不移除已有等待请求；超时设置仅对新入队请求生效。
           </li>
+          <li>
+            同一原生对话默认绑定账户 24 小时，临时分流也会续期。原账户满载时默认等待 5
+            秒，额度耗尽、暂停或冷却时直接尝试其他账户。绑定时长与上游缓存有效期无关。
+          </li>
           <li>队列满时返回 429，等待超时返回 504；暂停账户或分组会拒绝新请求并结束对应排队。</li>
         </ul>
       </details>
@@ -118,35 +135,38 @@ function AffinitySettings({
 }: {
   operations: ConnectionOperations;
   disabled: boolean;
-  save: (hours: number) => Promise<boolean>;
+  save: (hours: number, seconds: number) => Promise<boolean>;
 }) {
-  const [draft, setDraft] = useState<number | null>(null);
-  const hours = draft ?? ops.nativeAffinityTtlHours;
-  const valid = Number.isInteger(hours) && hours >= 1 && hours <= 720;
+  const draft = useSettingDraft({
+    hours: ops.nativeAffinityTtlHours,
+    seconds: ops.nativeAffinityWaitSeconds,
+  });
+  const { hours, seconds } = draft.value;
+  const validHours = Number.isInteger(hours) && hours >= 1 && hours <= 720;
+  const validSeconds = Number.isInteger(seconds) && seconds >= 0 && seconds <= 300;
+  const valid = validHours && validSeconds;
   const id = useId();
   const [pending, setPending] = useState(false);
   const submit = async () => {
-    if (disabled || pending || !valid || hours === ops.nativeAffinityTtlHours) return;
+    if (disabled || pending || !valid || !draft.dirty || draft.conflict) return;
     setPending(true);
     try {
-      if (await save(hours)) setDraft(null);
+      if (await save(hours, seconds)) draft.reset();
     } finally {
       setPending(false);
     }
   };
   return (
-    <section className="connection-setting-card" aria-labelledby={`${id}-title`}>
+    <section className="connection-setting-card capacity-card" aria-labelledby={`${id}-title`}>
       <div className="connection-setting-description">
         <h3 id={`${id}-title`}>
           <Link2 size={17} aria-hidden="true" />
           账户亲和
         </h3>
-        <p className="helper">
-          原生请求在同一对话中优先复用原账户。成功准入时续期，临时分流也保留并续期原账户绑定。
-        </p>
+        <p className="helper">原账户满载时优先等待，设为 0 秒立即分流。</p>
       </div>
       <form
-        className="connection-settings-form"
+        className="capacity-form"
         aria-busy={pending}
         onSubmit={(event) => {
           event.preventDefault();
@@ -164,28 +184,52 @@ function AffinitySettings({
               min={1}
               max={720}
               value={Number.isNaN(hours) ? '' : hours}
-              onChange={(event) => setDraft(event.target.valueAsNumber)}
+              onChange={(event) => draft.edit({ hours: event.target.valueAsNumber, seconds })}
               disabled={disabled || pending}
-              aria-invalid={!valid}
+              aria-invalid={!validHours}
               aria-describedby={`${id}-help`}
             />
             <span>小时</span>
           </div>
         </div>
-        <div className="connection-settings-footer">
-          <p id={`${id}-help`} className={valid ? 'helper' : 'field-error'}>
-            默认 24 小时，可设置 1–720 个整数小时。修改后用于新绑定及下一次续期；此时间不代表上游
-            Token 缓存保留时间。
-          </p>
-          <button
-            type="submit"
-            className="button secondary"
-            disabled={disabled || pending || !valid || hours === ops.nativeAffinityTtlHours}
-          >
-            <Save size={15} aria-hidden="true" />
-            {pending ? '正在保存…' : '保存亲和时间'}
-          </button>
+        <div className="connection-duration-field">
+          <label htmlFor={`${id}-wait`}>账户亲和等待时间</label>
+          <div className="connection-number">
+            <input
+              id={`${id}-wait`}
+              type="number"
+              required
+              step={1}
+              min={0}
+              max={300}
+              value={Number.isNaN(seconds) ? '' : seconds}
+              onChange={(event) => draft.edit({ hours, seconds: event.target.valueAsNumber })}
+              disabled={disabled || pending}
+              aria-invalid={!validSeconds}
+              aria-describedby={`${id}-help`}
+            />
+            <span>秒</span>
+          </div>
         </div>
+        <button
+          type="submit"
+          className="button secondary"
+          disabled={disabled || pending || !valid || !draft.dirty || draft.conflict}
+        >
+          <Save size={15} aria-hidden="true" />
+          {pending ? '正在保存…' : '保存亲和时间'}
+        </button>
+        <p id={`${id}-help`} className={valid ? 'helper' : 'field-error'}>
+          {draft.conflict ? (
+            <SettingConflict
+              name="账户亲和设置"
+              reset={draft.reset}
+              disabled={disabled || pending}
+            />
+          ) : (
+            '绑定 1–720 小时。等待 0–300 秒，计入排队超时。'
+          )}
+        </p>
       </form>
     </section>
   );
@@ -200,21 +244,20 @@ function GlobalLimit({
   disabled: boolean;
   save: (value: { globalLimitAuto: boolean; globalLimit?: number }) => Promise<boolean>;
 }) {
-  const [draft, setDraft] = useState<{ automatic: boolean; limit: number } | null>(null);
-  const automatic = draft?.automatic ?? ops.globalLimitAuto;
-  const limit = draft?.limit ?? ops.manualGlobalLimit;
+  const draft = useSettingDraft({ automatic: ops.globalLimitAuto, limit: ops.manualGlobalLimit });
+  const { automatic, limit } = draft.value;
   const id = useId();
   const valid = automatic || (Number.isInteger(limit) && limit >= 1 && limit <= 256);
   const dirty =
     automatic !== ops.globalLimitAuto || (!automatic && limit !== ops.manualGlobalLimit);
   const submit = async () => {
-    if (!valid || !dirty || disabled) return;
+    if (!valid || !dirty || disabled || draft.conflict) return;
     if (
       await save(
         automatic ? { globalLimitAuto: true } : { globalLimitAuto: false, globalLimit: limit },
       )
     )
-      setDraft(null);
+      draft.reset();
   };
   return (
     <form
@@ -229,7 +272,7 @@ function GlobalLimit({
         <select
           id={`${id}-mode`}
           value={automatic ? 'auto' : 'manual'}
-          onChange={(event) => setDraft({ automatic: event.target.value === 'auto', limit })}
+          onChange={(event) => draft.edit({ automatic: event.target.value === 'auto', limit })}
           disabled={disabled}
           aria-describedby={`${id}-help`}
         >
@@ -249,7 +292,7 @@ function GlobalLimit({
               step={1}
               required
               value={Number.isNaN(limit) ? '' : limit}
-              onChange={(event) => setDraft({ automatic, limit: event.target.valueAsNumber })}
+              onChange={(event) => draft.edit({ automatic, limit: event.target.valueAsNumber })}
               disabled={disabled}
               aria-describedby={`${id}-help`}
             />
@@ -257,14 +300,21 @@ function GlobalLimit({
           </div>
         </div>
       ) : null}
-      <button className="button secondary" disabled={disabled || !valid || !dirty}>
+      <button
+        className="button secondary"
+        disabled={disabled || !valid || !dirty || draft.conflict}
+      >
         <Save size={15} aria-hidden="true" />
         保存并发
       </button>
       <p id={`${id}-help`} className="helper">
-        {automatic
-          ? `当前账户合计可并发执行 ${ops.accountCapacity} 个请求。`
-          : '1–256 个请求，所有账户共享此上限。添加账户后保持此值。'}
+        {draft.conflict ? (
+          <SettingConflict name="服务总并发" reset={draft.reset} disabled={disabled} />
+        ) : automatic ? (
+          `当前账户合计可并发执行 ${ops.accountCapacity} 个请求。`
+        ) : (
+          '可设 1–256 个请求，增删账户时保持不变。'
+        )}
       </p>
     </form>
   );
@@ -279,8 +329,8 @@ function QueueSettings({
   disabled: boolean;
   save: (length: number, seconds: number) => Promise<boolean>;
 }) {
-  const [length, setLength] = useState(ops.queueLimit);
-  const [seconds, setSeconds] = useState(ops.queueTimeoutSeconds);
+  const draft = useSettingDraft({ length: ops.queueLimit, seconds: ops.queueTimeoutSeconds });
+  const { length, seconds } = draft.value;
   const id = useId();
   const valid =
     Number.isInteger(length) &&
@@ -299,9 +349,7 @@ function QueueSettings({
           <Clock3 size={17} aria-hidden="true" />
           等待队列
         </h3>
-        <p className="helper">
-          并发满额时请求进入队列。队列已满或正文总量达到 256 MiB 时拒绝新请求。
-        </p>
+        <p className="helper">并发满时排队，排队正文总量上限为 256 MiB。</p>
         <div className="connection-setting-status">
           <span>
             <strong>{ops.queued}</strong> / {ops.queueLimit}
@@ -317,9 +365,10 @@ function QueueSettings({
       </div>
       <form
         className="capacity-form"
-        onSubmit={(event) => {
+        onSubmit={async (event) => {
           event.preventDefault();
-          if (valid && !disabled) void save(length, seconds);
+          if (valid && !disabled && draft.dirty && !draft.conflict && (await save(length, seconds)))
+            draft.reset();
         }}
       >
         <div>
@@ -332,7 +381,7 @@ function QueueSettings({
             step={1}
             required
             value={Number.isNaN(length) ? '' : length}
-            onChange={(event) => setLength(event.target.valueAsNumber)}
+            onChange={(event) => draft.edit({ length: event.target.valueAsNumber, seconds })}
             disabled={disabled}
             aria-describedby={`${id}-help`}
           />
@@ -347,22 +396,24 @@ function QueueSettings({
             step={1}
             required
             value={Number.isNaN(seconds) ? '' : seconds}
-            onChange={(event) => setSeconds(event.target.valueAsNumber)}
+            onChange={(event) => draft.edit({ length, seconds: event.target.valueAsNumber })}
             disabled={disabled}
             aria-describedby={`${id}-help`}
           />
         </div>
         <button
           className="button secondary"
-          disabled={
-            disabled || !valid || (length === ops.queueLimit && seconds === ops.queueTimeoutSeconds)
-          }
+          disabled={disabled || !valid || !draft.dirty || draft.conflict}
         >
           <Save size={15} aria-hidden="true" />
           保存队列
         </button>
         <p id={`${id}-help`} className="helper">
-          最多等待 1–4096 个请求，超时范围为 1–300 秒。
+          {draft.conflict ? (
+            <SettingConflict name="等待队列" reset={draft.reset} disabled={disabled} />
+          ) : (
+            '队列长度 1–4096，超时 1–300 秒。'
+          )}
         </p>
       </form>
     </section>

@@ -109,6 +109,8 @@ async fn prepare_with_endpoint(
     }
     let proxy = proxy.clone().validated()?;
     let mut builder = reqwest::Client::builder()
+        .use_rustls_tls()
+        .http1_only()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(10))

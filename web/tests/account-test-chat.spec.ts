@@ -208,6 +208,9 @@ test('API key accounts require a model before sending', async ({ page }) => {
   await expect(dialog.getByLabel('测试模型')).toHaveAttribute('placeholder', '输入上游模型 ID');
   await dialog.getByRole('button', { name: '发送', exact: true }).click();
   await expect(dialog.getByRole('alert')).toHaveText('请先输入要测试的上游模型 ID。');
+  await dialog.getByLabel('测试模型').fill('bad model');
+  await dialog.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(dialog.getByRole('alert')).toHaveText('请输入有效的模型 ID。');
   expect(state.writes).toHaveLength(0);
 });
 
@@ -236,4 +239,50 @@ test('model selector shows the whole account catalog and sends the selected mode
   await dialog.getByRole('button', { name: '发送', exact: true }).click();
   await expect(dialog.getByRole('status')).toContainText('测试成功');
   expect(bodies[1]).toMatchObject({ model: 'custom-model', messages: [{ content: 'ciallo' }] });
+});
+
+test('audio stays with successful turns and is removed on clear', async ({ page }) => {
+  await mockConsole(page);
+  const messages: { attachments?: {audio_url: string}[] }[][] = [];
+  await page.route(`**/api/accounts/${nativeId}/chat-test`, route => {
+    messages.push(route.request().postDataJSON().messages);
+    return route.fulfill({ contentType: 'text/event-stream', body: success });
+  });
+  await page.goto('/?view=accounts');
+  await page.getByRole('button', { name: '测试对话：本机 Codex', exact: true }).click();
+  const dialog = page.getByRole('dialog');
+  const bytes = 'UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAAAA==';
+  await dialog.getByLabel('选择测试附件').setInputFiles({name:'sample.wav',mimeType:'audio/wav',buffer:Buffer.from(bytes,'base64')});
+  await expect(dialog.getByText('sample.wav')).toBeVisible();
+  for (const prompt of ['转写','继续','重新开始']) {
+    if(prompt==='重新开始') await dialog.getByRole('button',{name:'清空对话'}).click();
+    await dialog.getByLabel('测试消息').fill(prompt);
+    await dialog.getByRole('button',{name:'发送',exact:true}).click();
+    await expect(dialog.getByRole('status')).toContainText('测试成功');
+  }
+  expect(messages[0][0].attachments).toEqual([{type:'input_audio',audio_url:'data:audio/wav;base64,'+bytes}]);
+  expect(messages[1][0]).toEqual(messages[0][0]);
+  expect(messages[2]).toEqual([{role:'user',content:'重新开始'}]);
+});
+
+test('a local video becomes sampled frames and an audio track before upload', async ({page}) => {
+  const clip=process.env.BRIDGE_TEST_VIDEO;
+  test.skip(!clip,'Set BRIDGE_TEST_VIDEO to a short local video with an audio track.');
+  await mockConsole(page);
+  let parts: {type:string;image_url?:string;audio_url?:string}[]=[];
+  await page.route(`**/api/accounts/${nativeId}/chat-test`, route => {
+    parts=route.request().postDataJSON().messages[0].attachments;
+    return route.fulfill({contentType:'text/event-stream',body:success});
+  });
+  await page.goto('/?view=accounts');
+  await page.getByRole('button',{name:'测试对话：本机 Codex',exact:true}).click();
+  const dialog=page.getByRole('dialog');
+  await dialog.getByLabel('选择测试附件').setInputFiles(clip!);
+  await expect(dialog.getByText(/帧 · 含音轨/)).toBeVisible();
+  await dialog.getByRole('button',{name:'发送',exact:true}).click();
+  await expect(dialog.getByRole('status')).toContainText('测试成功');
+  expect(parts.length).toBeGreaterThan(1);
+  expect(parts.length).toBeLessThanOrEqual(7);
+  for(const part of parts.slice(0,-1))expect(part.image_url).toMatch(/^data:image\/jpeg;base64,/);
+  expect(parts[parts.length-1].audio_url).toMatch(/^data:audio\/wav;base64,UklGR/);
 });

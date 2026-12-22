@@ -184,7 +184,13 @@ async fn native_config_reuses_each_auth_mode_through_the_client_api() {
             } else {json!({"models":[]})}).into_response();
         }
         assert_eq!(headers["authorization"], format!("Bearer {}", f.bearer));
-        assert!(headers["user-agent"].to_str().unwrap().contains("codex"));
+        assert!(
+            headers["user-agent"]
+                .to_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("codex")
+        );
         let request: Value = serde_json::from_slice(&body).unwrap();
         if !uri.path().ends_with("/responses") {
             return axum::Json(json!({})).into_response();

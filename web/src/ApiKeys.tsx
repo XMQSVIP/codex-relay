@@ -9,7 +9,7 @@ import {
   ChevronRight,
   ArrowUpDown,
 } from 'lucide-react';
-import { api } from './api';
+import { api, ApiError } from './api';
 import { copyText } from './clipboard';
 import type { ClientKey, KeyOperations } from './api';
 import { KeyEditor } from './KeyEditor';
@@ -66,7 +66,7 @@ export function ApiKeys({
   const [createOpen, setCreateOpen] = useState(false);
   const createDialog = useRef<HTMLDialogElement>(null);
   const createButton = useRef<HTMLButtonElement>(null);
-  const [confirm, setConfirm] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<Pick<ClientKey, 'id' | 'revision'> | null>(null);
   const [editing, setEditing] = useState<ClientKey | null>(null);
   const [editId, setEditId] = useQueryState('edit', '');
   useEffect(() => {
@@ -151,9 +151,16 @@ export function ApiKeys({
     }
   };
   const remove = async (key: ClientKey) => {
+    if (busy || confirm?.id !== key.id || confirm.revision !== key.revision) return;
     setPending(key.id);
     try {
-      await api(token, `/api-keys/${key.id}`, { revision: key.revision }, undefined, 'DELETE');
+      await api(
+        token,
+        `/api-keys/${confirm.id}`,
+        { revision: confirm.revision },
+        undefined,
+        'DELETE',
+      );
       setData((current) =>
         current ? { ...current, keys: current.keys.filter((item) => item.id !== key.id) } : current,
       );
@@ -162,6 +169,10 @@ export function ApiKeys({
       notify(`“${key.name}”已删除，历史统计保留。`);
       onChange();
     } catch (cause) {
+      if (cause instanceof ApiError && cause.code === 'CONFIG_CONFLICT') {
+        setConfirm(null);
+        refreshList();
+      }
       notify(cause instanceof Error ? cause.message : '删除失败', 'error');
     } finally {
       setPending('');
@@ -352,7 +363,7 @@ export function ApiKeys({
                     value={key}
                     group={groupsById.get(key.groupId)}
                     busy={busy}
-                    confirming={confirm === key.id}
+                    confirmedRevision={confirm?.id === key.id ? confirm.revision : undefined}
                     change={change}
                     remove={remove}
                     copy={copy}
@@ -367,7 +378,7 @@ export function ApiKeys({
                       setConfirm(null);
                     }}
                     onConfirm={(open) => {
-                      setConfirm(open ? key.id : null);
+                      setConfirm(open ? { id: key.id, revision: key.revision } : null);
                       if (open) setEditing(null);
                     }}
                   />

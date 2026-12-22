@@ -59,7 +59,7 @@ use diagnostics::{overview, start_desktop, start_job, stop_desktop};
 use operations::{
     account_policy, cancel_request, clear_request_history, create_group, delete_group, operations,
     queue, request_content, set_concurrency, set_model_mappings, set_native_affinity, set_queue,
-    set_retention, statistics, update_group,
+    set_request_body_limit, set_retention, statistics, update_group,
 };
 use routing::{
     capabilities, check_account, check_group, set_features, set_route, test_connection,
@@ -119,6 +119,8 @@ fn conditional(headers: &HeaderMap, value: Value) -> Result<axum::response::Resp
 
 pub struct AdminState {
     pub responses: crate::responses::Store,
+    pub(crate) files: Arc<crate::attachments::Files>,
+    pub(crate) request_memory: crate::responses::RequestMemory,
     pub(crate) upstream_connections: crate::upstream::Connections,
     pub profiles: Profiles,
     pub(crate) desktop_control: desktop::Controller,
@@ -189,6 +191,8 @@ impl AdminState {
         let access = crate::admin_access::Access::open(root.join("admin-access.json")).await?;
         let state = Arc::new(Self {
             responses: crate::responses::Store::with_persistent_bindings(operations.clone())?,
+            request_memory: Default::default(),
+            files: Default::default(),
             upstream_connections: Default::default(),
             profiles,
             desktop_control: desktop::Controller::default(),
@@ -310,6 +314,7 @@ pub fn router(state: Arc<AdminState>, web: PathBuf) -> Router {
         .route("/settings/queue", post(set_queue))
         .route("/settings/model-mappings", post(set_model_mappings))
         .route("/settings/native-affinity", post(set_native_affinity))
+        .route("/settings/request-body-limit", post(set_request_body_limit))
         .route("/settings/retention", post(set_retention))
         .route(
             "/settings/debug",
@@ -328,7 +333,10 @@ pub fn router(state: Arc<AdminState>, web: PathBuf) -> Router {
         .route("/accounts/{id}/check", post(check_account))
         .route("/accounts/{id}/route", post(set_route))
         .route("/accounts/{id}/connection-test", post(test_connection))
-        .route("/accounts/{id}/chat-test", post(chat_test::start))
+        .route(
+            "/accounts/{id}/chat-test",
+            post(chat_test::start).layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         .layer(DefaultBodyLimit::max(64 * 1024));
     Router::new().nest("/api",api)
@@ -341,6 +349,6 @@ pub fn router(state: Arc<AdminState>, web: PathBuf) -> Router {
         .layer(SetResponseHeaderLayer::overriding(axum::http::header::CACHE_CONTROL,HeaderValue::from_static("no-store")))
         .layer(SetResponseHeaderLayer::overriding(axum::http::header::X_CONTENT_TYPE_OPTIONS,HeaderValue::from_static("nosniff")))
         .layer(SetResponseHeaderLayer::overriding(axum::http::header::REFERRER_POLICY,HeaderValue::from_static("no-referrer")))
-        .layer(SetResponseHeaderLayer::overriding(axum::http::header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")))
+        .layer(SetResponseHeaderLayer::overriding(axum::http::header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")))
         .with_state(state)
 }

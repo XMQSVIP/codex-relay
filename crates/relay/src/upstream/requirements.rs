@@ -17,18 +17,25 @@ pub(super) fn requires_direct(value: &Value) -> bool {
                 _ => false,
             })
     }
-    fn remote(image: &Value) -> bool {
-        image["file_id"].is_string()
-            || image["image_url"]
+    fn remote(part: &Value, field: &str) -> bool {
+        part["file_id"].is_string()
+            || part[field]
                 .as_str()
                 .is_some_and(|s| s.starts_with("https://") || s.starts_with("http://"))
     }
-    fn images(parts: &Value) -> bool {
+    fn direct_media(parts: &Value) -> bool {
         parts
             .as_array()
             .into_iter()
             .flatten()
-            .any(|part| part["type"] == "input_image" && remote(part))
+            .any(|part| match part["type"].as_str() {
+                Some("input_image") => remote(part, "image_url"),
+                Some("input_audio") => remote(part, "audio_url"),
+                // A raw video part is a provider extension. Native Codex uses
+                // image frames and audio parts in ordinary tool results.
+                Some("input_video") => true,
+                _ => false,
+            })
     }
     hosted(&value["tools"])
         || value["input"]
@@ -43,9 +50,11 @@ pub(super) fn requires_direct(value: &Value) -> bool {
                     | "mcp_approval_response",
                 ) => true,
                 Some("additional_tools" | "tool_search_output") => hosted(&item["tools"]),
-                Some("computer_call_output") => remote(&item["output"]),
-                Some("function_call_output" | "custom_tool_call_output") => images(&item["output"]),
-                Some("message") | None => images(&item["content"]),
+                Some("computer_call_output") => remote(&item["output"], "image_url"),
+                Some("function_call_output" | "custom_tool_call_output") => {
+                    direct_media(&item["output"])
+                }
+                Some("message") | None => direct_media(&item["content"]),
                 _ => false,
             })
 }
@@ -67,8 +76,18 @@ pub(super) fn features(value: &Value) -> Vec<Feature> {
     }
     fn content(value: &Value, features: &mut Vec<Feature>) {
         for part in value.as_array().into_iter().flatten() {
-            if part["type"] == "input_image" {
-                add(features, Feature::ImageInput);
+            match part["type"].as_str() {
+                Some("input_image") => add(features, Feature::ImageInput),
+                Some("input_audio") => add(features, Feature::AudioInput),
+                Some("input_video_reference") if part["execution"] == "server" => {
+                    add(features, Feature::ImageInput);
+                    add(features, Feature::AudioInput);
+                }
+                Some("input_video") => {
+                    add(features, Feature::ImageInput);
+                    add(features, Feature::AudioInput);
+                }
+                _ => {}
             }
         }
     }
@@ -83,6 +102,16 @@ pub(super) fn features(value: &Value) -> Vec<Feature> {
                 content(&item["output"], &mut features)
             }
             Some("computer_call_output" | "input_image") => add(&mut features, Feature::ImageInput),
+            Some("video_read_call_output") => {
+                let (frames, audio) = crate::media::video_media(&item["output"]);
+                if frames {
+                    add(&mut features, Feature::ImageInput);
+                }
+                if audio {
+                    add(&mut features, Feature::AudioInput);
+                }
+            }
+            Some("input_audio") => add(&mut features, Feature::AudioInput),
             _ => {}
         }
     }
@@ -93,6 +122,62 @@ pub(super) fn features(value: &Value) -> Vec<Feature> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn video_reads_check_media_without_forcing_a_direct_route() {
+        for execution in ["client", "server"] {
+            let field = if execution == "client" {
+                "video_id"
+            } else {
+                "file_id"
+            };
+            let reference =
+                json!({"type":"input_video_reference","execution":execution,(field):"clip"});
+            let body = json!({"tools":[{"type":"video_read","execution":execution}],
+                "input":[{"role":"user","content":[reference]}]});
+            assert!(!requires_direct(&body));
+            if execution == "server" {
+                assert_eq!(features(&body), [Feature::ImageInput, Feature::AudioInput]);
+            } else {
+                assert!(features(&body).is_empty());
+            }
+        }
+        let output = json!({"type":"video_read_call_output","output":{
+            "frames":[{"image_url":"data:image/png;base64,..."}],
+            "audio":{"audio_url":"data:audio/wav;base64,..."}}});
+        assert_eq!(
+            features(&json!({"input":[output]})),
+            [Feature::ImageInput, Feature::AudioInput]
+        );
+        assert!(
+            features(&json!({"tools":[{"type":"function","parameters":{"examples":[output]}}]}))
+                .is_empty()
+        );
+    }
+    #[test]
+    fn audio_and_video_requirements_only_apply_at_content_positions() {
+        let audio = json!({"type":"input_audio","audio_url":"data:audio/wav;base64,..."});
+        let video = json!({"type":"input_video","video_url":"data:video/mp4;base64,..."});
+        for part in [
+            json!({"type":"input_audio","file_id":"file-a"}),
+            json!({"type":"input_audio","audio_url":"https://example.invalid/clip.mp3"}),
+            video.clone(),
+        ] {
+            for item in [
+                json!({"role":"user","content":[part]}),
+                json!({"type":"custom_tool_call_output","output":[part]}),
+            ] {
+                let value = json!({"input":[item]});
+                assert!(requires_direct(&value));
+                assert!(features(&value).contains(&Feature::AudioInput));
+            }
+        }
+        let value = json!({"input":[{"type":"function_call_output","output":[audio, audio]}]});
+        assert!(!requires_direct(&value));
+        assert_eq!(features(&value), [Feature::AudioInput]);
+        let schema = json!({"tools":[{"type":"function","parameters":{"examples":[audio,video]}}]});
+        assert!(!requires_direct(&schema));
+        assert!(features(&schema).is_empty());
+    }
     #[test]
     fn direct_transport_checks_protocol_positions_only() {
         for v in [

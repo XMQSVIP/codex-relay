@@ -49,3 +49,27 @@ test('RT JSON works in default mode and a failed exchange retains the draft', as
   await expect(input).toHaveValue('');
   expect(state.writes.find(item => item.path.endsWith('/credentials'))?.body).toEqual({ document: { tokens: { refresh_token: 'synthetic-rt' } } });
 });
+
+for (const width of [390, 1152, 1440]) {
+  test(`login and credential sections fit at ${width}px`, async ({ page }, info) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await mockConsole(page);
+    await page.goto(`/?view=accounts&account=${oauthId}`);
+    const panel = page.locator('.oauth-account');
+    await expect(panel.getByLabel('选择凭据文件')).toBeEnabled();
+    const login = await panel.getByRole('region', { name: 'ChatGPT 登录' }).boundingBox();
+    const form = await panel.getByRole('region', { name: '导入凭据' }).boundingBox();
+    const manage = await panel.getByRole('region', { name: '凭据管理' }).boundingBox();
+    if (width >= 1152) {
+      expect(form!.y).toBe(login!.y);
+      expect(form!.x).toBeGreaterThan(login!.x + login!.width);
+      expect(manage!.x).toBe(login!.x);
+    } else if (width === 390) {
+      expect(form!.y).toBeGreaterThan(login!.y);
+      expect(manage!.y).toBeGreaterThan(form!.y);
+    }
+    expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await panel.screenshot({ path: info.outputPath('credentials.png') });
+  });
+}

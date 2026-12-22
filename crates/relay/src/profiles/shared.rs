@@ -28,6 +28,8 @@ impl Profiles {
         context: &RequestContext,
     ) -> ExecutionOutcome {
         let mut timing = PreflightTiming::new(context);
+        timing.native_identity_issue = request.identity_issue;
+        timing.scoped_fork = request.scoped_fork;
         let model = async {
             let installation = crate::installation::read_for_reuse().await?;
             let features = request.required_features(history)?;
@@ -358,7 +360,7 @@ impl Profiles {
                     });
                 }
                 if continuation.incoming.is_some() {
-                    ops.check_inference_route(job.account, &job.access, &job.provider, &job.model)?;
+                    job.revalidate(ops)?;
                     let route = warm::digest(&job.provider.route_identity())?;
                     if !backend
                         .response_worker
@@ -423,7 +425,7 @@ impl Profiles {
                                 _ => {},
                             },
                             _ = checks.tick() => {
-                                if ops.check_inference_route(job.account, &job.access, &job.provider, &job.model).is_err() { cancel.cancel(); }
+                                if job.revalidate(ops).is_err() { cancel.cancel(); }
                             }
                         }
                     }
@@ -479,6 +481,11 @@ impl Profiles {
                         if let Ok(summary) = &result {
                             clean &=
                                 super::resources::close_context(&backend, &slot, &summary.thread_id).await;
+                        } else if continuation.cancelled_before_start {
+                            // No directory or native thread was created. Do not retire
+                            // the host (or its unrelated tool waits) for this caller.
+                            clean = backend.response_worker.lock().unwrap().as_mut().unwrap()
+                                .resources.release_unstarted(reservation.tracker.token);
                         } else {
                             clean = false;
                         }
@@ -515,6 +522,13 @@ impl Profiles {
                 };
                 if crate::native_cache::enabled() && clean {
                     self.trim_contexts(job.account, &slot, &backend).await?;
+                }
+                if clean && !full && !poisoned && !cancel.is_cancelled()
+                    && result.as_ref().is_ok_and(|s| s.outcome == "completed")
+                    && let Some(template) = continuation.preconnect.take()
+                    && job.revalidate(ops).is_ok()
+                {
+                    self.preconnect(job.account, &slot, &backend, template);
                 }
                 drop(activity);
                 if poisoned {
@@ -567,7 +581,7 @@ impl Profiles {
                 },
             )
             .await?;
-        ops.check_inference_route(job.account, &job.access, &provider, &job.model)?;
+        job.check_route(ops, &provider, &job.model)?;
         provider.model.clone_from(&job.model);
         let default_summary = responses::reuse::default_summary(&config);
         let config = warm::inference_config_digest(&config)?;

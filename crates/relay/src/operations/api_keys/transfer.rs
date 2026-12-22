@@ -1,7 +1,7 @@
 //! Portable client keys: preserve credentials and scopes without overwriting existing keys.
 
 use super::{
-    COLUMNS, NEVER_EXPIRES, Operations, PREFIX, decode, model_name, storage, valid_name,
+    COLUMNS, NEVER_EXPIRES, Operations, PREFIX, decode, storage, valid_model_list, valid_name,
     valid_secret,
 };
 use crate::error::{Error, Result};
@@ -17,6 +17,8 @@ pub struct BackupKey {
     secret: String,
     group_id: Uuid,
     models: Vec<String>,
+    #[serde(default)]
+    denied_models: Vec<String>,
     state: String,
     created_at: u64,
     expires_at: Option<u64>,
@@ -60,6 +62,7 @@ impl Operations {
                     secret: row.get(12)?,
                     group_id: key.group_id,
                     models: key.models,
+                    denied_models: key.denied_models,
                     // Keep the stored state even if the key is currently expired.
                     state: row.get(5)?,
                     created_at: key.created_at,
@@ -89,8 +92,8 @@ impl Operations {
         for (index, key) in input.backup.keys.iter().enumerate() {
             if !valid_name(&key.name)
                 || !valid_secret(&key.secret)
-                || key.models.len() > 32
-                || key.models.iter().any(|s| !model_name(s))
+                || !valid_model_list(&key.denied_models)
+                || !valid_model_list(&key.models)
                 || !["active", "paused"].contains(&key.state.as_str())
                 || key.max_concurrency > 256
                 || key.created_at > now
@@ -155,9 +158,11 @@ impl Operations {
             }
             key.models.sort();
             key.models.dedup();
+            key.denied_models.sort();
+            key.denied_models.dedup();
             let prefix = format!("{}…", &key.secret[..PREFIX.len() + 8]);
             tx.execute("INSERT INTO api_keys(id,name,prefix,secret_hash,group_id,models,state,created_at,expires_at,revision,max_concurrency,secret,fast_mode) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,1,?10,?11,?12)",
-                params![Uuid::new_v4().to_string(),key.name.trim(),prefix,hash.as_slice(),group_id.to_string(),serde_json::to_string(&key.models)?,key.state,key.created_at as i64,key.expires_at.unwrap_or(NEVER_EXPIRES) as i64,key.max_concurrency,key.secret,key.fast_mode]).map_err(storage)?;
+                params![Uuid::new_v4().to_string(),key.name.trim(),prefix,hash.as_slice(),group_id.to_string(),super::encode_models(&key.models, &key.denied_models)?,key.state,key.created_at as i64,key.expires_at.unwrap_or(NEVER_EXPIRES) as i64,key.max_concurrency,key.secret,key.fast_mode]).map_err(storage)?;
             result.imported += 1;
         }
         tx.commit().map_err(storage)?;

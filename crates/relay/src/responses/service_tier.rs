@@ -6,29 +6,56 @@ use crate::{
 use serde_json::{Value, json};
 
 // Use the live worker's catalog before turn/start or any pending tool reply.
-// Both checks share the same bounded lookup. Ordinary requests need no RPC.
-pub(super) async fn verify(rpc: &Rpc, request: &Request) -> Result<()> {
+// All checks share the same bounded lookup. Ordinary requests need no RPC.
+pub(super) async fn verify(rpc: &Rpc, request: &Request, history: &[Value]) -> Result<()> {
     let ultrafast = request.service_tier.as_deref() == Some("ultrafast");
     let extension = request.reasoning["effort"]
         .as_str()
         .filter(|value| !super::standard_effort(value));
-    if !ultrafast && extension.is_none() {
+    let audio = crate::media::history_has(history, "input_audio");
+    if !ultrafast && extension.is_none() && !audio {
         return Ok(());
     }
+    verify_model(rpc, &request.model, ultrafast, extension, audio, false).await
+}
+
+pub(crate) async fn verify_audio(rpc: &Rpc, model: &str) -> Result<()> {
+    verify_model(rpc, model, false, None, true, false).await
+}
+
+pub(crate) async fn verify_model(
+    rpc: &Rpc,
+    requested: &str,
+    ultrafast: bool,
+    extension: Option<&str>,
+    audio: bool,
+    image: bool,
+) -> Result<()> {
+    let audio_error =
+        || super::invalid("当前原生模型目录未声明音频输入能力，请选择支持音频的模型。");
+    let image_error = || super::invalid("当前原生模型目录未声明图片输入能力。");
     let effort_error = || {
         Error::new(
             "REASONING_EFFORT_UNAVAILABLE",
             "当前原生模型目录未声明所选推理强度，请刷新账户模型目录或选择其他推理强度。",
         )
     };
-    let unavailable = || {
-        if !ultrafast {
-            return effort_error();
-        }
+    let tier_error = || {
         Error::new(
             "SERVICE_TIER_UNAVAILABLE",
             "当前原生模型目录未声明 Ultrafast；请刷新账户模型目录并确认模型与账户权限，或选择其他服务等级。",
         )
+    };
+    let unavailable = || {
+        if audio {
+            audio_error()
+        } else if image {
+            image_error()
+        } else if ultrafast {
+            tier_error()
+        } else {
+            effort_error()
+        }
     };
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let mut cursor = Value::Null;
@@ -42,8 +69,24 @@ pub(super) async fn verify(rpc: &Rpc, request: &Request) -> Result<()> {
             let models = page["data"].as_array().ok_or_else(unavailable)?;
             if let Some(model) = models
                 .iter()
-                .find(|model| model["model"] == request.model || model["id"] == request.model)
+                .find(|model| model["model"] == requested || model["id"] == requested)
             {
+                // Unsupported workers can replace audio with an omission notice
+                // and return success. Never submit a partially stripped turn.
+                if audio
+                    && !model["inputModalities"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|m| m == "audio"))
+                {
+                    return Err(audio_error());
+                }
+                if image
+                    && !model["inputModalities"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|m| m == "image"))
+                {
+                    return Err(image_error());
+                }
                 if let Some(effort) = extension
                     && !model["supportedReasoningEfforts"]
                         .as_array()
@@ -58,7 +101,7 @@ pub(super) async fn verify(rpc: &Rpc, request: &Request) -> Result<()> {
                         .as_array()
                         .is_some_and(|tiers| tiers.iter().any(|tier| tier["id"] == "ultrafast"))
                 {
-                    return Err(unavailable());
+                    return Err(tier_error());
                 }
                 return Ok(());
             }
@@ -73,7 +116,9 @@ pub(super) async fn verify(rpc: &Rpc, request: &Request) -> Result<()> {
     .await
     .map_err(|_| {
         Error::new(
-            if ultrafast {
+            if audio || image {
+                "CAPABILITY_TIMEOUT"
+            } else if ultrafast {
                 "SERVICE_TIER_UNAVAILABLE"
             } else {
                 "REASONING_EFFORT_UNAVAILABLE"
@@ -87,6 +132,44 @@ pub(super) async fn verify(rpc: &Rpc, request: &Request) -> Result<()> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn audio_in_prior_tool_history_requires_the_selected_model_to_support_it() {
+        for modalities in [
+            json!(["text", "image"]),
+            Value::Null,
+            json!(["text", "audio"]),
+        ] {
+            let (client, server) = tokio::io::duplex(8192);
+            let (r, w) = tokio::io::split(client);
+            let rpc = Rpc::from_io(r, w);
+            let reply = async {
+                let (r, mut w) = tokio::io::split(server);
+                let mut lines = BufReader::new(r).lines();
+                let frame: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(frame["method"], "model/list");
+                let result = json!({"data":[{"model":"other","inputModalities":["audio"]},
+                    {"model":"m","inputModalities":modalities,"serviceTiers":[{"id":"ultrafast"}]}]});
+                w.write_all(format!("{}\n", json!({"id":frame["id"],"result":result})).as_bytes())
+                    .await
+                    .unwrap();
+            };
+            let req =
+                Request::parse(json!({"model":"m","input":"continue","service_tier":"ultrafast"}))
+                    .unwrap();
+            let history =
+                [json!({"type":"function_call_output","output":[{"type":"input_audio"}]})];
+            let (check, ()) = tokio::join!(verify(&rpc, &req, &history), reply);
+            if modalities == json!(["text", "audio"]) {
+                check.unwrap();
+            } else {
+                let err = check.unwrap_err();
+                assert_eq!(err.code, "INVALID_INPUT");
+                assert!(err.message.contains("音频"));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn cancelling_catalog_discovery_never_starts_a_native_turn() {
@@ -189,7 +272,7 @@ mod tests {
             effective.apply_turn(&mut turn);
             assert_eq!(turn["effort"], requested);
             assert_eq!(
-                verify(&rpc, &effective)
+                verify(&rpc, &effective, &effective.input)
                     .await
                     .err()
                     .map(|e| e.code)
@@ -236,7 +319,7 @@ mod tests {
             let request =
                 Request::parse(json!({"model":"m","input":"hi","service_tier":"ultrafast"}))
                     .unwrap();
-            let result = verify(&rpc, &request).await;
+            let result = verify(&rpc, &request, &request.input).await;
             if advertised {
                 result.unwrap();
             } else {

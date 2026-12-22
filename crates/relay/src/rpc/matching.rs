@@ -6,6 +6,55 @@ use crate::{
 use serde_json::{Value, json};
 use std::time::Duration;
 
+pub(crate) struct ResponseStart<'a> {
+    rpc: &'a Rpc,
+    _permit: tokio::sync::SemaphorePermit<'a>,
+}
+
+impl ResponseStart<'_> {
+    pub(crate) async fn send(self, mut params: Value) -> Result<Value> {
+        // Preserve the caller's instructions verbatim while applying account location.
+        let location = self.rpc.inner.location.lock().unwrap().clone();
+        if let Some(location) = location {
+            location.apply_thread_config(&mut params);
+        }
+        self.rpc
+            .raw_request("thread/start", params, Duration::from_secs(15), &|| Ok(()))
+            .await
+    }
+}
+
+fn write_chunks(
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    value: &impl serde::Serialize,
+) -> Result<()> {
+    use std::io::{self, Write};
+    const CHUNK: usize = 64 * 1024;
+    struct Chunks(tokio::sync::mpsc::Sender<Vec<u8>>);
+    impl Write for Chunks {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let n = bytes.len().min(CHUNK);
+            if n > 0 {
+                self.0
+                    .blocking_send(bytes[..n].to_vec())
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            }
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = io::BufWriter::with_capacity(CHUNK, Chunks(tx));
+    serde_json::to_writer(&mut writer, value)?;
+    writer.flush()?;
+    writer
+        .get_ref()
+        .0
+        .blocking_send(Vec::new())
+        .map_err(|_| Error::new("RPC_CLOSED", "原生连接已关闭。"))
+}
+
 impl Rpc {
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
         self.request_timeout(method, params, Duration::from_secs(15))
@@ -22,14 +71,15 @@ impl Rpc {
             .await
     }
 
-    pub(crate) async fn start_responses_thread(&self, mut params: Value) -> Result<Value> {
-        // Preserve the caller's top-level instructions verbatim while applying account location.
-        let location = self.inner.location.lock().unwrap().clone();
-        if let Some(location) = location {
-            location.apply_thread_config(&mut params);
-        }
-        self.raw_request("thread/start", params, Duration::from_secs(15), &|| Ok(()))
-            .await
+    pub(crate) async fn response_start(&self) -> Result<ResponseStart<'_>> {
+        Ok(ResponseStart {
+            rpc: self,
+            _permit: self.start_permit().await?,
+        })
+    }
+
+    pub(crate) async fn start_responses_thread(&self, params: Value) -> Result<Value> {
+        self.response_start().await?.send(params).await
     }
 
     /// Check readiness at the wire boundary, including any automatic context
@@ -83,10 +133,35 @@ impl Rpc {
         self.raw_request(method, params, timeout, before_send).await
     }
 
-    async fn raw_request(
+    pub(crate) async fn inject_items(
+        &self,
+        thread: &str,
+        mut items: Vec<std::borrow::Cow<'_, Value>>,
+    ) -> Result<()> {
+        #[derive(serde::Serialize)]
+        struct Params<'a> {
+            #[serde(rename = "threadId")]
+            thread: &'a str,
+            items: Vec<std::borrow::Cow<'a, Value>>,
+        }
+        if let Some(location) = self.inner.location.lock().unwrap().clone() {
+            let now = chrono::Utc::now();
+            location.align_borrowed_items(&mut items, now);
+        }
+        self.raw_request(
+            "thread/inject_items",
+            Params { thread, items },
+            Duration::from_secs(15),
+            &|| Ok(()),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn raw_request<P: serde::Serialize + Send>(
         &self,
         method: &str,
-        params: Value,
+        params: P,
         timeout: Duration,
         before_send: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<Value> {
@@ -95,26 +170,37 @@ impl Rpc {
         }
         let id = uuid::Uuid::new_v4().to_string();
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        // Serialize exactly once, after location alignment and before registering
-        // the pending request. The writer sends the same bytes we checked here.
+        let limit = self.inner.max_bytes;
         #[derive(serde::Serialize)]
-        struct Envelope<'a> {
+        struct Envelope<'a, P> {
             id: &'a str,
             method: &'a str,
-            params: Value,
+            params: P,
         }
-        let message = serde_json::to_string(&Envelope {
+        let envelope = Envelope {
             id: &id,
             method,
             params,
-        })?;
-        let bytes = message.len();
-        if bytes > super::MAX_BYTES {
-            return Err(Error::new(
-                "RPC_SIZE",
-                &format!("原生 {method} 请求序列化后为 {bytes} 字节，超过 8 MiB 帧上限。"),
-            ));
-        }
+        };
+        let stream = limit == usize::MAX
+            && matches!(method, "thread/start" | "thread/inject_items")
+            && tokio::runtime::Handle::current().runtime_flavor()
+                == tokio::runtime::RuntimeFlavor::MultiThread;
+        let message = if stream {
+            None
+        } else {
+            let text = serde_json::to_string(&envelope)?;
+            let bytes = text.len();
+            if bytes > limit {
+                return Err(Error::new(
+                    "RPC_SIZE",
+                    &format!(
+                        "原生 {method} 请求序列化后为 {bytes} 字节，超过 {limit} 字节帧上限。"
+                    ),
+                ));
+            }
+            Some(text)
+        };
         {
             let mut pending = self.inner.pending.lock().unwrap();
             if pending.len() >= 64 {
@@ -127,10 +213,21 @@ impl Rpc {
             id: id.clone(),
         };
         before_send()?;
-        if self.inner.outgoing.try_send(message).is_err() {
-            self.inner.pending.lock().unwrap().remove(&id);
-            return Err(Error::new("RPC_BACKPRESSURE", "原生发送队列已满。"));
+        let queue = self
+            .inner
+            .outgoing
+            .try_reserve()
+            .map_err(|_| Error::new("RPC_BACKPRESSURE", "原生发送队列已满。"))?;
+        if let Some(text) = message {
+            queue.send(super::Frame::Text(text));
+        } else {
+            let (tx, rx) = tokio::sync::mpsc::channel(2);
+            queue.send(super::Frame::Chunks(rx));
+            // The serializer borrows live history. Keep its lifetime scoped here
+            // while allowing the async writer to drain a bounded number of chunks.
+            tokio::task::block_in_place(|| write_chunks(tx, &envelope))?;
         }
+        drop(envelope);
         let result = tokio::time::timeout(timeout, receiver).await;
         self.inner.pending.lock().unwrap().remove(&id);
         match result {
@@ -158,7 +255,7 @@ impl Rpc {
             .await?;
         self.inner
             .outgoing
-            .try_send(json!({"method":"initialized"}).to_string())
+            .try_send(json!({"method":"initialized"}).to_string().into())
             .map_err(|_| Error::new("RPC_CLOSED", "原生连接已关闭。"))?;
         Ok(response)
     }

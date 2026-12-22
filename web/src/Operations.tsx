@@ -8,7 +8,6 @@ import {
   Play,
   Save,
   Search,
-  Trash2,
   Users,
   X,
 } from 'lucide-react';
@@ -17,6 +16,8 @@ import { Modal } from './ui';
 import { useQueryState } from './navigation';
 import { useToast } from './Toast';
 import { GroupKeyList, GroupMemberEditor } from './GroupAccess';
+import { KeyModels, useModelLists } from './KeyModels';
+import { GroupActions } from './GroupActions';
 import type { Group, GroupOperations } from './api';
 import './groups.css';
 
@@ -43,9 +44,20 @@ export function Groups({
   };
   const [pending, setPending] = useState(false);
   const notify = useToast();
-  const [editing, setEditing] = useState<Group | 'new' | null>(null);
+  const [editing, setEditing] = useState<{
+    mode: 'new' | 'rename' | 'settings';
+    group?: Group;
+  } | null>(null);
+  const removeTrigger = useRef<HTMLButtonElement | null>(null);
+  const closeRemove = () => {
+    setRemove(null);
+    removeTrigger.current?.focus();
+  };
   const [managing, setManaging] = useState<Group | null>(null);
-  const [remove, setRemove] = useState<Group | null>(null);
+  const [remove, setRemove] = useState<{ id: string; name: string; revision: number } | null>(null);
+  const removalStale =
+    remove !== null &&
+    (remove.revision !== ops.revision || !ops.groups.some((item) => item.id === remove.id));
   const mutate = async (path: string, body: unknown, message: string, method?: string) => {
     setPending(true);
     try {
@@ -111,24 +123,28 @@ export function Groups({
   const group = filtered.find((g) => g.id === selected) ?? filtered[0];
   const members = membersByGroup.get(group?.id) ?? [];
   const keys = section === 'keys';
-  const isDefault = group?.id === '00000000-0000-0000-0000-000000000000';
   return (
     <div className="group-browser">
       {editing && (
         <Modal
-          title={editing === 'new' ? '新建分组' : '编辑分组'}
+          title={
+            editing.mode === 'new'
+              ? '新建分组'
+              : `${editing.mode === 'rename' ? '重命名分组' : '分组设置'}：${editing.group?.name}`
+          }
           busy={pending}
           close={closeEditor}
         >
           <GroupEditor
-            group={editing === 'new' ? undefined : editing}
+            group={editing.group}
+            mode={editing.mode}
             revision={ops.revision}
             disabled={pending}
             cancel={closeEditor}
             save={async (values) => {
               if (
                 await mutate(
-                  editing === 'new' ? '/groups' : `/groups/${editing.id}`,
+                  editing.mode === 'new' ? '/groups' : `/groups/${editing.group!.id}`,
                   values,
                   '分组已保存。',
                 )
@@ -136,6 +152,37 @@ export function Groups({
                 closeEditor();
             }}
           />
+        </Modal>
+      )}
+      {remove && (
+        <Modal title={`删除分组：${remove.name}`} busy={pending} close={closeRemove}>
+          <p>删除空分组“{remove.name}”？历史统计会保留。</p>
+          {removalStale && <p role="alert">分组配置已变化，请关闭弹窗并重新确认。</p>}
+          <div className="row-actions">
+            <button className="button secondary" disabled={pending} onClick={closeRemove}>
+              保留
+            </button>
+            <button
+              className="button danger"
+              disabled={pending || removalStale}
+              onClick={async () => {
+                if (pending || removalStale) return;
+                if (
+                  await mutate(
+                    `/groups/${remove.id}`,
+                    { revision: remove.revision },
+                    '分组已删除。',
+                    'DELETE',
+                  )
+                ) {
+                  setRemove(null);
+                  if (group?.id === remove.id) select('');
+                }
+              }}
+            >
+              删除分组
+            </button>
+          </div>
         </Modal>
       )}
       {managing && (
@@ -166,7 +213,7 @@ export function Groups({
             disabled={pending}
             onClick={(event) => {
               editorTrigger.current = event.currentTarget;
-              setEditing('new');
+              setEditing({ mode: 'new' });
               setRemove(null);
             }}
           >
@@ -205,23 +252,36 @@ export function Groups({
             const current = item.id === group.id;
             const Icon = current ? FolderOpen : Folder;
             return (
-              <button
-                key={item.id}
-                type="button"
-                aria-current={current ? 'true' : undefined}
-                aria-label={item.name}
-                disabled={pending}
-                onClick={() => {
-                  select(item.id);
-                  setSection('keys');
-                  setRemove(null);
-                }}
-              >
-                <Icon size={17} aria-hidden="true" />
-                <span>{item.name}</span>
-                {!item.enabled && <small>已暂停</small>}
-                <span className="count">{item.memberCount}</span>
-              </button>
+              <div key={item.id} className="group-option" data-current={current || undefined}>
+                <button
+                  type="button"
+                  className="group-option-select"
+                  aria-current={current ? 'true' : undefined}
+                  aria-label={item.name}
+                  disabled={pending}
+                  onClick={() => {
+                    select(item.id);
+                    setSection('keys');
+                  }}
+                >
+                  <Icon size={17} aria-hidden="true" />
+                  <span>{item.name}</span>
+                  {!item.enabled && <small>已暂停</small>}
+                  <span className="count">{item.memberCount}</span>
+                </button>
+                <GroupActions
+                  group={item}
+                  disabled={pending}
+                  rename={(trigger) => {
+                    editorTrigger.current = trigger;
+                    setEditing({ mode: 'rename', group: item });
+                  }}
+                  remove={(trigger) => {
+                    removeTrigger.current = trigger;
+                    setRemove({ id: item.id, name: item.name, revision: ops.revision });
+                  }}
+                />
+              </div>
             );
           })}
         </div>
@@ -260,6 +320,14 @@ export function Groups({
                 </span>
                 <span>{group.active} 执行中</span>
                 <span>{group.queued} 排队</span>
+                {group.models.length > 0 && (
+                  <span title={group.models.join('、')}>模型白名单 {group.models.length}</span>
+                )}
+                {group.deniedModels.length > 0 && (
+                  <span title={group.deniedModels.join('、')}>
+                    模型黑名单 {group.deniedModels.length}
+                  </span>
+                )}
               </div>
             </div>
             <div className="row-actions">
@@ -277,28 +345,14 @@ export function Groups({
               </button>
               <button
                 className="button secondary"
-                aria-label={`编辑分组：${group.name}`}
+                aria-label={`分组设置：${group.name}`}
                 disabled={pending}
                 onClick={(event) => {
                   editorTrigger.current = event.currentTarget;
-                  setEditing(group);
-                  setRemove(null);
+                  setEditing({ mode: 'settings', group });
                 }}
               >
-                编辑
-              </button>
-              <button
-                className="icon-action"
-                aria-label={`删除${group.name}`}
-                title={
-                  isDefault ? '默认分组不能删除' : members.length ? '请先移走账户' : '删除空分组'
-                }
-                disabled={
-                  pending || !!members.length || !!group.active || !!group.queued || isDefault
-                }
-                onClick={() => setRemove(group)}
-              >
-                <Trash2 size={16} aria-hidden="true" />
+                分组设置
               </button>
             </div>
           </header>
@@ -306,37 +360,6 @@ export function Groups({
             <div className="message info" role="status">
               正在等待或执行原生检查，全局当前有 {ops.queued}{' '}
               个请求排队。等待上限为入队时的配置值，超时后会自动返回结果。
-            </div>
-          )}
-          {remove?.id === group.id && (
-            <div className="inline-confirm" role="alert">
-              <span>删除空分组“{remove.name}”？历史统计会保留。</span>
-              <button
-                className="button secondary"
-                disabled={pending}
-                onClick={() => setRemove(null)}
-              >
-                保留
-              </button>
-              <button
-                className="button danger"
-                disabled={pending}
-                onClick={async () => {
-                  if (
-                    await mutate(
-                      `/groups/${remove.id}`,
-                      { revision: ops.revision },
-                      '分组已删除。',
-                      'DELETE',
-                    )
-                  ) {
-                    setRemove(null);
-                    select('');
-                  }
-                }}
-              >
-                删除分组
-              </button>
             </div>
           )}
           <div className="group-sections" role="group" aria-label="分组详情">
@@ -409,19 +432,28 @@ export function Groups({
   );
 }
 function GroupEditor({
+  mode,
   group,
   revision,
   disabled,
   save,
   cancel,
 }: {
+  mode: 'new' | 'rename' | 'settings';
   group?: Group;
   revision: number;
   disabled: boolean;
-  save: (value: { revision: number; name: string; enabled: boolean }) => Promise<void>;
+  save: (value: {
+    revision: number;
+    name: string;
+    enabled: boolean;
+    models?: string[];
+    deniedModels?: string[];
+  }) => Promise<void>;
   cancel: () => void;
 }) {
   const [baseRevision] = useState(revision);
+  const draft = useModelLists(group);
   const [name, setName] = useState(group?.name ?? '');
   const [enabled, setEnabled] = useState(group?.enabled ?? true);
   const id = useId();
@@ -430,35 +462,48 @@ function GroupEditor({
       className="group-editor"
       onSubmit={(e) => {
         e.preventDefault();
-        void save({ revision: baseRevision, name, enabled });
+        if (mode === 'rename' || draft.valid)
+          void save({
+            revision: baseRevision,
+            name,
+            enabled,
+            ...(mode === 'rename' ? {} : draft.values),
+          });
       }}
     >
-      <div>
-        <label htmlFor={`${id}-name`}>分组名称</label>
-        <input
-          id={`${id}-name`}
-          value={name}
-          maxLength={60}
-          required
-          autoFocus
-          onChange={(e) => setName(e.target.value)}
-          disabled={disabled}
-          placeholder="例如：日常使用"
-        />
-      </div>
-      <label className="checkbox-label">
-        <input
-          type="checkbox"
-          checked={enabled}
-          onChange={(e) => setEnabled(e.target.checked)}
-          disabled={disabled}
-        />
-        启用分组
-      </label>
+      {mode !== 'settings' && (
+        <div>
+          <label htmlFor={`${id}-name`}>分组名称</label>
+          <input
+            id={`${id}-name`}
+            value={name}
+            maxLength={60}
+            required
+            autoFocus
+            onChange={(e) => setName(e.target.value)}
+            disabled={disabled}
+            placeholder="例如：日常使用"
+          />
+        </div>
+      )}
+      {mode === 'settings' && <p className="group-hint">暂停后，此分组的密钥将无法调度账户。</p>}
+      {mode !== 'rename' && (
+        <label className="checkbox-label">
+          <input
+            type="checkbox"
+            autoFocus={mode === 'settings'}
+            checked={enabled}
+            onChange={(e) => setEnabled(e.target.checked)}
+            disabled={disabled}
+          />
+          启用分组
+        </label>
+      )}
+      {mode !== 'rename' && <KeyModels id={id + '-models'} draft={draft} disabled={disabled} />}
       <div className="row-actions">
-        <button className="button primary" disabled={disabled || !name.trim()}>
+        <button className="button primary" disabled={disabled || !name.trim() || !draft.valid}>
           <Save size={16} aria-hidden="true" />
-          {group ? '保存分组' : '创建分组'}
+          {mode === 'new' ? '创建分组' : mode === 'rename' ? '保存名称' : '保存设置'}
         </button>
         <button type="button" className="button secondary" disabled={disabled} onClick={cancel}>
           <X size={16} aria-hidden="true" />

@@ -28,7 +28,7 @@
 
 工具等待期的参数更新只影响之后的生成，不改变已发送响应。RPC 拒绝、目标不可用、返回未知状态、连接错误或取消都会结束当前请求并清理所属线程；不回答剩余回调，不自动重放模型请求。输出格式、工具定义、逻辑身份、Key、当前分组授权、账户代次和完整历史校验继续生效，兄弟线程不能领取回调。
 
-账户软亲和默认 24 小时滑动有效期，可按整数小时配置；原生工具等待上限为 5 分钟；原生进程按资源、健康和配置变化轮换，没有固定 30 分钟寿命。这些均不控制上游 Token 缓存有效期。客户端 `prompt_cache_key` 只影响本地账户选路，不用于授权领取线程，也不声称控制官方上游缓存键。
+账户软亲和的滑动有效期默认 24 小时。原账户并发已满时默认优先等候 5 秒，可在[账户亲和设置](OPERATIONS.md#多账户智能调度)调整。原生工具等待上限为 5 分钟。原生进程按资源、健康和配置变化轮换，没有固定 30 分钟寿命。这些均不控制上游 Token 缓存有效期。普通原生请求的 `prompt_cache_key` 用于本地账户选路，也可与[完整分叉信息](RESPONSES.md#原生传输与兼容范围)一起区分分支。它不能单独授权领取线程，原生上游缓存键由官方 Codex 生成。
 
 本文的正文不落盘规则描述原生执行缓存和历史存储。管理员显式开启[请求原文调试](DEVELOPMENT-CHECKS.md#请求原文调试)时，会将客户端请求及响应限长写入请求记录，独立于线程缓存；关闭或重启后清空，调试记录不用于恢复线程或工具回调。
 
@@ -50,7 +50,7 @@
 
 历史能力探测使用 localhost 合成上游和隔离目录，核对回退、分支、历史读取与替换的实际支持范围。当前实现不启用实验存储；客户端回退或改写历史时保持完整历史校验并重建线程。升级安装版后需重新探测，不能从 RPC 名称或单项能力可用推断其他接口可用。
 
-可用 `python3 scripts/test_native_cache_audit.py --binary target/release/codex-relay --cases compact_replay` 单独验证精简回传的工具回调、后续文本、缓存键和模型输入前缀。模拟用量只验证透传和结算，不证明真实缓存命中率。探测报告由脚本在本机生成，文档不保存单次运行结果；默认 Rust 测试不能代替安装版验证。
+可用 `python3 scripts/test_native_cache_audit.py --binary target/release/codex-relay --cases compact_replay scoped_fork` 验证精简回传的工具回调和模型输入前缀，以及代理清理会话标识后，两个同源分支交替续聊时的缓存键稳定性与历史隔离。模拟用量只验证透传和结算，不证明真实缓存命中率。探测报告由脚本在本机生成，文档不保存单次运行结果；默认 Rust 测试不能代替安装版验证。
 
 ## 官方依据
 
@@ -64,6 +64,6 @@
 
 ## 显式压缩验证
 
-显式压缩的实现见[账户压缩传输](../crates/relay/src/profiles/compaction.rs)：使用账户认证发送一次 HTTP 请求，并验证上游返回的真实加密压缩条目。它不依赖 RPC 结果导出、实验内存存储或正文落盘。
+官方客户端可用 `thread/compact/start` 触发压缩。中转站需要把上游返回的 `compaction.encrypted_content` 交给该客户端，供它安装压缩结果并续聊。目前服务端 app-server 的临时线程只报告 `contextCompaction` 完成，未通过 RPC 导出该条目。直接调用后再发送 HTTP 请求会重复压缩。因此[账户压缩传输](../crates/relay/src/profiles/compaction.rs)只发送一次 HTTP 请求，校验并返回上游原始加密条目。连接和身份隔离规则见[压缩与终态](RESPONSES-COMPATIBILITY.md#压缩与终态)。
 
 `scripts/test_account_concurrency.py --explicit-compact-only` 验证这条执行路径；`scripts/probe_native_memory_compaction.py` 及其 `--flags-only` 模式用于复验安装版 RPC 的压缩与结果导出能力。按改动选择执行，环境与完整命令见 [开发检查](DEVELOPMENT-CHECKS.md#验证边界)。

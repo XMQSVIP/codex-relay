@@ -3,6 +3,7 @@
 use crate::error::Result;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 
 pub(super) struct Fingerprint {
     pub exact: [u8; 32],
@@ -91,16 +92,38 @@ pub(super) fn fingerprint(
     output: &[Value],
     allow_plain: bool,
 ) -> Result<Fingerprint> {
-    let items = history.iter().chain(output).cloned().collect();
-    let mut items = super::super::request::normalize_input(Value::Array(items))?;
-    if !crate::native_cache::enabled() {
+    let enabled = crate::native_cache::enabled();
+    let mut items = Vec::with_capacity(history.len() + output.len());
+    for item in history.iter().chain(output) {
+        // A normalized user message with these keys is already canonical.
+        // Borrow its content, including large data URLs, for exact hashing.
+        if item["type"] == "message"
+            && item["role"] == "user"
+            && item["content"].is_array()
+            && item.as_object().is_some_and(|fields| {
+                fields.keys().all(|key| {
+                    matches!(key.as_str(), "type" | "role" | "content")
+                        || (key == "id" && item["id"].is_string())
+                })
+            })
+        {
+            items.push(Cow::Borrowed(item));
+        } else {
+            let normalized =
+                super::super::request::normalize_input(Value::Array(vec![item.clone()]))?;
+            for mut value in normalized {
+                if enabled {
+                    canonical(&mut value);
+                }
+                items.push(Cow::Owned(value));
+            }
+        }
+    }
+    if !enabled {
         return Ok(Fingerprint {
             exact: super::digest(&items)?,
             plain_reply: None,
         });
-    }
-    for item in &mut items {
-        canonical(item);
     }
     // Fork the running hash at the last item. Even for clients sending just
     // role/content, all preceding items (including their IDs) must still match.
@@ -113,11 +136,11 @@ pub(super) fn fingerprint(
             && last["role"] == "assistant"
             && last["id"].is_string()
             && plain_message(last)
-            && prior.iter().all(plain_message)
+            && prior.iter().all(|item| plain_message(item))
         {
             let mut exact = sha.clone();
             serde_json::to_writer(&mut exact, &last)?;
-            last.as_object_mut().unwrap().remove("id");
+            last.to_mut().as_object_mut().unwrap().remove("id");
             serde_json::to_writer(&mut sha, last)?;
             plain_reply = Some(sha.finalize().into());
             sha = exact;

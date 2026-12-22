@@ -30,7 +30,11 @@ test('account membership editor saves multiple groups and filters match every me
   await expect(group).toContainText('1 个账户');
   await group.getByRole('button', { name: '组内账户' }).click();
   await expect(group).toContainText('本机 Codex');
-  await expect(group.getByRole('button', { name: '删除开发测试' })).toBeDisabled();
+  await page.getByRole('button', { name: '分组操作：开发测试', exact: true }).click();
+  const menu = page.getByRole('menu', { name: '分组操作：开发测试', exact: true });
+  const deletion = menu.getByRole('menuitem', { name: /删除分组/ });
+  await expect(deletion).toBeDisabled();
+  await expect(deletion).toContainText('请先移走账户');
 });
 
 for (const [width, theme] of [[375, 'light'], [1440, 'dark']] as const) test(`group editor fits ${width}px ${theme}`, async ({ page }, info) => {
@@ -81,9 +85,26 @@ test('paused membership does not disable other memberships and errors retain sel
   await dialog.getByRole('button', { name: '保存分组' }).click();
   await expect(dialog).toHaveCount(0);
   expect(state.data.operations.accounts[0].groupIds).toEqual([second]);
-  state.data.operations.accounts[0].active = 1;
-  await page.getByRole('button', { name: '刷新账号数据' }).click();
-  await expect(row.getByRole('button', { name: '本机 Codex的所属分组' })).toBeDisabled();
+});
+
+test('active and queued requests allow membership changes in the list and details', async ({ page }) => {
+  const state = await mockConsole(page);
+  const policy = state.data.operations.accounts[0];
+  policy.active = 1;
+  policy.queued = 1;
+  await page.goto('/');
+  await page.getByRole('button', { name: '本机 Codex的所属分组' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toContainText('更改分组不会中断正在执行的请求');
+  await dialog.getByRole('checkbox', { name: '开发测试' }).check();
+  await dialog.getByRole('button', { name: '保存分组' }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(policy.groupIds).toEqual([groupId, second]);
+
+  await page.goto(`/?view=accounts&account=${nativeId}&section=access`);
+  await page.getByRole('checkbox', { name: '默认分组', exact: true }).uncheck();
+  await page.getByRole('button', { name: '保存调度' }).click();
+  await expect.poll(() => policy.groupIds).toEqual([second]);
 });
 
 test('batch configuration sends multiple memberships and details preserve them when saving concurrency', async ({ page }) => {

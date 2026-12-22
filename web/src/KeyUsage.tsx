@@ -2,7 +2,14 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Check, Copy, LoaderCircle, Monitor, Terminal, X } from 'lucide-react';
 import type { ClientKey, ClientKeys, KeyOperations } from './api';
 import { clientEndpoints } from './clientEndpoints';
-import { buildCodexConfig, keyModelChoices, keyUsageBlock, validCodexModel } from './codexConfig';
+import {
+  buildCodexConfig,
+  DEFAULT_RELAY_ONLY,
+  keyModelChoices,
+  keyModelScope,
+  keyUsageBlock,
+  validCodexModel,
+} from './codexConfig';
 import { copyText } from './clipboard';
 import { useToast } from './Toast';
 import { ModelCatalogDownload } from './ModelCatalogDownload';
@@ -35,6 +42,7 @@ export function KeyUsage({
   const [selectedAddress, setSelectedAddress] = useState('');
   const [selectedModel, setSelectedModel] = useState<string | null>(null);
   const [websocketEnabled, setWebsocketEnabled] = useState(false);
+  const [relayOnly, setRelayOnly] = useState<boolean>(DEFAULT_RELAY_ONLY);
   const [copyState, setCopyState] = useState<'idle' | 'copying' | 'copied' | 'error'>('idle');
   const { choices: addresses, preferred: preferredAddress } = clientEndpoints(
     data,
@@ -42,21 +50,31 @@ export function KeyUsage({
     location.origin,
   );
   const baseUrl = addresses.has(selectedAddress) ? selectedAddress : preferredAddress;
-  const { choices: models, preferred: preferredModel } = value
-    ? keyModelChoices(value, operations)
-    : { choices: [], preferred: '' };
-  const restricted = Boolean(value?.models.length);
+  const scope = value && keyModelScope(value, operations);
+  const {
+    choices: models,
+    preferred: preferredModel,
+    audioModels,
+  } = value
+    ? keyModelChoices(value, operations, scope)
+    : { choices: [], preferred: '', audioModels: [] };
+  const restricted = Boolean(scope?.whitelist);
   const model = restricted
     ? selectedModel !== null && models.includes(selectedModel)
       ? selectedModel
       : preferredModel
     : (selectedModel ?? preferredModel);
-  const validModel =
-    validCodexModel(model.trim()) && (!restricted || models.includes(model.trim()));
+  const validModel = validCodexModel(model.trim()) && scope?.allows(model.trim());
   const blockMessage = keyUsageBlock(value)?.message;
   const config =
     blockMessage === undefined && validModel && baseUrl && value?.secret
-      ? buildCodexConfig({ secret: value.secret, baseUrl, model: model.trim(), websocketEnabled })
+      ? buildCodexConfig({
+          secret: value.secret,
+          baseUrl,
+          model: model.trim(),
+          websocketEnabled,
+          relayOnly,
+        })
       : '';
   const configPath =
     platform === 'windows' ? '%USERPROFILE%\\.codex\\config.toml' : '~/.codex/config.toml';
@@ -235,16 +253,32 @@ export function KeyUsage({
                 </datalist>
               </>
             )}
+            {audioModels.length > 0 ? (
+              <button
+                type="button"
+                className="text-button"
+                disabled={copying}
+                onClick={() =>
+                  setSelectedModel(audioModels.find((m) => m === 'gpt-6.3-astra') ?? audioModels[0])
+                }
+              >
+                选用支持音频的模型
+              </button>
+            ) : null}
             <p id={`${id}-model-help`} className="helper">
-              {!validModel
-                ? '请输入有效模型 ID（字母、数字或 . _ : / -，最多 128 个字符）。'
-                : restricted
-                  ? '仅可选择此密钥允许的模型，实际支持情况由上游决定。'
-                  : '默认 gpt-6.1-sol；也可选择同分组的路由模型或输入其他模型 ID。'}
+              {restricted && !models.length
+                ? '分组和密钥没有共同允许的模型，请检查白名单和黑名单。'
+                : !validCodexModel(model.trim())
+                  ? '请输入有效模型 ID（字母、数字或 . _ : / -，最多 128 个字符）。'
+                  : !validModel
+                    ? '分组或密钥已禁止该模型或其映射目标。'
+                    : restricted
+                      ? '仅可选择此密钥允许的模型，实际支持情况由上游决定。'
+                      : '可选择同分组的路由模型，或输入其他允许的模型 ID。'}
             </p>
           </div>
         </div>
-        <ModelCatalogDownload token={token} allowed={value?.models} />
+        <ModelCatalogDownload token={token} allows={scope?.filtered ? scope.allows : undefined} />
         <div className="key-usage-options">
           <div role="group" aria-label="客户端操作系统" className="example-switch">
             <button
@@ -273,7 +307,28 @@ export function KeyUsage({
             />
             启用 WebSocket
           </label>
+          <label className="checkbox-label">
+            <input
+              type="checkbox"
+              checked={relayOnly}
+              onChange={(event) => setRelayOnly(event.target.checked)}
+              disabled={copying}
+              aria-describedby={`${id}-relay-only-help`}
+            />
+            加速新会话（中转专用）
+          </label>
         </div>
+        <p className="helper key-usage-login-help" id={`${id}-relay-only-help`}>
+          {relayOnly ? (
+            <>
+              加速影响整个客户端，跳过已保存的 ChatGPT 登录及其 Git
+              署名偏好。需要本机登录时请取消勾选。 请勿与中转站上游账户共用 <code>CODEX_HOME</code>
+              。
+            </>
+          ) : (
+            '沿用客户端原有登录设置。若已配置过加速，请同时移除或还原 config.toml 中的 cli_auth_credentials_store。'
+          )}
+        </p>
         <section className="key-usage-preview" aria-label="Codex 配置">
           <div className="key-usage-preview-heading">
             <code>{configPath}</code>
@@ -303,7 +358,8 @@ export function KeyUsage({
         ) : null}
         <div className="key-usage-instructions">
           <p>
-            将以上内容合并到客户端的用户级 <code>config.toml</code>
+            将以上内容合并到{relayOnly ? '中转专用客户端' : '客户端'}的用户级{' '}
+            <code>config.toml</code>
             ，保留原有其他配置，然后完全退出并重启 Codex。已设置 <code>CODEX_HOME</code>{' '}
             时，使用该目录下的 <code>config.toml</code>。
           </p>

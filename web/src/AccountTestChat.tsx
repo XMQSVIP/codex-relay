@@ -1,11 +1,13 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { MessageSquare, Send, Square, Trash2 } from 'lucide-react';
+import { MessageSquare, Paperclip, Send, Square, Trash2 } from 'lucide-react';
 import type { Account, AccountPolicy } from './api';
+import { validCodexModel } from './codexConfig';
 import { Modal } from './ui';
 import { formatDuration } from './RequestRecords';
 import { readTestChat } from './testChatStream';
 import { testChatPresets } from './testChatPresets';
 import type { ChatEvent } from './testChatStream';
+import { testMedia, type TestMedia } from './testChatMedia';
 import './account-test-chat.css';
 
 type Props = {
@@ -17,6 +19,7 @@ type Props = {
   iconOnly?: boolean;
 };
 type Turn = {
+  media?: TestMedia;
   prompt: string;
   reply: string;
   state: 'pending' | 'done' | 'error' | 'stopped';
@@ -60,13 +63,51 @@ export function AccountTestChatButton(props: Props) {
 function TestChat({ account, policy, proxy, token, close }: Props & { close: () => void }) {
   const id = useId();
   const [model, setModel] = useState(policy?.route?.model ?? '');
+  const manual = useRef(false);
   const [preferredEffort, setReasoningEffort] = useState('low');
   const modelId = model || policy?.route?.model;
   const capabilities = policy?.capabilities;
-  const advertised = capabilities?.stale
+  const selected = capabilities?.stale
     ? null
-    : capabilities?.models.find((item) => item.model === modelId || item.id === modelId)
-        ?.supportedReasoningEfforts;
+    : capabilities?.models.find((item) => item.model === modelId || item.id === modelId);
+  const advertised = selected?.supportedReasoningEfforts;
+  const [media, setMedia] = useState<TestMedia>();
+  const [loading, setLoading] = useState(false);
+  const picker = useRef<HTMLInputElement>(null);
+  const loadingMedia = useRef<AbortController | null>(null);
+  const attach = async (file: File) => {
+    const task = new AbortController();
+    loadingMedia.current = task;
+    setLoading(true);
+    setError('');
+    setMedia(undefined);
+    try {
+      const result = await testMedia(file, task.signal);
+      if (task.signal.aborted) return;
+      setMedia(result);
+      const audio = result.parts.some((p) => p.type === 'input_audio');
+      const image = result.parts.some((p) => p.type === 'input_image');
+      if (
+        !turns.length &&
+        !customModel &&
+        !manual.current &&
+        audio &&
+        !capabilities?.stale &&
+        !selected?.inputModalities?.includes('audio')
+      ) {
+        const candidate = capabilities?.models.find(
+          (m) =>
+            m.inputModalities?.includes('audio') && (!image || m.inputModalities.includes('image')),
+        );
+        if (candidate) setModel(candidate.model || candidate.id);
+      }
+    } catch (e) {
+      if (!task.signal.aborted) setError(e instanceof Error ? e.message : '无法处理附件。');
+    } finally {
+      if (!task.signal.aborted) setLoading(false);
+      loadingMedia.current = null;
+    }
+  };
   const efforts = advertised?.length
     ? [...new Set(advertised.map((option) => option.reasoningEffort))]
         .filter((value) => /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value))
@@ -100,6 +141,7 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
     input.current?.focus();
     return () => {
       mounted.current = false;
+      loadingMedia.current?.abort();
       controller.current?.abort();
     };
   }, []);
@@ -108,6 +150,7 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
   }, [turns]);
   const clear = () => {
     setTurns([]);
+    setMedia(undefined);
     setError('');
     setStatus('准备就绪');
     setActualModel('');
@@ -115,13 +158,35 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
     input.current?.focus();
   };
   const send = async (message = draft) => {
-    if (controller.current || !message.trim()) return;
+    if (loadingMedia.current || controller.current || !message.trim()) return;
+    const user = (content: string, attachment?: TestMedia) => ({
+      role: 'user',
+      content: attachment?.timing ? content + '\n' + attachment.timing : content,
+      ...(attachment ? { attachments: attachment.parts } : {}),
+    });
     const successful = turns.filter((turn) => turn.state === 'done');
     const messages = successful.flatMap((turn) => [
-      { role: 'user', content: turn.prompt },
+      user(turn.prompt, turn.media),
       { role: 'assistant', content: turn.reply },
     ]);
-    messages.push({ role: 'user', content: message.trim() });
+    messages.push(user(message.trim(), media));
+    const parts = [...successful.flatMap((t) => t.media?.parts ?? []), ...(media?.parts ?? [])];
+    if (
+      parts.length > 32 ||
+      parts.reduce((sum, p) => sum + ('audio_url' in p ? p.audio_url : p.image_url).length, 0) >
+        23 * 1024 * 1024
+    ) {
+      setError('对话附件过多，请先清空对话。');
+      return;
+    }
+    if (
+      parts.some((p) =>
+        policy?.disabledFeatures?.includes(p.type === 'input_audio' ? 'audioInput' : 'imageInput'),
+      )
+    ) {
+      setError('当前账户已禁用所选附件的输入类型。');
+      return;
+    }
     if (
       messages.length > 31 ||
       messages.some((message) => bytes(message.content) > 32768) ||
@@ -136,7 +201,7 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
       setError('请先输入要测试的上游模型 ID。');
       return;
     }
-    if (model && !/^[A-Za-z0-9._:/-]{1,128}$/.test(model)) {
+    if (model && !validCodexModel(model)) {
       setError('请输入有效的模型 ID。');
       return;
     }
@@ -150,8 +215,9 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
       if (mounted.current)
         setTurns((old) => old.map((turn, i) => (i === index ? { ...turn, ...patch } : turn)));
     };
-    setTurns((old) => [...old, { prompt, reply: '', state: 'pending' }]);
+    setTurns((old) => [...old, { prompt, media, reply: '', state: 'pending' }]);
     setDraft('');
+    setMedia(undefined);
     setError('');
     setBusy(true);
     setStatus('正在连接账户…');
@@ -214,6 +280,8 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
         update({ state: stopped ? 'stopped' : 'error', error: message });
         setStatus(stopped ? '已停止' : '测试失败');
         setDraft(prompt);
+        setMedia(media);
+        update({ media: undefined });
       }
     } finally {
       controller.current = null;
@@ -245,8 +313,9 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
               <select
                 id={`${id}-model`}
                 value={customModel ? '__custom__' : model}
-                disabled={busy || turns.length > 0}
+                disabled={busy || loading || turns.length > 0}
                 onChange={(event) => {
+                  manual.current = true;
                   const custom = event.target.value === '__custom__';
                   setCustomModel(custom);
                   setModel(custom ? '' : event.target.value);
@@ -266,7 +335,7 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
                 value={model}
                 placeholder={account.source === 'api-key' ? '输入上游模型 ID' : '使用账户默认模型'}
                 maxLength={128}
-                disabled={busy || turns.length > 0}
+                disabled={busy || loading || turns.length > 0}
                 onChange={(event) => setModel(event.target.value)}
               />
             )}
@@ -291,7 +360,7 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
             type="button"
             className="text-button"
             onClick={clear}
-            disabled={busy || !turns.length}
+            disabled={busy || loading || (!turns.length && !media)}
           >
             <Trash2 size={15} aria-hidden="true" />
             清空对话
@@ -305,7 +374,7 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
               value={model}
               placeholder="输入上游模型 ID"
               maxLength={128}
-              disabled={busy || turns.length > 0}
+              disabled={busy || loading || turns.length > 0}
               onChange={(event) => setModel(event.target.value)}
             />
           </label>
@@ -317,7 +386,7 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
               <button
                 type="button"
                 className="button secondary"
-                disabled={busy}
+                disabled={busy || loading || !!media}
                 aria-describedby={`${id}-answer-${index}`}
                 onClick={() => void send(preset.prompt)}
               >
@@ -352,6 +421,7 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
                 <div className="test-chat-message user">
                   <small>你</small>
                   <p>{turn.prompt}</p>
+                  {turn.media ? <small>{turn.media.label}</small> : null}
                 </div>
                 <div className="test-chat-message assistant">
                   <small>助手</small>
@@ -392,6 +462,26 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
           <label className="visually-hidden" htmlFor={`${id}-prompt`}>
             测试消息
           </label>
+          <input
+            type="file"
+            hidden
+            ref={picker}
+            accept="image/png,image/jpeg,image/webp,audio/*,video/*"
+            aria-label="选择测试附件"
+            onChange={(e) => {
+              const file = e.currentTarget.files?.[0];
+              e.currentTarget.value = '';
+              if (file) void attach(file);
+            }}
+          />
+          {media ? (
+            <div className="test-chat-attachment">
+              <span>{media.label}</span>
+              <button type="button" className="text-button" onClick={() => setMedia(undefined)}>
+                移除
+              </button>
+            </div>
+          ) : null}
           <textarea
             ref={input}
             id={`${id}-prompt`}
@@ -412,7 +502,21 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
             }}
           />
           <div className="test-chat-compose-actions">
-            <small>Ctrl / ⌘ + Enter 发送</small>
+            <button
+              type="button"
+              className="button secondary"
+              disabled={busy || loading}
+              onClick={() => picker.current?.click()}
+              title="图片 ≤ 4 MiB，音频或短视频 ≤ 16 MiB，视频最长 60 秒"
+            >
+              <Paperclip size={15} aria-hidden="true" />
+              {loading ? '读取中…' : '图片、音频或视频'}
+            </button>
+            <small>
+              {selected?.inputModalities?.length
+                ? '模型输入 ' + selected.inputModalities.join(' / ')
+                : 'Ctrl / ⌘ + Enter 发送'}
+            </small>
             {busy ? (
               <button
                 type="button"
@@ -427,7 +531,7 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
                 停止生成
               </button>
             ) : (
-              <button type="submit" className="button primary" disabled={!draft.trim()}>
+              <button type="submit" className="button primary" disabled={loading || !draft.trim()}>
                 <Send size={16} aria-hidden="true" />
                 发送
               </button>

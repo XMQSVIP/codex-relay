@@ -111,6 +111,8 @@ impl Callback {
 }
 pub(super) async fn forward(target: Url) -> Result<()> {
     let client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .http1_only()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))

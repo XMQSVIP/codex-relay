@@ -19,18 +19,20 @@ const credentialNames = {
 function AccountGroup({
   id,
   title,
+  className = '',
   description,
   icon,
   children,
 }: {
   id: string;
   title: string;
+  className?: string;
   description: string;
   icon: ReactNode;
   children: ReactNode;
 }) {
   return (
-    <section className="account-group" aria-labelledby={`${id}-heading`}>
+    <section className={`account-group ${className}`} aria-labelledby={`${id}-heading`}>
       <div className="account-group-title-row">
         <span aria-hidden="true">{icon}</span>
         <div>
@@ -158,12 +160,11 @@ export function OAuthAccount({
 
       {showLoginOptions ? (
         <AccountGroup
-          {...groupProps('credentials')}
-          title="凭据管理"
-          description={
-            credentialSource ? credentialNames[credentialSource] : '尚未配置 · 可导入已有凭据'
-          }
-          icon={<KeyRound size={18} />}
+          id={`${prefix}-import`}
+          className="credential-import"
+          title="导入凭据"
+          description="选择 JSON 文件，或直接粘贴凭据。"
+          icon={<Upload size={18} />}
         >
           <div className="account-field">
             <label htmlFor={`${prefix}-file`}>选择凭据文件</label>
@@ -253,6 +254,18 @@ export function OAuthAccount({
               Token，则无法导入。AT-only 到期后需重新导入。凭据仅保存于此实例的受限目录。
             </p>
           </details>
+          {message('credentials')}
+        </AccountGroup>
+      ) : null}
+      {showLoginOptions ? (
+        <AccountGroup
+          {...groupProps('credentials')}
+          title="凭据管理"
+          description={
+            credentialSource ? credentialNames[credentialSource] : '尚未配置 · 可导入已有凭据'
+          }
+          icon={<KeyRound size={18} />}
+        >
           <AccountCredentialExport
             id={id}
             token={token}
@@ -279,7 +292,6 @@ export function OAuthAccount({
             </button>
             <p className="helper">仅清除此实例凭据，不会退出本机桌面登录。</p>
           </div>
-          {message('credentials')}
         </AccountGroup>
       ) : null}
     </div>

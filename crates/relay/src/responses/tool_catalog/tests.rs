@@ -10,21 +10,27 @@ fn namespace_supplements_preserve_full_text_without_replaying_or_reordering_hist
             let history = vec![json!({"type":"message","role":"user","content":"first"})];
             let initial = native_input(&history, false, &tools, None);
             assert_eq!(initial.len(), history.len() + usize::from(length > 1024));
-            assert_eq!(initial.last(), history.last());
+            assert_eq!(initial.last().map(|v| v.as_ref()), history.last());
             if length > 1024 {
                 assert_eq!(initial[0]["tools"][0]["description"], description);
                 assert_eq!(initial[0]["tools"][0]["name"], native(&tools)[0]["name"]);
                 assert_eq!(initial[0]["tools"][0]["tools"][0]["type"], "function");
             }
-            assert_eq!(native_input(&history, true, &tools, None), history);
-            assert_eq!(native_input(&history, false, &tools, Some(0)), history);
+            assert_eq!(
+                native_input(&history, true, &tools, None)[0].as_ref(),
+                &history[0]
+            );
+            assert_eq!(
+                native_input(&history, false, &tools, Some(0))[0].as_ref(),
+                &history[0]
+            );
             assert!(native_input(&history, false, &tools, Some(1)).is_empty());
             for kind in ["additional_tools", "tool_search_output"] {
                 let mut embedded = history.clone();
                 embedded.push(json!({"type":kind,"tools":tools}));
                 let native = native_input(&embedded, false, &tools, None);
                 assert_eq!(native.len(), 2, "do not duplicate embedded declarations");
-                assert_eq!(native[0], history[0]);
+                assert_eq!(native[0].as_ref(), &history[0]);
                 assert_eq!(native[1]["tools"][0]["description"], description);
             }
         }
@@ -380,4 +386,215 @@ fn native_history_preserves_freeform_bytes_and_disabled_declaration_positions() 
     assert_eq!(native[3]["output"], "client result");
     assert_eq!(native_history(&history, true)[1]["tools"], json!([]));
     assert_eq!(history[2]["type"], "custom_tool_call");
+}
+
+fn desktop_input() -> Value {
+    json!([
+        {"type":"additional_tools","role":"developer","id":"catalog-a","tools":[
+            {"type":"namespace","name":"functions","description":"","tools":[
+                {"type":"custom","name":"exec","format":{"type":"text"}},
+                {"type":"function","name":"video_view","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}
+            ]},
+            {"type":"namespace","name":"collaboration","description":"Client collaboration instructions","tools":[
+                {"type":"function","name":"wait_agent"}
+            ]}
+        ]},
+        {"role":"user","content":"Describe the clip"}
+    ])
+}
+
+#[test]
+fn isolated_desktop_uses_one_catalog_and_strict_callback_identities() {
+    use crate::responses::{Request, continuation};
+    let request = Request::parse(json!({"model":"m","input":desktop_input()})).unwrap();
+    let mut params = json!({"config":{}});
+    request.apply_thread(&mut params);
+    assert_eq!(params["isolatedDynamicTools"], true);
+    let tools = request.dynamic_tools();
+    assert_eq!(tools.len(), 3);
+    assert_eq!(tools[0]["name"], "exec");
+    assert_eq!(tools[0]["inputSchema"]["required"], json!(["input"]));
+    assert_eq!(
+        tools[1]["inputSchema"],
+        request.tools[0]["tools"][1]["parameters"]
+    );
+    assert_eq!(tools[2]["name"], "collaboration__wait_agent");
+    assert!(
+        tools[2]["description"]
+            .as_str()
+            .unwrap()
+            .contains("Client collaboration instructions")
+    );
+    assert_eq!(request.input[0]["id"], "catalog-a");
+    assert_eq!(request.native_input(&request.input, None).len(), 1);
+    let callback = |ns: Value, name: &str| {
+        continuation::callback(
+            &request,
+            &json!({"id":7,"params":{"callId":"call","namespace":ns,"tool":name,"arguments":{}}}),
+        )
+    };
+    let call = json!({"type":"function_call","namespace":"collaboration","name":"wait_agent","call_id":"call","arguments":"{}"});
+    for ns in [Value::Null, json!("functions")] {
+        let reply = callback(ns, "collaboration__wait_agent").unwrap();
+        assert!(continuation::calls_match(
+            &[reply],
+            std::slice::from_ref(&call)
+        ));
+    }
+    assert!(callback(json!("collaboration"), "wait_agent").is_err());
+    assert!(callback(json!("other"), "video_view").is_err());
+    assert!(callback(Value::Null, "wait_agent").is_err());
+    assert!(callback(Value::Null, "exec_command").is_err());
+    let mut history = request.input.clone();
+    history.extend([
+        call,
+        json!({"type":"function_call_output","call_id":"call","output":"done"}),
+    ]);
+    let next = Request::parse(json!({"model":"m","input":"next"}))
+        .unwrap()
+        .with_history(&history)
+        .unwrap();
+    let projected = next.native_input(&history, None);
+    assert_eq!(projected.len(), 3);
+    assert_eq!(projected[1]["name"], tools[2]["name"]);
+    assert!(projected[1].get("namespace").is_none());
+    assert_eq!(projected[2]["call_id"], "call");
+    assert_eq!(next.native_input(&history, Some(2)), projected[1..]);
+    assert_eq!(history[2]["namespace"], "collaboration");
+}
+
+#[test]
+fn isolated_desktop_keeps_the_standard_path_for_non_equivalent_catalogs() {
+    use crate::responses::Request;
+    let mut collision = desktop_input();
+    collision[0]["tools"][0]["tools"][1]["name"] = json!("collaboration__wait_agent");
+    let mut deferred = desktop_input();
+    deferred[0]["tools"][0]["tools"][1]["defer_loading"] = json!(true);
+    let mut oversized = desktop_input();
+    oversized[0]["tools"][1]["name"] = json!("n".repeat(64));
+    let mut later = desktop_input();
+    later.as_array_mut().unwrap().swap(0, 1);
+    let mut updated = desktop_input();
+    updated
+        .as_array_mut()
+        .unwrap()
+        .push(desktop_input()[0].clone());
+    updated[2]["tools"][0]["tools"][0]["description"] = json!("different");
+    for input in [collision, deferred, oversized, later, updated] {
+        let r = Request::parse(json!({"model":"m","input":input})).unwrap();
+        assert!(!r.isolated_tools());
+        assert_eq!(r.native_input(&r.input, None).len(), r.input.len());
+        assert_eq!(r.dynamic_tools()[0]["type"], "namespace");
+    }
+    let r = Request::parse(
+        json!({"model":"m","input":desktop_input(),"tools":[{"type":"web_search"}]}),
+    )
+    .unwrap();
+    assert!(!r.isolated_tools());
+    let r =
+        Request::parse(json!({"model":"m","input":desktop_input(),"tool_choice":"none"})).unwrap();
+    assert!(!r.isolated_tools());
+    assert!(r.dynamic_tools().is_empty());
+    assert_eq!(r.native_input(&r.input, None)[0]["tools"], json!([]));
+}
+
+#[test]
+fn standalone_catalogs_keep_the_full_first_message_and_registered_callbacks() {
+    use crate::responses::Request;
+    for tools in [
+        json!([]),
+        json!([{"type":"function","name":"echo"},{"type":"custom","name":"exec_command"}]),
+    ] {
+        let r = Request::parse(json!({"model":"m","input":[
+            {"role":"developer","content":"first"},{"role":"user","content":"second"}
+        ],"tools":tools}))
+        .unwrap();
+        let mut params = json!({"config":{}});
+        r.apply_thread(&mut params);
+        assert_eq!(params["isolatedDynamicTools"], true);
+        let input = r.native_input(&r.input, None);
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[0].as_ref(), &r.input[0]);
+        assert_eq!(r.native_input(&r.input, Some(1)), input[1..]);
+        let dynamic = r.dynamic_tools();
+        if !dynamic.is_empty() {
+            assert_eq!(dynamic[0]["name"], "echo");
+            assert_ne!(dynamic[1]["name"], "exec_command");
+            assert_eq!(
+                r.client_tool_identity(None, dynamic[1]["name"].as_str().unwrap()),
+                Some((None, "exec_command".into()))
+            );
+            assert!(r.client_tool_identity(None, "exec_command").is_none());
+        }
+    }
+    for tool in [
+        json!({"type":"function","name":"deferred","defer_loading":true}),
+        json!({"type":"function","name":"strict","strict":true}),
+        json!({"type":"function","name":"schema","output_schema":{"type":"object"}}),
+        json!({"type":"web_search"}),
+        json!({"type":"image_generation"}),
+        json!({"type":"tool_search","execution":"client"}),
+    ] {
+        let r = Request::parse(json!({"model":"m","input":"test","tools":[tool]})).unwrap();
+        assert!(!r.isolated_tools(), "{tool}");
+    }
+}
+
+#[test]
+fn desktop_namespaces_restore_distinct_owners_for_identical_member_names() {
+    use crate::responses::Request;
+    let mut input = desktop_input();
+    for name in ["blue", "green", "mcp__example"] {
+        input[0]["tools"].as_array_mut().unwrap().push(json!({
+            "type":"namespace","name":name,"description":format!("Tools for {name}"),
+            "tools":[{"type":"function","name":"video_view"}]
+        }));
+    }
+    let r = Request::parse(json!({"model":"m","input":input})).unwrap();
+    assert!(r.isolated_tools());
+    let registry = r.dynamic_tools();
+    let mut registered = std::collections::HashSet::new();
+    for (index, namespace) in [
+        (1, "functions"),
+        (3, "blue"),
+        (4, "green"),
+        (5, "mcp__example"),
+    ] {
+        let name = registry[index]["name"].as_str().unwrap();
+        assert!(registered.insert(name));
+        assert!(!name.starts_with("mcp__"));
+        let expected = Some((Some(namespace.to_owned()), "video_view".to_owned()));
+        assert_eq!(r.client_tool_identity(None, name), expected);
+        assert_eq!(r.output_tool_identity(Some("functions"), name), expected);
+        assert!(r.client_tool_identity(Some("blue"), name).is_none());
+        let mut history = r.input.clone();
+        history.push(json!({"type":"function_call","call_id":"c","namespace":namespace,"name":"video_view","arguments":"{}"}));
+        let items = r.native_input(&history, None);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1]["name"], name);
+        assert!(items[1].get("namespace").is_none());
+    }
+}
+
+#[test]
+fn top_level_functions_and_embedded_catalog_register_the_same_client_callbacks() {
+    use crate::responses::Request;
+    let input = desktop_input();
+    let top =
+        Request::parse(json!({"model":"m","input":[input[1]],"tools":input[0]["tools"]})).unwrap();
+    let embedded = Request::parse(json!({"model":"m","input":input})).unwrap();
+    assert!(top.isolated_tools());
+    assert_eq!(top.dynamic_tools(), embedded.dynamic_tools());
+    assert_eq!(
+        top.native_input(&top.input, None),
+        embedded.native_input(&embedded.input, None)
+    );
+    assert_eq!(
+        top.client_tool_identity(Some("functions"), "video_view"),
+        Some((Some("functions".to_owned()), "video_view".to_owned()))
+    );
+    assert!(
+        top.client_tool_identity(Some("unrelated"), "video_view")
+            .is_none()
+    );
 }

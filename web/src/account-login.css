@@ -25,3 +25,41 @@
 .account-login-flow .helper {
   overflow-wrap: anywhere;
 }
+
+.detail-form:has(> .oauth-account) {
+  container: oauth-form / inline-size;
+}
+.oauth-account .account-group {
+  min-width: 0;
+}
+.oauth-account input[type='file'] {
+  min-width: 0;
+  max-width: 100%;
+}
+.oauth-account .account-credential-exit {
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+.oauth-account .account-credential-exit:first-child {
+  margin-top: 0;
+  border-top: 0;
+  padding-top: 0;
+}
+@container oauth-form (width >= 780px) {
+  .oauth-account:has(> .credential-import) {
+    display: grid;
+    grid-template-columns: minmax(350px, 2fr) minmax(0, 3fr);
+    grid-template-rows: auto 1fr;
+    column-gap: 28px;
+  }
+  .oauth-account > .account-group.credential-import {
+    grid-area: 1 / 2 / 3 / 3;
+    border-top: 0;
+    border-left: 1px solid var(--line);
+    margin-top: 0;
+    padding: 0 0 0 28px;
+  }
+  .oauth-account .account-group-body {
+    max-width: none;
+  }
+}

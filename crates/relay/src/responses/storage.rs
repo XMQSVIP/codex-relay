@@ -11,6 +11,7 @@ use std::{
 use uuid::Uuid;
 mod disk;
 const TTL: Duration = Duration::from_secs(3600);
+const MAX_ENTRY_BYTES: usize = 96 * 1024 * 1024;
 const MAX_BYTES: usize = 128 * 1024 * 1024;
 type AffinityKey = (Uuid, String, String);
 type Affinities = HashMap<AffinityKey, (Binding, Instant)>;
@@ -26,9 +27,58 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn cached_output_is_stored_once_and_joined_only_on_replay() {
+        let cache = Store::default();
+        let access = ClientAccess {
+            group_models: vec![],
+            denied_models: vec![],
+            fast_mode: false,
+            key_id: Uuid::new_v4(),
+            group_id: Uuid::new_v4(),
+            models: vec![],
+        };
+        let input = json!({"role":"user","content":"hello"});
+        let response =
+            json!({"id":"prev","model":"m","output":[{"role":"assistant","content":"hi"}]});
+        let defaults = json!({"model":"m","instructions":"default"});
+        cache
+            .save_bound(
+                &access,
+                vec![input.clone()],
+                &response,
+                None,
+                Some(defaults),
+            )
+            .unwrap();
+        let entry = cache.cached(&access, "prev").unwrap();
+        assert!(Arc::ptr_eq(&entry, &cache.cached(&access, "prev").unwrap()));
+        assert_eq!(entry.history.len(), 1);
+        assert_eq!(cache.get(&access, "prev").unwrap(), response);
+        assert_eq!(
+            cache.history(&access, "prev").unwrap(),
+            vec![input, response["output"][0].clone()]
+        );
+        let mut frame = json!({"instructions":"override"});
+        entry
+            .prepare_replay(
+                &mut frame,
+                &crate::responses::RequestMemory::default().begin(1),
+            )
+            .unwrap();
+        assert_eq!(frame, json!({"model":"m","instructions":"override"}));
+        let other = ClientAccess {
+            key_id: Uuid::new_v4(),
+            ..access
+        };
+        assert!(cache.cached(&other, "prev").is_err());
+    }
+
+    #[test]
     fn deletion_invalidates_live_caches_and_closed_connections_release_capacity() {
         let global = Store::default();
         let access = ClientAccess {
+            group_models: vec![],
+            denied_models: vec![],
             fast_mode: false,
             key_id: Uuid::new_v4(),
             group_id: Uuid::new_v4(),
@@ -56,6 +106,8 @@ mod tests {
     fn encrypted_history_affinity_is_scoped_and_mixed_accounts_are_rejected() {
         let store = Store::default();
         let access = ClientAccess {
+            group_models: vec![],
+            denied_models: vec![],
             fast_mode: false,
             key_id: Uuid::new_v4(),
             group_id: Uuid::new_v4(),
@@ -73,6 +125,13 @@ mod tests {
         assert_eq!(
             store
                 .binding_for_history(&access, "m", std::slice::from_ref(&item))
+                .unwrap(),
+            Some(binding.clone())
+        );
+        let nested = json!({"type":"function_call_output","name":"clock","output":[{"type":"encrypted_content","encrypted_content":"opaque"}]});
+        assert_eq!(
+            store
+                .binding_for_history(&access, "m", std::slice::from_ref(&nested))
                 .unwrap(),
             Some(binding.clone())
         );
@@ -129,6 +188,8 @@ mod tests {
     fn full_text_history_does_not_require_its_original_account_but_item_references_do() {
         let store = Store::default();
         let access = ClientAccess {
+            group_models: vec![],
+            denied_models: vec![],
             fast_mode: false,
             key_id: Uuid::new_v4(),
             group_id: Uuid::new_v4(),
@@ -174,6 +235,8 @@ mod tests {
     fn a_full_protected_connection_cache_does_not_fail_a_completed_response() {
         let cache = Store::default();
         let access = ClientAccess {
+            group_models: vec![],
+            denied_models: vec![],
             fast_mode: false,
             key_id: Uuid::new_v4(),
             group_id: Uuid::new_v4(),
@@ -187,7 +250,9 @@ mod tests {
             )
             .unwrap();
         cache.pin_latest(Some("old"), "head");
-        cache.entries.lock().unwrap().get_mut("head").unwrap().bytes = MAX_BYTES;
+        Arc::get_mut(cache.entries.lock().unwrap().get_mut("head").unwrap())
+            .unwrap()
+            .bytes = MAX_BYTES;
         cache
             .save(
                 &access,
@@ -208,7 +273,7 @@ pub(super) struct Continuation {
     pub history: Vec<Value>,
     pub binding: Option<Binding>,
 }
-struct Stored {
+pub(super) struct Stored {
     owner: Uuid,
     history: Vec<Value>,
     response: Value,
@@ -217,10 +282,48 @@ struct Stored {
     binding: Option<Binding>,
     defaults: Option<Value>,
 }
+impl Stored {
+    // The response already owns its output. Only join the two halves if a
+    // client actually asks to replay the transcript.
+    fn transcript(&self) -> impl DoubleEndedIterator<Item = &Value> {
+        self.history
+            .iter()
+            .chain(self.response["output"].as_array().into_iter().flatten())
+    }
+
+    pub(super) fn last_configuration(&self) -> Option<&Value> {
+        self.transcript()
+            .rev()
+            .find(|item| item["type"] == "configuration_update")
+    }
+
+    fn history(&self) -> Vec<Value> {
+        self.transcript().cloned().collect()
+    }
+
+    pub(super) fn prepare_replay(
+        &self,
+        frame: &mut Value,
+        limit: &super::RequestLimit,
+    ) -> Result<()> {
+        limit.reserve_replay(self.bytes)?;
+        if let Some(defaults) = self.defaults.as_ref().and_then(Value::as_object) {
+            for (name, value) in defaults {
+                frame
+                    .as_object_mut()
+                    .unwrap()
+                    .entry(name)
+                    .or_insert_with(|| value.clone());
+            }
+        }
+        Ok(())
+    }
+}
 #[derive(Default)]
 pub struct Store {
-    entries: Mutex<HashMap<String, Stored>>,
+    entries: Mutex<HashMap<String, Arc<Stored>>>,
     affinities: Mutex<Affinities>,
+    bulk_publication: tokio::sync::Mutex<()>,
     connections: Mutex<Vec<Weak<Store>>>,
     disk: Option<disk::Disk>,
     protected: Mutex<HashMap<String, String>>,
@@ -229,6 +332,20 @@ fn missing() -> Error {
     Error::new("RESPONSE_NOT_FOUND", "响应不存在、已过期，或不属于此密钥。")
 }
 impl Store {
+    // Only one large direct history at a time should queue for the admission
+    // lock. Other writers wait asynchronously, leaving room for short requests
+    // and stream revalidation between transactions.
+    pub(crate) async fn publication_slot(
+        &self,
+        fingerprints: usize,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        if self.disk.is_some() && fingerprints >= 128 {
+            Some(self.bulk_publication.lock().await)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn pin_latest(&self, lane: Option<&str>, id: &str) {
         let entries = self.entries.lock().unwrap();
         let lane = lane.map_or_else(|| "default".into(), |s| format!("stream:{s}"));
@@ -270,7 +387,7 @@ impl Store {
         binding: &Binding,
     ) -> Result<()> {
         if let Some(disk) = &self.disk {
-            disk.binding(access, model, history, Some(binding))?;
+            disk.binding(access, model, &Self::routing_keys(history), Some(binding))?;
         }
         Ok(())
     }
@@ -341,6 +458,7 @@ impl Store {
                 item["content"]
                     .as_array()
                     .into_iter()
+                    .chain(item["output"].as_array())
                     .flatten()
                     .filter_map(|p| p["encrypted_content"].as_str()),
             );
@@ -360,23 +478,20 @@ impl Store {
             .into_iter()
             .filter(move |key| reference || key.starts_with("encrypted:"))
     }
-    fn exchange_keys<'a>(
-        history: &'a [Value],
-        response: &'a Value,
-    ) -> impl Iterator<Item = String> + 'a {
-        // Replayed input proves acceptance of opaque content, not ownership of
-        // arbitrary client-supplied message IDs. Output IDs route references and tools.
+    pub(crate) fn routing_keys(history: &[Value]) -> Vec<String> {
+        let mut keys: Vec<_> = history.iter().flat_map(Self::history_keys).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+    // Once a direct request has been sent, the relay needs only these digests.
+    // Client-supplied plain message ids never establish response ownership.
+    pub(crate) fn encrypted_history_keys(history: &[Value]) -> Vec<String> {
         history
             .iter()
             .flat_map(Self::item_keys)
             .filter(|key| key.starts_with("encrypted:"))
-            .chain(
-                response["output"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .flat_map(Self::item_keys),
-            )
+            .collect()
     }
     pub(super) fn binding_for_history(
         &self,
@@ -384,23 +499,31 @@ impl Store {
         model: &str,
         history: &[Value],
     ) -> Result<Option<Binding>> {
+        self.binding_for_keys(access, model, &Self::routing_keys(history))
+    }
+
+    pub(super) fn binding_for_keys(
+        &self,
+        access: &ClientAccess,
+        model: &str,
+        keys: &[String],
+    ) -> Result<Option<Binding>> {
         if let Some(disk) = &self.disk {
-            return disk.binding(access, model, history, None);
+            return disk.binding(access, model, keys, None);
         }
         let mut affinities = self.affinities.lock().unwrap();
         affinities.retain(|_, (_, expiry)| *expiry > Instant::now());
         let mut found = None;
-        for item in history {
-            for key in Self::history_keys(item) {
-                if let Some((binding, _)) = affinities.get(&(access.key_id, model.into(), key)) {
-                    if found.as_ref().is_some_and(|prior| prior != binding) {
-                        return Err(Error::new(
-                            "RESPONSE_CHAIN_MISMATCH",
-                            "历史混合了不同账户或路由的响应。",
-                        ));
-                    }
-                    found = Some(binding.clone());
+        for key in keys {
+            if let Some((binding, _)) = affinities.get(&(access.key_id, model.into(), key.clone()))
+            {
+                if found.as_ref().is_some_and(|prior| prior != binding) {
+                    return Err(Error::new(
+                        "RESPONSE_CHAIN_MISMATCH",
+                        "历史混合了不同账户或路由的响应。",
+                    ));
                 }
+                found = Some(binding.clone());
             }
         }
         Ok(found)
@@ -421,15 +544,36 @@ impl Store {
         response: &Value,
         binding: &Binding,
     ) -> Result<()> {
+        self.remember_output(
+            access,
+            Self::encrypted_history_keys(history),
+            response,
+            binding,
+        )
+    }
+
+    pub(super) fn remember_output(
+        &self,
+        access: &ClientAccess,
+        mut keys: Vec<String>,
+        response: &Value,
+        binding: &Binding,
+    ) -> Result<()> {
+        keys.extend(
+            response["output"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(Self::item_keys),
+        );
         if let Some(disk) = &self.disk {
-            return match disk.remember(access, history, response, binding) {
+            return match disk.remember(access, &keys, binding) {
                 Err(error) if error.code == "RESPONSE_STORAGE_FULL" => Ok(()),
                 result => result,
             };
         }
         let mut affinities = self.affinities.lock().unwrap();
         affinities.retain(|_, (_, expiry)| *expiry > Instant::now());
-        let keys: Vec<_> = Self::exchange_keys(history, response).collect();
         for key in &keys {
             if key.starts_with("encrypted:")
                 && affinities
@@ -467,10 +611,10 @@ impl Store {
         }
         let mut entries = self.entries.lock().unwrap();
         entries.retain(|_, v| v.expires > Instant::now());
-        serde_json::json!({"count":entries.len(),"bytes":entries.values().map(|v|v.bytes).sum::<usize>(),"maxCount":128,"maxBytes":MAX_BYTES,"maxEntryBytes":crate::media::BODY_LIMIT*3,"ttlSeconds":TTL.as_secs(),"persistent":false})
+        serde_json::json!({"count":entries.len(),"bytes":entries.values().map(|v|v.bytes).sum::<usize>(),"maxCount":128,"maxBytes":MAX_BYTES,"maxEntryBytes":MAX_ENTRY_BYTES,"ttlSeconds":TTL.as_secs(),"persistent":false})
     }
 
-    fn read<T>(&self, access: &ClientAccess, id: &str, f: impl FnOnce(&Stored) -> T) -> Result<T> {
+    pub(super) fn cached(&self, access: &ClientAccess, id: &str) -> Result<Arc<Stored>> {
         if self.disk.is_some() {
             return Err(missing());
         }
@@ -483,22 +627,25 @@ impl Store {
                     && access.allows(v.response["model"].as_str().unwrap_or(""))
             })
             .ok_or_else(missing)?;
-        Ok(f(entry))
+        // Take only a reference under the cache lock. Cloning a large image
+        // history must not block other lanes or account invalidation.
+        Ok(Arc::clone(entry))
     }
     pub fn history(&self, access: &ClientAccess, id: &str) -> Result<Vec<Value>> {
-        self.read(access, id, |e| e.history.clone())
+        Ok(self.cached(access, id)?.history())
     }
     pub(super) fn continuation(&self, access: &ClientAccess, id: &str) -> Result<Continuation> {
-        self.read(access, id, |e| Continuation {
-            history: e.history.clone(),
+        let e = self.cached(access, id)?;
+        Ok(Continuation {
+            history: e.history(),
             binding: e.binding.clone(),
         })
     }
-    pub(super) fn defaults(&self, access: &ClientAccess, id: &str) -> Result<Option<Value>> {
-        self.read(access, id, |e| e.defaults.clone())
+    pub(super) fn binding(&self, access: &ClientAccess, id: &str) -> Result<Option<Binding>> {
+        Ok(self.cached(access, id)?.binding.clone())
     }
     pub fn get(&self, access: &ClientAccess, id: &str) -> Result<Value> {
-        self.read(access, id, |e| e.response.clone())
+        Ok(self.cached(access, id)?.response.clone())
     }
     pub fn delete(&self, access: &ClientAccess, id: &str) -> Result<()> {
         if self.disk.is_some() {
@@ -540,7 +687,7 @@ impl Store {
     pub(super) fn save_bound(
         &self,
         access: &ClientAccess,
-        mut history: Vec<Value>,
+        history: Vec<Value>,
         response: &Value,
         binding: Option<Binding>,
         defaults: Option<Value>,
@@ -551,11 +698,10 @@ impl Store {
                 "聊天正文只允许保存在连接内存缓存中。",
             ));
         }
-        history.extend(response["output"].as_array().cloned().unwrap_or_default());
-        let bytes = serde_json::to_vec(&history)?.len()
-            + serde_json::to_vec(response)?.len()
-            + serde_json::to_vec(&defaults)?.len();
-        if bytes > crate::media::BODY_LIMIT * 3 {
+        let bytes = crate::media::json_size(&history)?
+            + crate::media::json_size(response)?
+            + crate::media::json_size(&defaults)?;
+        if bytes > MAX_ENTRY_BYTES {
             return Ok(());
         }
         let stored = Stored {
@@ -607,7 +753,7 @@ impl Store {
             entries.remove(&old);
         }
         *protected = next_protected;
-        entries.insert(id.into(), stored);
+        entries.insert(id.into(), Arc::new(stored));
         Ok(())
     }
 }

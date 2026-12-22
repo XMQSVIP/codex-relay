@@ -40,8 +40,17 @@
   padding: 4px;
   margin: -4px;
 }
-.group-options button {
+.group-option {
   display: flex;
+  align-items: center;
+  min-width: 0;
+  border-radius: 6px;
+  padding-right: 4px;
+}
+.group-option-select {
+  display: flex;
+  flex: 1;
+  min-width: 0;
   min-height: 46px;
   align-items: center;
   gap: 10px;
@@ -50,19 +59,68 @@
   padding: 10px 12px;
   color: var(--secondary);
 }
-.group-options button > span:first-of-type {
+.group-option-select > span:first-of-type {
   flex: 1;
+  min-width: 0;
   overflow-wrap: anywhere;
 }
-.group-options button:hover,
+.group-option:hover,
 .group-choices label:hover {
   background: var(--surface-subtle);
 }
-.group-options button[aria-current] {
+.group-option[data-current] {
   background: var(--selected);
   color: var(--link);
   font-weight: 600;
   box-shadow: inset 3px 0 var(--accent);
+}
+.group-option[data-current] .group-option-select {
+  color: inherit;
+  font-weight: inherit;
+}
+.group-actions-trigger {
+  flex-shrink: 0;
+}
+@media (hover: hover) and (pointer: fine) {
+  .group-option:not([data-current], :hover, :focus-within)
+    .group-actions-trigger[aria-expanded='false'] {
+    opacity: 0;
+  }
+}
+.group-actions-menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  width: 196px;
+  max-width: calc(100vw - 16px);
+  padding: 5px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 8px 24px #0003;
+}
+.group-actions-menu button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 10px;
+  border-radius: 4px;
+  text-align: left;
+}
+.group-actions-menu button:hover:not(:disabled) {
+  background: var(--surface-subtle);
+}
+.group-actions-menu .group-delete-action {
+  color: var(--error);
+  border-top: 1px solid var(--line);
+  margin-top: 4px;
+}
+.group-actions-menu small {
+  display: block;
+  margin-top: 2px;
 }
 .group-options .count {
   margin: 0;

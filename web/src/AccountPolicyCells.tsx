@@ -1,7 +1,8 @@
 import { LoaderCircle } from 'lucide-react';
 import type { Account, AccountPolicy, AccountOverview } from './api';
-import { accountGroupIds, availableAccountGroup } from './accountMembership';
-import { accountStatus, hasCredentials, hasProcess } from './accountStatus';
+import { accountGroupIds } from './accountMembership';
+import { type AccountStatus, hasCredentials, hasProcess } from './accountStatus';
+import { RecoveryCountdown } from './RecoveryCountdown';
 import { AccountGroupControl } from './AccountGroups';
 import { AccountActivationHelp, AccountActivationSwitch } from './AccountActivationSwitch';
 import { StatusBadge, accountSettingsUrl, accountProxyLabel, type Status } from './AccountSummary';
@@ -10,6 +11,7 @@ import { proxyStatusLabel } from './ProxySettings';
 
 export function AccountPolicyCells({
   account,
+  status,
   policy,
   data,
   prefix,
@@ -18,6 +20,7 @@ export function AccountPolicyCells({
   run,
 }: {
   account: Account;
+  status: AccountStatus;
   policy?: AccountPolicy;
   data: Pick<AccountOverview, 'operations' | 'automaticProxy' | 'installationReady'>;
   prefix: string;
@@ -25,7 +28,6 @@ export function AccountPolicyCells({
   ownPending: AccountAction | null;
   run: ReturnType<typeof useAccountActions>['run'];
 }) {
-  const group = availableAccountGroup(policy, data.operations.groups);
   const desktop = account.source === 'shared-desktop';
   const live = hasProcess(account);
   const working = !!policy?.active || !!policy?.queued || account.state === 'starting';
@@ -41,7 +43,7 @@ export function AccountPolicyCells({
       ? { label: '启用中', detail: '正在启用账户，请稍候', tone: 'blue' }
       : accessPending === 'disable'
         ? { label: '停用中', detail: '正在停用账户，请稍候', tone: 'blue' }
-        : accountStatus(account, policy, group);
+        : status;
   const hintId =
     access.label === '可调度' || access.label === '已停用'
       ? undefined
@@ -57,7 +59,7 @@ export function AccountPolicyCells({
               groups={data.operations.groups}
               value={accountGroupIds(policy)}
               revision={data.operations.revision}
-              disabled={unavailable || working || !data.operations.storageHealthy}
+              disabled={unavailable || !data.operations.storageHealthy}
               busy={ownPending === 'group'}
               save={(groupIds, revision) =>
                 run(account, 'group', {
@@ -70,11 +72,6 @@ export function AccountPolicyCells({
             />
             {ownPending === 'group' ? (
               <LoaderCircle size={14} className="spin" aria-label="正在保存分组" />
-            ) : null}
-            {working ? (
-              <span className="account-group-hint" id={`${prefix}-${account.id}-group-hint`}>
-                请求结束后可更改分组
-              </span>
             ) : null}
           </div>
         ) : null}
@@ -103,7 +100,15 @@ export function AccountPolicyCells({
           configured={!!policy?.route}
           installationReady={data.installationReady}
         />
-        {hintId ? <p id={hintId}>{access.detail}</p> : null}
+        {hintId ? (
+          <p id={hintId}>
+            {!accessPending && status.retryAt != null ? (
+              <RecoveryCountdown retryAt={status.retryAt} />
+            ) : (
+              access.detail
+            )}
+          </p>
+        ) : null}
         {!desktop && policy ? (
           <a
             className="account-action-hint account-proxy-summary"

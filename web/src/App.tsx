@@ -229,7 +229,7 @@ export function App() {
                 operations={
                   data.view === 'keys'
                     ? data.operations
-                    : { ...data.operations, groups: [], accounts: [] }
+                    : { ...data.operations, groups: [], accounts: [], modelMappings: [] }
                 }
                 refreshVersion={refresh}
                 onChange={reload}

@@ -67,26 +67,44 @@ async fn management_responses_cover_console_contract_variants() {
     );
     let affinity_default = call(&app, "/api/operations", None).await;
     assert_eq!(affinity_default["nativeAffinityTtlHours"], 24);
+    assert_eq!(affinity_default["nativeAffinityWaitSeconds"], 5);
     let affinity_changed = call(
         &app,
         "/api/settings/native-affinity",
         Some(json!({
-            "revision": affinity_default["revision"], "nativeAffinityTtlHours": 30
+            "revision": affinity_default["revision"], "nativeAffinityTtlHours": 30, "nativeAffinityWaitSeconds": 0
         })),
     )
     .await;
     assert_eq!(affinity_changed["nativeAffinityTtlHours"], 30);
+    assert_eq!(affinity_changed["nativeAffinityWaitSeconds"], 0);
     assert_eq!(affinity_default["modelMappings"], json!([]));
+    assert_eq!(affinity_default["requestBodyLimitMiB"], 128);
+    let adaptive = call(
+        &app,
+        "/api/settings/request-body-limit",
+        Some(json!({"revision":affinity_changed["revision"],"requestBodyLimitMiB":0})),
+    )
+    .await;
+    assert_eq!(adaptive["requestBodyLimitMiB"], 0);
+    let custom = call(
+        &app,
+        "/api/settings/request-body-limit",
+        Some(json!({"revision":adaptive["revision"],"requestBodyLimitMiB":192})),
+    )
+    .await;
+    assert_eq!(custom["requestBodyLimitMiB"], 192);
     let mappings = json!([{"source":"client-alias","target":"contract-model"}]);
     let mapped = call(
         &app,
         "/api/settings/model-mappings",
-        Some(json!({"revision":affinity_changed["revision"],"modelMappings":mappings})),
+        Some(json!({"revision":custom["revision"],"modelMappings":mappings})),
     )
     .await;
     assert_eq!(mapped["modelMappings"], mappings);
     let connection = call(&app, "/api/overview?view=connection", None).await;
     assert_eq!(connection["operations"]["modelMappings"], mappings);
+    assert_eq!(connection["operations"]["requestBodyLimitMiB"], 192);
     let isolated = call(
         &app,
         "/api/accounts",
@@ -143,7 +161,7 @@ async fn management_responses_cover_console_contract_variants() {
                 serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(request["method"], method);
             let result = if method == "model/list" {
-                json!({"data":[{"model":"contract-model","inputModalities":["text"],"supportedReasoningEfforts":[{"reasoningEffort":"high","description":"High"}],"serviceTiers":[{"id":"ultrafast","name":"Ultrafast","description":"Synthetic tier"}],"defaultServiceTier":"ultrafast"},{"model":"unknown-metadata"}],"nextCursor":null})
+                json!({"data":[{"model":"contract-model","inputModalities":["text","image","audio"],"supportedReasoningEfforts":[{"reasoningEffort":"high","description":"High"}],"serviceTiers":[{"id":"ultrafast","name":"Ultrafast","description":"Synthetic tier"}],"defaultServiceTier":"ultrafast"},{"model":"unknown-metadata"}],"nextCursor":null})
             } else {
                 json!({"webSearch":true,"imageGeneration":false})
             };
@@ -155,6 +173,7 @@ async fn management_responses_cover_console_contract_variants() {
     let capabilities =
         codex_relay::operations::runtime::discover(&rpc, &provider, "synthetic-install").await;
     assert!(!capabilities.stale);
+    assert_eq!(capabilities.models[0]["inputModalities"][2], "audio");
     assert_eq!(capabilities.models[0]["serviceTiers"][0]["id"], "ultrafast");
     assert_eq!(capabilities.models[0]["defaultServiceTier"], "ultrafast");
     assert!(capabilities.models[1]["serviceTiers"].is_null());
@@ -200,19 +219,26 @@ async fn management_responses_cover_console_contract_variants() {
             .unwrap();
         quotas.push(json!({"name":name,"value":call(&app, &path, None).await}));
     }
-    state
-        .operations
-        .publish_quota_reading(
-            id,
-            &provider,
-            "contract-identity".into(),
-            Err(Error::new(
-                "SYNTHETIC_QUOTA_ERROR",
-                "Synthetic contract result",
-            )),
-        )
-        .unwrap();
-    quotas.push(json!({"name":"error-with-stale-reading","value":call(&app, &path, None).await}));
+    for (name, status) in [
+        ("retry-with-stale-reading", "supported"),
+        ("error-with-stale-reading", "error"),
+    ] {
+        state
+            .operations
+            .publish_quota_reading(
+                id,
+                &provider,
+                "contract-identity".into(),
+                Err(Error::new("QUOTA_TIMEOUT", "Synthetic timeout")),
+            )
+            .unwrap();
+        let value = call(&app, &path, None).await;
+        assert_eq!(value["status"], status);
+        assert_eq!(value["stale"], true);
+        assert_eq!(value["blocked"], true);
+        assert_eq!(value["errorCode"].is_null(), status == "supported");
+        quotas.push(json!({"name":name,"value":value}));
+    }
 
     let now = codex_relay::now_ms() as i64;
     let stats_path = format!("/api/statistics?from={}&to={}", now - 60_000, now + 60_000);
@@ -237,6 +263,18 @@ async fn management_responses_cover_console_contract_variants() {
         [json!({"originalModel":"client-alias"}).to_string()],
     )
     .unwrap();
+    let metrics = call(
+        &app,
+        &format!(
+            "/api/accounts/metrics?from={}&to={}&accountId={id}",
+            now - 60_000,
+            now + 60_000
+        ),
+        None,
+    )
+    .await;
+    assert!(!metrics["models"].as_array().unwrap().is_empty());
+    assert!(metrics["recent24h"]["successRate"].is_number());
     let populated = call(&app, &stats_path, None).await;
     let summary_only = call(&app, &format!("{stats_path}&summaryOnly=true"), None).await;
     assert_eq!(summary_only["records"], json!([]));
@@ -287,7 +325,7 @@ async fn management_responses_cover_console_contract_variants() {
     .await;
     let edited_key = call(&app,
         &format!("/api/api-keys/{}", created["key"]["id"].as_str().unwrap()),
-        Some(json!({"revision":created["key"]["revision"],"models":["contract-model","client-alias","client-alias"]})),
+        Some(json!({"revision":created["key"]["revision"],"models":["contract-model","client-alias","client-alias"],"deniedModels":["blocked"]})),
     ).await;
     assert_eq!(edited_key["id"], created["key"]["id"]);
     assert_eq!(
@@ -346,6 +384,9 @@ async fn management_responses_cover_console_contract_variants() {
                 1
             );
             assert_eq!(selected["operations"]["accounts"][0]["id"], id.to_string());
+            let health = &selected["operations"]["accounts"][0]["health"];
+            assert_eq!(health.get("recoveryConcurrency"), Some(&Value::Null));
+            assert_eq!(health["rateLimitFailures"], 0);
             // Window usage ends at each read's timestamp.
             let policies = |snapshot: &Value| {
                 let mut policies = snapshot["operations"]["accounts"]
@@ -400,7 +441,7 @@ async fn management_responses_cover_console_contract_variants() {
         &app,
         "/api/groups",
         Some(json!({
-            "revision":state.operations.snapshot()["revision"],"name":"team","enabled":true
+            "revision":state.operations.snapshot()["revision"],"name":"team","enabled":true,"models":["contract-model"],"deniedModels":["blocked"]
         })),
     )
     .await;
@@ -501,6 +542,7 @@ async fn management_responses_cover_console_contract_variants() {
     .unwrap();
     let corpus = json!({
         "modelCatalog": model_catalog,
+        "accountMetrics":metrics,
         "consoleViews":console_views,
         "connectionOnly":guide,
         "accessSettings":[{"name":"default","value":access_default},{"name":"allowlist","value":access_changed}],

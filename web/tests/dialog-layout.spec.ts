@@ -41,7 +41,8 @@ for (const width of [375, 1440]) {
       const body = dialog.locator(':scope > .dialog-body');
       await expect.poll(() => body.evaluate(element => element.scrollHeight - element.clientHeight)).toBeGreaterThan(0);
       await expect.poll(async () => {
-        await body.hover();
+        // Aim at the scroll container's padding. The center can hit a form input.
+        await body.hover({ position: { x: 2, y: 3 } });
         await page.mouse.wheel(0, 10_000);
         return body.evaluate(element => element.scrollTop);
       }).toBeGreaterThan(0);
@@ -110,5 +111,31 @@ for (const scenario of [
     await expect(close).toBeEnabled();
     await close.click();
     await expect(dialog).not.toBeVisible();
+  });
+}
+
+for (const width of [320, 390, 1440]) {
+  test(`create key actions stay visible at ${width}px`, async ({ page }, info) => {
+    await page.setViewportSize({ width, height: 720 });
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await mockConsole(page);
+    await page.goto('/?view=keys');
+    await page.getByRole('button', { name: '创建 API Key', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    const body = dialog.locator('.dialog-body');
+    const submit = dialog.getByRole('button', { name: '创建密钥' });
+    await expect(submit).toBeInViewport({ ratio: 1 });
+    expect(await body.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    if (width === 1440) {
+      expect(await body.evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(1);
+    }
+    await dialog.screenshot({ path: info.outputPath('create-key.png') });
+    await dialog.getByLabel('密钥名称', { exact: true }).fill('测试客户端');
+    await dialog.getByLabel('调用方并发上限').fill('257');
+    await expect(submit).toBeDisabled();
+    await dialog.getByLabel('调用方并发上限').fill('8');
+    await expect(submit).toBeEnabled();
+    await body.evaluate(el => el.scrollTop = el.scrollHeight);
+    await expect(submit).toBeInViewport({ ratio: 1 });
   });
 }

@@ -6,9 +6,11 @@ export interface CodexConfigInput {
   baseUrl: string;
   model: string;
   websocketEnabled: boolean;
+  relayOnly?: boolean;
 }
 
 export const CODEX_DEFAULT_MODEL = 'gpt-6.1-sol';
+export const DEFAULT_RELAY_ONLY = true;
 
 // JSON string escapes are also TOML basic-string escapes; TOML additionally forbids literal DEL.
 const tomlString = (value: string) => JSON.stringify(value).replace(/\u007f/g, '\\u007f');
@@ -18,12 +20,17 @@ export function buildCodexConfig({
   baseUrl,
   model,
   websocketEnabled,
+  relayOnly = DEFAULT_RELAY_ONLY,
 }: CodexConfigInput): string {
+  // This is a client-wide setting. Only emit it for a dedicated relay client.
+  const login = relayOnly
+    ? '\n# 仅用于中转专用客户端。此设置影响整个 Codex 进程，不加载已保存的 ChatGPT 登录。\ncli_auth_credentials_store = "ephemeral"'
+    : '';
   return `model_provider = "OpenAI"
 model = ${tomlString(model)}
 review_model = ${tomlString(model)}
 model_reasoning_effort = "max"
-service_tier = "default"
+service_tier = "default"${login}
 
 [model_providers.OpenAI]
 name = "OpenAI"
@@ -50,7 +57,30 @@ goals = true
 
 export const validCodexModel = (model: string) => /^[a-zA-Z0-9._:/-]{1,128}$/.test(model);
 
-export function keyModelChoices(key: ClientKey, operations: KeyOperations) {
+type KeyScope = Pick<ClientKey, 'groupId' | 'models' | 'deniedModels'>;
+
+export function keyModelScope(key: KeyScope, operations: KeyOperations) {
+  const group = operations.groups.find((g) => g.id === key.groupId);
+  const lists = group ? [key, group] : [key];
+  const whitelist = lists.find((list) => list.models.length)?.models;
+  const permitted = (id: string) =>
+    lists.every(
+      (list) =>
+        (!list.models.length || list.models.includes(id)) && !list.deniedModels.includes(id),
+    );
+  const allows = (id: string) => {
+    const rule = operations.modelMappings.find((item) => item.source === id);
+    return permitted(id) && (!rule || permitted(rule.target));
+  };
+  const filtered = !!whitelist || lists.some((list) => list.deniedModels.length);
+  return { whitelist, allows, filtered };
+}
+
+export function keyModelChoices(
+  key: KeyScope,
+  operations: KeyOperations,
+  scope = keyModelScope(key, operations),
+) {
   const groupEnabled = operations.groups.some((group) => group.id === key.groupId && group.enabled);
   const routeModels = groupEnabled
     ? [
@@ -67,13 +97,29 @@ export function keyModelChoices(key: ClientKey, operations: KeyOperations) {
         ),
       ]
     : [];
-  const choices = key.models.length
-    ? [...new Set(key.models)]
-    : [...new Set([CODEX_DEFAULT_MODEL, ...routeModels])];
+  const audioTargets = new Set(
+    groupEnabled
+      ? operations.accounts
+          .filter((a) => accountGroupIds(a).includes(key.groupId) && a.enabled && !a.deleting)
+          .flatMap((a) => a.audioModels ?? [])
+          .filter(validCodexModel)
+      : [],
+  );
+  // Ingress resolves exactly one rule. An alias never supplies capabilities
+  // to another alias, even when it appears earlier in the settings list.
+  const mappings = new Map(operations.modelMappings.map(({ source, target }) => [source, target]));
+  const candidates = new Set(audioTargets);
+  for (const source of [...mappings.keys()].sort()) candidates.add(source);
+  const audioModels = [...candidates].filter(
+    (id) => audioTargets.has(mappings.get(id) ?? id) && scope.allows(id),
+  );
+  const choices = [
+    ...new Set(scope.whitelist ?? [CODEX_DEFAULT_MODEL, ...routeModels, ...audioModels]),
+  ].filter(scope.allows);
   const preferred = choices.includes(CODEX_DEFAULT_MODEL)
     ? CODEX_DEFAULT_MODEL
     : (routeModels.find((model) => choices.includes(model)) ?? choices[0] ?? '');
-  return { choices, preferred };
+  return { choices, preferred, audioModels };
 }
 
 export function keyUsageBlock(

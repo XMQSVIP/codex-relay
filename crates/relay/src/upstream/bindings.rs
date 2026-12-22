@@ -6,6 +6,7 @@ use crate::{
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -14,6 +15,9 @@ pub(super) struct Binding {
     pub model: String,
     pub provider: Provider,
     pub websocket: bool,
+    // Only background jobs need to reconcile a later terminal lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_request: Option<Uuid>,
     #[serde(default)]
     pub native_tools: bool,
 }
@@ -29,8 +33,7 @@ fn lookup_scoped(
     id: &str,
     scope: &str,
 ) -> Result<Option<Binding>> {
-    ops.revalidate_api_key(access)?;
-    ops.with_response_db(|db| {
+    ops.with_response_owner(access, |db| {
         let text: Option<String> = db.query_row("SELECT binding FROM response_affinities WHERE owner=?1 AND group_id=?2 AND fingerprint=?3 AND expires>?4",params![access.key_id.to_string(),access.group_id.to_string(),format!("{scope}:{id}"),crate::now_ms() as i64],|r|r.get(0)).optional().map_err(storage)?;
         let binding: Option<Binding> = text.map(|s|serde_json::from_str(&s)).transpose()?;
         if binding.as_ref().is_some_and(|b| !access.allows(&b.model)) { return Err(Error::new("MODEL_NOT_ALLOWED","此密钥未授权该响应的模型。")); }
@@ -43,10 +46,7 @@ pub(super) fn save(
     id: &str,
     binding: &Binding,
 ) -> Result<()> {
-    match save_scoped(ops, access, id, binding, "upstream") {
-        Err(error) if error.code == "RESPONSE_STORAGE_FULL" => Ok(()),
-        result => result,
-    }
+    save_scoped(ops, access, id, binding, "upstream")
 }
 fn save_scoped(
     ops: &Operations,
@@ -63,8 +63,12 @@ fn save_scoped(
             .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
     {
         return Err(Error::new(
-            "UPSTREAM_INVALID_RESPONSE",
-            "上游响应标识无效。",
+            if scope == "upstream" {
+                "RESPONSE_ID_UNSUPPORTED"
+            } else {
+                "UPSTREAM_INVALID_RESPONSE"
+            },
+            "上游响应标识无法用于本地续接。",
         ));
     }
     let owner = access.key_id.to_string();
@@ -75,7 +79,7 @@ fn save_scoped(
         .ok()
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(1024 * 1024 * 1024);
-    ops.with_response_db(|db| {
+    ops.with_response_owner(access, |db| {
         let tx=db.transaction().map_err(storage)?;
         let now=crate::now_ms() as i64;
         let existing:Option<String>=tx.query_row(
@@ -131,6 +135,7 @@ pub(crate) fn bind_search(
         access,
         id,
         &Binding {
+            pending_request: None,
             account,
             model: model.into(),
             provider: provider.clone(),
@@ -146,6 +151,82 @@ pub(crate) fn search_native_mode(
     id: &str,
 ) -> Result<Option<bool>> {
     Ok(lookup_scoped(ops, access, id, "search")?.map(|b| b.native_tools))
+}
+// A GET can observe completion, but it never generates tokens of its own.
+// Re-read the binding under the same authorization/transaction boundary as
+// the conditional update. Concurrent polls can only settle the original once.
+pub(super) fn reconcile_background(
+    ops: &Operations,
+    access: &ClientAccess,
+    id: &str,
+    route: &Binding,
+    response: &Value,
+) -> Result<()> {
+    if response["id"].as_str() != Some(id) {
+        return Ok(());
+    }
+    let (status, outcome, error) = match response["status"].as_str() {
+        Some("completed") if response["error"].is_null() => ("succeeded", "completed", None),
+        Some("failed") => (
+            "failed",
+            "failed",
+            Some(super::transport::response_error(axum::http::StatusCode::OK, response).code),
+        ),
+        Some("incomplete") => ("failed", "failed", Some("UPSTREAM_INCOMPLETE".into())),
+        Some("cancelled") => ("cancelled", "cancelled", Some("REQUEST_CANCELLED".into())),
+        _ => return Ok(()),
+    };
+    let summary = super::summary(response, None);
+    let usage = summary.usage.as_ref();
+    let owner = access.key_id.to_string();
+    let group = access.group_id.to_string();
+    let account = route.account.to_string();
+    let fingerprint = format!("upstream:{id}");
+    ops.with_response_access(access, &route.model, |tx| {
+        // Recheck the binding under the journal lock. In-flight polls may
+        // outlive deletion, a replacement binding, or another successful poll.
+        let text: Option<String> = tx
+            .query_row(
+                "SELECT binding FROM response_affinities WHERE owner=?1 AND group_id=?2
+                 AND fingerprint=?3 AND account=?4 AND model=?5 AND expires>?6",
+                params![owner, group, fingerprint, account, route.model, crate::now_ms() as i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage)?;
+        let Some(text) = text else { return Ok(()) };
+        let mut binding: Binding = serde_json::from_str(&text)?;
+        let Some(original) = binding.pending_request.take() else { return Ok(()) };
+        if Some(original) != route.pending_request || !binding.provider.same_route(&route.provider) {
+            return Ok(());
+        }
+        // Some providers publish the terminal status before token accounting.
+        // A later lookup may fill missing usage for that exact outcome only.
+        let updated = tx.execute(
+            "UPDATE requests SET status=?1,model_outcome=?2,error_code=?3,failure_stage=?4,
+             input_tokens=?5,output_tokens=?6,cached_input_tokens=?7,
+             response_model=COALESCE(?8,response_model),response_service_tier=COALESCE(?9,response_service_tier)
+             WHERE id=?10 AND key_id=?11 AND account_id=?12 AND group_id=?13 AND model=?14
+             AND kind='inference' AND (model_outcome IN ('queued','in_progress')
+                 OR (model_outcome=?2 AND status=?1 AND error_code IS ?3
+                     AND input_tokens IS NULL AND output_tokens IS NULL AND ?5 IS NOT NULL))",
+            params![
+                status, outcome, error, error.as_deref().map(crate::execution::failure_stage),
+                usage.map(|u| u.input_tokens as i64), usage.map(|u| u.output_tokens as i64),
+                usage.and_then(|u| u.cached_input_tokens).map(|n| n as i64),
+                summary.response_model, summary.response_service_tier,
+                original.to_string(), owner, account, group, route.model,
+            ],
+        ).map_err(storage)?;
+        if updated == 1 && usage.is_some() {
+            tx.execute(
+                "UPDATE response_affinities SET binding=?1 WHERE owner=?2 AND group_id=?3
+                 AND fingerprint=?4 AND account=?5 AND model=?6",
+                params![serde_json::to_string(&binding)?, owner, group, fingerprint, account, route.model],
+            ).map_err(storage)?;
+        }
+        Ok(())
+    })
 }
 pub(super) fn delete(ops: &Operations, access: &ClientAccess, id: &str) -> Result<()> {
     ops.with_response_db(|db| {
@@ -187,6 +268,7 @@ mod tests {
         .unwrap();
         for scope in ["upstream", "search"] {
             let mut binding = Binding {
+                pending_request: None,
                 account: Uuid::new_v4(),
                 model: "requested-model".into(),
                 provider: provider.clone(),

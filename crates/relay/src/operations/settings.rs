@@ -8,6 +8,7 @@ mod tests;
 
 use super::{Feature, Inner, Operations, api_keys, runtime, storage};
 use crate::error::{Error, Result};
+use crate::provider::valid_model_id;
 use serde::{Deserialize, Serialize};
 pub(crate) use snapshot::ConsoleView;
 use uuid::Uuid;
@@ -18,11 +19,17 @@ fn default_queue_limit() -> u32 {
 fn default_queue_timeout() -> u32 {
     30
 }
+fn default_request_body_limit_mib() -> u32 {
+    128
+}
 fn default_retention_days() -> u32 {
     30
 }
 fn default_native_affinity_ttl_hours() -> u32 {
     24
+}
+fn default_native_affinity_wait_seconds() -> u32 {
+    5
 }
 
 pub const DEFAULT_ACCOUNT_CONCURRENCY: u32 = 5;
@@ -51,6 +58,10 @@ pub struct Group {
     pub id: Uuid,
     pub name: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub denied_models: Vec<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -98,7 +109,7 @@ fn validate_mappings(rules: &[ModelMapping]) -> Result<()> {
         return Err(Error::new("INVALID_INPUT", "最多可设置 64 条模型映射。"));
     }
     for rule in rules {
-        if !api_keys::model_name(&rule.source) || !api_keys::model_name(&rule.target) {
+        if !valid_model_id(&rule.source) || !valid_model_id(&rule.target) {
             return Err(Error::new(
                 "INVALID_INPUT",
                 "模型 ID 只能包含英文字母、数字和 -_.:/，长度为 1–128 个字符。",
@@ -132,7 +143,18 @@ pub struct Settings {
     pub queue_limit: u32,
     pub queue_timeout_seconds: u32,
     pub native_affinity_ttl_hours: u32,
+    #[serde(default = "default_native_affinity_wait_seconds")]
+    pub native_affinity_wait_seconds: u32,
+    /// Zero selects memory-aware admission for Responses bodies.
+    #[serde(
+        default = "default_request_body_limit_mib",
+        rename = "requestBodyLimitMiB"
+    )]
+    pub request_body_limit_mib: u32,
     pub retention_days: u32,
+    // Set only while an already committed deletion is being reclaimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pending_history_cutoff: Option<i64>,
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
@@ -151,11 +173,16 @@ impl Default for Settings {
             queue_limit: default_queue_limit(),
             queue_timeout_seconds: default_queue_timeout(),
             native_affinity_ttl_hours: default_native_affinity_ttl_hours(),
+            native_affinity_wait_seconds: default_native_affinity_wait_seconds(),
+            request_body_limit_mib: default_request_body_limit_mib(),
             retention_days: default_retention_days(),
+            pending_history_cutoff: None,
             model_mappings: vec![],
             groups: vec![Group {
                 id: DEFAULT_GROUP,
                 name: "默认分组".into(),
+                models: vec![],
+                denied_models: vec![],
                 enabled: true,
             }],
             accounts: vec![],
@@ -183,6 +210,8 @@ impl Settings {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GroupInput {
+    pub models: Option<Vec<String>>,
+    pub denied_models: Option<Vec<String>>,
     pub revision: u64,
     pub name: String,
     pub enabled: bool,
@@ -265,6 +294,8 @@ impl Operations {
         inner
             .proxy_changes
             .retain(|id, _| next.accounts.iter().any(|a| a.id == *id && !a.deleting));
+        super::rate_limit::invalidate(inner, &next);
+        super::isolation::invalidate(inner, &next);
         inner.runtime.scheduling.invalidate(&inner.settings, &next);
         for id in removed_subscriptions {
             inner.runtime.subscriptions.remove(&id);
@@ -311,32 +342,34 @@ impl Operations {
         next.model_mappings = rules;
         Self::save(&mut inner, next, revision)
     }
-    pub fn set_native_affinity_ttl(&self, revision: u64, hours: u32) -> Result<()> {
+    pub(crate) fn request_body_limit_mib(&self) -> u32 {
+        self.inner.lock().unwrap().settings.request_body_limit_mib
+    }
+
+    pub fn set_request_body_limit(&self, revision: u64, mib: u32) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        let mut next = inner.settings.clone();
+        next.request_body_limit_mib = mib;
+        Self::save(&mut inner, next, revision)
+    }
+
+    pub fn set_native_affinity(&self, revision: u64, hours: u32, wait_seconds: u32) -> Result<()> {
         if !(1..=720).contains(&hours) {
             return Err(Error::new(
                 "INVALID_INPUT",
                 "账户亲和时间应为 1–720 个整数小时。",
             ));
         }
+        if wait_seconds > 300 {
+            return Err(Error::new(
+                "INVALID_INPUT",
+                "账户亲和等待时间应为 0–300 个整数秒。",
+            ));
+        }
         let mut inner = self.inner.lock().unwrap();
         let mut next = inner.settings.clone();
         next.native_affinity_ttl_hours = hours;
+        next.native_affinity_wait_seconds = wait_seconds;
         Self::save(&mut inner, next, revision)
-    }
-
-    fn check_membership_change(inner: &Inner, account: &AccountPolicy) -> Result<()> {
-        if account.deleting
-            || inner.active.values().any(|a| a.account == Some(account.id))
-            || inner.pending.iter().any(|p| p.account == Some(account.id))
-        {
-            return Err(Error::new(
-                "BUSY",
-                &format!(
-                    "账户“{}”正在删除、执行或排队，请稍后再调整分组。",
-                    account.name
-                ),
-            ));
-        }
-        Ok(())
     }
 }

@@ -88,6 +88,7 @@ mod tests {
             let provider = api.refresh(true).await.unwrap().unwrap();
             let key = ops
                 .create_api_key(ApiKeyCreate {
+                    denied_models: vec![],
                     fast_mode: false,
                     name: "synthetic".into(),
                     group_id: DEFAULT_GROUP,
@@ -113,7 +114,9 @@ mod tests {
                     scenario
                 }
                 .into();
+                let lease = ops.acquire_client(DESKTOP_ACCOUNT, &access).await.unwrap();
                 let job = RequestJob {
+                    request_id: lease.request_id(),
                     account: DESKTOP_ACCOUNT,
                     access: access.clone(),
                     provider: provider.clone(),
@@ -133,7 +136,6 @@ mod tests {
                         None
                     },
                 };
-                let lease = ops.acquire_client(DESKTOP_ACCOUNT, &access).await.unwrap();
                 let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(16);
                 let cancel = CancellationToken::new();
                 let receive = async {
@@ -330,12 +332,7 @@ impl SharedApi {
                     "桌面提供方配置已变化，请刷新后重试。",
                 ));
             }
-            self.operations.check_inference_route(
-                DESKTOP_ACCOUNT,
-                &job.access,
-                &provider,
-                &job.model,
-            )?;
+            job.check_route(&self.operations, &provider, &job.model)?;
             provider.model.clone_from(&job.model);
             let guard = Guard::lan(
                 &provider,

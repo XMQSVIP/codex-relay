@@ -66,7 +66,7 @@ impl Profiles {
         let proxy = self.account_proxy(job.account);
         let key = warm::digest(
             &json!({"kind":"native-standalone-tools-v1","key":job.access.key_id,"group":job.access.group_id,
-            "models":job.access.models,"fast":job.access.fast_mode,"provider":job.provider,"model":model,
+            "models":job.access.models,"groupModels":job.access.group_models,"deniedModels":job.access.denied_models,"fast":job.access.fast_mode,"provider":job.provider,"model":model,
             "binary":installation.app_server_sha256,"proxy":proxy,"binding":request.binding,"settings":request.settings,"image":request.image,
             "imageRequest":request.image.then(uuid::Uuid::new_v4)}),
         )?;
@@ -186,8 +186,8 @@ impl Profiles {
                     },
                 )
                 .await?;
-            ops.check_inference_route(job.account, &job.access, &provider, &job.model)?;
-            ops.check_inference_route(job.account, &job.access, &provider, model)?;
+            job.check_route(ops, &provider, &job.model)?;
+            job.check_route(ops, &provider, model)?;
             let selected = &config["model_providers"][&provider.id];
             let available = if request.image {
                 provider.is_chatgpt_account()
@@ -353,7 +353,7 @@ impl Profiles {
                     _=&mut deadline=>break Err(Error::new("NATIVE_TOOL_TIMEOUT","官方工具执行超时，未重发请求。")),
                     value=&mut work=>break value,
                     _=checks.tick()=>{
-                        if let Err(e)=ops.check_inference_route(job.account,&job.access,&job.provider,&job.model).and_then(|()|ops.check_inference_route(job.account,&job.access,&job.provider,model)){break Err(e);}
+                        if let Err(e)=job.revalidate(ops).and_then(|()|job.check_route(ops, &job.provider, model)){break Err(e);}
                     }
                 }
             }

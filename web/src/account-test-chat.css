@@ -212,3 +212,24 @@
     width: 100%;
   }
 }
+.test-chat-attachment {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 13px;
+  margin-bottom: 6px;
+}
+.test-chat-attachment span {
+  overflow-wrap: anywhere;
+}
+.test-chat-attachment button {
+  flex-shrink: 0;
+}
+.test-chat-compose-actions {
+  flex-wrap: wrap;
+}
+@media (max-width: 580px) {
+  .test-chat-compose-actions small {
+    display: none;
+  }
+}

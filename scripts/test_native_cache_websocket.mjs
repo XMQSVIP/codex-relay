@@ -1,6 +1,7 @@
 // Invoked by test_account_concurrency.py against its isolated localhost fixture.
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
 import WebSocket from 'ws';
 
 const [base, key, mode] = process.argv.slice(2);
@@ -49,7 +50,61 @@ function create(body) {
 }
 
 try {
-  if (mode === 'group-change') {
+  if (mode === 'video-read') {
+    const options = { model: 'gpt-6.3-astra', tools: [{ type: 'video_read', execution: 'client' }] };
+    const image = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFUlEQVR4nGNgYPhPIhrVMKph2GoAAJLb/wFh5Z4RAAAAAElFTkSuQmCC';
+    const audio = 'data:audio/wav;base64,' + readFileSync(process.argv[5]).toString('base64');
+    for (const ws of [false, true]) {
+      const history = [];
+      let previous;
+      const submit = async (item, stream = false) => {
+        if (ws) {
+          const result = await create({ ...options, input: [item], previous_response_id: previous });
+          previous = result.id;
+          return result.output;
+        }
+        history.push(item);
+        const response = await fetch(base + '/v1/responses', {
+          method: 'POST', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...options, input: history, stream, store: false }),
+        });
+        const text = await response.text();
+        assert.equal(response.ok, true, text);
+        const events = stream ? text.split('\n').filter(line => line.startsWith('data:'))
+          .map(line => JSON.parse(line.slice(5))) : [];
+        const result = stream ? events.at(-1).response : JSON.parse(text);
+        assert.equal(result?.status, 'completed', text);
+        if (stream) {
+          const done = events.find(event => event.type === 'response.output_item.done');
+          assert.deepEqual(done.item, result.output[0]);
+          assert(!text.includes('__relay_client_video_read'));
+        }
+        history.push(...result.output);
+        return result.output;
+      };
+      const [metadata] = await submit({ role: 'user', content: [
+        { type: 'input_video_reference', execution: 'client', video_id: 'clip' },
+        { type: 'input_text', text: 'concurrency-desktop' },
+      ] });
+      assert.equal(metadata.type, 'video_metadata_call');
+      assert.equal(metadata.video_id, 'clip');
+      const [read] = await submit({ type: 'video_metadata_call_output', call_id: metadata.call_id,
+        output: { duration_seconds: 3, width: 16, height: 16, source_fps: 30, has_audio: true } }, true);
+      assert.equal(read.type, 'video_read_call');
+      assert.equal(read.execution, 'client');
+      assert.deepEqual(read.modalities, ['frames', 'audio']);
+      const media = { type: 'video_read_call_output', call_id: read.call_id, execution: 'client',
+        status: 'completed', output: { frames: [{ timestamp_seconds: read.start_seconds, image_url: image }],
+          audio: { start_seconds: read.start_seconds, audio_url: audio } } };
+      if (ws) {
+        const invalid = structuredClone(media);
+        invalid.output.frames[0].timestamp_seconds = read.end_seconds;
+        await assert.rejects(submit(invalid), /INVALID_INPUT/);
+      }
+      const final = await submit(media);
+      assert.match(JSON.stringify(final), /concurrency-desktop-answer/);
+    }
+  } else if (mode === 'group-change') {
     const admin = async (path, body) => {
       const response = await fetch(base + path, body === undefined ? {} : {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),

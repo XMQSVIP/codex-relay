@@ -476,6 +476,8 @@ mod tests {
     use serde_json::json;
     fn entry() -> Arc<Entry> {
         let access = ClientAccess {
+            group_models: vec![],
+            denied_models: vec![],
             fast_mode: false,
             key_id: Uuid::new_v4(),
             group_id: Uuid::new_v4(),
@@ -663,6 +665,8 @@ mod tests {
             .await
             .unwrap();
         let access = ClientAccess {
+            group_models: vec![],
+            denied_models: vec![],
             fast_mode: false,
             key_id: Uuid::new_v4(),
             group_id: Uuid::new_v4(),

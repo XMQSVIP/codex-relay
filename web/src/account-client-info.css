@@ -47,6 +47,9 @@
 }
 .account-client-instance details p {
   margin-top: 8px;
+  font-size: 16px;
+  line-height: 1.7;
+  color: var(--ink);
   overflow-wrap: anywhere;
 }
 @media (max-width: 600px) {
@@ -85,7 +88,11 @@
   gap: 20px;
 }
 @media (min-width: 1100px) {
-  .account-runtime-layout-native {
+  .account-runtime-layout-client {
     grid-template-columns: minmax(0, 300px) minmax(0, 1fr);
+  }
+  .account-runtime-layout-client .account-summary-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
   }
 }

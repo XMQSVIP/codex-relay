@@ -114,6 +114,12 @@ async fn streaming_first_response_uses_a_timestamp_instead_of_an_elapsed_duratio
 #[tokio::test]
 async fn event_stream_content_type_variants_preserve_usage_and_response_ownership() {
     let f = Fixture::new("http-sse").await;
+    assert_eq!(
+        f.admin("/api/settings/debug", json!({"enabled":true,"revision":0}))
+            .await
+            .0,
+        StatusCode::OK
+    );
     for content_type in [
         "Text/Event-Stream",
         "TEXT/EVENT-STREAM; charset=utf-8",
@@ -150,6 +156,12 @@ async fn event_stream_content_type_variants_preserve_usage_and_response_ownershi
             .find(|r| r["id"] == request_id)
             .unwrap();
         assert_eq!(row["upstreamTransport"], "sse", "{content_type}");
+        let debug = f
+            .state
+            .operations
+            .request_content(request_id.parse().unwrap())
+            .unwrap();
+        assert_eq!(debug["response"]["transport"], "sse", "{content_type}");
         assert_eq!(row["inputTokens"], 4, "{content_type}: {row}");
         assert_eq!(row["outputTokens"], 2, "{content_type}: {row}");
         assert!(row["firstDeltaMs"].is_u64(), "{content_type}: {row}");

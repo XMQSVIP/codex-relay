@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
 import { FileText, LoaderCircle } from 'lucide-react';
 import { api } from './api';
+import { useToast } from './Toast';
 import type { DebugSettings } from '../contracts/admin';
 
 export function RequestDebug({ token }: { token: string }) {
+  const notify = useToast();
   const [settings, setSettings] = useState<DebugSettings | null>(null);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
@@ -35,7 +37,9 @@ export function RequestDebug({ token }: { token: string }) {
         }),
       );
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '保存失败');
+      // A successful resync must not erase the reason the write failed.
+      notify(cause instanceof Error ? cause.message : '保存失败', 'error');
+      setSettings(null);
       setAttempt((value) => value + 1);
     } finally {
       setPending(false);

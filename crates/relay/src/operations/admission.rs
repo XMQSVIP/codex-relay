@@ -2,7 +2,7 @@
 
 use super::{
     AccountPolicy, Active, ClientAccess, DESKTOP_ACCOUNT, Entry, Feature, Group, Inner, Lease,
-    Operations, Pending, Selection, Waiter, api_keys, runtime, storage,
+    Operations, Pending, Selection, Waiter, api_keys, runtime,
 };
 use crate::error::{Error, Result};
 use rusqlite::params;
@@ -60,6 +60,60 @@ pub(super) fn routing_snapshot(
         })
         .expect("finite scheduling scores")
     })
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Cooldown {
+    pub until: tokio::time::Instant,
+    isolated: bool,
+}
+
+impl Selection {
+    pub(super) fn waiting_for_home(&self, until: tokio::time::Instant) -> bool {
+        self.busy_home && tokio::time::Instant::now() < until
+    }
+
+    pub(super) fn cooldown_error(&self, deadline: tokio::time::Instant) -> Option<Error> {
+        if self.rejection.as_ref()?.code != "CONCURRENCY_LIMIT" {
+            return None;
+        }
+        let blocked = self.cooldown.filter(|b| b.until >= deadline)?;
+        let remaining = blocked
+            .until
+            .saturating_duration_since(tokio::time::Instant::now());
+        let seconds = (remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)).max(1);
+        let (code, reason) = if blocked.isolated {
+            ("ACCOUNT_ISOLATED", "候选账户或请求模型暂不可用")
+        } else {
+            ("ACCOUNT_COOLDOWN", "候选账户均在限流冷却中")
+        };
+        let mut error = Error::new(code, &format!("{reason}，请在 {seconds} 秒后重试。"));
+        error.retry_after = Some(seconds);
+        Some(error)
+    }
+}
+
+// Include busy candidates: a single non-cooling route might free up in time.
+fn first_recovery<'a>(
+    inner: &Inner,
+    candidates: impl Iterator<Item = &'a AccountPolicy>,
+    model: Option<&str>,
+) -> Option<Cooldown> {
+    let mut result: Option<Cooldown> = None;
+    for account in candidates {
+        let rate = super::rate_limit::current(inner, account).and_then(|s| s.until());
+        let fault = inner
+            .runtime
+            .isolation
+            .get(&account.id)
+            .and_then(|s| s.until(model));
+        let until = rate.max(fault)?;
+        result = Some(Cooldown {
+            until: result.map_or(until, |r| r.until.min(until)),
+            isolated: fault > rate || result.is_some_and(|r| r.isolated),
+        });
+    }
+    result
 }
 
 impl Operations {
@@ -181,7 +235,10 @@ impl Operations {
             return Err(Error::new("ROUTE_CHANGED", "账户已不属于请求授权的分组。"));
         }
         let mut rejection = None;
+        let mut cooldown = None;
+        let model = routing.map(|r| r.model.as_str());
         let mut capacity_blocked = false;
+        let mut busy_home = false;
         let global_full = Self::global_full(inner);
         let mut scheduling = account
             .as_ref()
@@ -249,13 +306,15 @@ impl Operations {
                         return false;
                     }
                     capacity_blocked = false;
-                    routing.is_none() || runtime::available(inner, a)
+                    routing.is_none() || runtime::available(inner, a, model)
                 })
                 .collect();
             if let (Some(request), Some(access)) = (routing, client) {
                 if let Some((chosen, decision)) =
                     super::scheduler::choose(inner, &available, access, request)
                 {
+                    busy_home =
+                        super::scheduler::busy_home(inner, &candidates, access, request, &chosen);
                     account = Some(chosen);
                     scheduling = Some(decision);
                 }
@@ -263,6 +322,9 @@ impl Operations {
                 account = available.first().map(|a| (*a).clone());
             }
             if account.is_none() {
+                if client.is_some() && g.enabled {
+                    cooldown = first_recovery(inner, candidates.iter().copied(), model);
+                }
                 rejection = if !g.enabled {
                     Some(Error::new("ROUTE_DISABLED", "账户或分组已暂停。"))
                 } else if candidates.is_empty()
@@ -338,7 +400,7 @@ impl Operations {
         if client.is_some()
             && account
                 .as_ref()
-                .is_some_and(|a| !runtime::available(inner, a))
+                .is_some_and(|a| !runtime::available(inner, a, model))
             && rejection.is_none()
         {
             rejection = Some(Error::new("CONCURRENCY_LIMIT", "账户暂时受限，等待恢复。"));
@@ -360,7 +422,12 @@ impl Operations {
                 "已达到此 API Key 的并发上限。",
             ));
         }
+        if account_id.is_some() && client.is_some() && rejection.is_some() {
+            cooldown = first_recovery(inner, account.iter(), model);
+        }
         Ok(Selection {
+            cooldown,
+            busy_home,
             key_expiry: key.and_then(|k| k.expires_at),
             capacity_blocked,
             key_full,
@@ -408,7 +475,7 @@ impl Operations {
             ) else {
                 continue;
             };
-            if selection.rejection.is_none() {
+            if selection.rejection.is_none() && !selection.waiting_for_home(p.affinity_until) {
                 return Some(p);
             }
             if selection.capacity_blocked {
@@ -513,6 +580,33 @@ impl Operations {
             Entry::Waiting(waiter) => waiter.wait().await,
         }
     }
+    // Reads and deletes use the same key/account limits, queue and route checks,
+    // but are not generations or samples for the scheduling algorithm.
+    pub(crate) async fn acquire_response_access(
+        self: &Arc<Self>,
+        access: &ClientAccess,
+        request: RoutingRequest,
+        account: Uuid,
+        delete: bool,
+    ) -> Result<Lease> {
+        match self.enter(
+            Some(account),
+            Some(access.group_id),
+            "response_access",
+            if delete {
+                "responses.delete"
+            } else {
+                "responses.retrieve"
+            },
+            (true, true, false),
+            Some(access.clone()),
+            Some((request, 0)),
+        )? {
+            Entry::Ready(lease) => Ok(lease),
+            Entry::Waiting(waiter) => waiter.wait().await,
+        }
+    }
+
     pub async fn acquire_inference(
         self: &Arc<Self>,
         access: &ClientAccess,
@@ -542,13 +636,7 @@ impl Operations {
         {
             return Err(Error::new("INVALID_INPUT", "推理强度无效。"));
         }
-        if request.model.is_empty()
-            || request.model.len() > 128
-            || !request
-                .model
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
-        {
+        if !crate::provider::valid_model_id(&request.model) {
             return Err(Error::new("INVALID_INPUT", "模型 ID 格式无效。"));
         }
         let action = match request.class {
@@ -618,12 +706,32 @@ impl Operations {
                 "等待先进入队列的可执行请求。",
             ));
         }
-        let should_wait = wait
+        let now = tokio::time::Instant::now();
+        let timeout = Duration::from_secs(u64::from(inner.settings.queue_timeout_seconds));
+        let deadline = now + timeout;
+        // One budget from admission, including time blocked by other limits.
+        // Leave a dispatch opportunity even when the preference exceeds the timeout.
+        let affinity_until = if account_id.is_none()
+            && routing.as_ref().is_some_and(|r| r.soft_affinity.is_some())
+            && crate::native_cache::enabled()
+        {
+            now + Duration::from_secs(u64::from(inner.settings.native_affinity_wait_seconds))
+                .min(timeout.saturating_sub(Duration::from_millis(100)))
+        } else {
+            now
+        };
+        if wait && let Some(error) = selected.cooldown_error(deadline) {
+            selected.rejection = Some(error);
+        }
+        let must_wait = wait
             && selected
                 .rejection
                 .as_ref()
                 .is_some_and(|e| e.code == "CONCURRENCY_LIMIT");
-        let queued = should_wait
+        // A soft preference alone must not turn an available route into a 429.
+        let prefer_wait =
+            wait && selected.rejection.is_none() && selected.waiting_for_home(affinity_until);
+        let queued = (must_wait || prefer_wait)
             && inner.pending.len() < inner.settings.queue_limit as usize
             && (bytes == 0
                 || inner
@@ -631,7 +739,7 @@ impl Operations {
                     .iter()
                     .fold(bytes, |total, p| total.saturating_add(p.bytes))
                     <= QUEUE_BYTE_LIMIT);
-        if should_wait && !queued {
+        if must_wait && !queued {
             selected.rejection = Some(Error::new("QUEUE_FULL", "等待队列已满，请稍后重试。"));
         }
         if queued {
@@ -643,7 +751,7 @@ impl Operations {
             }
         }
         let rejection = selected.rejection;
-        let scheduling = if rejection.is_none() {
+        let scheduling = if rejection.is_none() && kind != "response_access" {
             selected.scheduling
         } else {
             None
@@ -655,7 +763,9 @@ impl Operations {
         // Background quota refreshes and startup use non-waiting maintenance
         // admission. Reserve capacity without journaling routine retries.
         // Waiting callers still need a journal row for queue inspection.
-        if wait || kind != "management" || !matches!(action, "quota_refresh" | "auto_start") {
+        let journaled =
+            wait || kind != "management" || !matches!(action, "quota_refresh" | "auto_start");
+        if journaled {
             // Include routing metadata in the initial journal write. Readers
             // must never observe a partially initialized inference record.
             let request = routing.as_ref();
@@ -666,7 +776,11 @@ impl Operations {
             } else {
                 "running"
             };
-            inner.write_request(
+            let probe = account
+                .as_ref()
+                .filter(|_| client.is_some() && status == "running" && kind == "inference")
+                .map(|a| a.id);
+            super::quota::journal(&mut inner, probe, id,
                 "INSERT INTO requests(
                     id,started_at,finished_at,kind,action,account_id,account_name,group_id,group_name,
                     status,duration_ms,error_code,wait_ms,key_id,key_name,model,reasoning_effort,
@@ -700,7 +814,7 @@ impl Operations {
                     request.and_then(|r|r.endpoint.as_deref()),
                     request.and_then(|r|r.client_transport.as_deref()),
                 ],
-            ).map_err(storage)?;
+            )?;
         }
         if let Some(error) = rejection {
             return Err(error);
@@ -709,8 +823,6 @@ impl Operations {
         if queued {
             let started = Instant::now();
             let cancellation = Arc::new(OnceLock::new());
-            let deadline = tokio::time::Instant::now()
-                + Duration::from_secs(u64::from(inner.settings.queue_timeout_seconds));
             let wake = Arc::new(tokio::sync::Notify::new());
             inner.pending.push_back(Pending {
                 display: Arc::new(super::QueueLabels {
@@ -728,6 +840,7 @@ impl Operations {
                 group: group_id,
                 client,
                 deadline,
+                affinity_until,
                 started,
                 cancellation: cancellation.clone(),
             });
@@ -744,12 +857,14 @@ impl Operations {
         }
         let provider = account.as_ref().and_then(|a| a.route.clone());
         let account_id = account.map(|a| a.id);
-        if let (Some(a), Some(g)) = (account_id, group_id) {
+        if kind != "response_access"
+            && let (Some(a), Some(g)) = (account_id, group_id)
+        {
             inner.cursor.insert(g, a);
         }
         if client.is_some() {
-            super::quota::claim(&mut inner, account_id, id);
             super::rate_limit::claim(&mut inner, account_id, id);
+            super::isolation::claim(&mut inner, account_id, id);
         }
         if let (Some(access), Some(request), Some(account), Some(decision)) =
             (&client, &routing, account_id, &scheduling)
@@ -764,9 +879,13 @@ impl Operations {
                 limited,
                 key_id,
                 exclusive: limited && client.is_none(),
+                stale_proxy: false,
             },
         );
         Ok(Entry::Ready(Lease {
+            journaled,
+            model: routing.map(|r| r.model),
+            retry_after: None,
             provider,
             owner: self.clone(),
             id,

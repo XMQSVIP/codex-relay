@@ -20,7 +20,9 @@ export function GroupChoices({
   return (
     <fieldset className="account-group-choices" disabled={disabled}>
       <legend>{label}</legend>
-      <p className="helper">可选择多个分组，至少保留一个。账户并发上限由所有分组共享。</p>
+      <p className="helper">
+        至少保留一个分组，各组共享账户并发上限。更改分组不会中断正在执行的请求。
+      </p>
       <div className="account-group-options">
         {groups.map((group) => (
           <label key={group.id}>
