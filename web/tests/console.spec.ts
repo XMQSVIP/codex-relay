@@ -458,7 +458,7 @@ for (const width of [375, 768, 1024, 1440, 2560]) for (const theme of ['light', 
     for (const route of routes) {
       await page.goto(`/?view=${route}`);
       await expect(page.locator('main#main')).toBeVisible();
-      await expect(page.locator('main#main')).toHaveCSS('padding-top', width <= 760 ? '12px' : '16px');
+      await expect(page.locator('main#main')).toHaveCSS('padding-top', route.split('&')[0] === 'requests' ? '0px' : width <= 760 ? '12px' : '16px');
       await expect(page.getByText('正在读取账户与运行状态…', { exact: true })).toHaveCount(0);
       await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth), { message: route }).toBeLessThanOrEqual(1);
       await expect(page.locator('html')).toHaveAttribute('data-theme', theme);

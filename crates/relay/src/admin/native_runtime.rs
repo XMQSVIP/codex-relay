@@ -1027,8 +1027,6 @@ mod tests {
             .register_accounts(&[(id, "account".into())])
             .unwrap();
         let setup = state.account_setup.lock().await;
-        // Windows discovery runs a real PowerShell process during setup.
-        tokio::time::pause();
         for timeout in [true, false] {
             let run = manager
                 .begin(Action::Activate, &state.shutdown)
@@ -1044,7 +1042,11 @@ mod tests {
                     .is_err()
             );
             if timeout {
-                assert_eq!(change.await.unwrap_err().code, "CODEX_STOP_TIMEOUT");
+                // Only advance the blocked switch. Each begin() uses real PowerShell on Windows.
+                tokio::time::pause();
+                let error = change.await.unwrap_err();
+                tokio::time::resume();
+                assert_eq!(error.code, "CODEX_STOP_TIMEOUT");
             } else {
                 drop(change);
             }
