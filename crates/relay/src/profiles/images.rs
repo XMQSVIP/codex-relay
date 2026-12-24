@@ -61,10 +61,16 @@ impl Profiles {
             request.operation.path(),
             cancel,
             |client, url, headers| async move {
+                let content_type =
+                    if crate::http_media::is_type(&request.content_type, "application/json") {
+                        "application/json"
+                    } else {
+                        &request.content_type
+                    };
                 let response = client
                     .post(url)
                     .headers(headers)
-                    .header(reqwest::header::CONTENT_TYPE, &request.content_type)
+                    .header(reqwest::header::CONTENT_TYPE, content_type)
                     .timeout(crate::images::TIMEOUT)
                     .body(request.body.clone())
                     .send()

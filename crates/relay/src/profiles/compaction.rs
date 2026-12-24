@@ -16,7 +16,6 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-pub(super) use transport::client;
 
 impl Profiles {
     #[allow(clippy::too_many_arguments)]
@@ -199,7 +198,7 @@ async fn rejection(response: reqwest::Response) -> Error {
         error.retry_after = crate::upstream::retry_after(response.headers());
     } else if matches!(status.as_u16(), 400 | 413 | 422) {
         let diagnostic = async {
-            let mut stream = crate::upstream::compaction_chunks(response).ok()?;
+            let mut stream = crate::upstream::native_http_chunks(response).ok()?;
             let mut bytes = Vec::new();
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.ok()?;
@@ -308,7 +307,7 @@ async fn read(
         .unwrap_or("");
     if crate::http_media::is_type(content_type, "application/json") {
         let mut document = Vec::new();
-        let mut stream = crate::upstream::compaction_chunks(response)?;
+        let mut stream = crate::upstream::native_http_chunks(response)?;
         while let Some(chunk) = stream.next().await {
             document.extend_from_slice(&chunk?);
         }
@@ -323,7 +322,7 @@ async fn read(
     if !content_type.is_empty() && !crate::http_media::is_type(content_type, "text/event-stream") {
         return Err(invalid());
     }
-    let mut stream = crate::upstream::compaction_chunks(response)?;
+    let mut stream = crate::upstream::native_http_chunks(response)?;
     let mut parser = crate::upstream::dispatch::Events::responses();
     let mut collector = Collector::default();
     let mut sequence = 0;

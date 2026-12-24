@@ -81,26 +81,12 @@ impl Profiles {
                 return Ok(());
             }
             let result = async {
-                let mut builder = proxy
-                    .resolved()
-                    .await?
-                    .client_builder()?
-                    .retry(reqwest::retry::never());
-                // Match the native client's explicitly configured certificate authorities.
-                for name in ["CODEX_CA_CERTIFICATE", "SSL_CERT_FILE"] {
-                    if let Some(path) = std::env::var_os(name).filter(|s| !s.is_empty()) {
-                        if tokio::fs::metadata(&path).await?.len() > 1024 * 1024 {
-                            return Err(invalid());
-                        }
-                        let pem = tokio::fs::read(path).await?;
-                        for cert in
-                            reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| invalid())?
-                        {
-                            builder = builder.add_root_certificate(cert);
-                        }
-                    }
-                }
-                let client = builder.build().map_err(|_| invalid())?;
+                let client = subscription_client(
+                    &proxy.resolved().await?,
+                    &backend.client_info.name,
+                    backend.user_agent.as_deref(),
+                )
+                .await?;
                 fetch_subscription(
                     &client,
                     &provider.base_url,
@@ -163,6 +149,20 @@ fn transport_error(error: reqwest::Error) -> Error {
     }
 }
 
+async fn subscription_client(
+    proxy: &crate::app_server_proxy::ResolvedProxy,
+    originator: &str,
+    user_agent: Option<&str>,
+) -> Result<reqwest::Client> {
+    let identity = crate::codex_http::identity(originator, user_agent).map_err(|_| invalid())?;
+    crate::codex_http::builder(proxy)
+        .await
+        .map_err(|_| invalid())?
+        .default_headers(identity)
+        .build()
+        .map_err(|_| invalid())
+}
+
 async fn fetch_subscription(
     client: &reqwest::Client,
     base: &str,
@@ -190,7 +190,7 @@ async fn fetch_subscription(
         url.set_fragment(None);
         url.query_pairs_mut().append_pair("account_id", account);
         let origin = url.origin().ascii_serialization();
-        let mut response = client
+        let response = client
             .get(url)
             // Override the shared proxy client’s shorter request deadline.
             .timeout(QUERY_TIMEOUT)
@@ -208,18 +208,15 @@ async fn fetch_subscription(
                 "订阅接口返回非成功状态。",
             ));
         }
-        const LIMIT: usize = 64 * 1024;
-        let too_large = || Error::new("SUBSCRIPTION_TOO_LARGE", "订阅响应超过 64 KiB。");
-        if response.content_length().is_some_and(|n| n > LIMIT as u64) {
-            return Err(too_large());
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
-            if bytes.len().saturating_add(chunk.len()) > LIMIT {
-                return Err(too_large());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = crate::codex_http::read_limited(response, 64 * 1024)
+            .await
+            .map_err(|e| match e.code.as_str() {
+                "UPSTREAM_TIMEOUT" => Error::new("SUBSCRIPTION_TIMEOUT", "订阅查询超时。"),
+                "PAYLOAD_TOO_LARGE" => {
+                    Error::new("SUBSCRIPTION_TOO_LARGE", "订阅响应超过 64 KiB。")
+                }
+                _ => Error::new("SUBSCRIPTION_NETWORK", "订阅接口连接或传输失败。"),
+            })?;
         let value = serde_json::from_slice(&bytes)
             .map_err(|_| Error::new("SUBSCRIPTION_INVALID_JSON", "订阅响应不是有效的 JSON。"))?;
         parse(&value)
@@ -261,9 +258,23 @@ mod tests {
             assert_eq!(headers["authorization"], "Bearer SYNTHETIC_SECRET");
             assert_eq!(headers["chatgpt-account-id"], "fixture");
             assert_eq!(uri.query(), Some("account_id=fixture"));
+            assert_eq!(headers["user-agent"], "Codex Desktop/fixture");
+            assert_eq!(headers["originator"], "Codex Desktop");
+            assert_eq!(headers["accept-encoding"], "zstd,gzip");
+            assert!(!headers.contains_key("x-codex-turn-metadata"));
+            assert!(!headers.contains_key("x-codex-image-turn-id"));
             match uri.path() {
-                "/ok/backend-api/subscriptions" => {
-                    axum::Json(json!({"active_until":"2027-01-01T00:00:00Z","will_renew":false}))
+                "/ok/backend-api/subscriptions" | "/compressed-large/backend-api/subscriptions" => {
+                    let mut body =
+                        json!({"active_until":"2027-01-01T00:00:00Z","will_renew":false})
+                            .to_string();
+                    if uri.path().starts_with("/compressed-large/") {
+                        body.push_str(&" ".repeat(65536));
+                    }
+                    (
+                        [("content-encoding", "zstd")],
+                        zstd::encode_all(body.as_bytes(), 1).unwrap(),
+                    )
                         .into_response()
                 }
                 "/large/backend-api/subscriptions" => "x".repeat(65537).into_response(),
@@ -295,15 +306,16 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let client = crate::app_server_proxy::ProxyConfig {
+        let proxy = crate::app_server_proxy::ProxyConfig {
             mode: crate::app_server_proxy::ProxyMode::Direct,
             url: String::new(),
         }
         .resolved()
         .await
-        .unwrap()
-        .client()
         .unwrap();
+        let client = subscription_client(&proxy, "Codex Desktop", Some("Codex Desktop/fixture"))
+            .await
+            .unwrap();
         let reading = fetch_subscription(
             &client,
             &format!("{base}/ok/backend-api"),
@@ -313,15 +325,17 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(reading.will_renew, Some(false));
-        let proxy_client = crate::app_server_proxy::ProxyConfig {
+        let proxy = crate::app_server_proxy::ProxyConfig {
             mode: crate::app_server_proxy::ProxyMode::Custom,
             url: base.clone(),
         }
         .resolved()
         .await
-        .unwrap()
-        .client()
         .unwrap();
+        let proxy_client =
+            subscription_client(&proxy, "Codex Desktop", Some("Codex Desktop/fixture"))
+                .await
+                .unwrap();
         // This hostname cannot resolve: success proves the configured proxy is used.
         assert!(
             fetch_subscription(
@@ -335,6 +349,7 @@ mod tests {
         );
         for (path, expected) in [
             ("large", "SUBSCRIPTION_TOO_LARGE"),
+            ("compressed-large", "SUBSCRIPTION_TOO_LARGE"),
             ("chunked", "SUBSCRIPTION_TOO_LARGE"),
             ("redirect", "SUBSCRIPTION_HTTP_302"),
             ("error", "SUBSCRIPTION_HTTP_401"),

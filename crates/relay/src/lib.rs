@@ -8,6 +8,7 @@ mod capability_probe;
 pub mod client_api;
 #[cfg(feature = "guard-diagnostics")]
 pub mod client_tools;
+mod codex_http;
 mod debug_capture;
 pub mod desktop;
 mod desktop_process;

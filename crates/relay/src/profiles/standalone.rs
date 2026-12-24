@@ -128,7 +128,7 @@ impl Profiles {
             } else {
                 Value::Null
             };
-            let (url, headers) = transport(
+            let (url, mut headers) = transport(
                 &config,
                 &provider,
                 &status,
@@ -137,13 +137,16 @@ impl Profiles {
                 &backend.client_info.name,
                 backend.user_agent.as_deref(),
             )?;
+            native_headers(
+                &mut headers,
+                path,
+                job.request_id,
+                &provider.id,
+                backend.installation.app_server_version.as_deref(),
+            )?;
             drop(activity);
             let proxy = proxy.resolved().await?;
-            let client = if path == "responses" {
-                super::compaction::client(&proxy).await?
-            } else {
-                proxy.client()?
-            };
+            let client = crate::codex_http::build(&proxy).await?;
             if cancel.is_cancelled() {
                 return Err(cancelled());
             }
@@ -171,6 +174,46 @@ fn invalid() -> Error {
     )
 }
 
+fn native_headers(
+    headers: &mut reqwest::header::HeaderMap,
+    path: &str,
+    request_id: uuid::Uuid,
+    provider: &str,
+    app_server_version: Option<&str>,
+) -> Result<()> {
+    use reqwest::header::HeaderValue;
+    let version = app_server_version
+        .and_then(|v| v.strip_prefix("codex-cli "))
+        .filter(|v| !v.is_empty());
+    if provider == "openai"
+        && let Some(version) = version
+    {
+        headers
+            .entry("version")
+            .or_insert(HeaderValue::from_str(version).map_err(|_| invalid())?);
+    }
+    // Compaction has its own session scope and turn metadata.
+    if path == "responses" {
+        return Ok(());
+    }
+    // No native turn was started. Use only a local correlation ID and the CLI version.
+    let mut metadata = json!({"turn_id":request_id});
+    if let Some(version) = version {
+        metadata["codex_version"] = json!(version);
+    }
+    headers.insert(
+        "x-codex-turn-metadata",
+        HeaderValue::from_str(&metadata.to_string()).map_err(|_| invalid())?,
+    );
+    if matches!(path, "images/generations" | "images/edits") {
+        headers.insert(
+            "x-codex-image-turn-id",
+            request_id.to_string().parse().unwrap(),
+        );
+    }
+    Ok(())
+}
+
 fn transport(
     config: &Value,
     provider: &crate::provider::Provider,
@@ -180,7 +223,7 @@ fn transport(
     originator: &str,
     user_agent: Option<&str>,
 ) -> Result<(url::Url, reqwest::header::HeaderMap)> {
-    use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
+    use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
     let selected = &config["model_providers"][&provider.id];
     if ["auth", "gateway_oauth", "aws"]
         .iter()
@@ -227,6 +270,15 @@ fn transport(
         prefix.push_str("/codex");
     }
     url.set_path(&format!("{prefix}/{path}"));
+    // Provider parameters are private to this URL. Never copy the caller's query.
+    if provider.id != "openai"
+        && let Some(params) = selected["query_params"].as_object()
+    {
+        for (name, value) in params {
+            url.query_pairs_mut()
+                .append_pair(name, value.as_str().ok_or_else(invalid)?);
+        }
+    }
     let mut headers = HeaderMap::new();
     for key in ["http_headers", "env_http_headers"] {
         if let Some(values) = selected[key].as_object() {
@@ -275,16 +327,7 @@ fn transport(
             HeaderValue::from_str(&identity.account_id).map_err(|_| invalid())?,
         );
     }
-    headers.insert(
-        "originator",
-        HeaderValue::from_str(originator).map_err(|_| invalid())?,
-    );
-    if let Some(agent) = user_agent {
-        headers.insert(
-            USER_AGENT,
-            HeaderValue::from_str(agent).map_err(|_| invalid())?,
-        );
-    }
+    headers.extend(crate::codex_http::identity(originator, user_agent)?);
     Ok((url, headers))
 }
 
@@ -304,9 +347,52 @@ mod tests {
         }
     }
     #[test]
+    fn tool_headers_use_the_local_request_and_running_cli_version() {
+        let id = uuid::Uuid::new_v4();
+        for path in [
+            "images/edits",
+            "images/generations",
+            "alpha/search",
+            "responses",
+        ] {
+            let mut headers = reqwest::header::HeaderMap::new();
+            native_headers(
+                &mut headers,
+                path,
+                id,
+                "openai",
+                Some("codex-cli 1.2.3-alpha.4"),
+            )
+            .unwrap();
+            assert_eq!(headers["version"], "1.2.3-alpha.4");
+            if path == "responses" {
+                assert!(!headers.contains_key("x-codex-turn-metadata"));
+                assert!(!headers.contains_key("x-codex-image-turn-id"));
+                continue;
+            }
+            let metadata: Value =
+                serde_json::from_slice(headers["x-codex-turn-metadata"].as_bytes()).unwrap();
+            assert_eq!(
+                metadata,
+                json!({"turn_id":id,"codex_version":"1.2.3-alpha.4"})
+            );
+            if path == "alpha/search" {
+                assert!(!headers.contains_key("x-codex-image-turn-id"));
+            } else {
+                assert_eq!(headers["x-codex-image-turn-id"], id.to_string());
+            }
+        }
+    }
+
+    #[test]
     fn image_transport_uses_configured_account_credentials_and_fixed_endpoint() {
-        let config = json!({"model_providers":{"local":{"base_url":"http://127.0.0.1:1234/v1?api-version=test","experimental_bearer_token":"UPSTREAM_ONLY","http_headers":{"x-route":"image"}}}});
-        let (url, headers) = transport(
+        let config = json!({"model_providers":{"local":{
+            "base_url":"http://127.0.0.1:1234/v1?api-version=test",
+            "query_params":{"route":"a&b"},
+            "experimental_bearer_token":"UPSTREAM_ONLY",
+            "http_headers":{"x-route":"image"}
+        }}});
+        let (url, mut headers) = transport(
             &config,
             &provider("local", "http://127.0.0.1:1234/v1"),
             &Value::Null,
@@ -318,8 +404,17 @@ mod tests {
         .unwrap();
         assert_eq!(
             url.as_str(),
-            "http://127.0.0.1:1234/v1/images/edits?api-version=test"
+            "http://127.0.0.1:1234/v1/images/edits?api-version=test&route=a%26b"
         );
+        native_headers(
+            &mut headers,
+            "images/edits",
+            uuid::Uuid::new_v4(),
+            "local",
+            Some("codex-cli 1.2.3"),
+        )
+        .unwrap();
+        assert!(!headers.contains_key("version"));
         assert_eq!(headers["authorization"], "Bearer UPSTREAM_ONLY");
         assert!(headers["authorization"].is_sensitive());
         assert_eq!(headers["x-route"], "image");

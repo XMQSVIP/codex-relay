@@ -1,7 +1,7 @@
 //! One-time RT import exchange. Never used for ongoing account refresh.
 use super::{Credential, LIMIT, claims, invalid, parse};
 use crate::{
-    app_server_proxy::{ProxyConfig, ProxyMode},
+    app_server_proxy::ProxyConfig,
     error::{Error, Result},
 };
 use serde_json::{Value, json};
@@ -107,42 +107,16 @@ async fn prepare_with_endpoint(
             account = Some(value);
         }
     }
-    let proxy = proxy.clone().validated()?;
-    let mut builder = reqwest::Client::builder()
-        .use_rustls_tls()
-        .http1_only()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
+    let proxy = proxy.clone().validated()?.resolved().await?;
+    let client = crate::codex_http::builder(&proxy)
+        .await
+        .map_err(|_| exchange_error())?
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30));
-    match proxy.mode {
-        ProxyMode::Direct => builder = builder.no_proxy(),
-        ProxyMode::Custom => {
-            builder = builder
-                .no_proxy()
-                .proxy(reqwest::Proxy::all(&proxy.url).map_err(|_| exchange_error())?)
-        }
-        ProxyMode::Auto => {
-            #[cfg(target_os = "macos")]
-            {
-                let mut command = tokio::process::Command::new("unused");
-                crate::platform::macos::apply_system_proxy(&mut command).await?;
-                for (key, value) in command.as_std().get_envs() {
-                    if key == "HTTPS_PROXY" {
-                        if let Some(value) = value {
-                            builder = builder.proxy(
-                                reqwest::Proxy::https(value.to_string_lossy().as_ref())
-                                    .map_err(|_| exchange_error())?,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let client = builder.build().map_err(|_| exchange_error())?;
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|_| exchange_error())?;
     // Do not retry: a lost response may already have rotated the supplied RT.
-    let mut response = client
+    let response = client
         .post(endpoint)
         .json(&json!({
             "client_id": CLIENT_ID, "grant_type": "refresh_token", "refresh_token": rt
@@ -164,19 +138,12 @@ async fn prepare_with_endpoint(
             _ => exchange_error(),
         });
     }
-    if response
-        .content_length()
-        .is_some_and(|n| n > RESPONSE_LIMIT as u64)
-    {
-        return Err(incomplete());
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| exchange_error())? {
-        if body.len() + chunk.len() > RESPONSE_LIMIT {
-            return Err(incomplete());
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = crate::codex_http::read_limited(response, RESPONSE_LIMIT)
+        .await
+        .map_err(|e| match e.code.as_str() {
+            "PAYLOAD_TOO_LARGE" | "UPSTREAM_INVALID_RESPONSE" => incomplete(),
+            _ => exchange_error(),
+        })?;
     // Never return response bodies, tokens, URLs from transport errors, or parser details.
     let tokens: Value = serde_json::from_slice(&body).map_err(|_| incomplete())?;
     let at = field(&tokens, "access_token", "accessToken")
@@ -219,10 +186,11 @@ async fn prepare_with_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_server_proxy::ProxyMode;
     use axum::{
         Json, Router,
         body::Body,
-        http::{Response, StatusCode},
+        http::{HeaderMap, Response, StatusCode},
         routing::post,
     };
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -263,13 +231,24 @@ mod tests {
         let captured = requests.clone();
         let app = Router::new().route(
             "/token",
-            post(move |Json(input): Json<Value>| {
-                let body = body.clone();
+            post(move |headers: HeaderMap, Json(input): Json<Value>| {
+                assert_eq!(headers["accept-encoding"], "zstd,gzip");
+                for name in [
+                    "authorization",
+                    "chatgpt-account-id",
+                    "originator",
+                    "user-agent",
+                    "x-codex-turn-metadata",
+                ] {
+                    assert!(!headers.contains_key(name));
+                }
+                let body = zstd::encode_all(body.as_bytes(), 1).unwrap();
                 captured.lock().unwrap().push(input);
                 async move {
                     Response::builder()
                         .status(status)
                         .header("location", "/token")
+                        .header("content-encoding", "zstd")
                         .body(Body::from(body))
                         .unwrap()
                 }
@@ -446,7 +425,7 @@ mod tests {
             ),
             (
                 StatusCode::OK,
-                "x".repeat(RESPONSE_LIMIT + 1),
+                format!("{}{}", response_tokens(), " ".repeat(RESPONSE_LIMIT)),
                 "OAUTH_IMPORT_INCOMPLETE",
             ),
         ] {

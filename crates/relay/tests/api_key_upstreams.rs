@@ -129,6 +129,15 @@ async fn http(State(state): State<Arc<Upstream>>, request: Request) -> Response 
     assert!(request.headers().get("cookie").is_none());
     if path.ends_with("/alpha/search") {
         assert_eq!(request.headers().get_all("content-type").iter().count(), 1);
+        // Standalone search shares its handler, not the native Codex client.
+        for key in [
+            "originator",
+            "x-codex-turn-metadata",
+            "version",
+            "accept-encoding",
+        ] {
+            assert!(!request.headers().contains_key(key));
+        }
     }
     let bytes = to_bytes(request.into_body(), 32 * 1024 * 1024)
         .await

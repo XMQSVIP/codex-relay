@@ -88,9 +88,9 @@ impl Encoding {
     }
 }
 
-// Only native compaction negotiates both encodings. Keep the API Key route's
+// Native account HTTP requests negotiate both encodings. Keep the API Key route's
 // identity preference and its existing fallback for unexpected gzip.
-pub(crate) fn compaction_chunks(
+pub(crate) fn native_http_chunks(
     response: reqwest::Response,
 ) -> Result<BoxStream<'static, Result<Bytes>>> {
     let invalid = || Error::new("UPSTREAM_INVALID_RESPONSE", "上游压缩响应编码无效。");

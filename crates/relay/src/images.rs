@@ -13,6 +13,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use futures_util::TryStreamExt;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
@@ -444,7 +445,7 @@ pub(crate) struct ImageOutput {
 impl ImageOutput {
     pub(crate) async fn forward(
         &mut self,
-        mut response: reqwest::Response,
+        response: reqwest::Response,
         operation: Operation,
     ) -> Result<ImageResponse> {
         if !response
@@ -470,6 +471,9 @@ impl ImageOutput {
         if let Some(id) = response.headers().get("x-codex-imagegen-request-id") {
             headers.insert("x-codex-imagegen-request-id", id.clone());
         }
+        let status = response.status();
+        let upstream_headers = response.headers().clone();
+        let mut chunks = crate::upstream::native_http_chunks(response)?;
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         self.stream = Some(tx.clone());
         self.head
@@ -483,7 +487,7 @@ impl ImageOutput {
             Operation::Edit => "image_edit.completed",
             Operation::Generate => "image_generation.completed",
         };
-        while let Some(chunk) = response.chunk().await.map_err(http_error)? {
+        while let Some(chunk) = chunks.try_next().await? {
             total = total.saturating_add(chunk.len());
             if total > RESPONSE_LIMIT {
                 return Err(Error::new("PAYLOAD_TOO_LARGE", "上游图片流超过 64 MiB。"));
@@ -507,8 +511,8 @@ impl ImageOutput {
             Error::new("UPSTREAM_INVALID_RESPONSE", "上游图片流缺少完整图片终态。")
         })?;
         Ok(ImageResponse {
-            status: response.status(),
-            headers: response.headers().clone(),
+            status,
+            headers: upstream_headers,
             body: Bytes::new(),
             value: json!({"usage":usage}),
         })
@@ -531,22 +535,18 @@ impl ImageOutput {
     }
 }
 
-pub(crate) async fn read_response(mut response: reqwest::Response) -> Result<ImageResponse> {
+pub(crate) async fn read_response(response: reqwest::Response) -> Result<ImageResponse> {
     let status = response.status();
     let headers = response.headers().clone();
-    let mut data = Vec::new();
-    if response
-        .content_length()
-        .is_some_and(|n| n > RESPONSE_LIMIT as u64)
-    {
-        return Err(Error::new("PAYLOAD_TOO_LARGE", "上游图片结果超过 64 MiB。"));
-    }
-    while let Some(chunk) = response.chunk().await.map_err(http_error)? {
-        if data.len() + chunk.len() > RESPONSE_LIMIT {
-            return Err(Error::new("PAYLOAD_TOO_LARGE", "上游图片结果超过 64 MiB。"));
-        }
-        data.extend_from_slice(&chunk);
-    }
+    let data = crate::codex_http::read_limited(response, RESPONSE_LIMIT)
+        .await
+        .map_err(|error| {
+            if error.code == "PAYLOAD_TOO_LARGE" {
+                Error::new("PAYLOAD_TOO_LARGE", "上游图片结果超过 64 MiB。")
+            } else {
+                error
+            }
+        })?;
     let value = serde_json::from_slice::<Value>(&data).unwrap_or_else(|_| json!({"error":{"code":"IMAGE_UPSTREAM_HTTP","message":format!("上游图片接口返回 HTTP {}，响应不是 JSON。", status.as_u16())}}));
     if status.is_success()
         && !value["data"].as_array().is_some_and(|a| {
@@ -582,6 +582,87 @@ pub(crate) const TIMEOUT: Duration = Duration::from_secs(1800);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_image_decodes_zstd_results_and_errors_and_rejects_truncation() {
+        for (status, value) in [
+            (
+                200,
+                json!({"data":[{"b64_json":"abc"}],"usage":{"input_tokens":7}}),
+            ),
+            (400, json!({"error":{"code":"bad_image"}})),
+        ] {
+            let mut bytes = zstd::encode_all(value.to_string().as_bytes(), 1).unwrap();
+            let response = |bytes: Vec<u8>| {
+                axum::http::Response::builder()
+                    .status(status)
+                    .header(header::CONTENT_ENCODING, "zstd")
+                    .header("x-codex-imagegen-request-id", "fixture")
+                    .body(reqwest::Body::from(bytes))
+                    .unwrap()
+                    .into()
+            };
+            let result = read_response(response(bytes.clone())).await.unwrap();
+            assert_eq!(result.status.as_u16(), status);
+            assert_eq!(result.value, value);
+            let downstream = result.response();
+            assert!(!downstream.headers().contains_key(header::CONTENT_ENCODING));
+            assert_eq!(
+                downstream.headers()["x-codex-imagegen-request-id"],
+                "fixture"
+            );
+            bytes.pop();
+            let error = read_response(response(bytes)).await.err().unwrap();
+            assert_eq!(error.code, "UPSTREAM_INVALID_RESPONSE");
+        }
+    }
+
+    #[tokio::test]
+    async fn compressed_edit_delivers_preview_before_eof_and_records_usage() {
+        use std::io::Write;
+        let (head, client) = tokio::sync::oneshot::channel();
+        let mut output = ImageOutput {
+            head: Some(head),
+            stream: None,
+            completed_usage: None,
+        };
+        let (tx, chunks) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(1);
+        let body = reqwest::Body::wrap_stream(tokio_stream::wrappers::ReceiverStream::new(chunks));
+        let response = axum::http::Response::builder()
+            .header(header::CONTENT_ENCODING, "gzip")
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(body)
+            .unwrap();
+        let work = output.forward(response.into(), Operation::Edit);
+        let consume = async {
+            let Delivery::Stream(headers, mut rx) = client.await.unwrap() else {
+                panic!()
+            };
+            assert!(!headers.contains_key(header::CONTENT_ENCODING));
+            let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            let preview = b"data: {\"type\":\"image_edit.partial_image\",\"b64_json\":\"abc\"}\n\n";
+            gzip.write_all(preview).unwrap();
+            gzip.flush().unwrap();
+            tx.send(Ok(std::mem::take(gzip.get_mut()).into()))
+                .await
+                .unwrap();
+            let mut received = Vec::new();
+            while received.len() < preview.len() {
+                received.extend_from_slice(&rx.recv().await.unwrap().unwrap());
+            }
+            assert_eq!(received, preview);
+            gzip.write_all(b"data: {\"type\":\"image_edit.completed\",\"b64_json\":\"def\",\"usage\":{\"output_tokens\":9}}\n\n").unwrap();
+            tx.send(Ok(gzip.finish().unwrap().into())).await.unwrap();
+            drop(tx);
+            rx.recv().await.unwrap().unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(work, consume)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap().value["usage"]["output_tokens"], 9);
+    }
 
     #[tokio::test]
     async fn disconnect_before_image_eof_preserves_only_confirmed_completion_and_usage() {

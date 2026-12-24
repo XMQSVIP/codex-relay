@@ -16,7 +16,7 @@ mod transport;
 mod wire;
 pub(crate) use transport::Connections;
 pub(crate) use transport::{http_error, response_error, retry_after, status_error};
-pub(crate) use wire::compaction_chunks;
+pub(crate) use wire::native_http_chunks;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Transport {

@@ -98,7 +98,11 @@ node scripts/cargo-with-memory.mjs test --locked --test native_direct -- --ignor
 
 ## 客户端身份与证明
 
-安装检测保留启动配置中的 `codex_desktop`。中转站启动原生 app-server 时，将 `CODEX_INTERNAL_ORIGINATOR_OVERRIDE` 和会话初始化的 `clientInfo.name` 设为 `Codex Desktop`，移除子进程继承的终端标识。原生程序据此生成 User-Agent 和 Originator。桌面安装使用检测到的应用版本，独立安装使用实际 CLI 版本。图片、搜索和压缩走独立 HTTP 时复用该实例的身份。API Key 直连不受此设置影响。
+安装检测保留启动配置中的 `codex_desktop`。中转站启动原生 app-server 时，将 `CODEX_INTERNAL_ORIGINATOR_OVERRIDE` 和会话初始化的 `clientInfo.name` 设为 `Codex Desktop`，移除子进程继承的终端标识。原生程序据此生成 User-Agent 和 Originator。桌面安装使用检测到的应用版本，独立安装使用实际 CLI 版本。原生账户的图片、搜索、显式压缩和订阅查询走独立 HTTP 时复用各自实例的身份。API Key 直连沿用原有透传逻辑，不注入原生客户端身份。
+
+这四类原生账户请求和[单独导入 Refresh Token](OAUTH-ACCOUNTS.md#独立账户的登录与凭据)时的一次性交换共用[原生 HTTP 传输设置](../crates/relay/src/codex_http.rs)。按账户配置解析代理，使用相同的 [TLS 和自定义 CA 规则](RESPONSES-COMPATIBILITY.md)，不强制 HTTP/1.1。支持 gzip、zstd 响应，解码后仍受各接口的大小限制。不跟随重定向，不自动重放请求。令牌交换时尚未启动原生实例，不添加实例身份或会话头。
+
+图片、搜索和显式压缩使用内置 `openai` 提供方时，`version` 默认取当前实例的 Codex CLI 版本。自定义提供方的 `query_params` 按键值编码后追加到原有 URL 查询参数中。图片和搜索按本次中转请求生成轮次元数据，显式压缩沿用[独立的会话隔离规则](RESPONSES-COMPATIBILITY.md)。订阅查询不发送轮次元数据。
 
 可在账户详情查看运行实例的 User-Agent。协议适配和本地抓包不能证明中转站与桌面 GUI 的提示词、工具、网络指纹或设备身份完全相同。
 

@@ -20,7 +20,7 @@ ChatGPT/OAuth 账户通过官方 app-server 执行普通 Responses 生成与原�
 
 - 使用 ChatGPT 浏览器或设备码登录。官方后端在该账户的独立 CODEX_HOME 保存并维护登录。
 - 导入官方 auth.json，或包含 access_token、id_token、refresh_token 的 JSON。兼容 camelCase 字段。完整凭据进入该实例的 home/auth.json，由原生后端续期。
-- 导入单独 Codex Refresh Token：在“纯文本令牌类型”选择 Refresh Token 后粘贴，或导入 `{"refresh_token":"..."}` / `{"refreshToken":"..."}` JSON（也支持 `tokens` 包装）。桥使用官方 Codex client ID 向固定 `https://auth.openai.com/oauth/token` 交换一次；沿用连接设置中的自动、直连或自定义代理，禁止重定向与自动重试。返回有效 AT、ID Token 并通过身份校验后保存完整 auth.json；新 RT 优先保存，未返回新 RT 时保留导入值。缺少 ID Token、AT 已过期、身份不一致或服务拒绝时导入失败。只持有其他 OAuth 客户端的 RT 不在此入口支持范围。
+- 导入单独 Codex Refresh Token：在“纯文本令牌类型”选择 Refresh Token 后粘贴，或导入 `{"refresh_token":"..."}` / `{"refreshToken":"..."}` JSON（也支持 `tokens` 包装）。桥使用官方 Codex client ID 向固定 `https://auth.openai.com/oauth/token` 交换一次；沿用连接设置中的自动、直连或自定义代理，使用[原生 HTTP 传输设置](NATIVE-DIRECT.md#客户端身份与证明)，禁止重定向与自动重试，解码后响应上限为 128 KiB。返回有效 AT、ID Token 并通过身份校验后保存完整 auth.json；新 RT 优先保存，未返回新 RT 时保留导入值。缺少 ID Token、AT 已过期、身份不一致或服务拒绝时导入失败。只持有其他 OAuth 客户端的 RT 不在此入口支持范围。
 - 若原生文件包含续期来源与登录标识，会在校验后保留；续期签发方仅接受官方 auth.openai.com。AT 和 ID Token 中明确提供的工作区或用户身份不一致时拒绝导入。
 - 导入单独 Access Token（JWT）。账户 ID 从 token claims 提取，提供的 accountId 如不一致则拒绝。AT-only 保存在受限实例目录，通过 chatgptAuthTokens 注入新进程；连续文本对话复用进程时仍逐轮校验身份和有效期，相同令牌不重复登录，令牌更新时重新注入。到期必须重新导入。
 - 桌面 ChatGPT 绑定。桥通过本机官方后端 getAuthStatus（includeToken=true、refreshToken=false）读取当前 AT（原生认证读取可能自动续期），在独立推理进程中使用外部令牌模式。绑定文件只保存身份与模式，不复制桌面的 RT，不调用桌面 logout。桌面原生认证接口不能提供令牌时，该操作明确失败。

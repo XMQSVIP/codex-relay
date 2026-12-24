@@ -73,7 +73,7 @@ impl Profiles {
                 .send()
                 .await
                 .map_err(crate::upstream::http_error)?;
-            let mut response = crate::search::read_response(response).await?;
+            let mut response = crate::search::read_response(response, api_key).await?;
             response.headers.insert(
                 "x-codex-relay-upstream-transport",
                 "direct-http".parse().unwrap(),

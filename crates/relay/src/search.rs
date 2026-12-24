@@ -144,20 +144,39 @@ impl SearchResponse {
         response
     }
 }
-pub(crate) async fn read_response(mut response: reqwest::Response) -> Result<SearchResponse> {
+pub(crate) async fn read_response(
+    mut response: reqwest::Response,
+    api_key: bool,
+) -> Result<SearchResponse> {
     let status = response.status();
     let headers = response.headers().clone();
-    let mut data = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(crate::upstream::http_error)?
-    {
-        if data.len() + chunk.len() > crate::images::RESPONSE_LIMIT {
-            return Err(Error::new("PAYLOAD_TOO_LARGE", "搜索响应超过 64 MiB。"));
+    let limit = crate::images::RESPONSE_LIMIT;
+    let too_large = || Error::new("PAYLOAD_TOO_LARGE", "搜索响应超过 64 MiB。");
+    let data = if api_key {
+        // API Key requests keep the provider's original transport.
+        let mut data = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(crate::upstream::http_error)?
+        {
+            if data.len() + chunk.len() > limit {
+                return Err(too_large());
+            }
+            data.extend_from_slice(&chunk);
         }
-        data.extend_from_slice(&chunk);
-    }
+        data
+    } else {
+        crate::codex_http::read_limited(response, limit)
+            .await
+            .map_err(|error| {
+                if error.code == "PAYLOAD_TOO_LARGE" {
+                    too_large()
+                } else {
+                    error
+                }
+            })?
+    };
     let value: Value = serde_json::from_slice(&data).unwrap_or_else(|_|json!({"error":{"code":"SEARCH_UPSTREAM_HTTP","message":format!("上游搜索返回 HTTP {}，响应不是 JSON。",status.as_u16())}}));
     if status.is_success() && (!value["output"].is_string() || !value["error"].is_null()) {
         return Err(Error::new(

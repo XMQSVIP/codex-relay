@@ -1,6 +1,6 @@
 [package]
 name = "codex-relay"
-version = "0.2.19"
+version = "0.2.20"
 edition = "2024"
 rust-version = "1.85"
 
@@ -64,7 +64,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation-sys = "0.8"
-# Explicit Codex compaction can use the system TLS backend on macOS.
+# HTTP requests authenticated by Codex use the system TLS backend on macOS.
 reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
 
 [target.'cfg(unix)'.dependencies]

@@ -92,7 +92,7 @@ curl "$BRIDGE_BASE_URL/responses" \
 
 仅当客户端的 `prompt_cache_key` 与逻辑会话身份一致时，显式压缩才发送缓存提示。若同一 Key 和分组在该账户及路由下只有一个空闲线程与模型、设置、工具目录和压缩前完整历史精确匹配，且没有待答工具或内部压缩检查点，就使用该线程的原生 UUID 作为 `prompt_cache_key`。其他情况沿用独立的压缩标识。这个提示只影响上游缓存选路，不领取线程或替换历史。缓存读取量以上游报告的 `cached_tokens` 为准。
 
-[显式压缩连接](../crates/relay/src/profiles/compaction/transport.rs)在 macOS 默认使用系统 TLS，其他平台使用 rustls。设置了 `CODEX_CA_CERTIFICATE` 或 `SSL_CERT_FILE` 时使用 rustls 加载额外的 PEM 证书，前者优先，空值跳过，证书文件最大 1 MiB。所有路径均校验证书。支持流式解码 gzip 和 zstd 响应，解压后上限为 64 MiB。
+[显式压缩、独立图片和搜索共用的原生 HTTP 客户端](../crates/relay/src/codex_http.rs)在 macOS 默认使用系统 TLS，其他平台使用 rustls。设置了 `CODEX_CA_CERTIFICATE` 或 `SSL_CERT_FILE` 时使用 rustls 加载额外的 PEM 证书，前者优先，空值跳过，证书文件最大 1 MiB。所有路径均校验证书。支持流式解码 gzip 和 zstd 响应，解压后上限为 64 MiB。
 
 `POST /v1/responses/compact` 返回 `response.compaction` 对象；普通 Responses 的 JSON/SSE 及 WebSocket `compaction_trigger` 返回 Responses 事件。加密条目沿用原有 Key、分组、模型、账户及路由代次绑定。普通生成与内部自动压缩仍由官方 app-server 执行。导出配置启用 `capabilities.remote_compaction = "v2"`；API Key 直连 compact 保持原行为。
 

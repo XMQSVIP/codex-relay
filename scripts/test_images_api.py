@@ -8,6 +8,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from email.parser import BytesParser
 from email.policy import default
+import gzip
 import hashlib
 import http.server
 import json
@@ -43,8 +44,20 @@ class Images(http.server.BaseHTTPRequestHandler):
         assert self.headers["User-Agent"].startswith("Codex Desktop/")
         assert " unknown (Codex Desktop; " in self.headers["User-Agent"]
         assert self.headers["X-Image-Fixture"] == "native-config-header"
-        if self.path == "/v1/alpha/search":
+        if self.path != "/v1/responses":
+            assert self.headers.get_all("Accept-Encoding") == ["zstd,gzip"]
+            assert self.headers["Accept"] == "*/*"
             assert len(self.headers.get_all("Content-Type")) == 1
+            assert not self.headers.get("Content-Encoding")
+            metadata = json.loads(self.headers["x-codex-turn-metadata"])
+            assert set(metadata) == {"turn_id", "codex_version"}
+            assert self.headers["User-Agent"].startswith("Codex Desktop/" + metadata["codex_version"] + " ")
+            assert metadata["turn_id"] != "untrusted"
+            if self.path.startswith("/v1/images/"):
+                assert self.headers.get_all("x-codex-image-turn-id") == [metadata["turn_id"]]
+            else:
+                assert "x-codex-image-turn-id" not in self.headers
+        if self.path == "/v1/alpha/search":
             body = json.loads(raw)
             assert body["model"] == "gpt-6.1-sol" and body["id"] == "native-search-fixture"
             assert body["future_field"] == {"kept": True}
@@ -53,9 +66,10 @@ class Images(http.server.BaseHTTPRequestHandler):
             value = ({"error": {"code": "search_fixture_rejected", "message": "Synthetic search rejected"}}
                      if failed else {"output": "Synthetic search result", "encrypted_output": "OPAQUE_SEARCH",
                                      "results": [{"ref_id": "turn0search0", "url": "https://example.test", "future_field": True}]})
-            data = json.dumps(value).encode()
+            data = gzip.compress(json.dumps(value).encode())
             self.send_response(400 if failed else 200)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -104,7 +118,7 @@ class Images(http.server.BaseHTTPRequestHandler):
             prompt = body["prompt"]
             if self.path.endswith("generations"):
                 assert body["background"] == "transparent" and body["quality"] == "auto"
-        seen.append({"path":self.path, "prompt":prompt})
+        seen.append({"path":self.path, "prompt":prompt, "turn":metadata["turn_id"]})
         if prompt == "STREAM":
             edit = self.path.endswith("edits")
             assert fields["stream"] == b"true" if edit else body["stream"] is True
@@ -203,6 +217,8 @@ X-Image-Fixture="native-config-header"
                 post(f"/api/accounts/{account['id']}/route", {"revision":revision, "enabled":True})
                 key = post("/api/api-keys", {"name":"Image caller", "groupId":"00000000-0000-0000-0000-000000000000"})
                 headers = {"Authorization":"Bearer " + key["secret"]}
+                if model:
+                    headers.update({"x-codex-image-turn-id": "untrusted", "x-codex-turn-metadata": '{"turn_id":"untrusted"}'})
                 body = {"model":"gpt-image-2", "prompt":"A cute small golden puppy sitting on grass, soft natural light, no text.",
                         "background":"transparent", "quality":"auto", "size":"auto"}
                 response = admin.post("/v1/images/generations", json=body, headers=headers)
@@ -219,6 +235,7 @@ X-Image-Fixture="native-config-header"
                     assert image == PNG
                     assert response.headers["x-codex-imagegen-request-id"] == "image-fixture-request"
                     generation_id = response.headers["x-request-id"]
+                    assert seen[-1]["turn"] == generation_id
                     failed = admin.post("/v1/images/generations", json={**body,"prompt":"FAIL"}, headers=headers)
                     assert failed.status_code == 400 and failed.json()["error"]["code"] == "fixture_rejected"
                     failure_id = failed.headers["x-request-id"]
@@ -231,6 +248,7 @@ X-Image-Fixture="native-config-header"
                     assert edited.status_code == 200, edited.text[:1000]
                     assert base64.b64decode(edited.json()["data"][0]["b64_json"]) == PNG
                     edit_id = edited.headers["x-request-id"]
+                    assert seen[-1]["turn"] == edit_id
                     streams = [
                         admin.post("/v1/images/generations", json={**body,"stream":True,"prompt":"STREAM"},headers=headers),
                         admin.post("/v1/images/edits",data={"model":"gpt-image-2","prompt":"STREAM","stream":"true"},

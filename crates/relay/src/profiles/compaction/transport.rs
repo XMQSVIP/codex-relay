@@ -1,59 +1,8 @@
 //! Wire settings for a single remote compaction. Never copy caller credentials,
 //! raw thread identifiers, installation metadata or internal routing headers.
-use crate::{
-    app_server_proxy::ResolvedProxy,
-    error::{Error, Result},
-    inference::RequestJob,
-    responses::Request,
-};
-use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue};
+use crate::{error::Result, inference::RequestJob, responses::Request};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
-
-pub(in crate::profiles) async fn client(proxy: &ResolvedProxy) -> Result<reqwest::Client> {
-    let ca = ["CODEX_CA_CERTIFICATE", "SSL_CERT_FILE"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .find(|path| !path.is_empty());
-    client_with_ca(proxy, ca.as_deref()).await
-}
-
-async fn client_with_ca(
-    proxy: &ResolvedProxy,
-    ca: Option<&std::ffi::OsStr>,
-) -> Result<reqwest::Client> {
-    let mut builder = proxy
-        .negotiating_client_builder()?
-        .retry(reqwest::retry::never());
-    // Codex selects rustls for an explicit CA bundle, including on macOS.
-    #[cfg(target_os = "macos")]
-    if ca.is_none() {
-        builder = builder.use_native_tls();
-    }
-    if let Some(path) = ca {
-        let invalid = || Error::new("PROVIDER_CONFIG", "无法加载显式压缩使用的 CA 证书。");
-        let file = tokio::fs::File::open(path).await.map_err(|_| invalid())?;
-        const MAX_CA_BYTES: usize = 1024 * 1024;
-        let mut pem = Vec::new();
-        file.take(MAX_CA_BYTES as u64 + 1)
-            .read_to_end(&mut pem)
-            .await
-            .map_err(|_| invalid())?;
-        if pem.len() > MAX_CA_BYTES {
-            return Err(invalid());
-        }
-        let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| invalid())?;
-        if certs.is_empty() {
-            return Err(invalid());
-        }
-        for cert in certs {
-            builder = builder.add_root_certificate(cert);
-        }
-    }
-    builder
-        .build()
-        .map_err(|_| Error::new("PROVIDER_CONFIG", "无法创建显式压缩连接。"))
-}
 
 // This is an upstream correlation scope only. It grants no thread reuse or
 // response access. Ambiguous identities and anonymous subagents have no scope.
@@ -171,7 +120,6 @@ pub(super) fn prepare(
     headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     headers.extend(account);
-    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("zstd,gzip"));
     Ok(headers)
 }
 
@@ -180,60 +128,6 @@ mod tests {
     use super::*;
     use crate::{operations::ClientAccess, provider::Provider, responses::affinity};
     use uuid::Uuid;
-
-    #[tokio::test]
-    async fn custom_ca_negotiates_http2_without_changing_other_account_connections() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-        let tls = axum_server::tls_rustls::RustlsConfig::from_pem(
-            cert.cert.pem().into_bytes(),
-            cert.signing_key.serialize_pem().into_bytes(),
-        )
-        .await
-        .unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let url = format!("https://{}/responses", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let app =
-                axum::Router::new().route("/responses", axum::routing::post(|| async { "ok" }));
-            axum_server::from_tcp_rustls(listener, tls)
-                .unwrap()
-                .serve(app.into_make_service())
-                .await
-                .unwrap();
-        });
-        let proxy = ResolvedProxy::default();
-        let ca = tempfile::NamedTempFile::new().unwrap();
-        let path = ca.path().as_os_str();
-        assert!(client_with_ca(&proxy, Some(path)).await.is_err());
-        std::fs::write(path, cert.cert.pem()).unwrap();
-        let client = client_with_ca(&proxy, Some(path)).await.unwrap();
-        let response = client.post(&url).send().await.unwrap();
-        assert_eq!(response.version(), reqwest::Version::HTTP_2);
-        assert!(
-            client_with_ca(&proxy, None)
-                .await
-                .unwrap()
-                .post(&url)
-                .send()
-                .await
-                .is_err()
-        );
-        let other = proxy
-            .client_builder()
-            .unwrap()
-            .add_root_certificate(
-                reqwest::Certificate::from_pem(cert.cert.pem().as_bytes()).unwrap(),
-            )
-            .build()
-            .unwrap();
-        assert_eq!(
-            other.post(&url).send().await.unwrap().version(),
-            reqwest::Version::HTTP_11
-        );
-        server.abort();
-    }
 
     fn job() -> RequestJob {
         RequestJob {
