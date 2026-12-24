@@ -247,7 +247,8 @@ mod tests {
             .unwrap();
         };
         let wait_for = async |expected, active: usize| {
-            tokio::time::timeout(Duration::from_secs(8), async {
+            // Allow the scoring engine to finish within its own 30-second deadline.
+            tokio::time::timeout(Duration::from_secs(50), async {
                 loop {
                     let snapshot = ops.snapshot();
                     let trace = &snapshot["accounts"][0]["modelTrace"];

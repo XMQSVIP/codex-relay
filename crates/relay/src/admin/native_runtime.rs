@@ -1012,7 +1012,7 @@ mod tests {
         assert!(!host.alive().await);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn timeout_or_dropped_switch_leaves_the_old_selection_and_reopens_admission() {
         use futures_util::FutureExt;
         let dir = tempfile::tempdir().unwrap();
@@ -1027,6 +1027,8 @@ mod tests {
             .register_accounts(&[(id, "account".into())])
             .unwrap();
         let setup = state.account_setup.lock().await;
+        // Windows discovery runs a real PowerShell process during setup.
+        tokio::time::pause();
         for timeout in [true, false] {
             let run = manager
                 .begin(Action::Activate, &state.shutdown)

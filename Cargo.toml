@@ -10,6 +10,11 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# Keep QuickJS scoring within its execution deadline on MSVC.
+[profile.dev.package.rquickjs-sys]
+opt-level = 2
+debug = false
+
 # Opt in with: node scripts/cargo-with-memory.mjs test --profile debugging
 [profile.debugging]
 inherits = "dev"
