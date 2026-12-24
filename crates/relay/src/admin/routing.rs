@@ -172,41 +172,6 @@ pub(super) struct FeatureInput {
     disabled_features: Vec<crate::operations::Feature>,
 }
 
-#[cfg(test)]
-mod current_contract_tests {
-    use super::FeatureInput;
-    use crate::operations::GroupInput;
-    use serde_json::json;
-
-    #[test]
-    fn management_inputs_accept_only_the_current_policy_fields() {
-        assert!(
-            serde_json::from_value::<FeatureInput>(json!({"revision":1,"disabledFeatures":[]}))
-                .is_ok()
-        );
-        assert!(
-            serde_json::from_value::<FeatureInput>(json!({"revision":1,"features":[]})).is_err()
-        );
-        assert!(
-            serde_json::from_value::<FeatureInput>(
-                json!({"revision":1,"disabledFeatures":[],"features":[]})
-            )
-            .is_err()
-        );
-        assert!(
-            serde_json::from_value::<GroupInput>(
-                json!({"revision":1,"name":"group","enabled":true})
-            )
-            .is_ok()
-        );
-        assert!(
-            serde_json::from_value::<GroupInput>(
-                json!({"revision":1,"name":"group","enabled":true,"maxConcurrency":4})
-            )
-            .is_err()
-        );
-    }
-}
 pub(super) async fn set_features(
     State(state): State<Arc<AdminState>>,
     Path(id): Path<uuid::Uuid>,
@@ -256,4 +221,40 @@ pub(super) async fn verify_feature(
                 .is_some_and(|f| f.contains(&json!(input.feature)))
         });
     Ok(Json(json!({"verified":true,"enabled":enabled})))
+}
+
+#[cfg(test)]
+mod current_contract_tests {
+    use super::FeatureInput;
+    use crate::operations::GroupInput;
+    use serde_json::json;
+
+    #[test]
+    fn management_inputs_accept_only_the_current_policy_fields() {
+        assert!(
+            serde_json::from_value::<FeatureInput>(json!({"revision":1,"disabledFeatures":[]}))
+                .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<FeatureInput>(json!({"revision":1,"features":[]})).is_err()
+        );
+        assert!(
+            serde_json::from_value::<FeatureInput>(
+                json!({"revision":1,"disabledFeatures":[],"features":[]})
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<GroupInput>(
+                json!({"revision":1,"name":"group","enabled":true})
+            )
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<GroupInput>(
+                json!({"revision":1,"name":"group","enabled":true,"maxConcurrency":4})
+            )
+            .is_err()
+        );
+    }
 }

@@ -20,7 +20,10 @@ impl Average {
     }
 
     fn value(&self) -> Option<f64> {
-        (self.count != 0).then(|| self.sum as f64 / self.count as f64)
+        match self.count {
+            0 => None,
+            count => Some(self.sum as f64 / count as f64),
+        }
     }
 }
 

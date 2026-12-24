@@ -22,257 +22,6 @@ pub(super) struct Binding {
     pub provider: [u8; 32],
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    #[test]
-    fn cached_output_is_stored_once_and_joined_only_on_replay() {
-        let cache = Store::default();
-        let access = ClientAccess {
-            alternatives: vec![],
-            group_models: vec![],
-            denied_models: vec![],
-            fast_mode: false,
-            key_id: Uuid::new_v4(),
-            group_id: Uuid::new_v4(),
-            models: vec![],
-        };
-        let input = json!({"role":"user","content":"hello"});
-        let response =
-            json!({"id":"prev","model":"m","output":[{"role":"assistant","content":"hi"}]});
-        let defaults = json!({"model":"m","instructions":"default"});
-        cache
-            .save_bound(
-                &access,
-                vec![input.clone()],
-                &response,
-                None,
-                Some(defaults),
-            )
-            .unwrap();
-        let entry = cache.cached(&access, "prev").unwrap();
-        assert!(Arc::ptr_eq(&entry, &cache.cached(&access, "prev").unwrap()));
-        assert_eq!(entry.history.len(), 1);
-        assert_eq!(cache.get(&access, "prev").unwrap(), response);
-        assert_eq!(
-            cache.history(&access, "prev").unwrap(),
-            vec![input, response["output"][0].clone()]
-        );
-        let mut frame = json!({"instructions":"override"});
-        entry
-            .prepare_replay(
-                &mut frame,
-                &crate::responses::RequestMemory::default().begin(1),
-            )
-            .unwrap();
-        assert_eq!(frame, json!({"model":"m","instructions":"override"}));
-        let other = ClientAccess {
-            key_id: Uuid::new_v4(),
-            ..access
-        };
-        assert!(cache.cached(&other, "prev").is_err());
-    }
-
-    #[test]
-    fn deletion_invalidates_live_caches_and_closed_connections_release_capacity() {
-        let global = Store::default();
-        let access = ClientAccess {
-            alternatives: vec![],
-            group_models: vec![],
-            denied_models: vec![],
-            fast_mode: false,
-            key_id: Uuid::new_v4(),
-            group_id: Uuid::new_v4(),
-            models: vec![],
-        };
-        let cache = Arc::new(Store::default());
-        global.connect_cache(&cache).unwrap();
-        let response = json!({"id":"stored","model":"m","output":[]});
-        global.save(&access, vec![], &response).unwrap();
-        cache.save(&access, vec![], &response).unwrap();
-        global.delete(&access, "stored").unwrap();
-        assert!(cache.continuation(&access, "stored").is_err());
-        let mut others = vec![];
-        for _ in 1..32 {
-            let other = Arc::new(Store::default());
-            global.connect_cache(&other).unwrap();
-            others.push(other);
-        }
-        assert!(global.connect_cache(&Arc::new(Store::default())).is_err());
-        drop(others);
-        drop(cache);
-        global.connect_cache(&Arc::new(Store::default())).unwrap();
-    }
-    #[test]
-    fn encrypted_history_affinity_is_scoped_and_mixed_accounts_are_rejected() {
-        let store = Store::default();
-        let access = ClientAccess {
-            alternatives: vec![],
-            group_models: vec![],
-            denied_models: vec![],
-            fast_mode: false,
-            key_id: Uuid::new_v4(),
-            group_id: Uuid::new_v4(),
-            models: vec!["m".into()],
-        };
-        let binding = Binding {
-            account: Uuid::new_v4(),
-            model: "m".into(),
-            provider: [1; 32],
-        };
-        let item = json!({"type":"compaction","id":"c1","encrypted_content":"opaque"});
-        store
-            .remember_binding(&access, &json!({"output":[item]}), &binding)
-            .unwrap();
-        assert_eq!(
-            store
-                .binding_for_history(&access, "m", std::slice::from_ref(&item))
-                .unwrap(),
-            Some(binding.clone())
-        );
-        let nested = json!({"type":"function_call_output","name":"clock","output":[{"type":"encrypted_content","encrypted_content":"opaque"}]});
-        assert_eq!(
-            store
-                .binding_for_history(&access, "m", std::slice::from_ref(&nested))
-                .unwrap(),
-            Some(binding.clone())
-        );
-        let unknown = json!({"type":"compaction","encrypted_content":"foreign"});
-        assert_eq!(
-            store.binding_for_history(&access, "m", &[unknown]).unwrap(),
-            None
-        );
-        let other = ClientAccess {
-            fast_mode: false,
-            key_id: Uuid::new_v4(),
-            ..access.clone()
-        };
-        assert_eq!(
-            store
-                .binding_for_history(&other, "m", std::slice::from_ref(&item))
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            store
-                .binding_for_history(&access, "other", std::slice::from_ref(&item))
-                .unwrap(),
-            None
-        );
-        let other_group = ClientAccess {
-            group_id: Uuid::new_v4(),
-            ..access.clone()
-        };
-        assert_eq!(
-            store
-                .binding_for_history(&other_group, "m", std::slice::from_ref(&item))
-                .unwrap(),
-            Some(binding.clone())
-        );
-        let second = json!({"type":"reasoning","id":"r2","encrypted_content":"second"});
-        store
-            .remember_binding(
-                &access,
-                &json!({"output":[second]}),
-                &Binding {
-                    account: Uuid::new_v4(),
-                    ..binding
-                },
-            )
-            .unwrap();
-        assert!(
-            store
-                .binding_for_history(&access, "m", &[item, second])
-                .is_err()
-        );
-    }
-    #[test]
-    fn full_text_history_does_not_require_its_original_account_but_item_references_do() {
-        let store = Store::default();
-        let access = ClientAccess {
-            alternatives: vec![],
-            group_models: vec![],
-            denied_models: vec![],
-            fast_mode: false,
-            key_id: Uuid::new_v4(),
-            group_id: Uuid::new_v4(),
-            models: vec![],
-        };
-        let first = Binding {
-            account: Uuid::new_v4(),
-            model: "m".into(),
-            provider: [1; 32],
-        };
-        let second = Binding {
-            account: Uuid::new_v4(),
-            ..first.clone()
-        };
-        let a = json!({"type":"message","id":"a","role":"assistant","content":[{"type":"output_text","text":"first"}]});
-        let b = json!({"type":"message","id":"b","role":"assistant","content":[{"type":"output_text","text":"second"}]});
-        store
-            .remember_binding(&access, &serde_json::json!({"output":[a]}), &first)
-            .unwrap();
-        store
-            .remember_binding(&access, &serde_json::json!({"output":[b]}), &second)
-            .unwrap();
-        assert_eq!(
-            store.binding_for_history(&access, "m", &[a, b]).unwrap(),
-            None
-        );
-        let call = json!({"type":"function_call","id":"fc","call_id":"call","name":"tool","arguments":"{}"});
-        store
-            .remember_binding(&access, &json!({"output":[call]}), &first)
-            .unwrap();
-        assert_eq!(
-            store.binding_for_history(&access, "m", &[call]).unwrap(),
-            Some(first.clone())
-        );
-        assert_eq!(
-            store
-                .binding_for_history(&access, "m", &[json!({"type":"item_reference","id":"a"})])
-                .unwrap(),
-            Some(first)
-        );
-    }
-    #[test]
-    fn a_full_protected_connection_cache_does_not_fail_a_completed_response() {
-        let cache = Store::default();
-        let access = ClientAccess {
-            alternatives: vec![],
-            group_models: vec![],
-            denied_models: vec![],
-            fast_mode: false,
-            key_id: Uuid::new_v4(),
-            group_id: Uuid::new_v4(),
-            models: vec![],
-        };
-        cache
-            .save(
-                &access,
-                vec![],
-                &serde_json::json!({"id":"head","output":[]}),
-            )
-            .unwrap();
-        cache.pin_latest(Some("old"), "head");
-        Arc::get_mut(cache.entries.lock().unwrap().get_mut("head").unwrap())
-            .unwrap()
-            .bytes = MAX_BYTES;
-        cache
-            .save(
-                &access,
-                vec![],
-                &serde_json::json!({"id":"completed","status":"completed","output":[]}),
-            )
-            .unwrap();
-        assert!(cache.get(&access, "head").is_ok());
-        assert!(cache.get(&access, "completed").is_err());
-        assert_eq!(
-            cache.protected.lock().unwrap().get("stream:old").unwrap(),
-            "head"
-        );
-    }
-}
 #[derive(Clone)]
 pub(super) struct Continuation {
     pub history: Vec<Value>,
@@ -760,5 +509,257 @@ impl Store {
         *protected = next_protected;
         entries.insert(id.into(), Arc::new(stored));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn cached_output_is_stored_once_and_joined_only_on_replay() {
+        let cache = Store::default();
+        let access = ClientAccess {
+            alternatives: vec![],
+            group_models: vec![],
+            denied_models: vec![],
+            fast_mode: false,
+            key_id: Uuid::new_v4(),
+            group_id: Uuid::new_v4(),
+            models: vec![],
+        };
+        let input = json!({"role":"user","content":"hello"});
+        let response =
+            json!({"id":"prev","model":"m","output":[{"role":"assistant","content":"hi"}]});
+        let defaults = json!({"model":"m","instructions":"default"});
+        cache
+            .save_bound(
+                &access,
+                vec![input.clone()],
+                &response,
+                None,
+                Some(defaults),
+            )
+            .unwrap();
+        let entry = cache.cached(&access, "prev").unwrap();
+        assert!(Arc::ptr_eq(&entry, &cache.cached(&access, "prev").unwrap()));
+        assert_eq!(entry.history.len(), 1);
+        assert_eq!(cache.get(&access, "prev").unwrap(), response);
+        assert_eq!(
+            cache.history(&access, "prev").unwrap(),
+            vec![input, response["output"][0].clone()]
+        );
+        let mut frame = json!({"instructions":"override"});
+        entry
+            .prepare_replay(
+                &mut frame,
+                &crate::responses::RequestMemory::default().begin(1),
+            )
+            .unwrap();
+        assert_eq!(frame, json!({"model":"m","instructions":"override"}));
+        let other = ClientAccess {
+            key_id: Uuid::new_v4(),
+            ..access
+        };
+        assert!(cache.cached(&other, "prev").is_err());
+    }
+
+    #[test]
+    fn deletion_invalidates_live_caches_and_closed_connections_release_capacity() {
+        let global = Store::default();
+        let access = ClientAccess {
+            alternatives: vec![],
+            group_models: vec![],
+            denied_models: vec![],
+            fast_mode: false,
+            key_id: Uuid::new_v4(),
+            group_id: Uuid::new_v4(),
+            models: vec![],
+        };
+        let cache = Arc::new(Store::default());
+        global.connect_cache(&cache).unwrap();
+        let response = json!({"id":"stored","model":"m","output":[]});
+        global.save(&access, vec![], &response).unwrap();
+        cache.save(&access, vec![], &response).unwrap();
+        global.delete(&access, "stored").unwrap();
+        assert!(cache.continuation(&access, "stored").is_err());
+        let mut others = vec![];
+        for _ in 1..32 {
+            let other = Arc::new(Store::default());
+            global.connect_cache(&other).unwrap();
+            others.push(other);
+        }
+        assert!(global.connect_cache(&Arc::new(Store::default())).is_err());
+        drop(others);
+        drop(cache);
+        global.connect_cache(&Arc::new(Store::default())).unwrap();
+    }
+    #[test]
+    fn encrypted_history_affinity_is_scoped_and_mixed_accounts_are_rejected() {
+        let store = Store::default();
+        let access = ClientAccess {
+            alternatives: vec![],
+            group_models: vec![],
+            denied_models: vec![],
+            fast_mode: false,
+            key_id: Uuid::new_v4(),
+            group_id: Uuid::new_v4(),
+            models: vec!["m".into()],
+        };
+        let binding = Binding {
+            account: Uuid::new_v4(),
+            model: "m".into(),
+            provider: [1; 32],
+        };
+        let item = json!({"type":"compaction","id":"c1","encrypted_content":"opaque"});
+        store
+            .remember_binding(&access, &json!({"output":[item]}), &binding)
+            .unwrap();
+        assert_eq!(
+            store
+                .binding_for_history(&access, "m", std::slice::from_ref(&item))
+                .unwrap(),
+            Some(binding.clone())
+        );
+        let nested = json!({"type":"function_call_output","name":"clock","output":[{"type":"encrypted_content","encrypted_content":"opaque"}]});
+        assert_eq!(
+            store
+                .binding_for_history(&access, "m", std::slice::from_ref(&nested))
+                .unwrap(),
+            Some(binding.clone())
+        );
+        let unknown = json!({"type":"compaction","encrypted_content":"foreign"});
+        assert_eq!(
+            store.binding_for_history(&access, "m", &[unknown]).unwrap(),
+            None
+        );
+        let other = ClientAccess {
+            fast_mode: false,
+            key_id: Uuid::new_v4(),
+            ..access.clone()
+        };
+        assert_eq!(
+            store
+                .binding_for_history(&other, "m", std::slice::from_ref(&item))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .binding_for_history(&access, "other", std::slice::from_ref(&item))
+                .unwrap(),
+            None
+        );
+        let other_group = ClientAccess {
+            group_id: Uuid::new_v4(),
+            ..access.clone()
+        };
+        assert_eq!(
+            store
+                .binding_for_history(&other_group, "m", std::slice::from_ref(&item))
+                .unwrap(),
+            Some(binding.clone())
+        );
+        let second = json!({"type":"reasoning","id":"r2","encrypted_content":"second"});
+        store
+            .remember_binding(
+                &access,
+                &json!({"output":[second]}),
+                &Binding {
+                    account: Uuid::new_v4(),
+                    ..binding
+                },
+            )
+            .unwrap();
+        assert!(
+            store
+                .binding_for_history(&access, "m", &[item, second])
+                .is_err()
+        );
+    }
+    #[test]
+    fn full_text_history_does_not_require_its_original_account_but_item_references_do() {
+        let store = Store::default();
+        let access = ClientAccess {
+            alternatives: vec![],
+            group_models: vec![],
+            denied_models: vec![],
+            fast_mode: false,
+            key_id: Uuid::new_v4(),
+            group_id: Uuid::new_v4(),
+            models: vec![],
+        };
+        let first = Binding {
+            account: Uuid::new_v4(),
+            model: "m".into(),
+            provider: [1; 32],
+        };
+        let second = Binding {
+            account: Uuid::new_v4(),
+            ..first.clone()
+        };
+        let a = json!({"type":"message","id":"a","role":"assistant","content":[{"type":"output_text","text":"first"}]});
+        let b = json!({"type":"message","id":"b","role":"assistant","content":[{"type":"output_text","text":"second"}]});
+        store
+            .remember_binding(&access, &serde_json::json!({"output":[a]}), &first)
+            .unwrap();
+        store
+            .remember_binding(&access, &serde_json::json!({"output":[b]}), &second)
+            .unwrap();
+        assert_eq!(
+            store.binding_for_history(&access, "m", &[a, b]).unwrap(),
+            None
+        );
+        let call = json!({"type":"function_call","id":"fc","call_id":"call","name":"tool","arguments":"{}"});
+        store
+            .remember_binding(&access, &json!({"output":[call]}), &first)
+            .unwrap();
+        assert_eq!(
+            store.binding_for_history(&access, "m", &[call]).unwrap(),
+            Some(first.clone())
+        );
+        assert_eq!(
+            store
+                .binding_for_history(&access, "m", &[json!({"type":"item_reference","id":"a"})])
+                .unwrap(),
+            Some(first)
+        );
+    }
+    #[test]
+    fn a_full_protected_connection_cache_does_not_fail_a_completed_response() {
+        let cache = Store::default();
+        let access = ClientAccess {
+            alternatives: vec![],
+            group_models: vec![],
+            denied_models: vec![],
+            fast_mode: false,
+            key_id: Uuid::new_v4(),
+            group_id: Uuid::new_v4(),
+            models: vec![],
+        };
+        cache
+            .save(
+                &access,
+                vec![],
+                &serde_json::json!({"id":"head","output":[]}),
+            )
+            .unwrap();
+        cache.pin_latest(Some("old"), "head");
+        Arc::get_mut(cache.entries.lock().unwrap().get_mut("head").unwrap())
+            .unwrap()
+            .bytes = MAX_BYTES;
+        cache
+            .save(
+                &access,
+                vec![],
+                &serde_json::json!({"id":"completed","status":"completed","output":[]}),
+            )
+            .unwrap();
+        assert!(cache.get(&access, "head").is_ok());
+        assert!(cache.get(&access, "completed").is_err());
+        assert_eq!(
+            cache.protected.lock().unwrap().get("stream:old").unwrap(),
+            "head"
+        );
     }
 }
