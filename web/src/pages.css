@@ -89,7 +89,7 @@
 .statistics-layout {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 12px;
 }
 .statistics-heading {
   display: flex;
@@ -1673,19 +1673,30 @@
   margin-top: 12px;
 }
 
+.topbar:has(+ .requests-page) {
+  height: 54px;
+}
 main#main.requests-page {
-  padding-top: 16px;
+  padding-top: 0;
 }
 .requests-page > .page-tabs {
-  margin-bottom: 12px;
+  min-height: 44px;
+  margin-bottom: 6px;
 }
-.requests-page .statistics-layout {
-  gap: 12px;
+.requests-page > .page-tabs a {
+  padding-bottom: 0;
+}
+.requests-page .statistics-layout,
+.requests-page .statistics-heading {
+  gap: 6px;
 }
 
 .records-heading {
   flex-wrap: nowrap;
-  gap: 16px;
+  gap: 8px 16px;
+}
+.requests-page .records-heading {
+  padding-block: 10px;
 }
 .records-title {
   flex-shrink: 0;
@@ -1734,7 +1745,7 @@ main#main.requests-page {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex: 1;
+  flex: 0 1 404px; /* 字段选择 116px + 间距 8px + 搜索框 280px */
   min-width: 0;
 }
 .request-filter-search > select {
@@ -1873,9 +1884,14 @@ main#main.requests-page {
   color: var(--muted);
   background: var(--surface-subtle);
 }
-.records-table .transport-ws {
+.records-table .transport-ws,
+.records-table .record-compaction {
   color: var(--link);
   background: var(--selected);
+}
+.records-table .record-compaction {
+  margin-left: 6px;
+  font-size: 11px;
 }
 .records-table .transport-sse {
   color: var(--success);
@@ -1922,10 +1938,10 @@ main#main.requests-page {
     position: sticky;
     top: 0;
     z-index: 1;
-  }
-  .records-table th,
-  .records-table td {
     padding: 12px 8px;
+  }
+  .records-table td {
+    padding: 8px;
   }
   .records-table th:nth-child(1) {
     width: 8%;
@@ -1940,7 +1956,7 @@ main#main.requests-page {
     width: 7%;
   }
   .records-table th:nth-child(6) {
-    width: max(164px, 11.5%);
+    width: 168px;
   }
   .records-table th:nth-child(7) {
     width: 10.5%;
@@ -2005,22 +2021,22 @@ main#main.requests-page {
 }
 /* Keep settings aligned with the workspace instead of a centered reading column. */
 main#main.settings-page {
-  padding: 16px 24px;
+  padding-bottom: 16px;
 }
 
 .settings-page .page-tabs {
   margin-bottom: 16px;
 }
 
-@media (max-width: 900px) {
+@media (width > 900px) {
   main#main.settings-page {
-    padding: 16px 20px;
+    padding-inline: 24px;
   }
 }
 
 @media (max-width: 760px) {
   main#main.settings-page {
-    padding: 12px 16px;
+    padding-bottom: 12px;
   }
 }
 

@@ -12,6 +12,8 @@ pub use benefits::{
 };
 pub(super) use usage::UsageBatch;
 
+const PROBE_INTERVAL_MS: u64 = 300_000;
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuotaWindow {
@@ -36,6 +38,8 @@ pub struct QuotaSnapshot {
     pub windows: Vec<QuotaWindow>,
     pub error_code: Option<String>,
     pub blocked: bool,
+    #[serde(default)]
+    pub(super) refresh_requested: bool,
     pub retry_at: Option<u64>,
     pub candidate_at: Option<u64>,
     pub probe_at: u64,
@@ -49,6 +53,7 @@ pub struct QuotaSnapshot {
 
 impl QuotaSnapshot {
     fn record_failure(&mut self, code: &str, now: u64) {
+        self.refresh_requested = false;
         self.status = match code {
             "QUOTA_UNSUPPORTED" => "unsupported",
             "QUOTA_TIMEOUT" | "RPC_TIMEOUT" | "RPC_CLOSED" | "RPC_REMOTE"
@@ -148,6 +153,61 @@ pub(super) fn current<'a>(inner: &'a Inner, account: &AccountPolicy) -> Option<&
             .is_some_and(|p| q.generation == runtime::fingerprint(p))
     })
 }
+
+fn exhausted_reset(windows: &[QuotaWindow], now: u64) -> Option<u64> {
+    windows
+        .iter()
+        .filter(|w| w.bucket == "codex" && w.used_percent.is_some_and(|p| p >= 100.0))
+        .filter_map(|w| w.resets_at.filter(|at| *at > now))
+        .max()
+}
+
+// Called under the admission lock, before the failed lease releases its slot.
+// A turn can fail before the first quota read, or without any quota notification.
+pub(super) fn exhausted(inner: &mut Inner, id: Uuid, provider: &crate::provider::Provider) {
+    let generation = runtime::fingerprint(provider);
+    let snapshot = inner
+        .runtime
+        .quotas
+        .get(&id)
+        .filter(|q| q.generation == generation);
+    let now = crate::now_ms();
+    let block = |q: &mut QuotaSnapshot| {
+        // Keep a known restriction. For a turn-only failure without a reset
+        // time, bound recovery attempts to the existing single-probe interval.
+        if !q.blocked || q.retry_at.is_some_and(|at| at <= now) {
+            q.retry_at =
+                exhausted_reset(&q.windows, now).or(Some(now.saturating_add(PROBE_INTERVAL_MS)));
+        }
+        q.blocked = true;
+        q.candidate_at = None;
+        q.probe_request = None;
+    };
+    let mut changes = if let Some(snapshot) = snapshot.filter(|q| q.verified) {
+        identity_changes(inner, &snapshot.identity, block)
+    } else {
+        let mut snapshot = snapshot.cloned().unwrap_or_else(|| QuotaSnapshot {
+            identity: format!("account:{id}"),
+            generation,
+            status: "unknown".into(),
+            ..Default::default()
+        });
+        block(&mut snapshot);
+        vec![(id, snapshot)]
+    };
+    // Concurrent failures sharing a quota need only one background read.
+    let request = !changes.iter().any(|(_, q)| q.refresh_requested);
+    if request && let Some((_, q)) = changes.iter_mut().find(|(account, _)| *account == id) {
+        q.refresh_requested = true;
+    }
+    if persist(inner, changes).is_err() {
+        inner.storage_healthy = false;
+        inner.changed.notify_waiters();
+    } else if request {
+        inner.runtime.quota_refresh.notify_one();
+    }
+}
+
 pub(super) fn available(inner: &Inner, account: &AccountPolicy) -> bool {
     let Some(q) = current(inner, account).filter(|q| q.blocked) else {
         return true;
@@ -155,7 +215,7 @@ pub(super) fn available(inner: &Inner, account: &AccountPolicy) -> bool {
     let now = crate::now_ms();
     q.verified
         && q.retry_at.is_some_and(|t| t <= now)
-        && now.saturating_sub(q.probe_at) >= 300_000
+        && now.saturating_sub(q.probe_at) >= PROBE_INTERVAL_MS
         && !inner.active.values().any(|a| {
             a.account
                 .and_then(|id| inner.runtime.quotas.get(&id))
@@ -278,7 +338,7 @@ pub(super) fn view(inner: &Inner, account: &AccountPolicy, batch: &mut UsageBatc
             status => (status, q.error_code.as_deref()),
         };
         json!({"status":status,"checkedAt":if q.checked_at==0 {None}else{Some(q.checked_at)},"lastAttemptAt":q.attempted_at,"windows":q.windows,"errorCode":error,
-            "credits":q.credits,"resetCredits":q.reset_credits,"resetContext":if q.verified && !q.identity.starts_with("account:") {Some(reset_context(account.id, &q.identity, &q.generation))}else{None},"blocked":q.blocked,"retryAt":q.retry_at,"stale":!q.verified || q.status!="supported" || crate::now_ms().saturating_sub(q.checked_at)>300_000})
+            "credits":q.credits,"resetCredits":q.reset_credits,"resetContext":if q.verified && !q.identity.starts_with("account:") {Some(reset_context(account.id, &q.identity, &q.generation))}else{None},"blocked":q.blocked,"retryAt":q.retry_at,"stale":!q.verified || q.refresh_requested || q.status!="supported" || crate::now_ms().saturating_sub(q.checked_at)>300_000})
     })
 }
 impl Operations {
@@ -371,6 +431,23 @@ impl Operations {
         current(&inner, account).map(|q| q.attempted_at)
     }
 
+    pub(crate) fn quota_refresh_signal(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.inner.lock().unwrap().runtime.quota_refresh.clone()
+    }
+
+    pub(crate) fn requested_quota_refreshes(&self) -> Vec<Uuid> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .settings
+            .accounts
+            .iter()
+            .filter(|a| {
+                a.enabled && !a.deleting && current(&inner, a).is_some_and(|q| q.refresh_requested)
+            })
+            .map(|a| a.id)
+            .collect()
+    }
+
     // The maintenance loop needs only scheduling evidence, never display totals.
     pub(crate) fn quota_refresh_state(&self, id: Uuid) -> Option<Value> {
         let inner = self.inner.lock().unwrap();
@@ -384,7 +461,8 @@ impl Operations {
                 .map(|q| {
                     json!({
                         "lastAttemptAt":q.attempted_at,"status":q.status,"errorCode":q.error_code,
-                        "blocked":q.blocked,"retryAt":q.retry_at
+                        "blocked":q.blocked,"retryAt":q.retry_at,
+                        "refreshRequested":q.refresh_requested,"confirming":q.candidate_at.is_some()
                     })
                 })
                 .unwrap_or_default(),
@@ -441,29 +519,39 @@ impl Operations {
             .quotas
             .get(&id)
             .filter(|q| q.generation == generation);
-        let mut q = previous
-            .filter(|q| q.identity == identity)
-            .cloned()
-            .unwrap_or_else(|| QuotaSnapshot {
-                identity: identity.clone(),
-                generation: generation.clone(),
-                ..Default::default()
-            });
-        // Reuse known evidence for another route backed by the same confirmed identity.
-        if !q.blocked {
-            if let Some(other) = inner
-                .runtime
-                .quotas
-                .values()
-                .find(|q| q.identity == identity && q.blocked)
-            {
-                q.blocked = true;
-                q.retry_at = other.retry_at;
-                q.probe_at = other.probe_at;
-            }
+        // Successful reads are mirrored to every peer. A new route must merge
+        // its first notification against that same history, even after a failed read.
+        let local = previous.filter(|q| q.identity == identity);
+        let shared = inner
+            .runtime
+            .quotas
+            .iter()
+            .filter(|(peer, q)| **peer != id && q.identity == identity)
+            .map(|(_, q)| q)
+            .max_by_key(|q| (q.blocked, q.checked_at));
+        let mut q = local.cloned().unwrap_or_else(|| QuotaSnapshot {
+            identity: identity.clone(),
+            generation,
+            // Retry history and pending work belong to the reporting route.
+            status: String::new(),
+            refresh_requested: false,
+            ..shared.cloned().unwrap_or_default()
+        });
+        // A route-local turn failure before identity discovery must also
+        // survive the first read, unless a shared restriction already applies.
+        let unconfirmed = previous.filter(|q| q.identity.starts_with("account:"));
+        if !q.blocked
+            && let Some(other) = shared
+                .filter(|q| q.blocked)
+                .or(unconfirmed.filter(|q| q.blocked))
+        {
+            q.blocked = true;
+            q.retry_at = other.retry_at;
+            q.probe_at = other.probe_at;
         }
+        q.refresh_requested |= unconfirmed.is_some_and(|q| q.refresh_requested);
         q.verified = true;
-        match result {
+        let refresh_satisfied = match result {
             Ok(reading) => {
                 q.attempted_at = now;
                 if reading.complete || reading.credits.is_some() {
@@ -494,6 +582,11 @@ impl Operations {
                         windows.push(old.clone());
                     }
                 }
+                // A partial notification cannot replace a pending background read.
+                let refresh_satisfied = reading.complete || fresh_codex;
+                if refresh_satisfied {
+                    q.refresh_requested = false;
+                }
                 q.status = "supported".into();
                 q.error_code = None;
                 q.checked_at = now;
@@ -510,6 +603,11 @@ impl Operations {
                     .any(|w| w.bucket == "codex" && !w.used_percent.is_some_and(|p| p < 100.0))
                 {
                     q.candidate_at = None;
+                    if q.blocked
+                        && let Some(reset) = exhausted_reset(&windows, now)
+                    {
+                        q.retry_at = q.retry_at.max(Some(reset));
+                    }
                 } else if q.blocked && fresh_codex {
                     if q.candidate_at
                         .is_some_and(|t| now.saturating_sub(t) >= 30_000)
@@ -522,23 +620,26 @@ impl Operations {
                     }
                 }
                 q.windows = windows;
+                refresh_satisfied
             }
             Err(e) => {
                 // A failed setup may precede the first confirmed identity on this route.
-                if let Some(previous) = previous.filter(|v| v.identity.starts_with("account:")) {
+                if let Some(previous) = unconfirmed {
                     q.status.clone_from(&previous.status);
                 }
                 q.record_failure(&e.code, now);
                 // A failed connection says nothing about other routes to this identity.
                 return persist(&mut inner, vec![(id, q)]);
             }
-        }
+        };
         let mut changes = Vec::new();
         for (&peer, other) in &inner.runtime.quotas {
             if peer != id && other.identity == identity {
                 let mut next = q.clone();
                 next.generation.clone_from(&other.generation);
                 next.verified = other.verified;
+                // An incomplete notification must not transfer a pending refresh.
+                next.refresh_requested = !refresh_satisfied && other.refresh_requested;
                 changes.push((peer, next));
             }
         }
@@ -559,6 +660,7 @@ impl Operations {
         if let Some(identity) = identity {
             let changes = identity_changes(&inner, &identity, |q| {
                 q.blocked = false;
+                q.refresh_requested = false;
                 q.retry_at = None;
                 q.candidate_at = None;
                 q.probe_request = None;
@@ -811,6 +913,146 @@ mod tests {
             Some(1000)
         );
     }
+
+    #[test]
+    fn turn_block_survives_first_identity_read_failure_and_recovers_on_two_fresh_reads() {
+        let (dir, ops, id, p) = fixture();
+        exhausted(&mut ops.inner.lock().unwrap(), id, &p);
+        assert_eq!(ops.quota(id).unwrap()["status"], "unknown");
+        assert_eq!(ops.requested_quota_refreshes(), vec![id]);
+        drop(ops);
+        let ops = Operations::open(dir.path()).unwrap();
+        assert_eq!(ops.requested_quota_refreshes(), vec![id]);
+        ops.publish_quota(
+            id,
+            &p,
+            "identity".into(),
+            Err(Error::new("QUOTA_TIMEOUT", "fixture")),
+        )
+        .unwrap();
+        assert!(ops.requested_quota_refreshes().is_empty());
+        assert_eq!(ops.quota(id).unwrap()["blocked"], true);
+        let publish = |percent| {
+            ops.publish_quota(id, &p, "identity".into(), normalize(&raw(percent, false)))
+                .unwrap()
+        };
+        publish(100.0);
+        assert_eq!(ops.quota_refresh_state(id).unwrap()["confirming"], false);
+        publish(4.0);
+        assert_eq!(ops.quota_refresh_state(id).unwrap()["confirming"], true);
+        assert_eq!(ops.quota(id).unwrap()["blocked"], true);
+        ops.inner
+            .lock()
+            .unwrap()
+            .runtime
+            .quotas
+            .get_mut(&id)
+            .unwrap()
+            .candidate_at = Some(crate::now_ms() - 31_000);
+        publish(5.0);
+        assert_eq!(ops.quota(id).unwrap()["blocked"], false);
+    }
+
+    #[test]
+    fn turn_block_is_shared_by_identity_and_keeps_existing_reset_evidence() {
+        let (_dir, ops, id, p) = fixture();
+        let peer = Uuid::new_v4();
+        ops.register_accounts(&[(id, "test".into()), (peer, "peer".into())])
+            .unwrap();
+        ops.set_inference_route(
+            peer,
+            ops.snapshot()["revision"].as_u64().unwrap(),
+            Some(p.clone()),
+        )
+        .unwrap();
+        let reset = crate::now_ms() / 1000 + 7200;
+        let mut reading = raw(100.0, true);
+        reading["rateLimits"]["primary"]["resetsAt"] = json!(reset);
+        for account in [id, peer] {
+            ops.publish_quota(account, &p, "shared".into(), normalize(&raw(25.0, false)))
+                .unwrap();
+        }
+        exhausted(&mut ops.inner.lock().unwrap(), id, &p);
+        exhausted(&mut ops.inner.lock().unwrap(), peer, &p);
+        assert_eq!(ops.requested_quota_refreshes(), vec![id]);
+        assert_eq!(ops.quota(peer).unwrap()["blocked"], true);
+        for account in [peer, id] {
+            let mut partial = raw(20.0, false);
+            partial["rateLimits"]["limitId"] = json!("other");
+            ops.publish_quota(account, &p, "shared".into(), normalize(&partial))
+                .unwrap();
+            assert_eq!(ops.requested_quota_refreshes(), vec![id]);
+        }
+        ops.publish_quota(id, &p, "shared".into(), normalize(&reading))
+            .unwrap();
+        assert!(ops.requested_quota_refreshes().is_empty());
+        let mut percent_only = raw(100.0, false);
+        percent_only["rateLimits"]["primary"]["resetsAt"] = json!(reset - 3600);
+        ops.publish_quota(peer, &p, "shared".into(), normalize(&percent_only))
+            .unwrap();
+        exhausted(&mut ops.inner.lock().unwrap(), id, &p);
+        for account in [id, peer] {
+            let snapshot = ops.quota(account).unwrap();
+            assert_eq!(snapshot["retryAt"], reset * 1000);
+            assert_eq!(snapshot["windows"][0]["usedPercent"], 100.0);
+        }
+    }
+
+    #[test]
+    fn new_peer_cannot_confirm_recovery_with_partial_quota_notifications() {
+        let (_dir, ops, id, p) = fixture();
+        let peer = Uuid::new_v4();
+        ops.register_accounts(&[(id, "test".into()), (peer, "peer".into())])
+            .unwrap();
+        ops.set_inference_route(peer, ops.settings_revision(), Some(p.clone()))
+            .unwrap();
+        let publish = |account, value: Value| {
+            ops.publish_quota_reading(
+                account,
+                &p,
+                "shared".into(),
+                normalize_reading(&value, false),
+            )
+            .unwrap();
+        };
+        let reset = crate::now_ms() / 1000 + 3600;
+        let both = |secondary| {
+            let mut value = raw(10.0, false);
+            value["rateLimits"]["secondary"] = json!({"usedPercent":secondary,"resetsAt":reset});
+            value
+        };
+        publish(id, both(100.0));
+        exhausted(&mut ops.inner.lock().unwrap(), id, &p);
+
+        publish(peer, raw(11.0, false));
+        assert_eq!(ops.requested_quota_refreshes(), vec![id]);
+        for account in [id, peer] {
+            let snapshot = ops.quota(account).unwrap();
+            assert_eq!(snapshot["windows"][0]["usedPercent"], 11.0);
+            assert_eq!(snapshot["windows"][1]["usedPercent"], 100.0);
+            assert_eq!(snapshot["retryAt"], reset * 1000);
+            assert_eq!(
+                ops.quota_refresh_state(account).unwrap()["confirming"],
+                false
+            );
+        }
+
+        publish(peer, both(5.0));
+        assert!(ops.requested_quota_refreshes().is_empty());
+        for q in ops.inner.lock().unwrap().runtime.quotas.values_mut() {
+            assert!(q.candidate_at.is_some());
+            q.candidate_at = Some(crate::now_ms() - 31_000);
+        }
+        publish(peer, raw(12.0, false));
+        for account in [id, peer] {
+            assert_eq!(ops.quota(account).unwrap()["blocked"], true);
+        }
+        publish(id, both(6.0));
+        for account in [id, peer] {
+            assert_eq!(ops.quota(account).unwrap()["blocked"], false);
+        }
+    }
+
     #[test]
     fn evidence_survives_restart_and_requires_two_observations() {
         let (dir, ops, id, p) = fixture();

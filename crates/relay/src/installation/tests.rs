@@ -1,5 +1,73 @@
 use super::*;
 
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_probes_clean_staging_before_start_and_after_confirmed_exit() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let unrelated = root.path().join(".install-unrelated");
+    std::fs::create_dir(&unrelated).unwrap();
+    for valid_version in [false, true] {
+        let staging = tempfile::Builder::new()
+            .prefix(".install-")
+            .tempdir_in(&root)
+            .unwrap();
+        let path = staging.path().to_owned();
+        let executable = path.join("codex");
+        // The second program reports a valid version, then closes the RPC
+        // connection only after the process tree has been attached.
+        let version = if valid_version {
+            "codex-cli 0.180.0"
+        } else {
+            "invalid"
+        };
+        std::fs::write(&executable, format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\nread -r line\nexit 1\n"
+        )).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut files = ProbeFiles {
+            staging: Some(staging),
+            workspace: None,
+            in_use: false,
+        };
+        let error = inspect_checked_paths(
+            CodexPath {
+                app_server_executable: executable,
+            }
+            .paths(),
+            true,
+            None,
+            &mut files,
+        )
+        .await
+        .unwrap_err();
+        if !valid_version {
+            assert_eq!(error.code, "VERSION_INVALID");
+        }
+        let workspace = files.workspace.as_ref().map(|dir| dir.path().to_owned());
+        assert_eq!(workspace.is_some(), valid_version);
+        assert!(!files.in_use, "{error:?}");
+        drop(files);
+        assert!(!path.exists());
+        assert!(workspace.is_none_or(|path| !path.exists()));
+        assert!(unrelated.exists());
+    }
+}
+
+#[test]
+fn unconfirmed_exit_preserves_both_probe_directories() {
+    let root = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir_in(&root).unwrap();
+    let workspace = tempfile::tempdir_in(&root).unwrap();
+    let paths = [staging.path().to_owned(), workspace.path().to_owned()];
+    drop(ProbeFiles {
+        staging: Some(staging),
+        workspace: Some(workspace),
+        in_use: true,
+    });
+    assert!(paths.iter().all(|path| path.is_dir()));
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 #[ignore = "Requires a running official Codex desktop; reads installation without saving configuration or sending model requests"]

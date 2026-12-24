@@ -139,7 +139,6 @@ def main():
     finally:
         pending.unlink(missing_ok=True)
     digest = sha(archive)
-    archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
     prune_previous_packages(destination, archive, f"linux-{architecture}")
     print(json.dumps(dict(report, archive=str(archive), sha256=digest), ensure_ascii=False, indent=2))
 

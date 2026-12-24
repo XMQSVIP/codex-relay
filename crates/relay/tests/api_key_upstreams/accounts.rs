@@ -415,3 +415,52 @@ async fn api_key_backup_restores_configuration_and_secret_without_manual_key_ent
         "Bearer upstream-test-secret"
     );
 }
+
+#[tokio::test]
+async fn ordered_key_uses_fallback_then_keeps_response_on_its_original_group() {
+    let mut f = Fixture::new("http-sse").await;
+    let (status, primary) = f
+        .admin(
+            "/api/groups",
+            json!({"revision":f.revision(),"name":"primary","enabled":true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, created) = f
+        .admin(
+            "/api/api-keys",
+            json!({"name":"priority","groupIds":[primary["id"],DEFAULT_GROUP]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    f.key = created["secret"].as_str().unwrap().into();
+    let (status, first) = f
+        .json(
+            "/v1/responses",
+            json!({"model":"test-model","input":"hello"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status,_)=f.admin(&format!("/api/accounts/{}/policy", f.account),json!({"revision":f.revision(),"groupIds":[DEFAULT_GROUP,primary["id"]],"enabled":true,"maxConcurrency":2})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, follow) = f
+        .json(
+            "/v1/responses",
+            json!({"model":"test-model","input":"follow","previous_response_id":first["id"]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{follow}");
+    let (status, new) = f
+        .json("/v1/responses", json!({"model":"test-model","input":"new"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{new}");
+    for (group, count) in [(json!(DEFAULT_GROUP), 2), (primary["id"].clone(), 1)] {
+        let query =
+            serde_json::from_value::<StatsQuery>(json!({"groupId":group,"kind":"inference"}))
+                .unwrap();
+        assert_eq!(
+            f.state.operations.statistics(query).unwrap()["summary"]["succeeded"],
+            count
+        );
+    }
+}

@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 fn access() -> ClientAccess {
     ClientAccess {
+        alternatives: vec![],
         group_models: vec![],
         denied_models: vec![],
         fast_mode: false,
@@ -392,7 +393,7 @@ async fn tool_roundtrip(compact: bool, update: Option<&'static str>, history_upd
         CancellationToken::new(),
         None,
         Some(Reuse {
-            default_summary: None,
+            defaults: Default::default(),
             access: &owner,
             session: &mut session,
             continuation: Some(&mut continuation),
@@ -449,7 +450,7 @@ async fn tool_roundtrip(compact: bool, update: Option<&'static str>, history_upd
         CancellationToken::new(),
         None,
         Some(Reuse {
-            default_summary: None,
+            defaults: Default::default(),
             access: &owner,
             session: &mut session,
             continuation: Some(&mut continuation),

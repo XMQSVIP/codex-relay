@@ -40,39 +40,41 @@ impl Disk {
         // Authorization, expiry, conflict checks and renewal share one transaction.
         let digests = serde_json::to_string(keys)?;
         let owner = access.key_id.to_string();
-        let group = access.group_id.to_string();
         self.ops.with_response_access(access, model, |tx| {
             let now = crate::now_ms() as i64;
             let mut found = None;
             if !keys.is_empty() {
                 let mut read = tx.prepare_cached(LOOKUP).map_err(sql)?;
-                let mut rows = read
-                    .query(params![owner, group, model, digests, now])
-                    .map_err(sql)?;
-                while let Some(row) = rows.next().map_err(sql)? {
-                    let encoded: String = row.get(0).map_err(sql)?;
-                    let binding: Binding = serde_json::from_str(&encoded)?;
-                    if found.as_ref().or(renew).is_some_and(|v| v != &binding) {
-                        return Err(mismatch());
+                for scope in access.scopes().filter(|s| s.allows_here(model)) {
+                    let group = scope.group_id.to_string();
+                    let mut rows = read
+                        .query(params![owner, group, model, digests, now])
+                        .map_err(sql)?;
+                    while let Some(row) = rows.next().map_err(sql)? {
+                        let encoded: String = row.get(0).map_err(sql)?;
+                        let binding: Binding = serde_json::from_str(&encoded)?;
+                        if found.as_ref().or(renew).is_some_and(|v| v != &binding) {
+                            return Err(mismatch());
+                        }
+                        found = Some(binding);
                     }
-                    found = Some(binding);
-                }
-                if renew.is_some() && found.is_some() {
-                    tx.prepare_cached(
-                        "UPDATE response_affinities SET expires=?6
+                    if renew.is_some() && found.is_some() {
+                        tx.prepare_cached(
+                            "UPDATE response_affinities SET expires=?6
                          WHERE owner=?1 AND group_id=?2 AND model=?3
                          AND fingerprint IN (SELECT value FROM json_each(?4)) AND expires>?5",
-                    )
-                    .map_err(sql)?
-                    .execute(params![
-                        owner,
-                        group,
-                        model,
-                        digests,
-                        now,
-                        now + RETENTION_MS
-                    ])
-                    .map_err(sql)?;
+                        )
+                        .map_err(sql)?
+                        .execute(params![
+                            owner,
+                            group,
+                            model,
+                            digests,
+                            now,
+                            now + RETENTION_MS
+                        ])
+                        .map_err(sql)?;
+                    }
                 }
             }
             Ok(found)
@@ -134,7 +136,7 @@ mod tests {
                 denied_models: vec![],
                 fast_mode: false,
                 name: "persistence test".into(),
-                group_id: DEFAULT_GROUP,
+                group_ids: vec![DEFAULT_GROUP],
                 models: vec!["m".into()],
                 expires_in_days: None,
                 max_concurrency: 1,
@@ -440,7 +442,7 @@ mod tests {
                 denied_models: vec![],
                 fast_mode: false,
                 name: "other".into(),
-                group_id: DEFAULT_GROUP,
+                group_ids: vec![DEFAULT_GROUP],
                 models: vec!["m".into()],
                 expires_in_days: None,
                 max_concurrency: 1,

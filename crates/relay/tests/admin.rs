@@ -62,7 +62,7 @@ async fn native_runtime_actions_require_admin_authorization_and_reject_invalid_i
     .await
     .unwrap();
     let app = router(state.clone(), directory.path().join("web"));
-    for endpoint in ["actions", "cancel"] {
+    for endpoint in ["actions", "cancel", "settings"] {
         let response = app
             .clone()
             .oneshot(
@@ -82,7 +82,10 @@ async fn native_runtime_actions_require_admin_authorization_and_reject_invalid_i
     for body in [
         json!({"action":"install","version":"../../escape"}),
         json!({"action":"activate"}),
+        json!({"action":"repair"}),
+        json!({"action":"repair","version":"../0.180.0"}),
         json!({"action":"check","url":"https://evil.invalid"}),
+        json!({"action":"check","scheduled":true}),
         json!({"action":"remove","version":"1.0.0-alpha"}),
     ] {
         let response = app
@@ -101,6 +104,39 @@ async fn native_runtime_actions_require_admin_authorization_and_reject_invalid_i
             .await
             .unwrap();
         assert!(response.status().is_client_error());
+    }
+    for (body, valid) in [
+        (json!({}), false),
+        (json!({"autoUpgrade":"true"}), false),
+        (json!({"autoUpgrade":true, "version":"1.0.0"}), false),
+        (json!({"autoUpgrade":true}), true),
+        (json!({"autoUpgrade":false}), true),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/native-runtime/settings")
+                    .header("host", "127.0.0.1:4317")
+                    .header("origin", "http://127.0.0.1:4317")
+                    .header("authorization", "Bearer native-admin")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if valid {
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                body
+            );
+        } else {
+            assert!(response.status().is_client_error());
+        }
     }
     assert!(!directory.path().join("native-codex/versions").exists());
     assert_eq!(state.operations.snapshot()["active"], 0);

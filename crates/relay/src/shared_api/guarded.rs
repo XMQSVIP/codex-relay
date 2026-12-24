@@ -185,7 +185,7 @@ mod tests {
                     denied_models: vec![],
                     fast_mode: false,
                     name: "synthetic".into(),
-                    group_id: DEFAULT_GROUP,
+                    group_ids: vec![DEFAULT_GROUP],
                     models: vec!["gpt-6-astra".into()],
                     expires_in_days: None,
                     max_concurrency: 1,

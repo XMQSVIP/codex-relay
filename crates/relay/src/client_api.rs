@@ -11,6 +11,14 @@ use axum::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+pub(crate) fn response_error_code(code: &str) -> &str {
+    match code {
+        // Codex uses this Responses code to stop retrying the same history.
+        "UPSTREAM_CONTEXT_LENGTH_EXCEEDED" => "context_length_exceeded",
+        _ => code,
+    }
+}
+
 pub(crate) fn client_error_payload(error: &Error) -> (StatusCode, Value) {
     let (status, kind) = match error.code.as_str() {
         "INVALID_API_KEY" => (StatusCode::UNAUTHORIZED, "authentication_error"),
@@ -18,9 +26,10 @@ pub(crate) fn client_error_payload(error: &Error) -> (StatusCode, Value) {
         | "MODEL_NOT_ALLOWED"
         | "USER_AGENT_REJECTED"
         | "ORIGIN_REJECTED" => (StatusCode::FORBIDDEN, "permission_error"),
-        "INVALID_INPUT" | "SERVICE_TIER_UNAVAILABLE" | "REASONING_EFFORT_UNAVAILABLE" => {
-            (StatusCode::BAD_REQUEST, "invalid_request_error")
-        }
+        "INVALID_INPUT"
+        | "SERVICE_TIER_UNAVAILABLE"
+        | "REASONING_EFFORT_UNAVAILABLE"
+        | "UPSTREAM_CONTEXT_LENGTH_EXCEEDED" => (StatusCode::BAD_REQUEST, "invalid_request_error"),
         "ENDPOINT_NOT_SUPPORTED" | "FILE_NOT_FOUND" => {
             (StatusCode::NOT_FOUND, "invalid_request_error")
         }
@@ -50,7 +59,7 @@ pub(crate) fn client_error_payload(error: &Error) -> (StatusCode, Value) {
     };
     (
         status,
-        json!({"error":{"message":error.message,"type":kind,"param":Value::Null,"code":error.code}}),
+        json!({"error":{"message":error.message,"type":kind,"param":Value::Null,"code":response_error_code(&error.code)}}),
     )
 }
 pub(crate) fn client_error(error: Error) -> Response {

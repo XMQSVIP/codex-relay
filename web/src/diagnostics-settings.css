@@ -195,13 +195,36 @@
   margin: 0;
 }
 
+.runtime-mode-change,
+.runtime-mode-change > span,
+.runtime-path-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+.runtime-mode-change {
+  color: var(--secondary);
+  font-size: 13px;
+}
+
 .runtime-path-field {
   min-width: 0;
 }
 
 .runtime-path-field input {
+  flex: 1 1 260px;
+  min-width: 0;
   font-family: Consolas, 'Cascadia Code', monospace;
   font-size: 13px;
+}
+
+@container (max-width: 480px) {
+  .runtime-path-controls .button {
+    width: 100%;
+  }
 }
 
 .environment-page .button,
@@ -229,6 +252,7 @@
   margin: 0;
 }
 .managed-codex-heading,
+.managed-codex-controls,
 .managed-codex-toolbar,
 .managed-codex-progress-heading,
 .managed-codex-version-label,
@@ -239,16 +263,14 @@
   flex-wrap: wrap;
   min-width: 0;
 }
-.managed-codex-heading,
 .managed-codex-progress-heading {
   justify-content: space-between;
 }
-.managed-codex-heading > div {
-  flex: 1 1 260px;
-  min-width: 0;
+.managed-codex-controls {
+  column-gap: 24px;
 }
 .managed-codex-toolbar > .helper {
-  flex: 1 1 200px;
+  margin: 0;
   font-size: 12px;
 }
 .managed-codex-progress {
@@ -854,6 +876,11 @@
   .diagnostic-history-chevron {
     transition: none;
   }
+}
+.runtime-form summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
 }
 .runtime-download-source {
   display: flex;

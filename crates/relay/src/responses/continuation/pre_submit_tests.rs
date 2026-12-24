@@ -111,6 +111,7 @@ async fn queued_invalidation_during_resume_preflight_never_answers_old_callbacks
             let first = Request::parse(json!({"model":"m","input":"first","tools":tools})).unwrap();
             let call = json!({"type":"function_call","id":"fc","call_id":"call","name":"echo","arguments":"{}","status":"completed"});
             let owner = ClientAccess {
+                alternatives: vec![],
                 group_models: vec![],
                 denied_models: vec![],
                 fast_mode: false,
@@ -177,7 +178,7 @@ async fn queued_invalidation_during_resume_preflight_never_answers_old_callbacks
                     CancellationToken::new(),
                     None,
                     Some(Reuse {
-                        default_summary: None,
+                        defaults: Default::default(),
                         access: &owner,
                         session: &mut session,
                         continuation: Some(&mut continuation),

@@ -25,6 +25,7 @@ pub(crate) mod images;
 mod inference;
 mod isolation;
 mod lease;
+pub(crate) mod model_trace;
 mod proxy;
 mod queue;
 pub mod quota;
@@ -42,6 +43,7 @@ pub(crate) mod subscription;
 mod telemetry;
 
 pub use account_metrics::AccountMetricsQuery;
+pub(crate) use activation::NativeChange;
 pub use admission::RoutingRequest;
 pub use api_keys::{
     ApiKeyBackup, ApiKeyConcurrency, ApiKeyCreate, ApiKeyCreated, ApiKeyGroup, ApiKeyImport,
@@ -51,11 +53,11 @@ pub use history::StatsQuery;
 pub use queue::QueueQuery;
 pub use runtime::{Feature, NativeCapabilities};
 pub use scheduler::RequestClass;
-pub(crate) use settings::ConsoleView;
 pub use settings::{
     AccountInput, AccountPolicy, DEFAULT_ACCOUNT_CONCURRENCY, DEFAULT_GROUP, DESKTOP_ACCOUNT,
     Group, GroupInput, ModelMapping, Settings,
 };
+pub(crate) use settings::{ConnectionInput, ConsoleView};
 
 use settings::valid_name;
 use storage::storage;
@@ -81,6 +83,8 @@ struct Inner {
     pending: VecDeque<Pending>,
     changed: Arc<Notify>,
     draining: bool,
+    // While changing the native installation only direct upstream accounts run.
+    direct_during_switch: Option<Arc<std::collections::HashSet<Uuid>>>,
 }
 #[derive(Clone)]
 struct Pending {
@@ -145,6 +149,7 @@ pub struct Operations {
     _lock: storage::DirectoryLock,
 }
 pub struct Lease {
+    pub group_id: Option<Uuid>,
     model: Option<String>,
     pub(crate) retry_after: Option<u64>,
     pub provider: Option<crate::provider::Provider>,

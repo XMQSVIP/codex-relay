@@ -1,26 +1,52 @@
 import { useLayoutEffect, useSyncExternalStore } from 'react';
 import type { MouseEvent, SetStateAction } from 'react';
 
-const subscribe = (callback: () => void) => {
-  window.addEventListener('popstate', callback);
-  window.addEventListener('console-navigation', callback);
-  return () => {
-    window.removeEventListener('popstate', callback);
-    window.removeEventListener('console-navigation', callback);
-  };
+// A history traversal changes location before popstate. Keep React on the
+// current page until the unsaved-changes guard accepts the navigation.
+let currentSearch = location.search;
+const publish = () => {
+  currentSearch = location.search;
+  window.dispatchEvent(new Event('console-navigation'));
 };
-const snapshot = () => location.search;
+const subscribe = (callback: () => void) => {
+  window.addEventListener('console-navigation', callback);
+  return () => window.removeEventListener('console-navigation', callback);
+};
+const snapshot = () => currentSearch;
 const positions = new Map<string, number>();
 let restorePosition = false;
+
+const historyIndex = (): number => history.state?.consoleIndex ?? 0;
+let guard: { url: string; index: number; confirm: () => boolean } | undefined;
+
+export function useUnsavedChanges(dirty: boolean) {
+  useLayoutEffect(() => {
+    if (!dirty) return;
+    const url = location.href;
+    const index = historyIndex();
+    const confirm = () => window.confirm('还有未保存的更改。离开将放弃这些更改，确定离开吗？');
+    const unload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    guard = { url, index, confirm };
+    window.addEventListener('beforeunload', unload);
+    return () => {
+      guard = undefined;
+      window.removeEventListener('beforeunload', unload);
+    };
+  }, [dirty]);
+}
 
 export function goTo(href: string, replace = false) {
   const url = new URL(href, location.href);
   if (url.origin !== location.origin || url.pathname !== location.pathname) return;
-  if (url.href === location.href) return;
+  if (url.href === location.href || (guard && !guard.confirm())) return;
   positions.set(location.search, window.scrollY);
-  history[replace ? 'replaceState' : 'pushState'](null, '', url);
+  const consoleIndex = historyIndex() + (replace ? 0 : 1);
+  history[replace ? 'replaceState' : 'pushState']({ consoleIndex }, '', url);
   restorePosition = false;
-  window.dispatchEvent(new Event('console-navigation'));
+  publish();
 }
 
 export function useQueryState(
@@ -63,7 +89,15 @@ export function useConsoleNavigation() {
   ].join(':');
   useLayoutEffect(() => {
     const back = () => {
+      if (guard && guard.url !== location.href && !guard.confirm()) {
+        // Restore the original history entry without losing the forward stack.
+        const delta = guard.index - historyIndex();
+        if (delta) history.go(delta);
+        else history.replaceState(history.state, '', guard.url);
+        return;
+      }
       restorePosition = true;
+      publish();
     };
     window.addEventListener('popstate', back);
     return () => window.removeEventListener('popstate', back);

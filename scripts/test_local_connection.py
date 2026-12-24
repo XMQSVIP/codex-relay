@@ -17,6 +17,8 @@ import urllib.error
 import urllib.request
 import uuid
 
+from relay_fixture import disable_automatic_probes
+
 ROOT = Path(__file__).resolve().parent.parent
 BINARY = ROOT / "target/release" / ("codex-relay.exe" if os.name == "nt" else "codex-relay")
 DEFAULT_GROUP = "00000000-0000-0000-0000-000000000000"
@@ -80,6 +82,7 @@ def main():
                     "revision": overview()["operations"]["revision"], **fields,
                 }
 
+            disable_automatic_probes(request("/api/operations"), request)
             preview = request("/api/local-connection/inspect", {})
             assert preview["inferenceDispatched"] is False
             assert not overview()["accounts"], "Preview must not create accounts."

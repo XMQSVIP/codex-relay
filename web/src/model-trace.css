@@ -1,0 +1,111 @@
+.trace-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  border-radius: 5px;
+  padding: 3px 6px;
+  font-weight: 550;
+  background: var(--surface-subtle);
+  color: var(--link);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.trace-match {
+  color: var(--success);
+  background: var(--success-bg);
+}
+.trace-button:hover {
+  text-decoration: underline;
+}
+.trace-dialog,
+.trace-result,
+.trace-form label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.trace-dialog {
+  gap: 14px;
+}
+.trace-result {
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+}
+.trace-warning {
+  color: var(--warning);
+  background: var(--warning-bg);
+}
+.trace-settings {
+  container-type: inline-size;
+}
+.trace-form {
+  display: grid;
+  grid-template-columns: minmax(0, 220px) 160px 120px;
+  gap: 12px;
+  align-items: end;
+  min-width: 0;
+}
+.trace-form label,
+.trace-update .helper {
+  margin: 0;
+}
+.trace-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  grid-column: 1 / -1;
+}
+.trace-toggles label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.trace-form .field-error {
+  grid-column: 1 / -1;
+}
+.trace-form :is(select, input[type='number']),
+.trace-dialog select {
+  width: 100%;
+  min-width: 0;
+  min-height: 42px;
+}
+@container (max-width: 490px) {
+  .trace-form {
+    grid-template-columns: minmax(0, 1fr) 120px;
+  }
+  .trace-form > label:first-of-type {
+    grid-column: 1 / -1;
+    max-width: 220px;
+  }
+}
+@container (max-width: 310px) {
+  .trace-form {
+    grid-template-columns: 1fr;
+  }
+}
+.trace-update {
+  display: grid;
+  gap: 6px;
+  margin-top: 4px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.trace-version,
+.trace-update-controls,
+.trace-update-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.trace-update-controls > :is(.field-error, .helper:not([role])) {
+  flex-basis: 100%;
+}
+.trace-update-actions button {
+  min-height: 40px;
+}

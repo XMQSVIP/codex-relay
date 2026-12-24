@@ -132,3 +132,65 @@ fn failed_account_cleanup_keeps_the_deletion_pending_for_retry() {
         .unwrap();
     assert_eq!(count, 0);
 }
+
+#[test]
+fn connection_edits_validate_and_commit_with_retention_as_one_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let ops = Operations::open(dir.path()).unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("operations.sqlite3")).unwrap();
+    db.execute_batch("INSERT INTO requests(id,kind,action,status,started_at) VALUES('old','inference','responses','failed',0);
+        CREATE TRIGGER fail_settings BEFORE UPDATE ON settings BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+    let count = || {
+        db.query_row("SELECT COUNT(*) FROM requests", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let edit = || json!({"revision":1,"queueLimit":12,"queueTimeoutSeconds":4,"retentionDays":7,"requestBodyLimitMiB":0});
+    let save = |body| ops.set_connection(serde_json::from_value(body).unwrap());
+    let initial = ops.console_snapshot(ConsoleView::Connection, None);
+    assert_eq!(save(edit()).unwrap_err().code, "OPERATIONS_STORAGE");
+    db.execute_batch("DROP TRIGGER fail_settings;").unwrap();
+    for invalid in [
+        json!({"globalLimitAuto":false}),
+        json!({"queueLimit":0}),
+        json!({"nativeAffinityTtlHours":5}),
+        json!({"retentionDays":366}),
+        json!({"modelMappings":[{"source":"x","target":"x"}]}),
+        json!({"schedule":{"model":"missing","enabled":false,"intervalHours":1},"autoUpdate":true}),
+    ] {
+        let mut body = edit();
+        body.as_object_mut()
+            .unwrap()
+            .extend(invalid.as_object().unwrap().clone());
+        assert_eq!(save(body).unwrap_err().code, "INVALID_INPUT");
+    }
+    assert!(
+        serde_json::from_value::<ConnectionInput>(
+            json!({"revision":1,"retentionDays":1,"modelMappings":null})
+        )
+        .is_err()
+    );
+    assert_eq!(
+        save(json!({"revision":1})).unwrap_err().code,
+        "INVALID_INPUT"
+    );
+    assert_eq!(
+        save(json!({"revision":0,"retentionDays":1}))
+            .unwrap_err()
+            .code,
+        "CONFIG_CONFLICT"
+    );
+    assert_eq!(ops.console_snapshot(ConsoleView::Connection, None), initial);
+    assert_eq!(count(), 1);
+    save(edit()).unwrap();
+    assert_eq!(count(), 0);
+    assert_eq!(save(edit()).unwrap_err().code, "CONFIG_CONFLICT");
+    drop(ops);
+    let saved = Operations::open(dir.path())
+        .unwrap()
+        .console_snapshot(ConsoleView::Connection, None);
+    assert_eq!(saved["revision"], 2);
+    assert_eq!(saved["queueLimit"], 12);
+    assert_eq!(saved["retentionDays"], 7);
+    assert_eq!(saved["requestBodyLimitMiB"], 0);
+    assert_eq!(saved["modelTrace"], initial["modelTrace"]);
+}

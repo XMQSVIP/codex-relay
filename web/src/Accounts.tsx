@@ -25,6 +25,7 @@ import { AccountSubscription, isApiAccount } from './AccountSubscription';
 import { AccountBatch } from './AccountBatch';
 import { AccountImport } from './AccountImport';
 import './account-proxy-summary.css';
+import { ModelTraceDialog } from './ModelTrace';
 import { AccountTestChatButton } from './AccountTestChat';
 
 import { accountProxyLabel, accountSettingsUrl, StatusBadge, loginStatus } from './AccountSummary';
@@ -90,13 +91,17 @@ export function Accounts({
       ];
     }),
   );
-  const alertCount = [...statuses.values()].filter(isAccountAlert).length;
+  const [traceId, setTraceId] = useState('');
+  const tracePolicy = policies.get(traceId);
+  const alert = (id: string) =>
+    isAccountAlert(statuses.get(id)!) || !!policies.get(id)?.modelTrace?.report?.warnings.length;
+  const alertCount = scoped.filter((account) => alert(account.id)).length;
   const visible = scoped.filter((account) => {
     const status = statuses.get(account.id)!;
     return (
       filter === 'all' ||
       filter === status.category ||
-      (filter === 'alerts' && isAccountAlert(status)) ||
+      (filter === 'alerts' && alert(account.id)) ||
       (filter === 'enabled' && status.category === 'available') ||
       (filter === 'running' && hasProcess(account)) ||
       (filter === 'unconfigured' && !policies.get(account.id)?.route)
@@ -415,6 +420,7 @@ export function Accounts({
                         prefix={prefix}
                         unavailable={unavailable}
                         ownPending={ownPending}
+                        openTrace={() => setTraceId(account.id)}
                         run={run}
                       />
                       <div className="account-control-cell account-concurrency-cell">
@@ -541,10 +547,28 @@ export function Accounts({
         <div className="account-console-foot">
           <ShieldCheck size={15} aria-hidden="true" />
           <p>
-            启用账户即可接收请求，后台自动启动一个实例；关闭后不再接收新请求，当前任务完成后自动停止。
+            启用账户即可接收请求。停用后不再接收新请求，当前任务完成后自动停止。
+            {data.operations.modelTrace.schedule.enabled
+              ? '已开启自动降智检测，账户启动后会依次发送 3 个请求，消耗上游额度。并发已满时顺延。'
+              : null}
           </p>
         </div>
       </section>
+      {tracePolicy ? (
+        <ModelTraceDialog
+          policy={tracePolicy}
+          config={data.operations.modelTrace}
+          disabled={
+            busy ||
+            data.operations.draining ||
+            !data.operations.storageHealthy ||
+            !!tracePolicy.deleting
+          }
+          token={token}
+          reload={reload}
+          close={() => setTraceId('')}
+        />
+      ) : null}
     </div>
   );
 }

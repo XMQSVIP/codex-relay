@@ -1,4 +1,5 @@
 //! Explicit remote compaction. Payloads remain in memory; app-server supplies auth only.
+mod host;
 mod transport;
 
 use super::Profiles;
@@ -29,38 +30,51 @@ impl Profiles {
         cancel: CancellationToken,
     ) -> ExecutionOutcome {
         let mut body = payload(request, history);
-        if let Some(settings) = &self.proxy_settings {
-            let location = tokio::select! {
+        let location = if let Some(settings) = &self.proxy_settings {
+            tokio::select! {
                 _ = cancel.cancelled() => return ExecutionOutcome::failed(Error::new("REQUEST_CANCELLED", "压缩请求已取消。")),
                 location = settings.resolve_location(job.account, false) => location,
-            };
-            if let Some(location) = location {
-                align_location(&mut body, &location, chrono::Utc::now());
             }
+        } else {
+            None
+        };
+        let (auth, hint) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return ExecutionOutcome::failed(Error::new("REQUEST_CANCELLED", "压缩请求已取消。")),
+            host = self.compaction_host(job, request, history, location.as_ref()) => match host {
+                Ok(host) => host,
+                Err(error) => return ExecutionOutcome::failed(error),
+            }
+        };
+        if let Some(location) = location {
+            align_location(&mut body, &location, chrono::Utc::now());
         }
         let mut observed = None;
         let observation = &mut observed;
-        let result = self
-            .standalone_request(
-                job,
-                ops,
-                "responses",
-                cancel.clone(),
-                |client, url, headers| async move {
-                    let headers = transport::prepare(job, request, &mut body.options, headers)?;
-                    // One POST only. An interrupted/unknown result must never be replayed.
-                    let response = client
-                        .post(url)
-                        .headers(headers)
-                        .json(&body)
-                        .timeout(std::time::Duration::from_secs(300))
-                        .send()
-                        .await
-                        .map_err(crate::upstream::http_error)?;
-                    read(response, &outgoing, &cancel, observation).await
-                },
-            )
-            .await;
+        let cancellation = cancel.clone();
+        let send = |client: reqwest::Client, url: url::Url, headers| async move {
+            let headers = transport::prepare(job, request, &mut body.options, headers, hint)?;
+            // One POST only. An interrupted/unknown result must never be replayed.
+            let response = client
+                .post(url)
+                .headers(headers)
+                .json(&body)
+                .timeout(std::time::Duration::from_secs(300))
+                .send()
+                .await
+                .map_err(crate::upstream::http_error)?;
+            read(response, &outgoing, &cancellation, observation).await
+        };
+        let result = match auth {
+            Some(auth) => {
+                self.authenticated_http(job, ops, "responses", auth, cancel, send)
+                    .await
+            }
+            None => {
+                self.standalone_request(job, ops, "responses", cancel, send)
+                    .await
+            }
+        };
         match (observed, result) {
             (Some(mut model), result) => {
                 model.cleanup_confirmed = result.is_ok();
@@ -159,12 +173,61 @@ fn invalid() -> Error {
     )
 }
 
+fn context_limit(value: &Value) -> Option<Error> {
+    let code = value["error"]["code"]
+        .as_str()
+        .or_else(|| value["code"].as_str());
+    (code == Some("context_length_exceeded")).then(|| {
+        Error::new(
+            "UPSTREAM_CONTEXT_LENGTH_EXCEEDED",
+            "对话历史超过模型上下文窗口，无法压缩。请缩短历史或新建对话。",
+        )
+    })
+}
+
+fn upstream_failure(value: &Value) -> Error {
+    context_limit(value)
+        .unwrap_or_else(|| Error::new("UPSTREAM_REQUEST_FAILED", "上游远程压缩未完成。"))
+}
+
+// Only a structured code can confirm that the history was too long. Cap both
+// the decoded error body and the time spent waiting for an optional diagnostic.
+async fn rejection(response: reqwest::Response) -> Error {
+    let status = response.status();
+    let mut error = crate::upstream::status_error(status);
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        error.retry_after = crate::upstream::retry_after(response.headers());
+    } else if matches!(status.as_u16(), 400 | 413 | 422) {
+        let diagnostic = async {
+            let mut stream = crate::upstream::compaction_chunks(response).ok()?;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.ok()?;
+                if bytes.len() + chunk.len() > 16 * 1024 {
+                    return None;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            context_limit(&serde_json::from_slice(&bytes).ok()?)
+        };
+        if let Ok(Some(limit)) =
+            tokio::time::timeout(std::time::Duration::from_secs(1), diagnostic).await
+        {
+            return limit;
+        }
+    }
+    error
+}
+
 #[derive(Default)]
 struct Collector {
     items: Vec<Value>,
 }
 impl Collector {
     fn accept(&mut self, event: &mut Value) -> Result<Option<StreamSummary>> {
+        if !event.is_object() {
+            return Err(invalid());
+        }
         match event["type"].as_str() {
             Some("response.output_item.done") => {
                 if self.items.len() >= 1024 {
@@ -174,6 +237,9 @@ impl Collector {
             }
             Some("response.completed") => {
                 let response = &mut event["response"];
+                if !response.is_object() || !response["error"].is_null() {
+                    return Err(invalid());
+                }
                 if response["output"].as_array().is_none_or(Vec::is_empty) {
                     response["output"] = json!(self.items);
                 }
@@ -195,24 +261,31 @@ impl Collector {
                 // Output item values are never decoded, synthesized, or rewritten.
                 return Ok(Some(crate::upstream::summary(response, None)));
             }
-            Some("response.failed" | "response.incomplete") => {
-                let mut summary = crate::upstream::summary(&event["response"], None);
+            Some("response.failed" | "response.incomplete" | "response.cancelled") => {
+                let mut response = event["response"].take();
+                let error = upstream_failure(&response);
+                let mut summary = crate::upstream::summary(&response, None);
                 summary.outcome = "failed".into();
-                summary.error_code = Some("UPSTREAM_REQUEST_FAILED".into());
-                summary.error_message = Some("上游远程压缩未完成。".into());
+                summary.error_code = Some(error.code);
+                summary.error_message = Some(error.message);
                 // Native/provider error text can echo history. Only our diagnostic
                 // reaches the response or the failure journal.
-                event["response"]["output"] = json!([]);
-                event["response"]["error"] =
-                    json!({"code":"UPSTREAM_REQUEST_FAILED","message":"上游远程压缩未完成。"});
+                let fields = response.as_object_mut().ok_or_else(invalid)?;
+                fields.retain(|k, _| {
+                    matches!(
+                        k.as_str(),
+                        "id" | "object" | "created_at" | "model" | "usage"
+                    )
+                });
+                response["output"] = json!([]);
+                response["status"] = json!("failed");
+                response["error"] =
+                    json!({"code":summary.error_code,"message":summary.error_message});
+                *event = json!({"type":"response.failed"});
+                event["response"] = response;
                 return Ok(Some(summary));
             }
-            Some("error") => {
-                return Err(Error::new(
-                    "UPSTREAM_REQUEST_FAILED",
-                    "上游远程压缩未完成。",
-                ));
-            }
+            Some("error") => return Err(upstream_failure(event)),
             _ => {}
         }
         Ok(None)
@@ -226,11 +299,7 @@ async fn read(
     observed: &mut Option<StreamSummary>,
 ) -> Result<()> {
     if !response.status().is_success() {
-        let mut error = crate::upstream::status_error(response.status());
-        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            error.retry_after = crate::upstream::retry_after(response.headers());
-        }
-        return Err(error);
+        return Err(rejection(response).await);
     }
     let content_type = response
         .headers()
@@ -244,11 +313,9 @@ async fn read(
             document.extend_from_slice(&chunk?);
         }
         let response = serde_json::from_slice::<Value>(&document).map_err(|_| invalid())?;
-        let (mut event, summary) = json_compaction_event(response)?;
+        let (event, summary) = json_compaction_event(response)?;
         *observed = Some(summary);
-        event["sequence_number"] = json!(0u64);
-        send_event(event, outgoing, cancel).await?;
-        return Ok(());
+        return send_terminal(event, 0, false, outgoing, cancel).await;
     }
     // The ChatGPT Codex endpoint currently omits Content-Type on some valid
     // streamed compaction responses. Treat an absent header as SSE and still
@@ -262,24 +329,29 @@ async fn read(
     let mut sequence = 0;
     while let Some(chunk) = stream.next().await {
         for mut event in parser.push(&chunk?)? {
-            let summary = collector.accept(&mut event)?;
-            let done = summary.is_some();
-            if done {
-                *observed = summary;
+            if let Some(summary) = collector.accept(&mut event)? {
+                *observed = Some(summary);
+                let sent_item = collector
+                    .items
+                    .iter()
+                    .any(|item| item["type"] == "compaction");
+                return send_terminal(event, sequence, sent_item, outgoing, cancel).await;
             }
             event["sequence_number"] = json!(sequence);
             sequence += 1;
             send_event(event, outgoing, cancel).await?;
-            if done {
-                return Ok(());
-            }
         }
     }
     Err(invalid())
 }
 
 fn json_compaction_event(response: Value) -> Result<(Value, StreamSummary)> {
-    let mut event = json!({"type":"response.completed", "response":response});
+    if !response.is_object() {
+        return Err(invalid());
+    }
+    let failed = response["status"] == "failed" || !response["error"].is_null();
+    let mut event = json!({"type": if failed {"response.failed"} else {"response.completed"}});
+    event["response"] = response;
     // Some compatible upstreams return the standalone compaction object even
     // when the request asked for a streamed Responses result. Normalize only
     // the missing envelope status; the opaque output items remain untouched.
@@ -290,6 +362,34 @@ fn json_compaction_event(response: Value) -> Result<(Value, StreamSummary)> {
         .accept(&mut event)?
         .ok_or_else(invalid)?;
     Ok((event, summary))
+}
+
+async fn send_terminal(
+    mut event: Value,
+    mut sequence: u64,
+    sent_item: bool,
+    outgoing: &mpsc::Sender<Value>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    // Codex installs the encrypted item from output_item.done, even when the
+    // upstream returned it only in the completed response or a JSON document.
+    if !sent_item
+        && event["type"] == "response.completed"
+        && let Some(output) = event["response"]["output"].as_array()
+    {
+        for (index, item) in output
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item["type"] == "compaction")
+        {
+            let done = json!({"type":"response.output_item.done", "sequence_number":sequence,
+                "output_index":index, "item":item});
+            send_event(done, outgoing, cancel).await?;
+            sequence += 1;
+        }
+    }
+    event["sequence_number"] = sequence.into();
+    send_event(event, outgoing, cancel).await
 }
 
 async fn send_event(
@@ -357,6 +457,9 @@ mod tests {
             let result = read(http.into(), &tx, &CancellationToken::new(), &mut observed).await;
             if valid {
                 result.unwrap();
+                let done = rx.try_recv().unwrap();
+                assert_eq!(done["type"], "response.output_item.done");
+                assert_eq!(done["item"], response["output"][0]);
                 assert_eq!(rx.try_recv().unwrap()["response"], response);
                 assert!(observed.is_some());
             } else {
@@ -397,10 +500,73 @@ mod tests {
             read(http, &tx, &CancellationToken::new(), &mut observed)
                 .await
                 .unwrap();
-            let event = rx.recv().await.unwrap();
+            let done = rx.try_recv().unwrap();
+            assert_eq!(done["type"], "response.output_item.done");
+            assert_eq!(done["item"], response["output"][0]);
+            assert_eq!(done["sequence_number"], 0);
+            assert_eq!(done["output_index"], 0);
+            let event = rx.try_recv().unwrap();
+            assert_eq!(event["type"], "response.completed");
             assert_eq!(event["response"], response, "{content_type:?}");
-            assert_eq!(event["sequence_number"], 0);
+            assert_eq!(event["sequence_number"], 1);
+            assert!(rx.try_recv().is_err());
             assert_eq!(observed.unwrap().usage.unwrap().total_tokens, 6);
+        }
+    }
+
+    #[tokio::test]
+    async fn context_limit_requires_an_explicit_bounded_error_code() {
+        let body = json!({"error":{"code":"context_length_exceeded","message":"PRIVATE"}});
+        for (status, document, expected) in [
+            (400, body.clone(), "UPSTREAM_CONTEXT_LENGTH_EXCEEDED"),
+            (
+                400,
+                json!({"error":{"message":"context_length_exceeded PRIVATE"}}),
+                "UPSTREAM_REQUEST_REJECTED",
+            ),
+            (
+                413,
+                json!({"error":{"code":"context_length_exceeded","message":"x".repeat(16384)}}),
+                "UPSTREAM_REQUEST_REJECTED",
+            ),
+            (429, body.clone(), "UPSTREAM_RATE_LIMITED"),
+        ] {
+            let response = axum::http::Response::builder()
+                .status(status)
+                .body(reqwest::Body::from(document.to_string()))
+                .unwrap();
+            let error = rejection(response.into()).await;
+            assert_eq!(error.code, expected);
+            assert!(!error.message.contains("PRIVATE"));
+        }
+        let mut event =
+            json!({"type":"error","code":"context_length_exceeded","message":"PRIVATE"});
+        let error = Collector::default().accept(&mut event).unwrap_err();
+        assert_eq!(error.code, "UPSTREAM_CONTEXT_LENGTH_EXCEEDED");
+        let (status, payload) = crate::client_api::client_error_payload(&error);
+        assert_eq!(status, 400);
+        assert_eq!(payload["error"]["code"], "context_length_exceeded");
+        assert!(!payload.to_string().contains("PRIVATE"));
+    }
+
+    #[test]
+    fn failed_compaction_redacts_history_and_preserves_usage() {
+        let response = json!({"id":"r","status":"failed","output":[{"encrypted_content":"PRIVATE"}],
+            "usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6},
+            "error":{"code":"context_length_exceeded","message":"PRIVATE"},"metadata":{"text":"PRIVATE"}});
+        let mut event = json!({"type":"response.failed","response":response,"message":"PRIVATE"});
+        let summary = Collector::default().accept(&mut event).unwrap().unwrap();
+        let (json_event, json_summary) = json_compaction_event(response).unwrap();
+        assert_eq!(event, json_event);
+        assert_eq!(event["response"]["output"], json!([]));
+        assert!(!event.to_string().contains("PRIVATE"));
+        for observed in [summary, json_summary] {
+            assert_eq!(observed.outcome, "failed");
+            assert_eq!(
+                observed.error_code.as_deref(),
+                Some("UPSTREAM_CONTEXT_LENGTH_EXCEEDED")
+            );
+            assert_eq!(observed.usage.unwrap().total_tokens, 6);
         }
     }
 

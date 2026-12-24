@@ -109,6 +109,7 @@ fn incremental_namespaces_merge_and_latest_definition_wins() {
 fn stored_history_restores_embedded_tools_without_inheriting_top_level_tools() {
     let store = Store::default();
     let access = ClientAccess {
+        alternatives: vec![],
         group_models: vec![],
         denied_models: vec![],
         fast_mode: false,

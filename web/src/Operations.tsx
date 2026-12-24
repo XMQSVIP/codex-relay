@@ -13,9 +13,10 @@ import {
 } from 'lucide-react';
 import { api, ApiError } from './api';
 import { Modal } from './ui';
-import { useQueryState } from './navigation';
+import { goTo, useQueryState } from './navigation';
 import { useToast } from './Toast';
-import { GroupKeyList, GroupMemberEditor } from './GroupAccess';
+import { ApiKeys } from './ApiKeys';
+import { GroupMemberEditor } from './GroupAccess';
 import { KeyModels, useModelLists } from './KeyModels';
 import { GroupActions } from './GroupActions';
 import type { Group, GroupOperations } from './api';
@@ -26,15 +27,28 @@ export function Groups({
   operations: ops,
   reload,
   refreshVersion,
+  defaultGroup,
+  allowPublicAccess,
 }: {
+  defaultGroup: boolean;
+  allowPublicAccess: boolean;
   token: string;
   operations: GroupOperations;
   reload: () => void;
   refreshVersion: number;
 }) {
-  const [query, setQuery] = useQueryState('q', '');
-  const [state, setState] = useQueryState('state', 'all');
-  const [selected, select] = useQueryState('group', '', false);
+  const [query, setQuery] = useQueryState('groupQ', '');
+  const [state, setState] = useQueryState('groupState', 'all');
+  const [selected] = useQueryState('group', '');
+  const [keyPageSize] = useQueryState('size', '');
+  const select = (id: string) => {
+    const params = new URLSearchParams({ view: 'keys' });
+    if (keyPageSize) params.set('size', keyPageSize);
+    if (id) params.set('group', id);
+    if (query) params.set('groupQ', query);
+    if (state !== 'all') params.set('groupState', state);
+    goTo('?' + params);
+  };
   const [section, setSection] = useQueryState('panel', 'keys');
   const [checking, setChecking] = useState(false);
   const editorTrigger = useRef<HTMLButtonElement | null>(null);
@@ -63,10 +77,7 @@ export function Groups({
     try {
       const result = await api<{ id?: string }>(token, path, body, undefined, method);
       if (path === '/groups' && result.id) {
-        setQuery('');
-        setState('all');
-        select(result.id);
-        setSection('keys');
+        goTo('?view=keys&group=' + encodeURIComponent(result.id));
       }
       reload();
       notify(message);
@@ -120,8 +131,24 @@ export function Groups({
         (state === 'paused' && !group.enabled))
     );
   });
-  const group = filtered.find((g) => g.id === selected) ?? filtered[0];
-  const members = membersByGroup.get(group?.id) ?? [];
+  const group = selected
+    ? ops.groups.find((g) => g.id === selected)
+    : defaultGroup
+      ? ops.groups[0]
+      : undefined;
+  const allKeys = !selected && !defaultGroup;
+  const keyList = (
+    <ApiKeys
+      key={group?.id ?? 'all'}
+      group={group}
+      operations={ops}
+      token={token}
+      refreshVersion={refreshVersion}
+      onChange={reload}
+      allowPublicAccess={allowPublicAccess}
+    />
+  );
+  const members = group ? (membersByGroup.get(group.id) ?? []) : [];
   const keys = section === 'keys';
   return (
     <div className="group-browser">
@@ -176,7 +203,8 @@ export function Groups({
                   )
                 ) {
                   setRemove(null);
-                  if (group?.id === remove.id) select('');
+                  if (group?.id === remove.id)
+                    select(ops.groups.find((item) => item.id !== remove.id)?.id ?? '');
                 }
               }}
             >
@@ -247,9 +275,36 @@ export function Groups({
             </button>
           ))}
         </div>
+        <div className="group-option group-all" data-current={allKeys || undefined}>
+          <button
+            type="button"
+            className="group-option-select"
+            aria-current={allKeys ? 'true' : undefined}
+            disabled={pending}
+            onClick={() => select('')}
+          >
+            <KeyRound size={17} aria-hidden="true" />
+            <span>全部密钥</span>
+          </button>
+        </div>
+        <hr className="group-divider" />
         <div className="group-options">
+          {!filtered.length && (
+            <div className="group-no-match">
+              没有匹配的分组{' '}
+              <button
+                className="text-button"
+                onClick={() => {
+                  setQuery('');
+                  setState('all');
+                }}
+              >
+                清除筛选
+              </button>
+            </div>
+          )}
           {filtered.map((item) => {
-            const current = item.id === group.id;
+            const current = item.id === group?.id;
             const Icon = current ? FolderOpen : Folder;
             return (
               <div key={item.id} className="group-option" data-current={current || undefined}>
@@ -259,10 +314,7 @@ export function Groups({
                   aria-current={current ? 'true' : undefined}
                   aria-label={item.name}
                   disabled={pending}
-                  onClick={() => {
-                    select(item.id);
-                    setSection('keys');
-                  }}
+                  onClick={() => select(item.id)}
                 >
                   <Icon size={17} aria-hidden="true" />
                   <span>{item.name}</span>
@@ -286,23 +338,16 @@ export function Groups({
           })}
         </div>
       </nav>
-      {!group ? (
-        <div className="panel inventory-empty">
-          <h3>没有匹配的分组</h3>
-          <button
-            className="text-button"
-            onClick={() => {
-              setQuery('');
-              setState('all');
-            }}
-          >
-            清除筛选
-          </button>
+      {allKeys ? (
+        keyList
+      ) : !group ? (
+        <div className="panel compact-empty" role="status">
+          找不到该分组，请从左侧重新选择。
         </div>
       ) : (
         <article className="panel group-details" aria-label={group.name} aria-busy={checking}>
           <header className="group-line">
-            <div>
+            <div className="group-heading">
               <div className="group-title">
                 <h2>{group.name}</h2>
                 <span className={`badge ${group.enabled ? 'success' : 'neutral'}`}>
@@ -318,8 +363,6 @@ export function Groups({
                   }{' '}
                   个接入可用
                 </span>
-                <span>{group.active} 执行中</span>
-                <span>{group.queued} 排队</span>
                 {group.models.length > 0 && (
                   <span title={group.models.join('、')}>模型白名单 {group.models.length}</span>
                 )}
@@ -373,13 +416,7 @@ export function Groups({
             </button>
           </div>
           {keys ? (
-            <GroupKeyList
-              key={group.id}
-              groups={ops.groups}
-              group={group}
-              token={token}
-              refreshVersion={refreshVersion}
-            />
+            keyList
           ) : (
             <>
               <div className="group-line group-tools">

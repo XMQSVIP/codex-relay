@@ -283,7 +283,8 @@ async fn socket_session(
         };
         let s=start_params(&start)?;
         if !access.allows(&s.model){return Err(Error::new("MODEL_NOT_ALLOWED","此密钥未授权该模型。"));}
-        let lease=tokio::select! { _=cancel.cancelled()=>return Err(Error::new("STREAM_CANCELLED","会话已取消。")), r=state.operations.acquire_inference(&access,crate::operations::RoutingRequest{id:context.id,original_model,model:s.model.clone(),streaming:true,endpoint:context.endpoint.clone(),client_transport:Some("ws".into()),reasoning_effort:None,service_tier:None,user_agent:context.user_agent.clone(),subagent_kind:context.subagent_kind.clone(),features:s.features.clone(),class:crate::operations::RequestClass::NativeSession,soft_affinity:None,parent_affinity:None})=>r? };
+        let lease=tokio::select! { _=cancel.cancelled()=>return Err(Error::new("STREAM_CANCELLED","会话已取消。")), r=state.operations.acquire_inference(&access,crate::operations::RoutingRequest{id:context.id,original_model,model:s.model.clone(),streaming:true,compaction:false,endpoint:context.endpoint.clone(),client_transport:Some("ws".into()),reasoning_effort:None,service_tier:None,user_agent:context.user_agent.clone(),subagent_kind:context.subagent_kind.clone(),features:s.features.clone(),class:crate::operations::RequestClass::NativeSession,soft_affinity:None,parent_affinity:None})=>r? };
+        let access = lease.dispatched_access(access);
         let account=lease.account_id.ok_or_else(invalid)?;
         let provider=lease.provider.clone().ok_or_else(invalid)?;
         if let Err(e)=state.operations.check_active_inference_route(lease.request_id(),account,&access,&provider,&s.model){return lease.complete(Err(e));}
@@ -435,15 +436,21 @@ pub(crate) async fn run_with_turn_check(
                     if method=="turn/completed" {
                         if event["params"]["turn"]["id"].as_str()!=active.as_deref(){return Err(invalid());}
                         failed |= event["params"]["turn"]["status"]=="failed";
-                        if event["params"]["turn"]["status"]=="failed"{native_error=Some(crate::execution::native_failure(&event["params"]["turn"]["error"]).code);}
+                        if event["params"]["turn"]["status"]=="failed"{native_error=Some(crate::execution::native_failure(&event["params"]["turn"]["error"]));}
                         interrupted |= event["params"]["turn"]["status"]=="interrupted";
                         active=None;pending.clear();rpc.clear_tool_callbacks();
                         if let Some(goal)=goals.finish(&thread){emit(&outgoing,json!({"method":"thread/goal/updated","params":{"threadId":thread,"goal":goal}})).await?;}
                     }
-                    emit(&outgoing,event).await?;
-                    if native_error.as_deref() == Some("UPSTREAM_RATE_LIMITED") {
-                        return Err(Error::new("UPSTREAM_RATE_LIMITED", "原生账户已限流，请等待冷却后重建会话。"));
+                    // Settle the terminal quota failure even if the client closes
+                    // while receiving it. A new session must pass admission again.
+                    if let Some(error) = &native_error
+                        && (error.code == "UPSTREAM_RATE_LIMITED"
+                            || error.code == "UPSTREAM_QUOTA_EXHAUSTED" && provider.is_chatgpt_account())
+                    {
+                        let _ = emit(&outgoing,event).await;
+                        return Err(error.clone());
                     }
+                    emit(&outgoing,event).await?;
                 },
                 message=incoming.recv()=>{
                     let message=message.ok_or_else(||Error::new("STREAM_CONSUMER_CLOSED","客户端已断开。"))?;
@@ -582,13 +589,9 @@ pub(crate) async fn run_with_turn_check(
             .request("turn/interrupt", json!({"threadId":thread,"turnId":turn}))
             .await;
     }
-    let error_code = result
-        .as_ref()
-        .err()
-        .map(|e| e.code.clone())
-        .or(native_error);
-    if let Some(code) = &error_code {
-        if crate::execution::cancelled(code) {
+    let error = result.err().or(native_error);
+    if let Some(e) = &error {
+        if crate::execution::cancelled(&e.code) {
             interrupted = true;
         } else {
             failed = true;
@@ -610,8 +613,8 @@ pub(crate) async fn run_with_turn_check(
         }
         .into(),
         native_status: None,
-        error_code,
-        error_message: None,
+        error_code: error.as_ref().map(|e| e.code.clone()),
+        error_message: error.map(|e| e.message),
         delta_count: 0,
         text_bytes: 0,
         first_delta_at: None,

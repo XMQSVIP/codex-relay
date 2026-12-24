@@ -15,6 +15,15 @@ pub(crate) use session::Logins;
 use session::{Session, Sessions, TTL_MS};
 
 impl Profiles {
+    pub(super) fn has_active_login(&self) -> bool {
+        self.logins
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .any(Session::active)
+    }
+
     pub(crate) fn require_no_login(&self, id: Uuid) -> Result<()> {
         if self
             .logins

@@ -64,7 +64,7 @@ export function accountStatus(
       hasCredentials(account) ? '启用后可接收客户端请求' : '请先登录或导入凭据',
       'pending',
     );
-  if (!group?.enabled) return result('分组已暂停', '在“分组管理”恢复分组', 'paused');
+  if (!group?.enabled) return result('分组已暂停', '在“分组与接入”恢复分组', 'paused');
   if (policy.proxyStatus?.state === 'failed')
     return result('代理切换失败', '请在账户代理设置中重试，配置已保留', 'limited', 'temporary');
   if (policy.proxyStatus?.state === 'switching')

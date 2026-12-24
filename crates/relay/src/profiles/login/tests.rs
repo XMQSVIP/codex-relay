@@ -35,6 +35,40 @@ fn scripted_rpc(token: String) -> Rpc {
     rpc
 }
 #[tokio::test]
+async fn automatic_upgrade_waits_for_login_and_forced_upgrade_cancels_it() {
+    use crate::operations::NativeChange;
+    let temp = tempfile::tempdir().unwrap();
+    let profiles = Profiles::open(temp.path().join("profiles")).await.unwrap();
+    let id = profiles.create("login").await.unwrap().id;
+    profiles.slot(id).await.unwrap();
+    let login_id = Uuid::new_v4().to_string();
+    let session = prepare_session(
+        &response(&login_id),
+        "chatgpt",
+        scripted_rpc(synthetic_token()),
+    )
+    .unwrap();
+    let cancel = session.cancel.clone();
+    profiles.logins.sessions.lock().unwrap().insert(id, session);
+    let direct = profiles.direct_accounts().await;
+    assert!(
+        profiles
+            .pause_native(NativeChange::WhenIdle, direct.clone())
+            .is_err()
+    );
+    assert!(!cancel.is_cancelled());
+    let _paused = profiles
+        .pause_native(NativeChange::Force, direct.clone())
+        .unwrap();
+    profiles.stop_native_workers(&direct).await.unwrap();
+    assert!(cancel.is_cancelled());
+    assert_eq!(
+        profiles.login_status(id, Some(&login_id)).await.unwrap()["status"],
+        "cancelled"
+    );
+}
+
+#[tokio::test]
 async fn buffered_completion_requires_valid_saved_credentials() {
     for valid in [true, false] {
         let temp = tempfile::tempdir().unwrap();

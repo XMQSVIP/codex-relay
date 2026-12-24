@@ -10,7 +10,7 @@ async function visibility(page: Page, hidden: boolean) {
 
 for (const [query, view, resource, expected] of [
   ['accounts&expanded=' + nativeId, 'accounts', 'accounts/metrics', 2],
-  ['keys', 'keys', 'api-keys', 1],
+  ['keys', 'groups', 'api-keys', 1],
   ['requests&tab=queue', 'queue', 'queue', 1],
   ['accounts&account=' + oauthId, 'accounts', 'accounts/' + oauthId + '/login', 1],
 ] as const) {
@@ -104,7 +104,7 @@ test('guide polls connection metadata only and switching to management fetches k
   expect(new Set(reads)).toEqual(
     new Set(['/api/overview?view=guide', '/api/api-keys?connectionOnly=true']),
   );
-  await page.getByRole('link', { name: 'API 密钥', exact: true }).click();
+  await page.getByRole('link', { name: '返回密钥列表', exact: true }).click();
   await expect(page.getByRole('button', { name: '编辑开发客户端' })).toBeVisible();
   expect(reads).toContain('/api/api-keys');
 });

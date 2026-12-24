@@ -47,6 +47,18 @@ async fn call(app: &axum::Router, path: &str, body: Option<Value>) -> Value {
 async fn management_responses_cover_console_contract_variants() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("accounts");
+    // A missing executable must still produce a repairable row in the actual API.
+    let broken = temp.path().join("native-codex/versions/0.170.0");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::write(
+        broken.join("relay-release.json"),
+        serde_json::to_vec(&json!({
+            "version":"0.170.0", "installedAt":1, "sha256":"0".repeat(64), "integrity":"fixture",
+            "executable": if cfg!(windows) { "bin/codex.exe" } else { "bin/codex" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let state = AdminState::new_with_network(4317, root.clone(), None, vec![])
         .await
         .unwrap();
@@ -102,9 +114,50 @@ async fn management_responses_cover_console_contract_variants() {
     )
     .await;
     assert_eq!(mapped["modelMappings"], mappings);
+    assert_eq!(mapped["modelTrace"]["schedule"]["enabled"], true);
+    assert_eq!(mapped["modelTrace"]["schedule"]["intervalHours"], 24);
+    assert_eq!(mapped["modelTrace"]["schedule"]["reasoningEffort"], "low");
+    assert_eq!(mapped["modelTrace"]["autoUpdate"], true);
+    assert_eq!(mapped["modelTrace"]["skipDegraded"], false);
+    assert_eq!(mapped["modelTrace"]["builtin"], true);
+    assert!(mapped["modelTrace"]["checkedAt"].is_null());
+    let schedule =
+        json!({"enabled":false,"intervalHours":12,"model":"gpt-5.4","reasoningEffort":"xhigh"});
+    let changed = call(
+        &app,
+        "/api/settings/model-trace",
+        Some(json!({"revision":mapped["revision"],"schedule":schedule,"autoUpdate":false})),
+    )
+    .await;
+    assert_eq!(changed["modelTrace"]["schedule"], schedule);
+    assert_eq!(changed["modelTrace"]["autoUpdate"], false);
+    let connection_saved = call(
+        &app,
+        "/api/settings/connection",
+        Some(json!({
+            "revision":changed["revision"],"globalLimitAuto":false,"globalLimit":8,
+            "queueLimit":123,"queueTimeoutSeconds":45,"retentionDays":21,
+            "nativeAffinityTtlHours":36,"nativeAffinityWaitSeconds":4,
+            "requestBodyLimitMiB":256,"modelMappings":[],"schedule":schedule,"autoUpdate":true,
+            "skipDegraded":false
+        })),
+    )
+    .await;
+    assert_eq!(
+        connection_saved["revision"],
+        changed["revision"].as_u64().unwrap() + 1
+    );
+    assert_eq!(connection_saved["manualGlobalLimit"], 8);
+    assert_eq!(connection_saved["queueLimit"], 123);
+    assert_eq!(connection_saved["nativeAffinityWaitSeconds"], 4);
+    assert_eq!(connection_saved["retentionDays"], 21);
+    assert_eq!(connection_saved["modelTrace"]["autoUpdate"], true);
+    assert_eq!(connection_saved["modelTrace"]["skipDegraded"], false);
+    assert_eq!(connection_saved["modelTrace"]["schedule"], schedule);
+    assert_eq!(connection_saved["modelMappings"], json!([]));
+    assert_eq!(connection_saved["requestBodyLimitMiB"], 256);
     let connection = call(&app, "/api/overview?view=connection", None).await;
-    assert_eq!(connection["operations"]["modelMappings"], mappings);
-    assert_eq!(connection["operations"]["requestBodyLimitMiB"], 192);
+    assert_eq!(connection["operations"], connection_saved);
     let isolated = call(
         &app,
         "/api/accounts",
@@ -474,7 +527,7 @@ async fn management_responses_cover_console_contract_variants() {
     let team_key = call(
         &app,
         "/api/api-keys",
-        Some(json!({"name":"team key","groupId":group_id})),
+        Some(json!({"name":"team key","groupIds":[DEFAULT_GROUP,group_id]})),
     )
     .await;
     let paused = call(
@@ -493,6 +546,12 @@ async fn management_responses_cover_console_contract_variants() {
     )
     .await;
     assert_eq!(copied["secret"], team_key["secret"]);
+    let credential = copied["secret"].as_str().unwrap();
+    assert_eq!(credential.len(), 46);
+    assert_eq!(
+        paused["prefix"],
+        format!("{}…{}", &credential[..11], &credential[42..])
+    );
     let group_keys = call(&app, &format!("/api/groups/{group_id}/keys"), None).await;
     assert_eq!(group_keys["keys"], json!([paused]));
     assert!(group_keys["keys"][0].get("secret").is_none());
@@ -553,11 +612,24 @@ async fn management_responses_cover_console_contract_variants() {
             "supported_reasoning_levels":[{"effort":"high","description":"High"}]}]
     }))
     .unwrap();
+    assert_eq!(overview["managedCodex"]["platform"], std::env::consts::OS);
+    assert_eq!(overview["managedCodex"]["autoUpgrade"], false);
+    if overview["managedCodex"]["supported"] == true {
+        assert_eq!(overview["managedCodex"]["versions"][0]["needsRepair"], true);
+    }
+    assert_eq!(
+        overview["managedCodex"]["supported"],
+        cfg!(all(
+            any(target_os = "linux", target_os = "macos", windows),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))
+    );
     let corpus = json!({
         "modelCatalog": model_catalog,
         "accountMetrics":metrics,
         "consoleViews":console_views,
         "connectionOnly":guide,
+        "connectionSaved":connection_saved,
         "accessSettings":[{"name":"default","value":access_default},{"name":"allowlist","value":access_changed}],
         "editedKey":edited_key,
         "copiedGroupKey":copied,

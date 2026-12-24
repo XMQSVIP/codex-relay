@@ -1,6 +1,6 @@
 //! Read-only projections of settings and runtime state for the management API.
 use super::{Inner, Operations, runtime};
-use crate::operations::quota;
+use crate::operations::{model_trace, quota};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -30,6 +30,7 @@ impl Operations {
         let mut snapshot = Self::status_snapshot(&inner);
         match view {
             ConsoleView::Connection => {
+                snapshot["modelTrace"] = model_trace::settings_view(&inner);
                 Self::add_capacity(&inner, &mut snapshot);
                 snapshot["modelMappings"] = json!(inner.settings.model_mappings);
             }
@@ -154,6 +155,7 @@ impl Operations {
         let mut snapshot = Self::status_snapshot(&inner);
         Self::add_capacity(&inner, &mut snapshot);
         snapshot["modelMappings"] = json!(inner.settings.model_mappings);
+        snapshot["modelTrace"] = model_trace::settings_view(&inner);
         snapshot["groups"] = Self::group_snapshot(&inner);
         snapshot["accounts"] = Value::Array(
             inner
@@ -172,6 +174,7 @@ impl Operations {
                         .unwrap_or_else(|| json!({"state":"applied"}));
                     value["active"] = Self::active_count(&inner, Some(a.id), None).into();
                     value["queued"] = Self::queued_count(&inner, Some(a.id), None).into();
+                    value["modelTrace"] = inner.runtime.model_trace.view(a.id);
                     value["health"] = runtime::health_view(&inner, a);
                     value["quota"] = quota::view(&inner, a, &mut batch);
                     value["capabilities"] = runtime::catalog_view(&inner, a.id);

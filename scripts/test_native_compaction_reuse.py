@@ -8,6 +8,7 @@ import copy
 import json
 import re
 import subprocess
+import tempfile
 import urllib.request
 import uuid
 from pathlib import Path
@@ -37,6 +38,9 @@ def respond(handler, body, wire, lock):
         items = [{"type": "message", "id": "msg_" + uuid.uuid4().hex, "role": "assistant", "status": "completed",
                   "content": [{"type": "output_text", "text": f"fixture-answer:{scene}:{generation}", "annotations": []}]}]
     tokens = 10 if compact else (10000 if generation in (1, 3) or (scene == "tools" and generation == 2) else 40)
+    if scene == "usage":
+        # Both steps fit individually, but adding them crosses the outer client's limit.
+        tokens = 250000 if compact else 167530
     if scene == "tools" and generation == 3:
         tokens = 40
     events = [{"type": "response.output_item.done", "output_index": index, "item": item}
@@ -53,7 +57,54 @@ def respond(handler, body, wire, lock):
     handler.wfile.write(data)
 
 
+def check_codex_usage(work, base, key, admin, wire, position):
+    from probe_native_output_limit import Native
+    from probe_native_context_management import finish_turn
+
+    installation = json.loads((work / ".cache/launch-config.json").read_text(encoding="utf-8"))
+    with tempfile.TemporaryDirectory(prefix="usage-client-", dir=work) as directory:
+        native = Native(Path(directory), int(base.rsplit(":", 1)[1]), installation=installation)
+        try:
+            assert "result" in native.call("initialize", {"clientInfo": installation["nativeClientInfo"],
+                                                        "capabilities": {"experimentalApi": True}})
+            native.send({"method": "initialized"})
+            started = native.call("thread/start", {
+                "model": "gpt-6.1-sol", "modelProvider": "synthetic", "cwd": str(native.cwd),
+                "ephemeral": True, "approvalPolicy": "untrusted", "sandbox": "read-only",
+                "dynamicTools": [], "environments": [], "runtimeWorkspaceRoots": [], "selectedCapabilityRoots": [],
+                "baseInstructions": "", "developerInstructions": "", "config": {
+                    "model_providers.synthetic.experimental_bearer_token": key,
+                    "model_providers.synthetic.capabilities.remote_compaction": "v2",
+                    "model_context_window": 372000, "model_auto_compact_token_limit": 334800,
+                    "model_auto_compact_token_limit_scope": "total", "model_post_turn_compact_threshold_percent": 0,
+                }})
+            thread = started["result"]["thread"]["id"]
+            for index, suffix in enumerate([" fixture" * 2000, " continue"]):
+                before = {row["id"] for row in admin("/api/statistics")["records"]}
+                offset = len(wire)
+                prompt = f"fixture-compact:usage:{index}" + suffix
+                assert "result" in native.call("turn/start", {"threadId": thread, "input": [
+                    {"type": "text", "text": prompt, "text_elements": []}]})
+                events = finish_turn(native, thread)
+                assert not any(e.get("method") == "item/started" and
+                               e["params"]["item"]["type"] == "contextCompaction" for e in events), "outer client compacted again"
+                last = [e["params"]["tokenUsage"]["last"] for e in events if e.get("method") == "thread/tokenUsage/updated"][-1]
+                if position == "after":
+                    assert 0 < last["totalTokens"] == last["inputTokens"] < 167530 and last["outputTokens"] == 0, last
+                else:
+                    assert (last["inputTokens"], last["outputTokens"], last["totalTokens"]) == (167530, 2, 167532), last
+                steps = [entry["compact"] for entry in wire[offset:]]
+                assert steps.count(False) == 1 and steps[-1] == (position == "after"), steps
+                assert index or steps.count(True), "fixture did not exercise internal compaction"
+                rows = [row for row in admin("/api/statistics")["records"] if row["id"] not in before]
+                assert len(rows) == 1 and rows[0]["inputTokens"] == 167530 + 250000 * steps.count(True), steps
+                assert rows[0]["outputTokens"] == 2 * len(steps)
+        finally:
+            native.close()
+
+
 def check(work, base, key, other_key, admin, wire, position):
+    check_codex_usage(work, base, key, admin, wire, position)
     tools = [{"type": "function", "name": "client_echo", "parameters": {"type": "object"}}]
 
     def send(history, identity, token=key, streaming=False, catalog=None):
@@ -147,7 +198,8 @@ def check(work, base, key, other_key, admin, wire, position):
     assert any(entry["compact"] for entry in ws)
     assert len({entry["cache"] for entry in ws}) == len({entry["session"] for entry in ws}) == 1
     assert any(item["type"] == "compaction" for item in ws[-1]["body"]["input"])
-    return {"position": position, "json_sse_text": "passed", "tool_callback_and_next_user": "passed",
+    return {"position": position, "codex_context_and_accounting": "passed",
+            "json_sse_text": "passed", "tool_callback_and_next_user": "passed",
             "edited_history_and_scope_isolation": "passed", "websocket_previous_response": "passed",
             "text_compactions_after_each_response": text_compactions,
             "synthetic_requests": len(wire), "real_model_calls": 0}

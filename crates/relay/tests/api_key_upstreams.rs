@@ -30,6 +30,8 @@ mod history;
 mod http;
 #[path = "api_key_upstreams/model_mapping.rs"]
 mod model_mapping;
+#[path = "api_key_upstreams/model_trace.rs"]
+mod model_trace;
 #[path = "api_key_upstreams/search.rs"]
 mod search;
 #[path = "api_key_upstreams/service_tier.rs"]

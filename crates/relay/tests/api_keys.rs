@@ -7,7 +7,7 @@ fn input(group_id: Uuid) -> ApiKeyCreate {
         denied_models: vec![],
         fast_mode: false,
         name: "客户端 A".into(),
-        group_id,
+        group_ids: vec![group_id],
         models: vec!["model-a".into(), "model-a".into(), "model-b".into()],
         expires_in_days: Some(30),
         max_concurrency: 0,
@@ -445,5 +445,83 @@ fn model_lists_intersect_survive_reload_and_follow_current_group() {
         ops.authenticate_api_key(&key.secret)
             .unwrap()
             .allows("model-b")
+    );
+}
+
+#[test]
+fn ordered_group_authorizations_are_persistent_revisioned_and_portable() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let ops = Operations::open(dir.path()).unwrap();
+    let second = ops
+        .save_group(
+            None,
+            GroupInput {
+                revision: 1,
+                name: "secondary".into(),
+                enabled: true,
+                models: None,
+                denied_models: None,
+            },
+        )
+        .unwrap();
+    for ids in [
+        vec![],
+        vec![second, second],
+        vec![DEFAULT_GROUP, Uuid::new_v4()],
+    ] {
+        assert!(
+            ops.create_api_key(ApiKeyCreate {
+                group_ids: ids,
+                ..input(DEFAULT_GROUP)
+            })
+            .is_err()
+        );
+    }
+    let created = ops
+        .create_api_key(ApiKeyCreate {
+            group_ids: vec![DEFAULT_GROUP, second],
+            ..input(DEFAULT_GROUP)
+        })
+        .unwrap();
+    assert_eq!(ops.delete_group(second, 2).unwrap_err().code, "BUSY");
+    let prior = ops.authenticate_api_key(&created.secret).unwrap();
+    let edit = ops
+        .update_api_key(
+            created.key.id,
+            serde_json::from_value(json!({"revision":1,"groupIds":[second,DEFAULT_GROUP]}))
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(edit.group_ids, [second, DEFAULT_GROUP]);
+    assert!(ops.revalidate_api_key(&prior).is_err());
+    drop(ops);
+    let ops = Operations::open(dir.path()).unwrap();
+    assert_eq!(
+        ops.list_api_keys().unwrap()[0].group_ids,
+        [second, DEFAULT_GROUP]
+    );
+    let backup = ops.export_api_keys().unwrap();
+    ops.delete_api_key(edit.id, edit.revision).unwrap();
+    ops.import_api_keys(serde_json::from_value(json!({"backup":backup})).unwrap())
+        .unwrap();
+    assert_eq!(
+        ops.authenticate_api_key(&created.secret).unwrap().group_id,
+        second
+    );
+    ops.save_group(
+        Some(second),
+        GroupInput {
+            revision: 2,
+            name: "secondary".into(),
+            enabled: false,
+            models: None,
+            denied_models: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        ops.authenticate_api_key(&created.secret).unwrap().group_id,
+        DEFAULT_GROUP
     );
 }

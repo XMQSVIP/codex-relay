@@ -7,11 +7,23 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+use uuid::Uuid;
+
+mod steering;
+pub(super) use steering::Steering;
 
 #[derive(Default)]
 struct Additions {
-    items: Vec<Value>,
+    items: Arc<Vec<Value>>,
     limits: Vec<super::RequestLimit>,
+    attempted: bool,
+    confirmed_id: Option<Uuid>,
+}
+
+pub(super) enum CacheHistory {
+    Original,
+    Appended(Arc<Vec<Value>>),
+    Uncertain,
 }
 
 #[derive(Default)]
@@ -60,7 +72,7 @@ impl Control {
     }
     pub fn take_additions(&self) -> (Vec<Value>, Vec<super::RequestLimit>) {
         let additions = self.history.lock().unwrap().take().unwrap_or_default();
-        (additions.items, additions.limits)
+        (Arc::unwrap_or_clone(additions.items), additions.limits)
     }
     pub fn retire(&self) {
         // Recent responses only need interrupt state, even after a failed turn.
@@ -68,17 +80,27 @@ impl Control {
         self.history.lock().unwrap().take();
         self.tracker.lock().unwrap().take();
     }
-    pub fn cache_reusable(&self) -> bool {
-        // Called after finish(): no new steering can acquire an active turn.
-        // An outstanding steer may already have reached native before its
-        // history acknowledgement, so it also prevents prefix reuse.
-        self.operation.try_lock().is_ok()
-            && self
-                .history
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_none_or(|h| h.items.is_empty())
+    // Called after finish(). A pending or unacknowledged operation may already
+    // have changed the native history. Never wait for it or guess its outcome.
+    pub fn cache_history(&self, observed: &Steering) -> CacheHistory {
+        let Ok(_operation) = self.operation.try_lock() else {
+            return CacheHistory::Uncertain;
+        };
+        if self.interrupt_requested() {
+            return CacheHistory::Uncertain;
+        }
+        let history = self.history.lock().unwrap();
+        match history.as_ref() {
+            Some(h) if !h.attempted => CacheHistory::Original,
+            Some(h)
+                if h.confirmed_id
+                    .is_some_and(|id| observed.matches(id, &h.items)) =>
+            {
+                // Share the input with the WS ledger until fingerprinting finishes.
+                CacheHistory::Appended(h.items.clone())
+            }
+            _ => CacheHistory::Uncertain,
+        }
     }
     pub fn interrupt_requested(&self) -> bool {
         self.interrupt_requested.load(Ordering::SeqCst)
@@ -191,10 +213,27 @@ impl Control {
         }
         let mut params = json!({"threadId":thread,"expectedTurnId":turn});
         params["input"] = Value::Array(native);
-        rpc.request_checked("turn/steer", params, check).await?;
+        // Mark even an uncertain send before awaiting RPC. A second steer can
+        // coalesce with the first, so neither can prove the exact input order.
+        let candidate = {
+            let mut history = self.history.lock().unwrap();
+            let history = history
+                .as_mut()
+                .ok_or_else(|| Error::new("RESPONSE_NOT_ACTIVE", "响应已结束。"))?;
+            let first = !history.attempted;
+            history.attempted = true;
+            history.confirmed_id = None;
+            (first && crate::native_cache::enabled() && steering::plain_text(&items).is_some())
+                .then(Uuid::new_v4)
+        };
+        if let Some(id) = candidate {
+            params["clientUserMessageId"] = json!(id);
+        }
+        let reply = rpc.request_checked("turn/steer", params, check).await?;
         // Acknowledgement can race completion. Never repopulate a retired turn.
         if let Some(history) = self.history.lock().unwrap().as_mut() {
-            history.items.extend(items);
+            history.confirmed_id = candidate.filter(|_| reply["turnId"] == turn);
+            Arc::make_mut(&mut history.items).extend(items);
             history.limits.push(limit);
         }
         Ok(())

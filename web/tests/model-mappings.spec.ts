@@ -10,7 +10,7 @@ for (const width of [390, 1440]) {
     await page.goto('/?view=settings');
     const panel = page.getByRole('region', { name: '模型映射', exact: true });
     const add = panel.getByRole('button', { name: '添加映射' });
-    const save = panel.getByRole('button', { name: '保存映射' });
+    const save = page.getByRole('button', { name: '保存更改' });
     const sources = panel.getByLabel('请求模型 ID');
     const targets = panel.getByLabel('目标模型 ID');
     await expect(save).toBeDisabled();
@@ -63,7 +63,7 @@ test('refresh preserves model mapping drafts and prevents overwriting concurrent
   await page.getByRole('button', { name: '刷新状态', exact: true }).click();
   await expect(page.getByText(/模型映射已在其他页面更新/)).toBeVisible();
   await expect(target).toHaveValue('C');
-  await expect(page.getByRole('button', { name: '保存映射' })).toBeDisabled();
-  await page.getByRole('button', { name: '撤销编辑' }).click();
+  await expect(page.getByRole('button', { name: '保存更改' })).toBeDisabled();
+  await page.getByRole('button', { name: '撤销编辑并载入最新值' }).click();
   await expect(target).toHaveValue('D');
 });

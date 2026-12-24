@@ -22,6 +22,15 @@ pub(crate) fn parent(
     crate::profiles::warm::digest(&("native-session-v1", parent)).ok()
 }
 
+// Compaction can prefer its own account, but must not inherit a parent or
+// create an association based on a shared cache hint or a short prefix.
+pub(crate) fn compaction_routing(identity: identity::Identity) -> Option<[u8; 32]> {
+    if !crate::native_cache::enabled() || !identity.reusable {
+        return None;
+    }
+    crate::profiles::warm::digest(&("native-session-v1", identity.own?)).ok()
+}
+
 /// A routing hint, never authorization to reuse a native conversation.
 pub(crate) fn routing(
     context: &crate::execution::RequestContext,
@@ -31,11 +40,11 @@ pub(crate) fn routing(
     if !crate::native_cache::enabled() {
         return continuation(request, history);
     }
+    let identity = request.identity.resolve(context.identity_headers);
     if request.compact {
-        return None;
+        return compaction_routing(identity);
     }
-    let explicit = request.identity.resolve(context.identity_headers).own;
-    if let Some(explicit) = explicit {
+    if let Some(explicit) = identity.own {
         return crate::profiles::warm::digest(&("native-session-v1", explicit)).ok();
     }
     if let Some(hint) = request.routing_cache_key {
@@ -137,6 +146,26 @@ pub(super) fn completed(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn compact_follows_only_the_callers_own_explicit_identity() {
+        let context = crate::execution::RequestContext::default();
+        let normal =
+            Request::parse(json!({"model":"m","input":"hello","thread_id":"client"})).unwrap();
+        let mut body = json!({"model":"m","input":[{"type":"compaction_trigger"}],
+            "prompt_cache_key":"client"});
+        let hint = |value: &Value| {
+            let r = Request::parse(value.clone()).unwrap();
+            routing(&context, &r, &r.input)
+        };
+        assert!(hint(&body).is_none());
+        body["thread_id"] = json!("client");
+        let expected = routing(&context, &normal, &normal.input);
+        assert_eq!(expected.is_some(), crate::native_cache::enabled());
+        assert_eq!(hint(&body), expected);
+        body["client_metadata"] = json!({"thread_id":"client","parent_thread_id":"client"});
+        assert!(hint(&body).is_none());
+    }
+
     #[test]
     fn routing_identity_is_stable_for_tool_turns_and_header_order_is_explicit() {
         let context = crate::execution::RequestContext::default();

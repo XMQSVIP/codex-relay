@@ -137,7 +137,7 @@ async fn unrestricted_client_models_do_not_require_per_model_configuration() {
             denied_models: vec![],
             fast_mode: false,
             name: "unrestricted".into(),
-            group_id: DEFAULT_GROUP,
+            group_ids: vec![DEFAULT_GROUP],
             models: vec![],
             expires_in_days: None,
             max_concurrency: 1,

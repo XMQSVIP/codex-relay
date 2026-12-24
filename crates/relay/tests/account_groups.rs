@@ -49,7 +49,7 @@ fn key(ops: &Operations, group_id: Uuid) -> ClientAccess {
             denied_models: vec![],
             fast_mode: false,
             name: group_id.to_string(),
-            group_id,
+            group_ids: vec![group_id],
             models: vec![],
             expires_in_days: None,
             max_concurrency: 0,
@@ -299,4 +299,130 @@ async fn groups_share_capacity_and_keep_request_attribution_and_authorization() 
         .unwrap()
         .complete(Ok(()))
         .unwrap();
+}
+
+#[tokio::test]
+async fn key_priority_and_shared_limit_are_rechecked_on_dequeue() {
+    let (_dir, ops, primary, second) = setup();
+    let backup = Uuid::new_v4();
+    ops.register_accounts(&[(backup, "backup".into())]).unwrap();
+    for (id, group_id) in [(primary, DEFAULT_GROUP), (backup, second)] {
+        ops.set_account_groups(
+            id,
+            AccountInput {
+                group_id,
+                max_concurrency: 1,
+                ..input(&ops)
+            },
+            vec![group_id],
+        )
+        .unwrap();
+        ops.set_inference_route(
+            id,
+            revision(&ops),
+            Some(Provider {
+                execution: Default::default(),
+                id: "fixture".into(),
+                model: "m".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                auth: "none".into(),
+                forward_headers: vec![],
+                required_headers: vec![],
+                mcp_servers: vec![],
+            }),
+        )
+        .unwrap();
+    }
+    ops.set_global(revision(&ops), 10).unwrap();
+    let created = ops
+        .create_api_key(
+            serde_json::from_value(
+                json!({"name":"ordered","groupIds":[DEFAULT_GROUP,second],"maxConcurrency":1}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let access = ops.authenticate_api_key(&created.secret).unwrap();
+    let first = ops.acquire_inference(&access, request()).await.unwrap();
+    assert_eq!(first.account_id, Some(primary));
+    let mut waiter = Box::pin(ops.acquire_inference(&access, request()));
+    tokio::select! { _ = &mut waiter => panic!("fallback bypassed shared key limit"), _ = tokio::time::sleep(Duration::from_millis(25)) => {} }
+    assert_eq!(ops.snapshot()["queued"], 1);
+    ops.update_api_key(
+        created.key.id,
+        serde_json::from_value(json!({"revision":1,"maxConcurrency":2})).unwrap(),
+    )
+    .unwrap();
+    let other = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (other.account_id, other.group_id),
+        (Some(backup), Some(second))
+    );
+    first.complete(Ok(())).unwrap();
+    other.complete(Ok(())).unwrap();
+    assert_eq!(
+        ops.acquire_inference(&access, request())
+            .await
+            .unwrap()
+            .account_id,
+        Some(primary)
+    );
+    let stats: StatsQuery =
+        serde_json::from_value(json!({"groupId":second,"kind":"inference"})).unwrap();
+    assert_eq!(ops.statistics(stats).unwrap()["summary"]["succeeded"], 1);
+    ops.save_group(
+        Some(DEFAULT_GROUP),
+        GroupInput {
+            revision: revision(&ops),
+            name: "primary".into(),
+            enabled: true,
+            models: Some(vec!["source".into()]),
+            denied_models: None,
+        },
+    )
+    .unwrap();
+    ops.save_group(
+        Some(second),
+        GroupInput {
+            revision: revision(&ops),
+            name: "backup".into(),
+            enabled: true,
+            models: Some(vec!["m".into()]),
+            denied_models: None,
+        },
+    )
+    .unwrap();
+    let access = ops.authenticate_api_key(&created.secret).unwrap();
+    assert_eq!(ops.inference_models(Some(&access)), ["m", "source"]);
+    assert_eq!(
+        ops.acquire_inference(&access, request())
+            .await
+            .unwrap()
+            .account_id,
+        Some(backup)
+    );
+    let mapped = RoutingRequest {
+        original_model: Some("source".into()),
+        ..request()
+    };
+    assert_eq!(
+        ops.acquire_inference(&access, mapped)
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "MODEL_NOT_ALLOWED"
+    );
+    assert!(
+        ops.check_inference_route(
+            primary,
+            &access,
+            &ops.configured_provider(primary).unwrap(),
+            "m"
+        )
+        .is_err()
+    );
 }

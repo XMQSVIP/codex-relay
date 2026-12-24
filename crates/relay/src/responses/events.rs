@@ -11,6 +11,7 @@ mod images;
 mod message;
 mod reasoning;
 mod search;
+mod usage;
 
 pub(super) struct Output {
     pub(super) model_started_at: Option<u64>,
@@ -25,6 +26,7 @@ pub(super) struct Output {
     native_images: HashMap<String, images::NativeImage>,
     usage: Option<Usage>,
     usage_by_response: HashMap<String, Usage>,
+    client_usage: usage::ClientUsage,
     calls: bool,
     raw_custom_call: bool,
     bytes: usize,
@@ -65,6 +67,7 @@ impl Output {
             native_images: Default::default(),
             usage: None,
             usage_by_response: HashMap::new(),
+            client_usage: usage::ClientUsage::new(r),
             calls: false,
             raw_custom_call: false,
             bytes: 0,
@@ -108,7 +111,12 @@ impl Output {
     pub fn consume(&mut self, e: &Value, r: &Request) -> Result<Vec<Value>> {
         let p = &e["params"];
         let mut out = vec![];
-        match e["method"].as_str().unwrap_or("") {
+        let method = e["method"].as_str().unwrap_or("");
+        match method {
+            "item/started" | "item/completed" if p["item"]["type"] == "contextCompaction" => {
+                self.client_usage.compaction(method, p);
+            }
+            "thread/tokenUsage/updated" => self.client_usage.snapshot(p),
             "turn/completed"
                 if p["turn"]["status"] == "completed" && self.has_pending_native_tools() =>
             {
@@ -166,6 +174,7 @@ impl Output {
                 ) || (kind == "message" && raw["role"] == "assistant")
                 {
                     self.usage_by_response.clear();
+                    self.client_usage.model_step(None);
                 }
                 match kind {
                     "additional_tools" | "configuration_update" => return Ok(out),
@@ -304,7 +313,15 @@ impl Output {
                     self.response_model = Some(model);
                 }
             }
-            "rawResponse/completed" if !p["usage"].is_null() => {
+            "rawResponse/completed" if p["usage"].is_null() => {
+                if !p["responseId"]
+                    .as_str()
+                    .is_some_and(|id| self.usage_by_response.contains_key(id))
+                {
+                    self.client_usage.model_step(None);
+                }
+            }
+            "rawResponse/completed" => {
                 let u = Usage::parse(&p["usage"])?;
                 // Without new model output, repeated completions for one
                 // response must agree and contribute usage only once.
@@ -317,6 +334,7 @@ impl Output {
                     }
                     self.usage_by_response.insert(id.to_owned(), u.clone());
                 }
+                self.client_usage.model_step(Some(&u));
                 if let Some(total) = &mut self.usage {
                     total.accumulate(u)?;
                 } else {
@@ -426,9 +444,9 @@ impl Output {
             "completed"
         });
         self.response["completed_at"] = json!(crate::now_ms() / 1000);
-        if let Some(u) = &self.usage {
-            self.response["usage"] = u.responses();
-        }
+        self.response["usage"] = self
+            .client_usage
+            .response(self.usage.as_ref(), self.incomplete);
         let mut event =
             json!({"type":if self.incomplete {"response.incomplete"}else{"response.completed"}});
         event["response"] = self.response.take();

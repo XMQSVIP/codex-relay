@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -35,10 +34,10 @@ def portable_version(root, binary):
 
 
 def prune_previous_packages(destination, archive, platform):
-    """Keep the new release and remove only recognized outputs for this platform."""
+    """Prune only archives and sidecars. Extracted directories may hold live data."""
     destination = destination.resolve()
     pattern = re.compile(r"CodexRelay-.+-" + re.escape(platform)
-                         + r"-\d{8}T\d{6}(?:\d{6})?Z(?:\.zip(?:\.(?:sha256|validation\.json))?)?")
+                         + r"-\d{8}T\d{6}(?:\d{6})?Z\.zip(?:\.(?:sha256|validation\.json))?")
     current = {archive.name, archive.name + '.sha256', archive.name + '.validation.json'}
     candidates = [path for path in destination.iterdir()
                   if pattern.fullmatch(path.name) and path.name not in current]
@@ -47,7 +46,7 @@ def prune_previous_packages(destination, archive, platform):
         if path.is_symlink() or path.resolve().parent != destination:
             raise RuntimeError(f"Refusing to remove package outside output directory: {path}")
     for path in candidates:
-        # Python/Windows can enumerate a long cache path but fail to unlink it
+        # Python/Windows can enumerate a long archive path but fail to unlink it
         # without the extended-length prefix. Add it only after the safety checks.
         if os.name == 'nt':
             absolute = str(path)
@@ -55,9 +54,7 @@ def prune_previous_packages(destination, archive, platform):
                 absolute = ('\\\\?\\UNC\\' + absolute[2:] if absolute.startswith('\\\\')
                             else '\\\\?\\' + absolute)
             path = Path(absolute)
-        if path.is_dir() and path.name.endswith('Z'):
-            shutil.rmtree(path)
-        elif path.is_file():
+        if path.is_file():
             path.unlink()
 
 

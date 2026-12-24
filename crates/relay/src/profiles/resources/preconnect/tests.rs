@@ -8,6 +8,7 @@ fn fixture() -> (ClientAccess, Provider, Value) {
         key_id: Uuid::new_v4(),
         group_id: Uuid::new_v4(),
         models: vec![],
+        alternatives: vec![],
         group_models: vec![],
         denied_models: vec![],
         fast_mode: false,

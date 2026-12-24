@@ -27,7 +27,7 @@ async fn setup() -> (
             denied_models: vec![],
             fast_mode: false,
             name: "test".into(),
-            group_id: DEFAULT_GROUP,
+            group_ids: vec![DEFAULT_GROUP],
             models: vec!["a".into()],
             expires_in_days: None,
             max_concurrency: 1,

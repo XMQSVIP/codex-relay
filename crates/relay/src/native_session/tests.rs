@@ -44,6 +44,24 @@ async fn rate_limit_settles_both_native_auth_modes_without_waiting_for_client_cl
 }
 
 #[tokio::test]
+async fn account_quota_settles_immediately_but_session_budget_does_not_block_the_account() {
+    check_failed_turn(
+        "chatgpt",
+        "usageLimitExceeded",
+        "UPSTREAM_QUOTA_EXHAUSTED",
+        false,
+    )
+    .await;
+    check_failed_turn(
+        "chatgpt",
+        "sessionBudgetExceeded",
+        "UPSTREAM_SESSION_BUDGET_EXHAUSTED",
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn rejected_turn_keeps_native_session_open_for_explicit_client_close() {
     for auth in ["chatgpt", "native-api-key"] {
         check_failed_turn(auth, "badRequest", "UPSTREAM_REQUEST_REJECTED", true).await;
@@ -129,6 +147,10 @@ async fn check_failed_turn(auth: &str, info: &'static str, code: &str, client_cl
         .unwrap()
         .unwrap();
     assert_eq!(result.error_code.as_deref(), Some(code));
+    assert_eq!(
+        result.error_message,
+        Some(crate::execution::native_failure(&json!({"codexErrorInfo":info})).message)
+    );
     assert_eq!(result.outcome, "failed");
     rpc.close();
     server.abort();

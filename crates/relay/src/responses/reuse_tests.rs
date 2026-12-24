@@ -3,6 +3,7 @@ use crate::responses::ReservationPlan;
 
 fn access() -> ClientAccess {
     ClientAccess {
+        alternatives: vec![],
         group_models: vec![],
         denied_models: vec![],
         fast_mode: false,
@@ -22,6 +23,124 @@ fn request(root_turn: &str) -> Request {
 fn output() -> Value {
     json!({"type":"message","id":"msg_fixture","role":"assistant","status":"completed",
         "phase":"final_answer","content":[{"type":"output_text","text":"answer","annotations":[],"logprobs":[]}]})
+}
+
+#[test]
+fn steered_transcript_requires_the_exact_addition_before_the_reply() {
+    let owner = access();
+    let first = request("root");
+    let extra = super::super::request::normalize_input(json!("added")).unwrap();
+    let session = Session::new(
+        "native".into(),
+        "fixture".into(),
+        &owner,
+        &first,
+        first.input.iter().chain(&extra),
+        &[output()],
+    )
+    .unwrap();
+    let matches = |access: &ClientAccess, history| {
+        let history = super::super::request::normalize_input(history).unwrap();
+        session.continuation(access, &first, &history).unwrap()
+    };
+    let next = json!({"role":"user","content":"next"});
+    let full = json!([first.input[0], extra[0], output(), next]);
+    assert_eq!(matches(&owner, full.clone()), Some(3));
+    assert_eq!(matches(&access(), full), None);
+    for changed in [
+        json!([first.input[0], output(), next]),
+        json!([first.input[0], next, output(), next]),
+        json!([first.input[0], output(), extra[0], next]),
+    ] {
+        assert_eq!(matches(&owner, changed), None);
+    }
+}
+
+#[test]
+fn explicit_compaction_can_only_hint_one_exact_idle_transcript() {
+    if !crate::native_cache::enabled() {
+        return;
+    }
+    let owner = access();
+    let thread = Uuid::new_v4();
+    let parse = |input: Value| {
+        let mut request = Request::parse(json!({"model":"m","input":input,
+            "client_metadata":{"thread_id":"client"},"prompt_cache_key":"client"}))
+        .unwrap();
+        super::super::affinity::apply(&mut request, Default::default());
+        request
+    };
+    let first = parse(json!("first"));
+    let session = Session::new(
+        thread.to_string(),
+        "fixture".into(),
+        &owner,
+        &first,
+        &first.input,
+        &[output()],
+    )
+    .unwrap();
+    let compact = parse(json!([first.input[0],output(),{"type":"compaction_trigger"}]));
+    let lookup = |s: &Session, access: &ClientAccess, r: &Request| {
+        Session::compaction_hint(std::slice::from_ref(s), access, r, &r.input).unwrap()
+    };
+    assert_eq!(lookup(&session, &owner, &compact), Some(thread));
+    let mut endpoint = compact.clone();
+    endpoint.input.pop();
+    endpoint.compact_endpoint = true;
+    assert_eq!(lookup(&session, &owner, &endpoint), Some(thread));
+    assert!(
+        session
+            .continuation(&owner, &compact, &compact.input)
+            .unwrap()
+            .is_none()
+    );
+    let moved = ClientAccess {
+        group_id: Uuid::new_v4(),
+        ..owner.clone()
+    };
+    let other = ClientAccess {
+        key_id: Uuid::new_v4(),
+        ..owner.clone()
+    };
+    for foreign in [&moved, &other] {
+        assert!(lookup(&session, foreign, &compact).is_none());
+    }
+    let mut second = session.clone();
+    second.thread = Uuid::new_v4().to_string();
+    assert!(
+        Session::compaction_hint(&[session.clone(), second], &owner, &compact, &compact.input)
+            .unwrap()
+            .is_none()
+    );
+    for mutate in [
+        (|r: &mut Request| r.model = "other".into()) as fn(&mut Request),
+        |r| r.instructions = Some("new".into()),
+        |r| r.input[0]["content"][0]["text"] = json!("edited"),
+        |r| r.input[1]["id"] = json!("other"),
+        |r| r.routing_cache_key = None,
+        |r| r.client_session = Some([8; 32]),
+        |r| r.reuse_allowed = false,
+        |r| r.scoped_fork = true,
+        |r| r.compact = false,
+    ] {
+        let mut changed = compact.clone();
+        mutate(&mut changed);
+        assert!(lookup(&session, &owner, &changed).is_none());
+    }
+    let mut changed = session.clone();
+    changed.native_checkpoint = Some([9; 32]);
+    assert!(lookup(&changed, &owner, &compact).is_none());
+    changed.native_checkpoint = None;
+    changed.calls.push(crate::responses::continuation::Call {
+        id: "call".into(),
+        rpc_id: "rpc".into(),
+        name: "echo".into(),
+        namespace: None,
+        custom: false,
+        arguments: [0; 32],
+    });
+    assert!(lookup(&changed, &owner, &compact).is_none());
 }
 
 #[test]
@@ -506,6 +625,8 @@ fn equivalent_native_settings_preserve_reuse_without_mutating_request() {
         ("text", json!({"verbosity":null})),
         ("instructions", json!("")),
         ("service_tier", json!("auto")),
+        ("parallel_tool_calls", json!(true)),
+        ("parallel_tool_calls", json!(false)),
     ] {
         let mut body = base.clone();
         body[field] = value;
@@ -565,6 +686,30 @@ fn equivalent_native_settings_preserve_reuse_without_mutating_request() {
             mutable.then_some(2),
             "{field}"
         );
+    }
+}
+
+#[test]
+fn parallelism_still_distinguishes_declared_and_inherited_tools() {
+    let tools = json!([{"type":"function","name":"echo"}]);
+    let catalog = json!({"type":"additional_tools","role":"developer","tools":tools});
+    for body in [
+        json!({"model":"m","input":"first","tools":tools}),
+        json!({"model":"m","input":"first","tools":tools,"tool_choice":"none"}),
+        json!({"model":"m","input":[catalog,{"role":"user","content":"first"}]}),
+    ] {
+        let first = Request::parse(body).unwrap();
+        let mut changed = first.clone();
+        changed.parallel_tool_calls = Some(false);
+        assert_ne!(
+            thread_settings(&first).unwrap(),
+            thread_settings(&changed).unwrap()
+        );
+        assert_ne!(
+            pending_settings(&first).unwrap(),
+            pending_settings(&changed).unwrap()
+        );
+        assert_ne!(settings(&first).unwrap(), settings(&changed).unwrap());
     }
 }
 

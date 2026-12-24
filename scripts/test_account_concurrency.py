@@ -21,6 +21,8 @@ import urllib.error
 import urllib.request
 import uuid
 
+from relay_fixture import disable_automatic_probes
+
 ROOT = Path(__file__).resolve().parent.parent
 GROUP = "00000000-0000-0000-0000-000000000000"
 
@@ -38,6 +40,7 @@ def main():
     parser.add_argument("--mapped-media-only", action="store_true", help="verify native model aliases, media capabilities and key permissions")
     parser.add_argument("--video-read-only", action="store_true", help="exercise client video_read through the installed app-server")
     parser.add_argument("--affinity-only", action="store_true", help="check two native accounts and per-frame thread isolation")
+    parser.add_argument("--device-metadata-only", action="store_true", help="check installation and session isolation across keys and restarts")
     parser.add_argument("--thread-reclamation-only", action="store_true")
     parser.add_argument("--explicit-compact-only", action="store_true")
     parser.add_argument("--compaction-only", action="store_true", help="check native auto-compaction and retained thread/tool ownership")
@@ -52,9 +55,10 @@ def main():
     args = parser.parse_args()
     binary = args.binary.resolve()
     assert binary.is_file()
-    installation = ROOT / ".cache/launch-config.json"
+    cache = Path(os.environ.get("BRIDGE_NATIVE_TEST_CACHE", ROOT / ".cache"))
+    installation = cache / "launch-config.json"
     assert installation.is_file()
-    work = ROOT / ".cache" / ("account-concurrency-native-" + uuid.uuid4().hex)
+    work = cache / ("account-concurrency-native-" + uuid.uuid4().hex)
     work.mkdir()
     executable = work / binary.name
     # POSIX needs the executable mode as well as bytes in the isolated fixture.
@@ -82,7 +86,12 @@ def main():
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            assert self.headers.get("Authorization") == "Bearer SYNTHETIC_CONCURRENCY_ONLY"
+            if args.device_metadata_only and self.path == "/api/codex/statsig/bootstrap":
+                # The synthetic ChatGPT login also triggers native feature discovery.
+                self.send_response(204)
+                self.end_headers()
+                return
+            assert self.headers.get("Authorization") == "Bearer " + expected_token
             if args.thread_reclamation_only:
                 from test_native_thread_reclamation import respond
                 return respond(self, body, tool_wire, lock)
@@ -107,6 +116,9 @@ def main():
             assert set(markers) <= allowed, f"another conversation's history leaked: {set(markers) - allowed}"
             with lock:
                 calls.append(marker)
+                if args.device_metadata_only:
+                    from test_native_device_metadata import capture
+                    tool_wire.append(capture(self.headers, body))
                 if args.affinity_only or args.turn_settings_only or args.mixed_models_only or args.group_continuation_only or marker.startswith("concurrency-tool-") or marker == "concurrency-desktop":
                     tool_wire.append({"marker": marker, "body": body, "session": self.headers.get("session-id") or self.headers.get("session_id")})
                 started = arrived.setdefault(marker, threading.Event())
@@ -172,19 +184,31 @@ def main():
     fixture = ThreadingHTTPServer(("127.0.0.1", 0), Model)
     threading.Thread(target=fixture.serve_forever, daemon=True).start()
     model_port = fixture.server_port
+    expected_token = "SYNTHETIC_CONCURRENCY_ONLY"
+    login_config = ''
+    auth_config = 'env_key="SYNTHETIC_RELAY_KEY"\n'
+    if args.device_metadata_only:
+        from test_codex_client_startup import synthetic_login
+        login = synthetic_login()
+        (home / "auth.json").write_bytes(login)
+        expected_token = json.loads(login)["tokens"]["access_token"]
+        login_config = (f'chatgpt_base_url="http://127.0.0.1:{model_port}"\n'
+                        'cli_auth_credentials_store="file"\nanalytics.enabled=false\n')
+        auth_config = 'requires_openai_auth=true\nsupports_websockets=false\nrequest_max_retries=0\nstream_max_retries=0\n'
     (home / "config.toml").write_text(
-        f'model="gpt-6.1-sol"\nmodel_provider="synthetic"\n'
+        login_config + 'model="gpt-6.1-sol"\nmodel_provider="synthetic"\n'
         + (f'model_auto_compact_token_limit=1000\nmodel_auto_compact_token_limit_scope="total"\n'
            f'model_post_turn_compact_threshold_percent={0 if args.compaction_position == "before" else 100}\n'
            if args.compaction_only else '')
         + ('model_reasoning_effort="medium"\nservice_tier="priority"\n' if args.desktop_case == "settings_reset" else '') +
         ('model_reasoning_effort="low"\nmodel_reasoning_summary="concise"\nmodel_supports_reasoning_summaries=true\n' if args.turn_settings_only else '') +
         f'[model_providers.synthetic]\nname="Synthetic"\nbase_url="http://127.0.0.1:{model_port}/v1"\n'
-        'wire_api="responses"\nenv_key="SYNTHETIC_RELAY_KEY"\n'
+        'wire_api="responses"\n' + auth_config
         + ('capabilities.remote_compaction="v2"\nrequest_max_retries=0\nstream_max_retries=0\n'
            if args.compaction_only else '') +
         ('capabilities.reasoning_summaries=true\n' if args.turn_settings_only else '') +
-        '[features]\nenable_request_compression=false\n', encoding="utf-8")
+        '[features]\nenable_request_compression=false\n'
+        + ('remote_models=false\nsecret_auth_storage=false\n' if args.device_metadata_only else ''), encoding="utf-8")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -240,6 +264,7 @@ def main():
                 break
             except (OSError, urllib.error.URLError):
                 time.sleep(.1)
+        disable_automatic_probes(request("/api/operations"), request)
         account = request("/api/accounts", {"name": "parallel-native", "nativeConfig": True})
         account_id = account["id"]
         ops = request("/api/operations")
@@ -253,6 +278,11 @@ def main():
                 "groupIds": [GROUP], "maxConcurrency": 2})
         a = request("/api/api-keys", {"name": "user-a", "groupId": GROUP})["secret"]
         b = request("/api/api-keys", {"name": "user-b", "groupId": GROUP})["secret"]
+        if args.device_metadata_only:
+            from test_native_device_metadata import check
+            report["device_metadata"] = check(work, base, account_id, a, b, request, unblock, tool_wire)
+            print(json.dumps(report))
+            return
         if args.upgrade_only:
             from test_native_upgrade import check
             report["upgrade"] = check(work, launcher, request, wait, infer, seen, unblock, pool, a, calls, tool_wire)

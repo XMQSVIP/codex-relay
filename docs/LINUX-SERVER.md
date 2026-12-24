@@ -20,10 +20,9 @@ sudo dnf install -y procps-ng unzip ca-certificates
 
 ## 下载和首次启动
 
-从 [GitHub Actions](https://github.com/XMQSVIP/codex-relay/actions/workflows/portable.yml) 下载对应 Linux 架构的构建产物，或从 [Releases](https://github.com/XMQSVIP/codex-relay/releases) 下载 ZIP 和同名 `.sha256`。Actions 下载若包含外层归档，先解开外层。
+从 [GitHub Actions](https://github.com/XMQSVIP/codex-relay/actions/workflows/portable.yml) 下载对应 Linux 架构的构建产物，或从 [Releases](https://github.com/XMQSVIP/codex-relay/releases) 下载对应架构的 ZIP。Actions 下载若包含外层归档，先解开外层。
 
 ```sh
-sha256sum -c CodexRelay-版本-linux-x64-时间.zip.sha256
 unzip CodexRelay-版本-linux-x64-时间.zip
 cd CodexRelay-版本-linux-x64-时间
 chmod +x codex-relay start-linux.sh
@@ -47,14 +46,15 @@ ssh -N -L 4317:127.0.0.1:4317 用户@服务器地址
 
 使用 ChatGPT/OAuth 或本机配置账户时，可在「系统设置 → 环境与诊断 → 原生运行环境」选择「托管安装」：
 
-- 启动后检查官方稳定版，此后每天检查一次；检查失败一小时后重试。只有点击「安装并启用 Codex」或「下载并启用新版」才下载，不自动升级。
-- 页面显示对应架构的官方 npm 下载链接并支持复制。下载源为 `registry.npmjs.org/@openai/codex`，下载后校验官方 SHA-512、解压结构、架构、实际版本和隔离 `app-server` 初始化。
+- 启动后检查官方稳定版，此后每天检查一次；检查失败一小时后重试。首次安装需点击「安装并启用 Codex」。默认手动升级，点击「下载并启用新版」即可。开启「自动升级」后，后台检查发现更高的稳定版时会自动下载、校验并在空闲时启用。仅在使用托管版时生效，手动检查只查询版本。
+- 优先从 GitHub Releases 查询最新稳定版。GitHub 接口不可用时改查官方 npm。优先下载官方 GitHub Releases 中当前架构的单文件压缩包并校验 SHA-256。下载源不可用时改用同版本的官方 npm 平台包并校验 SHA-512，校验失败立即停止。页面按系统和架构显示 GitHub 单文件压缩包或备用 npm 平台包的下载链接。安装只提取后端可执行文件，并校验架构、实际版本和隔离启动协议。
 - 更新检查和下载沿用服务进程的自动代理配置：Linux 使用 `HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY` 和 `NO_PROXY` 环境变量；没有代理时直连，代理失败不回退直连。账户自定义代理只属于该账户，不影响下载。
-- 所有版本保存在账户数据目录的同级 `native-codex/versions/` 中，当前选择仍保存在 `.cache/launch-config.json`。更新失败不会覆盖当前版本；下载过程可取消。
-- 任意已安装旧版本均可重新校验并启用，也可手动删除。正在处理请求、维护或等待工具回调时不能切换；安装好的版本会保留，空闲后点击启用。已启用账户会按进程池规则启动新版本，已有进程不会被下载操作中断。
-- 当前启用版本与仍被账户进程使用的版本禁止删除。先切换版本并停止仍使用旧版的账户实例，再删除旧版。程序不会自动清理旧版本。
+- 托管版本保存在账户数据目录的同级 `native-codex/versions/` 中，当前选择仍保存在 `.cache/launch-config.json`。更新失败不会覆盖当前版本；下载过程可取消。
+- 更新源版本较低时升级按钮停用。托管程序缺失或摘要不符时，在已安装版本中点击「修复」可重新下载同一版本。请先停止使用该版本的账户实例，并等原生账户空闲。需要有效的版本记录，修复不会修改当前选择和回退记录。
+- 点击上一版的“启用”即可重新校验并回退。自动升级会跳过刚退掉的版本，仍可手动切回。手动启用、升级或回退会在校验通过后中断原生请求、待处理的工具回调和进行中的登录。旧实例全部退出后才启用所选版本。自动升级只等原生账户的请求、登录、维护和工具回调结束，再停止旧实例并切换。API Key 直连请求不影响升级。等待期间可点击“取消操作”，再手动启用已下载的版本。
+- 切换成功后只保留当前版和上一次实际启用的托管版本，更早的版本自动清理。仍被进程使用的版本等到空闲后再清理。升级失败或取消时不清理原有版本。仍可手动删除未启用且未被进程使用的版本。
 
-已有二进制时选择「独立模式」，填写服务器上的 Codex 绝对路径即可校验并直接使用，不会触发下载安装。也可手动下载链接中的压缩包，解压后指定其中 `vendor/<架构>/bin/codex`（部分版本为 `codex/codex`）。命令行配置在运行目录中、以服务运行用户执行：
+已有二进制时选择「独立模式」，填写服务器上的 Codex 绝对路径即可校验并直接使用，不会触发下载安装。也可手动下载。GitHub 的 `.zst` 文件解压后就是可执行文件，需授予执行权限。npm 的 `.tgz` 包解压后使用 `vendor/<架构>/bin/codex`（部分版本为 `codex/codex`）。命令行配置在运行目录中、以服务运行用户执行：
 
 ```sh
 ./codex-relay prepare --codex-path /绝对路径/codex
@@ -115,7 +115,7 @@ sh ./打包便携版.sh
 
 ARM64 设置 `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc`。入口按本机架构打包，不能在 x64 上直接生成 ARM64 包。还可运行 `pnpm package:linux`，两者均转发参数至 `scripts/package_linux.py`；例如 `sh ./打包便携版.sh --skip-build` 复用已完成的前端及对应 musl release 构建，`--help` 查看参数。
 
-打包器依次构建前端、通过内存检查入口构建 Rust release、检查静态 ELF 并执行解压启动验证；仅验证通过后才在 `dist/` 生成 `CodexRelay-版本-linux-x64或arm64-时间.zip` 和 `.zip.sha256`。包中包含程序、前端、`start-linux.sh`、systemd 模板、默认配置和使用说明，不包含运行数据或登录凭据。解压验证覆盖含空格路径、无 Node 环境启动、管理鉴权、页面资源、重复实例拒绝、SIGTERM 和同目录重启。
+打包器依次构建前端、通过内存检查入口构建 Rust release、检查静态 ELF 并执行解压启动验证；仅验证通过后才在 `dist/` 生成 `CodexRelay-版本-linux-x64或arm64-时间.zip`。包中包含程序、前端、`start-linux.sh`、systemd 模板、默认配置和使用说明，不包含运行数据或登录凭据。解压验证覆盖含空格路径、无 Node 环境启动、管理鉴权、页面资源、重复实例拒绝、SIGTERM 和同目录重启。
 
 定向检查：
 

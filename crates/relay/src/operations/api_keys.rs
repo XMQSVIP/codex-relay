@@ -1,6 +1,8 @@
 use super::{Operations, storage, valid_name};
 use crate::error::{Error, Result};
 use crate::provider::valid_model_id;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -9,21 +11,75 @@ use uuid::Uuid;
 mod transfer;
 pub use transfer::{ApiKeyBackup, ApiKeyImport, ApiKeyImportResult};
 
-const PREFIX: &str = "cr_live_";
+const PREFIX: &str = "cr_";
+const LEGACY_PREFIX: &str = "cr_live_";
+const KEY_BYTES: usize = 32;
 const DAY: u64 = 86_400_000;
 // Permanent keys use a sentinel in storage and null in the public API.
 const NEVER_EXPIRES: u64 = i64::MAX as u64;
-const COLUMNS: &str = "id,name,prefix,group_id,models,state,created_at,expires_at,last_authenticated_at,revision,max_concurrency,fast_mode";
+// Older rows store only the head and ellipsis. Complete their preview in SQLite
+// without returning the credential to callers of the scoped list.
+const COLUMNS: &str = "id,name,
+    CASE WHEN substr(prefix,-1)='…' THEN prefix || substr(secret,-4) ELSE prefix END AS prefix,
+    group_id,models,state,created_at,expires_at,last_authenticated_at,revision,max_concurrency,fast_mode,
+    (SELECT json_group_array(group_id ORDER BY priority) FROM api_key_fallbacks WHERE key_id=api_keys.id)";
+
+fn validate_groups(groups: &[super::Group], ids: &[Uuid], retained: &[Uuid]) -> Result<()> {
+    if ids.is_empty()
+        || ids.len() > groups.len()
+        || ids.iter().enumerate().any(|(i, id)| {
+            ids[..i].contains(id)
+                || !groups
+                    .iter()
+                    .any(|g| g.id == *id && (g.enabled || retained.contains(id)))
+        })
+    {
+        return Err(Error::new(
+            "INVALID_INPUT",
+            "请至少选择一个分组，不可重复或添加已暂停的分组。",
+        ));
+    }
+    Ok(())
+}
+
+fn write_fallbacks(
+    tx: &rusqlite::Transaction<'_>,
+    key: Uuid,
+    ids: &[Uuid],
+) -> rusqlite::Result<()> {
+    let key = key.to_string();
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO api_key_fallbacks(key_id,priority,group_id) VALUES(?1,?2,?3)",
+    )?;
+    for (i, group) in ids.iter().enumerate().skip(1) {
+        insert.execute(params![key, i as i64, group.to_string()])?;
+    }
+    Ok(())
+}
+
+fn group_list<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<Uuid>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Groups {
+        One(Uuid),
+        Many(Vec<Uuid>),
+    }
+    Ok(match Groups::deserialize(d)? {
+        Groups::One(id) => vec![id],
+        Groups::Many(ids) => ids,
+    })
+}
 
 pub(super) fn references_group(db: &Connection, id: Uuid) -> Result<bool> {
-    db.query_row("SELECT EXISTS(SELECT 1 FROM api_keys WHERE group_id=?1 AND state!='revoked' AND expires_at>?2)",
+    db.query_row("SELECT EXISTS(SELECT 1 FROM api_keys WHERE (group_id=?1 OR id IN (SELECT key_id FROM api_key_fallbacks WHERE group_id=?1)) AND state!='revoked' AND expires_at>?2)",
         params![id.to_string(), crate::now_ms() as i64], |r| r.get(0)).map_err(storage)
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApiKeyCreate {
     pub name: String,
-    pub group_id: Uuid,
+    #[serde(alias = "groupId", deserialize_with = "group_list")]
+    pub group_ids: Vec<Uuid>,
     #[serde(default)]
     pub models: Vec<String>,
     #[serde(default)]
@@ -54,6 +110,7 @@ pub struct ApiKeyUpdate {
     pub state: Option<String>,
     pub name: Option<String>,
     pub group_id: Option<Uuid>,
+    pub group_ids: Option<Vec<Uuid>>,
     pub models: Option<Vec<String>>,
     pub denied_models: Option<Vec<String>>,
     pub max_concurrency: Option<u32>,
@@ -68,6 +125,7 @@ pub struct ApiKeyView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secret: Option<String>,
     pub group_id: Uuid,
+    pub group_ids: Vec<Uuid>,
     pub models: Vec<String>,
     pub denied_models: Vec<String>,
     pub state: String,
@@ -90,6 +148,8 @@ pub struct ClientAccess {
     pub group_id: Uuid,
     pub models: Vec<String>,
     pub group_models: Vec<String>,
+    /// Enabled fallback policies in priority order. Empty on a dispatched scope.
+    pub alternatives: Vec<ClientAccess>,
     pub denied_models: Vec<String>,
     pub fast_mode: bool,
 }
@@ -106,7 +166,29 @@ impl ClientAccess {
         false
     }
 
+    pub(crate) fn scopes(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(self.alternatives.iter())
+    }
+    pub(crate) fn scope(&self, group: Uuid) -> &Self {
+        self.scopes()
+            .find(|s| s.group_id == group)
+            .expect("admitted group is authorized")
+    }
+    pub(crate) fn narrow(mut self, group: Uuid) -> Self {
+        if self.group_id == group {
+            self.alternatives.clear();
+            self
+        } else {
+            self.alternatives
+                .into_iter()
+                .find(|s| s.group_id == group)
+                .expect("admitted group is authorized")
+        }
+    }
     pub fn allows(&self, model: &str) -> bool {
+        self.scopes().any(|s| s.allows_here(model))
+    }
+    pub(crate) fn allows_here(&self, model: &str) -> bool {
         // Keep the allowlists separate. An empty intersection must deny everything.
         (self.models.is_empty() || self.models.iter().any(|id| id == model))
             && (self.group_models.is_empty() || self.group_models.iter().any(|id| id == model))
@@ -149,12 +231,18 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<ApiKeyView> {
                 denied_models,
             } => (models, denied_models),
         };
+    let group_id = Uuid::parse_str(&row.get::<_, String>(3)?).map_err(|_| invalid(3))?;
+    let mut group_ids = vec![group_id];
+    group_ids.extend(
+        serde_json::from_str::<Vec<Uuid>>(&row.get::<_, String>(12)?).map_err(|_| invalid(12))?,
+    );
     Ok(ApiKeyView {
         id: Uuid::parse_str(&row.get::<_, String>(0)?).map_err(|_| invalid(0))?,
         name: row.get(1)?,
         prefix: row.get(2)?,
         secret: None,
-        group_id: Uuid::parse_str(&row.get::<_, String>(3)?).map_err(|_| invalid(3))?,
+        group_id,
+        group_ids,
         models,
         denied_models,
         state: if state != "revoked" && expires_at <= crate::now_ms() {
@@ -177,12 +265,41 @@ fn invalid_key() -> Error {
     Error::new("INVALID_API_KEY", "API Key 无效、已暂停、已过期或已撤销。")
 }
 
+fn generate_secret() -> Result<String> {
+    let mut bytes = [0; KEY_BYTES];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| Error::new("KEY_GENERATION_FAILED", "无法生成安全密钥。"))?;
+    Ok(format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes)))
+}
+
 fn valid_secret(secret: &str) -> bool {
-    secret.len() == PREFIX.len() + 64
-        && secret.starts_with(PREFIX)
-        && secret[PREFIX.len()..]
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    // Length distinguishes a legacy key from a new payload starting with "live_".
+    if secret.len() == LEGACY_PREFIX.len() + 64 {
+        return secret.strip_prefix(LEGACY_PREFIX).is_some_and(|value| {
+            value
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        });
+    }
+    secret.strip_prefix(PREFIX).is_some_and(|value| {
+        value.len() == 43
+            && URL_SAFE_NO_PAD.decode_slice(value, &mut [0; KEY_BYTES]) == Ok(KEY_BYTES)
+    })
+}
+
+// Only called for generated or validated ASCII credentials.
+fn key_preview(secret: &str) -> String {
+    let head = if secret.len() == LEGACY_PREFIX.len() + 64 {
+        LEGACY_PREFIX
+    } else {
+        PREFIX
+    };
+    format!(
+        "{}…{}",
+        &secret[..head.len() + 8],
+        &secret[secret.len() - 4..]
+    )
 }
 fn valid_model_list(models: &[String]) -> bool {
     models.len() <= 32 && models.iter().all(|model| valid_model_id(model))
@@ -200,17 +317,21 @@ pub(super) fn normalize_models(mut models: Vec<String>) -> Result<Vec<String>> {
 }
 pub(super) fn validate_access(inner: &super::Inner, access: &ClientAccess) -> Result<ApiKeyView> {
     let key = active_key(inner, access.key_id)?;
-    let group = enabled_group(inner, key.group_id)?;
-    if key.group_id != access.group_id
-        || key.models != access.models
-        || group.models != access.group_models
-        || !key
-            .denied_models
-            .iter()
-            .chain(&group.denied_models)
-            .eq(&access.denied_models)
-    {
-        return Err(invalid_key());
+    let mut authorized = key.group_ids.iter();
+    for scope in access.scopes() {
+        let group = enabled_group(inner, scope.group_id)?;
+        if scope.key_id != key.id
+            || !authorized.any(|id| *id == scope.group_id)
+            || key.models != scope.models
+            || group.models != scope.group_models
+            || !key
+                .denied_models
+                .iter()
+                .chain(&group.denied_models)
+                .eq(&scope.denied_models)
+        {
+            return Err(invalid_key());
+        }
     }
     Ok(key)
 }
@@ -240,17 +361,29 @@ fn enabled_group(inner: &super::Inner, id: Uuid) -> Result<&super::settings::Gro
         .ok_or_else(|| Error::new("API_KEY_GROUP_DISABLED", "授权分组不可用。"))
 }
 fn access_for(inner: &super::Inner, key: ApiKeyView) -> Result<ClientAccess> {
-    let group = enabled_group(inner, key.group_id)?;
-    let mut denied_models = key.denied_models;
-    denied_models.extend_from_slice(&group.denied_models);
-    Ok(ClientAccess {
-        key_id: key.id,
-        group_id: key.group_id,
-        models: key.models,
-        group_models: group.models.clone(),
-        denied_models,
-        fast_mode: key.fast_mode,
-    })
+    let mut scopes = key
+        .group_ids
+        .iter()
+        .filter_map(|id| enabled_group(inner, *id).ok())
+        .map(|group| ClientAccess {
+            key_id: key.id,
+            group_id: group.id,
+            models: key.models.clone(),
+            group_models: group.models.clone(),
+            alternatives: vec![],
+            denied_models: key
+                .denied_models
+                .iter()
+                .chain(&group.denied_models)
+                .cloned()
+                .collect(),
+            fast_mode: key.fast_mode,
+        });
+    let mut access = scopes
+        .next()
+        .ok_or_else(|| Error::new("API_KEY_GROUP_DISABLED", "授权分组不可用。"))?;
+    access.alternatives = scopes.collect();
+    Ok(access)
 }
 // Only parked turns use a fresh authorization snapshot. Queued and running
 // requests must still reject changes to the access under which they were admitted.
@@ -276,14 +409,7 @@ impl Operations {
         let models = normalize_models(input.models)?;
         let denied_models = normalize_models(input.denied_models)?;
         let mut inner = self.inner.lock().unwrap();
-        if !inner
-            .settings
-            .groups
-            .iter()
-            .any(|g| g.id == input.group_id && g.enabled)
-        {
-            return Err(Error::new("INVALID_INPUT", "请选择一个存在且启用的分组。"));
-        }
+        validate_groups(&inner.settings.groups, &input.group_ids, &[])?;
         let count: i64 = inner
             .db
             .query_row("SELECT COUNT(*) FROM api_keys", [], |r| r.get(0))
@@ -294,13 +420,14 @@ impl Operations {
                 "实验版本最多保留 1000 条 API Key 记录。",
             ));
         }
-        let secret = format!("{PREFIX}{}", crate::secret());
+        let secret = generate_secret()?;
         let key = ApiKeyView {
             id: Uuid::new_v4(),
             name: input.name.trim().into(),
-            prefix: format!("{}…", &secret[..PREFIX.len() + 8]),
+            prefix: key_preview(&secret),
             secret: None,
-            group_id: input.group_id,
+            group_id: input.group_ids[0],
+            group_ids: input.group_ids,
             models,
             denied_models,
             state: "active".into(),
@@ -314,8 +441,14 @@ impl Operations {
             fast_mode: input.fast_mode,
         };
         let hash = Sha256::digest(secret.as_bytes());
-        let saved = inner.db.execute("INSERT INTO api_keys(id,name,prefix,secret_hash,group_id,models,state,created_at,expires_at,revision,max_concurrency,secret,fast_mode) VALUES(?1,?2,?3,?4,?5,?6,'active',?7,?8,1,?9,?10,?11)",
-            params![key.id.to_string(), key.name, key.prefix, hash.as_slice(), key.group_id.to_string(), encode_models(&key.models, &key.denied_models)?, key.created_at as i64, key.expires_at.unwrap_or(NEVER_EXPIRES) as i64, key.max_concurrency, secret, key.fast_mode]);
+        let encoded = encode_models(&key.models, &key.denied_models)?;
+        let saved = (|| {
+            let tx = inner.db.transaction()?;
+            tx.execute("INSERT INTO api_keys(id,name,prefix,secret_hash,group_id,models,state,created_at,expires_at,revision,max_concurrency,secret,fast_mode) VALUES(?1,?2,?3,?4,?5,?6,'active',?7,?8,1,?9,?10,?11)",
+            params![key.id.to_string(), key.name, key.prefix, hash.as_slice(), key.group_id.to_string(), encoded, key.created_at as i64, key.expires_at.unwrap_or(NEVER_EXPIRES) as i64, key.max_concurrency, secret, key.fast_mode])?;
+            write_fallbacks(&tx, key.id, &key.group_ids)?;
+            tx.commit()
+        })();
         if let Err(error) = saved {
             inner.storage_healthy = false;
             return Err(storage(error));
@@ -325,7 +458,7 @@ impl Operations {
     pub(crate) fn group_key_secret(&self, group: Uuid, key: Uuid, revision: u64) -> Result<String> {
         let inner = self.inner.lock().unwrap();
         inner.db.query_row(
-            "SELECT secret FROM api_keys WHERE id=?1 AND group_id=?2 AND revision=?3 AND state!='revoked'",
+            "SELECT secret FROM api_keys WHERE id=?1 AND (group_id=?2 OR id IN (SELECT key_id FROM api_key_fallbacks WHERE group_id=?2)) AND revision=?3 AND state!='revoked'",
             params![key.to_string(), group.to_string(), revision as i64], |row| row.get(0)
         ).optional().map_err(storage)?.ok_or_else(|| Error::new("CONFIG_CONFLICT","密钥已移出、已删除或已更新，请刷新后重试。"))
     }
@@ -335,9 +468,9 @@ impl Operations {
         if !inner.settings.groups.iter().any(|g| g.id == id) {
             return Err(Error::new("NOT_FOUND", "分组不存在。"));
         }
-        // This view never reads the secret column.
+        // Return only the masked preview, never the full credential.
         let mut statement = inner.db.prepare(&format!(
-            "SELECT {COLUMNS} FROM api_keys WHERE group_id=?1 AND state!='revoked' ORDER BY created_at DESC,id DESC"
+            "SELECT {COLUMNS} FROM api_keys WHERE (group_id=?1 OR id IN (SELECT key_id FROM api_key_fallbacks WHERE group_id=?1)) AND state!='revoked' ORDER BY created_at DESC,id DESC"
         )).map_err(storage)?;
         statement
             .query_map([id.to_string()], decode)
@@ -362,7 +495,7 @@ impl Operations {
         statement
             .query_map([], |row| {
                 let mut key = decode(row)?;
-                key.secret = Some(row.get::<_, String>(12)?);
+                key.secret = Some(row.get::<_, String>(13)?);
                 Ok(key)
             })
             .map_err(storage)?
@@ -389,6 +522,7 @@ impl Operations {
         let denied_models = input.denied_models.map(normalize_models).transpose()?;
         let settings_changed = input.name.is_some()
             || input.group_id.is_some()
+            || input.group_ids.is_some()
             || models.is_some()
             || denied_models.is_some()
             || input.max_concurrency.is_some()
@@ -426,16 +560,19 @@ impl Operations {
                 "已失效的密钥不能编辑或重新启用，请创建新密钥。",
             ));
         }
-        let group_id = input.group_id.unwrap_or(key.group_id);
-        if group_id != key.group_id
-            && !inner
-                .settings
-                .groups
-                .iter()
-                .any(|g| g.id == group_id && g.enabled)
-        {
-            return Err(Error::new("INVALID_INPUT", "请选择存在且启用的分组。"));
+        let group_ids = match (input.group_ids, input.group_id) {
+            (Some(_), Some(_)) => {
+                return Err(Error::new("INVALID_INPUT", "请只提供一种分组授权方式。"));
+            }
+            (Some(ids), None) => ids,
+            (None, Some(id)) => vec![id],
+            (None, None) => key.group_ids.clone(),
+        };
+        let groups_changed = group_ids != key.group_ids;
+        if groups_changed {
+            validate_groups(&inner.settings.groups, &group_ids, &key.group_ids)?;
         }
+        let group_id = group_ids[0];
         let name = input
             .name
             .map(|name| name.trim().to_owned())
@@ -447,7 +584,7 @@ impl Operations {
         let fast_mode = input.fast_mode.unwrap_or(key.fast_mode);
         if key.state == state
             && key.name == name
-            && key.group_id == group_id
+            && !groups_changed
             && key.models == models
             && key.denied_models == denied_models
             && key.max_concurrency == max_concurrency
@@ -456,20 +593,39 @@ impl Operations {
             return Ok(key);
         }
         // Commit policy changes together without writing the credential or its hash.
-        if let Err(error) = inner.db.execute(
-            "UPDATE api_keys SET name=?1,state=?2,group_id=?3,max_concurrency=?4,
+        let encoded = encode_models(&models, &denied_models)?;
+        let saved = (|| {
+            let tx = inner.db.transaction()?;
+            tx.execute(
+                "UPDATE api_keys SET name=?1,state=?2,group_id=?3,max_concurrency=?4,
              fast_mode=?5,models=?6,revision=revision+1 WHERE id=?7 AND revision=?8",
-            params![
-                name,
-                state,
-                group_id.to_string(),
-                max_concurrency,
-                fast_mode,
-                encode_models(&models, &denied_models)?,
-                id.to_string(),
-                input.revision as i64
-            ],
-        ) {
+                params![
+                    name,
+                    state,
+                    group_id.to_string(),
+                    max_concurrency,
+                    fast_mode,
+                    encoded,
+                    id.to_string(),
+                    input.revision as i64
+                ],
+            )?;
+            if groups_changed {
+                tx.execute(
+                    "DELETE FROM api_key_fallbacks WHERE key_id=?1",
+                    [id.to_string()],
+                )?;
+                write_fallbacks(&tx, id, &group_ids)?;
+                // Reordering grants must not orphan existing responses on retained groups.
+                tx.execute(
+                    "DELETE FROM response_affinities WHERE owner=?1 AND group_id!=?2
+                     AND group_id NOT IN (SELECT group_id FROM api_key_fallbacks WHERE key_id=?1)",
+                    params![id.to_string(), group_id.to_string()],
+                )?;
+            }
+            tx.commit()
+        })();
+        if let Err(error) = saved {
             inner.storage_healthy = false;
             inner.changed.notify_waiters();
             return Err(storage(error));
@@ -480,6 +636,7 @@ impl Operations {
         key.name = name;
         key.state = state;
         key.group_id = group_id;
+        key.group_ids = group_ids;
         key.models = models;
         key.denied_models = denied_models;
         key.max_concurrency = max_concurrency;
@@ -489,50 +646,14 @@ impl Operations {
         Ok(key)
     }
     pub fn set_api_key_group(&self, id: Uuid, input: ApiKeyGroup) -> Result<ApiKeyView> {
-        let mut inner = self.inner.lock().unwrap();
-        let mut key = inner
-            .db
-            .query_row(
-                &format!("SELECT {COLUMNS} FROM api_keys WHERE id=?1"),
-                [id.to_string()],
-                decode,
-            )
-            .optional()
-            .map_err(storage)?
-            .ok_or_else(|| Error::new("NOT_FOUND", "API Key 不存在。"))?;
-        if key.revision != input.revision || !["active", "paused"].contains(&key.state.as_str()) {
-            return Err(Error::new(
-                "CONFIG_CONFLICT",
-                "密钥已变化、过期或撤销，请刷新后重试。",
-            ));
-        }
-        if !inner
-            .settings
-            .groups
-            .iter()
-            .any(|g| g.id == input.group_id && g.enabled)
-        {
-            return Err(Error::new("INVALID_INPUT", "请选择存在且启用的分组。"));
-        }
-        if key.group_id == input.group_id {
-            return Ok(key);
-        }
-        if let Err(error) = inner.db.execute(
-            "UPDATE api_keys SET group_id=?1,revision=revision+1 WHERE id=?2 AND revision=?3",
-            params![
-                input.group_id.to_string(),
-                id.to_string(),
-                input.revision as i64
-            ],
-        ) {
-            inner.storage_healthy = false;
-            inner.changed.notify_waiters();
-            return Err(storage(error));
-        }
-        key.group_id = input.group_id;
-        key.revision += 1;
-        inner.changed.notify_waiters();
-        Ok(key)
+        self.update_api_key(
+            id,
+            ApiKeyUpdate {
+                revision: input.revision,
+                group_id: Some(input.group_id),
+                ..Default::default()
+            },
+        )
     }
     pub fn delete_api_key(&self, id: Uuid, revision: u64) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
@@ -653,6 +774,7 @@ mod fast_mode_tests {
     #[test]
     fn forced_fast_tier_overrides_only_the_top_level_and_reaches_native_turns() {
         let mut access = ClientAccess {
+            alternatives: vec![],
             group_models: vec![],
             denied_models: vec![],
             key_id: Uuid::nil(),

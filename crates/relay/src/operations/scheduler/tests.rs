@@ -45,7 +45,7 @@ pub(super) fn setup() -> (tempfile::TempDir, Arc<Operations>, ClientAccess) {
             denied_models: vec![],
             fast_mode: false,
             name: "client".into(),
-            group_id: DEFAULT_GROUP,
+            group_ids: vec![DEFAULT_GROUP],
             models: vec![],
             expires_in_days: None,
             max_concurrency: 0,
@@ -97,7 +97,7 @@ pub(super) fn selected(
         true,
         Some(access),
         Some(request),
-        false,
+        crate::operations::admission::Slot::Shared,
     )
     .unwrap();
     assert!(selection.rejection.is_none());
@@ -382,7 +382,7 @@ async fn affinity_is_scoped_expiring_and_preserves_the_available_home() {
             denied_models: vec![],
             fast_mode: false,
             name: "other".into(),
-            group_id: DEFAULT_GROUP,
+            group_ids: vec![DEFAULT_GROUP],
             models: vec![],
             expires_in_days: None,
             max_concurrency: 0,

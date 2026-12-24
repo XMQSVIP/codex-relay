@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Check, Copy, LoaderCircle, Monitor, Terminal, X } from 'lucide-react';
 import type { ClientKey, ClientKeys, KeyOperations } from './api';
+import { useKeyResource } from './useApiKeyList';
 import { clientEndpoints } from './clientEndpoints';
 import {
   buildCodexConfig,
@@ -15,21 +16,46 @@ import { useToast } from './Toast';
 import { ModelCatalogDownload } from './ModelCatalogDownload';
 import './key-usage.css';
 
-export function KeyUsage({
+type UsageProps = {
+  token: string;
+  value: ClientKey | undefined;
+  data: ClientKeys;
+  allowPublicAccess: boolean;
+  close: () => void;
+};
+
+export function KeyUsage(props: UsageProps) {
+  const { data, loadError } = useKeyResource<{ operations: KeyOperations }>(
+    props.token,
+    '/overview?view=keys',
+    0,
+    4000,
+  );
+  const notify = useToast();
+  const { close } = props;
+  useEffect(() => {
+    if (loadError) {
+      close();
+      notify(loadError, 'error');
+    }
+  }, [loadError, close, notify]);
+  return data ? (
+    <UsageDialog {...props} operations={data.operations} />
+  ) : (
+    <span role="status" className="visually-hidden">
+      正在读取接入配置…
+    </span>
+  );
+}
+
+function UsageDialog({
   token,
   value,
   data,
   operations,
   allowPublicAccess,
   close,
-}: {
-  token: string;
-  value: ClientKey | undefined;
-  data: ClientKeys;
-  operations: KeyOperations;
-  allowPublicAccess: boolean;
-  close: () => void;
-}) {
+}: UsageProps & { operations: KeyOperations }) {
   const id = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   const addressField = useRef<HTMLSelectElement>(null);

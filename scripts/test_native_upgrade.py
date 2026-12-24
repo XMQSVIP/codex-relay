@@ -43,20 +43,13 @@ def check(work, launcher, request, wait, infer, seen, unblock, pool, key, calls,
     wait(lambda: seen("concurrency-A"))
     original = {c["pid"] for c in clients()}
     _, new = replace(work, target, 2)
-    # A normal file scan is 30 minutes apart. Use the console's standalone
-    # path check while the old host still owns both turns.
-    job_id = request("/api/jobs", {
-        "kind": "prepare", "paths": {"appServerExecutable": str(work / "codex")},
-    })["id"]
-
-    def prepared():
-        job = next(j for j in overview()["jobs"] if j["id"] == job_id)
-        assert job["state"] != "failed", job.get("error")
-        return job["state"] == "completed"
-
-    wait(prepared)
-    wait(lambda: overview()["installation"]["appServerSha256"] == new)
+    # One inspection must wake the monitor and use the verified replacement
+    # while the old host still owns both turns. No manual prepare or retry.
+    preview = request("/api/local-connection/inspect", {})
+    assert preview["inferenceDispatched"] is False
     updated = overview()
+    assert updated["installation"]["appServerSha256"] == new
+    assert updated["installation"]["appServerExecutable"] == str(work / "codex")
     assert updated["installationCheckedAt"] > initial["installationCheckedAt"]
     assert updated["installationError"] is None and updated["installation"]["manuallyConfigured"]
     assert updated["installation"]["appServerVersion"] == initial["installation"]["appServerVersion"]

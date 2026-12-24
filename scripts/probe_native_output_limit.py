@@ -14,7 +14,8 @@ import threading
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
-INSTALL = json.loads((ROOT / '.cache/launch-config.json').read_text(encoding='utf-8'))
+CACHE = Path(os.environ.get('BRIDGE_NATIVE_TEST_CACHE', ROOT / '.cache'))
+INSTALL = json.loads((CACHE / 'launch-config.json').read_bytes())
 SEEN = []
 
 

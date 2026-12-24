@@ -51,7 +51,7 @@ impl Fixture {
                 denied_models: vec![],
                 fast_mode: false,
                 name: "rate-limit".into(),
-                group_id: DEFAULT_GROUP,
+                group_ids: vec![DEFAULT_GROUP],
                 models: vec![],
                 expires_in_days: None,
                 max_concurrency: 0,
@@ -322,7 +322,7 @@ async fn stale_results_cannot_cool_a_changed_route_and_local_rejections_do_not_c
         "QUEUE_FULL",
         "REQUEST_CANCELLED",
         "INVALID_INPUT",
-        "UPSTREAM_QUOTA_EXHAUSTED",
+        "UPSTREAM_SESSION_BUDGET_EXHAUSTED",
     ] {
         let error = f
             .acquire(f.a)
@@ -331,6 +331,7 @@ async fn stale_results_cannot_cool_a_changed_route_and_local_rejections_do_not_c
             .unwrap_err();
         assert_eq!(error.code, code);
         assert_eq!(f.health()["state"], "available");
+        assert_eq!(f.ops.quota(f.a).unwrap()["blocked"], false);
     }
     f.acquire(f.a)
         .await
@@ -341,6 +342,80 @@ async fn stale_results_cannot_cool_a_changed_route_and_local_rejections_do_not_c
         "cooling",
         "preparation errors also settle through the cooldown path"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn exhausted_turn_blocks_before_dispatch_and_late_success_cannot_clear_it() {
+    let f = Fixture::new(Execution::Native, "native-chatgpt:fixture");
+    let first = f.acquire(f.a).await;
+    let second = f.acquire(f.a).await;
+    let late = f.acquire(f.a).await;
+    let signal = f.ops.quota_refresh_signal();
+    let error = crate::execution::native_failure(&json!({"codexErrorInfo":"usageLimitExceeded"}));
+    first
+        .finish_execution(&ExecutionOutcome::failed(error.clone()), None)
+        .unwrap();
+    assert_eq!(f.ops.quota(f.a).unwrap()["blocked"], true);
+    assert_eq!(f.ops.quota(f.b).unwrap()["blocked"], false);
+    assert_eq!(
+        f.health()["state"],
+        "available",
+        "quota blocking is separate from 429 cooldown"
+    );
+    assert_eq!(f.ops.snapshot()["active"], 2);
+    tokio::time::timeout(Duration::from_secs(1), signal.notified())
+        .await
+        .unwrap();
+    second.complete::<()>(Err(error)).unwrap_err();
+    late.complete(Ok(())).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), signal.notified())
+            .await
+            .is_err()
+    );
+    assert_eq!(f.ops.requested_quota_refreshes(), vec![f.a]);
+    let next = f.ops.acquire_inference(&f.access, request()).await.unwrap();
+    assert_eq!(next.account_id, Some(f.b));
+    next.complete(Ok(())).unwrap();
+    // A bound request cannot move to B or bypass the block. Dropping its wait releases the queue entry.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), f.acquire(f.a))
+            .await
+            .is_err()
+    );
+    assert_eq!(f.ops.snapshot()["active"], 0);
+    assert_eq!(f.ops.snapshot()["queued"], 0);
+    assert_eq!(
+        f.ops.statistics(Default::default()).unwrap()["summary"]["total"],
+        5
+    );
+}
+
+#[tokio::test]
+async fn exhaustion_ignores_stale_routes_and_non_chatgpt_credentials() {
+    for (execution, auth) in [
+        (Execution::ApiKey, "api-key"),
+        (Execution::Native, "native-api-key"),
+        (Execution::Native, "chatgpt"),
+    ] {
+        let f = Fixture::new(execution, auth);
+        let lease = f.acquire(f.a).await;
+        if auth == "chatgpt" {
+            f.ops
+                .inner
+                .lock()
+                .unwrap()
+                .active
+                .get_mut(&lease.request_id())
+                .unwrap()
+                .stale_proxy = true;
+        }
+        lease
+            .complete::<()>(Err(Error::new("UPSTREAM_QUOTA_EXHAUSTED", "fixture")))
+            .unwrap_err();
+        assert_eq!(f.ops.quota(f.a).unwrap()["blocked"], false);
+        assert!(f.ops.requested_quota_refreshes().is_empty());
+    }
 }
 
 #[test]

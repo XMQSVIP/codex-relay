@@ -5,11 +5,30 @@ use crate::{
     backend::Backend,
     error::{Error, Result},
     installation,
+    operations::NativeChange,
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+struct NativePause<'a>(&'a Profiles);
+
+impl Drop for NativePause<'_> {
+    fn drop(&mut self) {
+        self.0.inference.lock().unwrap().direct_during_switch = None;
+    }
+}
+
+impl super::InferenceRegistry {
+    fn has_native_work(&self, direct: &HashSet<Uuid>) -> bool {
+        self.active
+            .keys()
+            .chain(self.retained.keys())
+            .any(|id| !direct.contains(id))
+    }
+}
 
 impl Profiles {
     pub(crate) fn native_path_in_use(&self, directory: &std::path::Path) -> bool {
@@ -22,14 +41,82 @@ impl Profiles {
             .any(|backend| backend.executable.starts_with(directory))
     }
 
-    /// Used only for the short synchronous installation publication/removal step.
-    /// Pending client tool callbacks retain a registration even after HTTP completes.
-    pub(crate) fn with_no_inference<T>(&self, apply: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(crate) async fn direct_accounts(&self) -> Arc<HashSet<Uuid>> {
+        Arc::new(
+            self.records
+                .lock()
+                .await
+                .iter()
+                .filter(|p| p.source == "api-key")
+                .map(|p| p.id)
+                // The desktop debugger owns no managed account worker either.
+                .chain(std::iter::once(crate::operations::DESKTOP_ACCOUNT))
+                .collect(),
+        )
+    }
+
+    /// Close registration before cancelling. An already admitted request must
+    /// not register late or park another callback during the switch.
+    pub(crate) fn pause_native(
+        &self,
+        policy: NativeChange,
+        direct: Arc<HashSet<Uuid>>,
+    ) -> Result<impl Drop + '_> {
+        let mut registry = self.inference.lock().unwrap();
+        if registry.direct_during_switch.is_some()
+            || (policy == NativeChange::WhenIdle
+                && (registry.has_native_work(&direct) || self.has_active_login()))
+        {
+            return Err(Error::new("BUSY", "账户仍有请求、登录或工具回调在进行。"));
+        }
+        registry.direct_during_switch = Some(direct.clone());
+        if policy == NativeChange::Force {
+            for (id, requests) in registry.active.iter().chain(&registry.retained) {
+                if !direct.contains(id) {
+                    for cancel in requests.values() {
+                        cancel.cancel();
+                    }
+                }
+            }
+        }
+        Ok(NativePause(self))
+    }
+
+    // Admission and account setup are paused by the caller. The existing stop
+    // path awaits the last activity lease and confirms process-tree exit.
+    pub(crate) async fn stop_native_workers(&self, direct: &HashSet<Uuid>) -> Result<()> {
+        use futures_util::StreamExt;
+        self.catalog_refresh.shutdown().await;
+        let ids: Vec<_> = self
+            .slots
+            .lock()
+            .await
+            .keys()
+            .copied()
+            .filter(|id| !direct.contains(id))
+            .collect();
+        let mut stops = futures_util::stream::iter(ids)
+            .map(|id| self.stop(id))
+            .buffer_unordered(4);
+        let mut failure = None;
+        while let Some(result) = stops.next().await {
+            if let Err(error) = result {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    pub(crate) fn with_no_native_inference<T>(
+        &self,
+        direct: &HashSet<Uuid>,
+        apply: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         let registry = self.inference.lock().unwrap();
-        if !registry.active.is_empty() || !registry.retained.is_empty() {
+        if registry.direct_during_switch.is_some() || registry.has_native_work(direct) {
             return Err(Error::new(
                 "BUSY",
-                "仍有请求或工具回调在进行，版本已保留，请完成后再启用或删除。",
+                "仍有请求或工具回调在进行，请完成后再修复或删除版本。",
             ));
         }
         apply()
@@ -147,6 +234,10 @@ impl Profiles {
             .clone())
     }
     pub async fn start(&self, id: uuid::Uuid) -> Result<()> {
+        self.start_if_needed(id).await.map(|_| ())
+    }
+    // Report whether this call actually started an instance while holding its slot.
+    pub(crate) async fn start_if_needed(&self, id: uuid::Uuid) -> Result<bool> {
         if self.is_api_key(id).await? {
             return Err(Error::new(
                 "INVALID_INPUT",
@@ -161,7 +252,7 @@ impl Profiles {
                 && backend.alive().await
                 && backend.installation.same_runtime(&installation)
             {
-                return Ok(());
+                return Ok(false);
             }
             if backend.response_activity.try_write().is_err() {
                 return Err(Error::new(
@@ -196,7 +287,7 @@ impl Profiles {
         let backend = Arc::new(backend);
         self.track_client(id, &backend);
         *worker = Some(backend);
-        Ok(())
+        Ok(true)
     }
     pub async fn stop(&self, id: uuid::Uuid) -> Result<()> {
         self.cancel_active_login(id).await;
@@ -374,7 +465,12 @@ impl Profiles {
         retained: bool,
     ) -> Result<InferenceRegistration> {
         let mut registry = self.inference.lock().unwrap();
-        if registry.stopping.contains(&id) {
+        if registry.stopping.contains(&id)
+            || registry
+                .direct_during_switch
+                .as_ref()
+                .is_some_and(|direct| !direct.contains(&id))
+        {
             return Err(Error::new("BUSY", "账户实例正在停止。"));
         }
         let request = uuid::Uuid::new_v4();
@@ -396,6 +492,23 @@ impl Profiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    impl Profiles {
+        pub(crate) async fn test_native_host(
+            &self,
+            id: Uuid,
+            install: &installation::Installation,
+        ) -> Arc<Backend> {
+            let mut host = Backend::test_backend();
+            host.installation = install.clone();
+            host.executable = install.app_server_executable.clone();
+            let host = Arc::new(host);
+            self.track_client(id, &host);
+            *self.slot(id).await.unwrap().lock().await = Some(host.clone());
+            host
+        }
+    }
 
     #[cfg(any(unix, windows))]
     #[tokio::test]
@@ -501,27 +614,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runtime_changes_wait_for_active_and_retained_registrations() {
+    async fn forced_switch_cancels_native_registrations_and_preserves_direct_upstreams() {
         let dir = tempfile::tempdir().unwrap();
         let profiles = Profiles::open(dir.path().join("accounts")).await.unwrap();
         let id = profiles.create("runtime change").await.unwrap().id;
-        let active = profiles
-            .register_inference(id, CancellationToken::new())
-            .unwrap();
-        let retained = profiles
-            .register_retained(id, CancellationToken::new())
-            .unwrap();
-        assert_eq!(
-            profiles.with_no_inference(|| Ok(())).unwrap_err().code,
-            "BUSY"
+        let api = profiles
+            .create_with_source("direct", "api-key")
+            .await
+            .unwrap()
+            .id;
+        let direct = profiles.direct_accounts().await;
+        let cancel = CancellationToken::new();
+        let tool = CancellationToken::new();
+        let untouched = CancellationToken::new();
+        let active = profiles.register_inference(id, cancel.clone()).unwrap();
+        let retained = profiles.register_retained(id, tool.clone()).unwrap();
+        let api_request = profiles.register_inference(api, untouched.clone()).unwrap();
+        // Even a stopped API Key account may have an empty primary slot.
+        profiles.slot(api).await.unwrap();
+        assert!(
+            profiles
+                .pause_native(NativeChange::WhenIdle, direct.clone())
+                .is_err()
         );
-        drop(active);
-        assert_eq!(
-            profiles.with_no_inference(|| Ok(())).unwrap_err().code,
-            "BUSY"
+        assert!(!cancel.is_cancelled() && !tool.is_cancelled());
+        let pause = profiles
+            .pause_native(NativeChange::Force, direct.clone())
+            .unwrap();
+        assert!(cancel.is_cancelled() && tool.is_cancelled());
+        assert!(
+            profiles
+                .register_inference(id, CancellationToken::new())
+                .is_err()
+        );
+        assert!(
+            profiles
+                .register_retained(id, CancellationToken::new())
+                .is_err()
+        );
+        assert!(
+            profiles
+                .register_inference(api, CancellationToken::new())
+                .is_ok()
+        );
+        profiles.stop_native_workers(&direct).await.unwrap();
+        assert!(!untouched.is_cancelled());
+        drop((active, pause));
+        assert!(
+            profiles
+                .with_no_native_inference(&direct, || Ok(()))
+                .is_err()
+        );
+        assert!(
+            profiles
+                .pause_native(NativeChange::WhenIdle, direct.clone())
+                .is_err()
         );
         drop(retained);
-        profiles.with_no_inference(|| Ok(())).unwrap();
+        let _direct_callback = profiles.register_retained(api, untouched.clone()).unwrap();
+        profiles
+            .with_no_native_inference(&direct, || Ok(()))
+            .unwrap();
+        assert!(
+            profiles
+                .pause_native(NativeChange::WhenIdle, direct)
+                .is_ok()
+        );
+        assert!(!untouched.is_cancelled());
+        drop(api_request);
     }
 
     #[tokio::test]

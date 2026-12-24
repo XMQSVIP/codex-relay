@@ -92,8 +92,14 @@ impl Profiles {
             None
         };
         // Same startup identity as a normal text Responses request.
-        let key = warm::digest(&json!({"installation":installation,"proxy":proxy,
-            "images":false,"model":(!crate::native_cache::enabled()).then_some(&provider.model),"oauth":oauth,"location":location}))?;
+        let key = warm::response_key(
+            &installation,
+            &proxy,
+            false,
+            &provider.model,
+            oauth,
+            location.as_ref(),
+        )?;
         let (slot, mut worker) = self
             .shared_response_slot(
                 id,

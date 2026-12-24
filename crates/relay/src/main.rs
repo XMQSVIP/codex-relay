@@ -15,6 +15,8 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    #[command(hide = true)]
+    ModelTraceWorker,
     Serve {
         #[arg(long)]
         port: Option<u16>,
@@ -66,6 +68,7 @@ async fn main() {
 
 async fn run(cli: Cli) -> Result<()> {
     let value = match cli.command {
+        Action::ModelTraceWorker => return codex_relay::run_model_trace_worker(),
         Action::Serve {
             port,
             print_port,

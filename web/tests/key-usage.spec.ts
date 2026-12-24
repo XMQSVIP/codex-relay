@@ -74,7 +74,7 @@ test('relay-only startup defaults on, can be disabled and resets independently o
 
 test('model defaults respect key scope, enabled groups and account routes', () => {
   const operations = keyOperations(overview().operations);
-  const key = { groupId, models: ['allowed-first', 'test-model'], deniedModels: [] as string[] };
+  const key = { groupIds:[groupId], models: ['allowed-first', 'test-model'], deniedModels: [] as string[] };
   expect(keyModelChoices(key, operations)).toEqual({ audioModels: [], choices: ['allowed-first', 'test-model'], preferred: 'test-model' });
   key.models = ['test-model', 'gpt-6.1-sol'];
   expect(keyModelChoices(key, operations).preferred).toBe('gpt-6.1-sol');
@@ -89,7 +89,7 @@ test('model defaults respect key scope, enabled groups and account routes', () =
   key.deniedModels = ['blocked'];
   expect(keyModelChoices(key, operations).audioModels).toEqual(['gpt-6.3-astra']);
   operations.groups[0].enabled = false;
-  expect(keyModelChoices(key, operations)).toEqual({ audioModels: [], choices: ['gpt-6.1-sol'], preferred: 'gpt-6.1-sol' });
+  expect(keyModelChoices(key, operations)).toEqual({ audioModels: [], choices: [], preferred: '' });
 });
 
 test('audio suggestions resolve only one mapping regardless of rule order', async ({ page }) => {
@@ -192,7 +192,7 @@ for (const allowPublicAccess of [false, true]) {
     const options = await guide.locator('option').allTextContents();
     const preferred = await guide.inputValue();
     expect(preferred).toBe(allowPublicAccess ? gateway : local);
-    await page.getByRole('link', { name: 'API 密钥', exact: true }).click();
+    await page.getByRole('link', { name: '返回密钥列表', exact: true }).click();
     await useKey(page).click();
     const address = usage(page).getByLabel('接入地址', { exact: true });
     await expect(address).toHaveValue(preferred);
@@ -240,9 +240,26 @@ for (const width of [390, 1440]) {
     await expect(toggle).toBeChecked();
     await expect(useKey(page)).toBeEnabled();
     expect(state.writes.at(-1)?.body).toMatchObject({ state: 'active', revision: 2 });
-    await expect(page.locator('.key-table-secret code')).toHaveText(state.keys[0].secret!);
+    await expect(page.locator('.key-table-secret code')).toHaveText(state.keys[0].prefix);
   });
 }
+
+test('key list only renders masked previews but copies full current and legacy credentials', async ({ page }) => {
+  await clipboard(page);
+  const state = await mockConsole(page);
+  const key = state.keys[0];
+  key.secret = 'cr_' + 'a'.repeat(39) + 'xYz0';
+  key.prefix = 'cr_aaaaaaaa…xYz0';
+  state.keys.push({ ...key, id: 'old-key', name: '旧客户端', secret: 'cr_live_' + 'b'.repeat(60) + 'abcd', prefix: 'cr_live_bbbbbbbb…abcd' });
+  await page.goto('/?view=keys');
+  for (const item of state.keys) {
+    const row = page.locator('.key-table tbody tr').filter({ hasText: item.name });
+    await expect(row.locator('.key-table-secret code')).toHaveText(item.prefix);
+    expect(await row.innerHTML()).not.toContain(item.secret!);
+    await row.getByRole('button', { name: '复制' + item.name + '完整密钥' }).click();
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(item.secret);
+  }
+});
 
 test('pending key switch stays disabled and preserves its state on failure', async ({ page }) => {
   const state = await mockConsole(page);

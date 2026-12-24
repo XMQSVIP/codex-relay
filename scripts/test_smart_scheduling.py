@@ -19,6 +19,8 @@ import time
 import urllib.request
 import uuid
 
+from relay_fixture import disable_automatic_probes
+
 ROOT = Path(__file__).resolve().parent.parent
 GROUP = "00000000-0000-0000-0000-000000000000"
 
@@ -130,6 +132,7 @@ def main():
                 break
             except OSError:
                 time.sleep(.1)
+        disable_automatic_probes(request("/api/operations"), request)
         for name in ["scheduler-a", "scheduler-b"]:
             account = request("/api/accounts", {"name": name, "nativeConfig": True})["id"]
             accounts.append(account)

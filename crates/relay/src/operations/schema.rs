@@ -23,6 +23,23 @@ pub(super) fn initialize_debug_storage(db: &Connection) -> Result<()> {
 }
 
 pub(super) fn initialize(db: &Connection) -> Result<()> {
+    initialize_core(db)?;
+    db.execute_batch(include_str!("api_keys/schema.sql"))
+        .map_err(storage)?;
+    db.prepare("SELECT key_id,priority,group_id FROM api_key_fallbacks LIMIT 0")
+        .map_err(|_| unsupported())?;
+    db.execute_batch(include_str!("model_trace/schema.sql"))
+        .map_err(storage)?;
+    db.prepare("SELECT id,payload,digest FROM model_trace_bundle LIMIT 0")
+        .map_err(|_| unsupported())?;
+    db.prepare("SELECT id,checked_at,available,error FROM model_trace_update LIMIT 0")
+        .map_err(|_| unsupported())?;
+    db.prepare("SELECT account_id,document FROM account_model_trace LIMIT 0")
+        .map_err(|_| unsupported())?;
+    Ok(())
+}
+
+fn initialize_core(db: &Connection) -> Result<()> {
     let version: u32 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(storage)?;

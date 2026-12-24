@@ -3,6 +3,7 @@ import { X } from 'lucide-react';
 import { api, type CreatedClientKey, type KeyOperations } from './api';
 import { useToast } from './Toast';
 import { validKeyConcurrency } from './KeyEditor';
+import { KeyGroups } from './KeyGroups';
 import { KeyFastMode } from './KeyFastMode';
 import { KeyModels, useModelLists } from './KeyModels';
 
@@ -10,6 +11,7 @@ import { KeyModels, useModelLists } from './KeyModels';
 export function CreateKeyDialog({
   token,
   groups,
+  initialGroup,
   createDialog,
   nameInput,
   busy,
@@ -21,6 +23,7 @@ export function CreateKeyDialog({
 }: {
   token: string;
   groups: KeyOperations['groups'];
+  initialGroup?: string;
   createDialog: RefObject<HTMLDialogElement | null>;
   nameInput: RefObject<HTMLInputElement | null>;
   busy: boolean;
@@ -32,15 +35,15 @@ export function CreateKeyDialog({
 }) {
   const notify = useToast();
   const [name, setName] = useState('');
-  const [group, setGroup] = useState(() => new URLSearchParams(location.search).get('group') ?? '');
+  const [selection, setSelection] = useState<string[]>();
   const draft = useModelLists();
   const [maxConcurrency, setMaxConcurrency] = useState(0);
   const [fastMode, setFastMode] = useState(false);
   const availableGroups = groups.filter((item) => item.enabled);
-  const selectedGroup = group || availableGroups[0]?.id || '';
+  const groupIds = selection ?? [initialGroup || availableGroups[0]?.id || ''];
   const valid =
     name.trim().length > 0 &&
-    availableGroups.some((item) => item.id === selectedGroup) &&
+    groupIds.every((id) => availableGroups.some((item) => item.id === id)) &&
     draft.valid &&
     validKeyConcurrency(maxConcurrency);
   const create = async () => {
@@ -49,7 +52,7 @@ export function CreateKeyDialog({
     try {
       const result = await api<CreatedClientKey>(token, '/api-keys', {
         name: name.trim(),
-        groupId: selectedGroup,
+        groupIds,
         ...draft.values,
         maxConcurrency,
         fastMode,
@@ -58,7 +61,7 @@ export function CreateKeyDialog({
       onCreated(result);
       setName('');
       draft.clear();
-      setGroup('');
+      setSelection(undefined);
       setMaxConcurrency(0);
       setFastMode(false);
     } catch (cause) {
@@ -121,25 +124,6 @@ export function CreateKeyDialog({
               />
             </div>
             <div className="key-edit-field">
-              <label htmlFor="key-group">授权分组</label>
-              <select
-                id="key-group"
-                value={selectedGroup}
-                onChange={(e) => setGroup(e.target.value)}
-                disabled={busy || !availableGroups.length}
-              >
-                {!availableGroups.length ? (
-                  <option value="">请先启用一个分组</option>
-                ) : (
-                  availableGroups.map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.name}
-                    </option>
-                  ))
-                )}
-              </select>
-            </div>
-            <div className="key-edit-field">
               <label htmlFor="key-concurrency">调用方并发上限</label>
               <input
                 id="key-concurrency"
@@ -160,10 +144,11 @@ export function CreateKeyDialog({
               256。超限后进入有界等待队列，实际并发仍受服务和实例容量限制。
             </p>
           </div>
+          <KeyGroups groups={groups} ids={groupIds} change={setSelection} disabled={busy} />
           <KeyModels
             id="key-models"
             draft={draft}
-            group={groups.find((item) => item.id === selectedGroup)}
+            groups={groups.filter((g) => groupIds.includes(g.id))}
             disabled={busy}
           />
           <KeyFastMode value={fastMode} disabled={busy} onChange={setFastMode} />

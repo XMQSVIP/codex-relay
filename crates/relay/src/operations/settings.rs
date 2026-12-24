@@ -1,6 +1,8 @@
 //! Shared policy types, global settings and the revisioned commit boundary.
 //! Child modules keep each mutation inside its original Inner lock.
 mod accounts;
+mod connection;
+pub(crate) use connection::ConnectionInput;
 mod groups;
 mod snapshot;
 #[cfg(test)]
@@ -13,6 +15,12 @@ use serde::{Deserialize, Serialize};
 pub(crate) use snapshot::ConsoleView;
 use uuid::Uuid;
 
+fn default_trace_auto_update() -> bool {
+    true
+}
+fn default_trace_skip_degraded() -> bool {
+    false
+}
 fn default_queue_limit() -> u32 {
     64
 }
@@ -152,6 +160,12 @@ pub struct Settings {
     )]
     pub request_body_limit_mib: u32,
     pub retention_days: u32,
+    #[serde(default, deserialize_with = "super::model_trace::Schedule::stored")]
+    pub(crate) model_trace: super::model_trace::Schedule,
+    #[serde(default = "default_trace_auto_update")]
+    pub(crate) model_trace_auto_update: bool,
+    #[serde(default = "default_trace_skip_degraded")]
+    pub(crate) model_trace_skip_degraded: bool,
     // Set only while an already committed deletion is being reclaimed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) pending_history_cutoff: Option<i64>,
@@ -176,6 +190,9 @@ impl Default for Settings {
             native_affinity_wait_seconds: default_native_affinity_wait_seconds(),
             request_body_limit_mib: default_request_body_limit_mib(),
             retention_days: default_retention_days(),
+            model_trace: Default::default(),
+            model_trace_auto_update: default_trace_auto_update(),
+            model_trace_skip_degraded: default_trace_skip_degraded(),
             pending_history_cutoff: None,
             model_mappings: vec![],
             groups: vec![Group {
@@ -242,13 +259,24 @@ impl Operations {
             ));
         }
         next.revision = revision + 1;
+        let removed_traces = inner.runtime.model_trace.removed(&inner.settings, &next);
         let removed_subscriptions = super::subscription::removed_routes(inner, &next);
         let tx = inner.db.transaction().map_err(storage)?;
+        if next.retention_days != inner.settings.retention_days {
+            super::retention::stage_retention(&tx, &mut next)?;
+        }
         tx.execute(
             "UPDATE settings SET document=?1 WHERE id=1",
             [serde_json::to_string(&next)?],
         )
         .map_err(storage)?;
+        for id in &removed_traces {
+            tx.execute(
+                "DELETE FROM account_model_trace WHERE account_id=?1",
+                [id.to_string()],
+            )
+            .map_err(storage)?;
+        }
         for id in &removed_subscriptions {
             tx.execute(
                 "DELETE FROM account_subscriptions WHERE account_id=?1",
@@ -296,6 +324,10 @@ impl Operations {
             .retain(|id, _| next.accounts.iter().any(|a| a.id == *id && !a.deleting));
         super::rate_limit::invalidate(inner, &next);
         super::isolation::invalidate(inner, &next);
+        inner
+            .runtime
+            .model_trace
+            .invalidate(&inner.settings, &next, removed_traces);
         inner.runtime.scheduling.invalidate(&inner.settings, &next);
         for id in removed_subscriptions {
             inner.runtime.subscriptions.remove(&id);
@@ -306,70 +338,54 @@ impl Operations {
     }
 
     pub fn set_global(&self, revision: u64, limit: u32) -> Result<()> {
-        if !valid_limit(limit) {
-            return Err(Error::new("INVALID_INPUT", "并发上限应为 1–256。"));
-        }
-        let mut inner = self.inner.lock().unwrap();
-        let mut next = inner.settings.clone();
-        next.global_limit = limit;
-        next.global_limit_auto = false;
-        Self::save(&mut inner, next, revision)
+        self.set_connection(ConnectionInput {
+            revision,
+            global_limit_auto: Some(false),
+            global_limit: Some(limit),
+            ..Default::default()
+        })
     }
     pub fn set_global_auto(&self, revision: u64) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
-        let mut next = inner.settings.clone();
-        next.global_limit_auto = true;
-        Self::save(&mut inner, next, revision)
+        self.set_connection(ConnectionInput {
+            revision,
+            global_limit_auto: Some(true),
+            ..Default::default()
+        })
     }
 
     pub fn set_queue(&self, revision: u64, limit: u32, timeout_seconds: u32) -> Result<()> {
-        if !(1..=4096).contains(&limit) || !(1..=300).contains(&timeout_seconds) {
-            return Err(Error::new(
-                "INVALID_INPUT",
-                "队列长度应为 1–4096，等待超时应为 1–300 秒。",
-            ));
-        }
-        let mut inner = self.inner.lock().unwrap();
-        let mut next = inner.settings.clone();
-        next.queue_limit = limit;
-        next.queue_timeout_seconds = timeout_seconds;
-        Self::save(&mut inner, next, revision)
+        self.set_connection(ConnectionInput {
+            revision,
+            queue_limit: Some(limit),
+            queue_timeout_seconds: Some(timeout_seconds),
+            ..Default::default()
+        })
     }
     pub fn set_model_mappings(&self, revision: u64, rules: Vec<ModelMapping>) -> Result<()> {
-        validate_mappings(&rules)?;
-        let mut inner = self.inner.lock().unwrap();
-        let mut next = inner.settings.clone();
-        next.model_mappings = rules;
-        Self::save(&mut inner, next, revision)
+        self.set_connection(ConnectionInput {
+            revision,
+            model_mappings: Some(rules),
+            ..Default::default()
+        })
     }
     pub(crate) fn request_body_limit_mib(&self) -> u32 {
         self.inner.lock().unwrap().settings.request_body_limit_mib
     }
 
     pub fn set_request_body_limit(&self, revision: u64, mib: u32) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
-        let mut next = inner.settings.clone();
-        next.request_body_limit_mib = mib;
-        Self::save(&mut inner, next, revision)
+        self.set_connection(ConnectionInput {
+            revision,
+            request_body_limit_mib: Some(mib),
+            ..Default::default()
+        })
     }
 
     pub fn set_native_affinity(&self, revision: u64, hours: u32, wait_seconds: u32) -> Result<()> {
-        if !(1..=720).contains(&hours) {
-            return Err(Error::new(
-                "INVALID_INPUT",
-                "账户亲和时间应为 1–720 个整数小时。",
-            ));
-        }
-        if wait_seconds > 300 {
-            return Err(Error::new(
-                "INVALID_INPUT",
-                "账户亲和等待时间应为 0–300 个整数秒。",
-            ));
-        }
-        let mut inner = self.inner.lock().unwrap();
-        let mut next = inner.settings.clone();
-        next.native_affinity_ttl_hours = hours;
-        next.native_affinity_wait_seconds = wait_seconds;
-        Self::save(&mut inner, next, revision)
+        self.set_connection(ConnectionInput {
+            revision,
+            native_affinity_ttl_hours: Some(hours),
+            native_affinity_wait_seconds: Some(wait_seconds),
+            ..Default::default()
+        })
     }
 }

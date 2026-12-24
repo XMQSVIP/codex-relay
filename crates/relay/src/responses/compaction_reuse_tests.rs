@@ -110,6 +110,7 @@ async fn roundtrip(mode: &'static str, count: usize) {
         panic!("native stream closed before completion");
     });
     let owner = ClientAccess {
+        alternatives: vec![],
         group_models: vec![],
         denied_models: vec![],
         fast_mode: false,
@@ -138,7 +139,7 @@ async fn roundtrip(mode: &'static str, count: usize) {
                 cancel.clone(),
                 None,
                 Some(Reuse {
-                    default_summary: None,
+                    defaults: Default::default(),
                     access: &owner,
                     session: &mut session,
                     continuation: None,

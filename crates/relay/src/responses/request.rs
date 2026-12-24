@@ -481,6 +481,9 @@ impl Request {
         Ok(features)
     }
     pub fn apply_thread(&self, params: &mut Value) {
+        self.apply_thread_for_model(params, false);
+    }
+    pub(super) fn apply_thread_for_model(&self, params: &mut Value, use_responses_lite: bool) {
         if self.isolated_tools() {
             params["isolatedDynamicTools"] = json!(true);
         }
@@ -511,7 +514,7 @@ impl Request {
                  Tool calls may be used when needed; the final answer must be a JSON object.",
             );
         }
-        super::tool_policy::instructions(self, &mut instructions);
+        super::tool_policy::instructions(self, &mut instructions, use_responses_lite);
         params["developerInstructions"] = json!(instructions);
     }
     pub fn json_object(&self) -> bool {
@@ -962,6 +965,30 @@ mod tests {
         assert!(validate_history(&[call, bad]).is_err());
         assert!(validate_history(&[note]).is_err());
     }
+    #[test]
+    fn native_turn_excludes_client_device_ids_without_dropping_custom_tags() {
+        let turn = json!({
+            "installation_id":"client", "installationId":"client", "X-Codex-Installation-Id":"client",
+            "device_id":"client", "deviceId":"client", "device-id":"client", "X-Device-ID":"client",
+            "x-codex-device-id":"client", "oai-device-id":"client", " DEVICE_ID ":"client",
+            "session_id":"local", "thread_id":"local", "turn_id":"local", "window_id":"local",
+            "x-codex-window-id":"local", "root_turn_id":"root", "custom_tag":"ok",
+            "device_type":"desktop", "non_string":123
+        });
+        let request = Request::parse(json!({
+            "model":"m", "input":"hi", "client_metadata":{
+                "x-codex-installation-id":"client", "x-codex-turn-metadata":turn.to_string()
+            }
+        }))
+        .unwrap();
+        let mut params = json!({});
+        request.apply_turn(&mut params);
+        assert_eq!(
+            params["responsesapiClientMetadata"],
+            json!({"root_turn_id":"root", "custom_tag":"ok", "device_type":"desktop"})
+        );
+    }
+
     #[test]
     fn metadata_maps_only_public_turn_entries_and_cyber_is_explicit() {
         let request=Request::parse(json!({"model":"m","input":"hi","access_programs":{"cyber":"daybreak_blue"},"client_metadata":{"secret":"MUST_NOT_COPY","x-codex-turn-metadata":"{\"session_id\":\"spoof\",\"custom_tag\":\"ok\"}"},"max_output_tokens":5})).unwrap();

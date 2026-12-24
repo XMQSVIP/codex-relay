@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { MessageSquare, Paperclip, Send, Square, Trash2 } from 'lucide-react';
+import { effortLabels } from '../contracts/reasoning';
 import type { Account, AccountPolicy } from './api';
 import { validCodexModel } from './codexConfig';
 import { Modal } from './ui';
@@ -27,18 +28,6 @@ type Turn = {
   error?: string;
 };
 const bytes = (text: string) => new TextEncoder().encode(text).length;
-
-const effortLabels = [
-  ['none', '不推理'],
-  ['minimal', '最低'],
-  ['low', '低'],
-  ['medium', '中'],
-  ['high', '高'],
-  ['xhigh', '更高'],
-  ['max', '最大'],
-  ['ultra', '极致'],
-  ['persistent', '持续'],
-] as const;
 
 export function AccountTestChatButton(props: Props) {
   const [open, setOpen] = useState(false);

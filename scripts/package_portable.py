@@ -72,7 +72,6 @@ def main():
     finally:
         pending_archive.unlink(missing_ok=True)
     digest = sha(archive)
-    archive.with_suffix('.zip.sha256').write_text(f'{digest}  {archive.name}\n', encoding='ascii')
     prune_previous_packages(destination, archive, 'windows-x64')
     print(json.dumps({'archive': str(archive), 'bytes': archive.stat().st_size, 'sha256': digest}, indent=2))
 

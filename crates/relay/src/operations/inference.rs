@@ -43,13 +43,13 @@ impl Operations {
     }
 
     // Model discovery only needs authorized endpoints and their last catalog check.
-    pub(crate) fn catalog_candidates(&self, group: Uuid) -> Vec<(Uuid, String, u64)> {
+    pub(crate) fn catalog_candidates(&self, access: &ClientAccess) -> Vec<(Uuid, String, u64)> {
         let inner = self.inner.lock().unwrap();
         inner
             .settings
             .accounts
             .iter()
-            .filter(|a| a.enabled && a.belongs_to(group))
+            .filter(|a| a.enabled && access.scopes().any(|s| a.belongs_to(s.group_id)))
             .filter_map(|a| {
                 let route = a
                     .route
@@ -284,11 +284,9 @@ impl Operations {
         let inner = self.inner.lock().unwrap();
         super::api_keys::validate_access(&inner, access)?;
         if let Some(account) = account
-            && !inner
-                .settings
-                .accounts
-                .iter()
-                .any(|a| a.id == account && a.enabled && a.belongs_to(access.group_id))
+            && !inner.settings.accounts.iter().any(|a| {
+                a.id == account && a.enabled && access.scopes().any(|s| a.belongs_to(s.group_id))
+            })
         {
             return Err(Error::new(
                 "ROUTE_CHANGED",
@@ -342,8 +340,9 @@ impl Operations {
                     && a.enabled
                     && !a.deleting
                     && a.route.is_some()
-                    && a.belongs_to(access.group_id)
-                    && access.allows(model)
+                    && access
+                        .scopes()
+                        .any(|s| a.belongs_to(s.group_id) && s.allows_here(model))
             })
             .ok_or_else(|| Error::new("ROUTE_CHANGED", "当前账户或模型不允许追加输入。"))?;
         if let Some(feature) = features
@@ -377,21 +376,22 @@ impl Operations {
         model: &str,
         request: Option<Uuid>,
     ) -> Result<()> {
-        if !access.allows(model)
-            || !inner.settings.accounts.iter().any(|a| {
-                a.id == account
-                    && a.enabled
-                    && a.route.as_ref().is_some_and(|p| p.same_route(provider))
-                    && match request {
-                        None => a.belongs_to(access.group_id),
-                        Some(id) => inner.active.get(&id).is_some_and(|active| {
-                            active.account == Some(account)
-                                && active.key_id == Some(access.key_id)
-                                && active.group == Some(access.group_id)
-                        }),
-                    }
-            })
-        {
+        if !inner.settings.accounts.iter().any(|a| {
+            a.id == account
+                && a.enabled
+                && a.route.as_ref().is_some_and(|p| p.same_route(provider))
+                && access.scopes().any(|s| {
+                    s.allows_here(model)
+                        && match request {
+                            None => a.belongs_to(s.group_id),
+                            Some(id) => inner.active.get(&id).is_some_and(|active| {
+                                active.account == Some(account)
+                                    && active.key_id == Some(access.key_id)
+                                    && active.group == Some(s.group_id)
+                            }),
+                        }
+                })
+        }) {
             return Err(Error::new(
                 "ROUTE_CHANGED",
                 "模型授权或账户路由已变化，请检查账户接入配置。",
@@ -428,7 +428,10 @@ impl Operations {
         else {
             return Ok(None);
         };
-        if !access.allows(source) || !access.allows(&rule.target) {
+        if !access
+            .scopes()
+            .any(|s| s.allows_here(source) && s.allows_here(&rule.target))
+        {
             return Err(Error::new(
                 "MODEL_NOT_ALLOWED",
                 "此密钥未授权该模型或其映射目标。",
@@ -464,7 +467,7 @@ impl Operations {
             a.enabled
                 && !a.deleting
                 && a.id != super::DESKTOP_ACCOUNT
-                && a.belongs_to(access.group_id)
+                && access.scopes().any(|s| a.belongs_to(s.group_id))
         }) {
             let Some(route) = &policy.route else {
                 continue;
@@ -478,7 +481,11 @@ impl Operations {
                 continue;
             };
             for entry in &catalog.models {
-                let Some(id) = entry["id"].as_str().filter(|id| access.allows(id)) else {
+                let Some(id) = entry["id"].as_str().filter(|id| {
+                    access
+                        .scopes()
+                        .any(|s| policy.belongs_to(s.group_id) && s.allows_here(id))
+                }) else {
                     continue;
                 };
                 let model = known.entry(id).or_insert_with(|| json!({}));
@@ -540,6 +547,18 @@ impl Operations {
             .collect())
     }
     fn model_ids(inner: &super::Inner, access: Option<&ClientAccess>) -> Vec<String> {
+        let mut models = match access {
+            Some(access) => access
+                .scopes()
+                .flat_map(|scope| Self::group_model_ids(inner, Some(scope)))
+                .collect(),
+            None => Self::group_model_ids(inner, None),
+        };
+        models.sort();
+        models.dedup();
+        models
+    }
+    fn group_model_ids(inner: &super::Inner, access: Option<&ClientAccess>) -> Vec<String> {
         let mut has_route = false;
         let mut models: Vec<_> = inner
             .settings
@@ -588,18 +607,18 @@ impl Operations {
                 } else if !key.group_models.is_empty() {
                     models.clone_from(&key.group_models);
                 }
-                models.retain(|id| key.allows(id));
+                models.retain(|id| key.allows_here(id));
             }
             for rule in &inner.settings.model_mappings {
-                if access.is_none_or(|key| key.allows(&rule.source) && key.allows(&rule.target)) {
+                if access.is_none_or(|key| {
+                    key.allows_here(&rule.source) && key.allows_here(&rule.target)
+                }) {
                     models.push(rule.source.clone());
                 } else {
                     models.retain(|id| id != &rule.source);
                 }
             }
         }
-        models.sort();
-        models.dedup();
         models
     }
 }

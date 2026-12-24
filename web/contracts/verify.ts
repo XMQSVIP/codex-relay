@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import {
   consoleOverviewSchema,
+  connectionOperationsSchema,
   accountMetricsSchema,
   clientKeySchema,
   copiedGroupKeySchema,
@@ -19,6 +20,8 @@ import {
   nativeFeatureSchema,
   modelCatalogSchema,
   modelMappingsSchema,
+  modelTraceSchema,
+  accountModelTraceSchema,
   requestContentSchema,
   nativeAffinitySettingsSchema,
   accountMembershipSchema,
@@ -39,6 +42,7 @@ const corpusSchema = z.object({
   copiedGroupKey: copiedGroupKeySchema,
   groupKeys: groupKeysSchema,
   groupMembersUpdated: groupMembersUpdatedSchema,
+  connectionSaved: connectionOperationsSchema,
   connectionOnly: z.object({
     keys: z.tuple([]),
     baseUrl: z.string(),
@@ -60,10 +64,12 @@ const corpusSchema = z.object({
   affinitySettings: cases(nativeAffinitySettingsSchema),
   operations: z.object({
     modelMappings: modelMappingsSchema,
+    modelTrace: modelTraceSchema,
     accounts: z
       .array(
         accountMembershipSchema.extend({
           capabilities: nativeCapabilitiesSchema.nullable(),
+          modelTrace: accountModelTraceSchema,
           features: z.array(nativeFeatureSchema),
           disabledFeatures: z.array(nativeFeatureSchema),
         }),

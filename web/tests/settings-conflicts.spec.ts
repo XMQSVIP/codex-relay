@@ -15,7 +15,7 @@ test('idle queue inputs track refreshed limits and edited settings never overwri
   ops.revision++;
   await refresh.click();
   await expect(length).toHaveValue('80');
-  await expect(page.getByRole('button', { name: '保存队列' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: '保存更改' })).toBeDisabled();
   await length.fill('90');
   await page.getByLabel('账户亲和时间').fill('48');
   await page.getByLabel('请求记录保存时长').fill('7');
@@ -29,14 +29,9 @@ test('idle queue inputs track refreshed limits and edited settings never overwri
   ops.globalLimitAuto = false;
   ops.manualGlobalLimit = 23;
   await refresh.click();
-  for (const [section, save] of [
-    ['等待队列', '保存队列'],
-    ['账户亲和', '保存亲和时间'],
-    ['请求记录', '保存时长'],
-    ['服务总并发', '保存并发'],
-  ]) {
+  for (const section of ['等待队列', '账户亲和', '请求记录', '服务总并发']) {
     const panel = page.getByRole('region', { name: section, exact: true });
-    await expect(panel.getByRole('button', { name: save })).toBeDisabled();
+    await expect(page.getByRole('button', { name: '保存更改' })).toBeDisabled();
     await expect(panel.getByText(/已在其他页面更新/)).toBeVisible();
     await panel.getByRole('button', { name: '撤销编辑并载入最新值' }).click();
   }
@@ -46,7 +41,7 @@ test('idle queue inputs track refreshed limits and edited settings never overwri
   await expect(page.getByLabel('请求记录保存时长')).toHaveValue('60');
   await expect(page.getByLabel('同时执行上限')).toHaveValue('23');
   await length.fill('100');
-  await page.getByRole('button', { name: '保存队列' }).click();
+  await page.getByRole('button', { name: '保存更改' }).click();
   await expect.poll(() => ops.queueLimit).toBe(100);
   expect(ops.queueTimeoutSeconds).toBe(70);
 });
@@ -59,7 +54,7 @@ test('settings after editing back to the original value follow new server data',
   const value = page.getByLabel('自定义上限', { exact: true });
   await value.fill('192');
   await value.fill('128');
-  await expect(page.getByRole('button', { name: '保存上限' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: '保存更改' })).toBeDisabled();
   state.data.operations.requestBodyLimitMiB = 256;
   state.data.operations.revision++;
   state.data.operations.nativeAffinityTtlHours = 48;

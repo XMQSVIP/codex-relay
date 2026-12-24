@@ -178,6 +178,7 @@ mod tests {
             return;
         }
         let access = crate::operations::ClientAccess {
+            alternatives: vec![],
             group_models: vec![],
             denied_models: vec![],
             fast_mode: false,

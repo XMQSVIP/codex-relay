@@ -188,6 +188,20 @@ pub(super) fn error_event(error: Error) -> Value {
     event["message"] = Value::String(error.message);
     event
 }
+
+// Enrich relay errors at the WebSocket boundary, preserving request and sequence IDs.
+pub(super) fn normalize_error_event(event: &mut Value) {
+    if event["type"] == "error" && event["error"].is_null() {
+        let mut wire = error_event(Error::new(
+            event["code"].as_str().unwrap_or("UPSTREAM_REQUEST_FAILED"),
+            event["message"].as_str().unwrap_or("原生请求失败。"),
+        ));
+        for field in ["status", "code", "error"] {
+            event[field] = wire[field].take();
+        }
+    }
+}
+
 async fn emit(tx: &mpsc::Sender<Signal>, lane: &LaneId, mut event: Value) -> Result<()> {
     // Some providers return an error object in a successful JSON or SSE
     // response. Downstream clients need an HTTP error status to stop waiting.
@@ -567,14 +581,7 @@ async fn execute_inner(
                 cache.pin_latest(lane.as_deref(), id);
             }
         }
-        if event["type"] == "error" && event["error"].is_null() {
-            let wire_error = error_event(Error::new(
-                event["code"].as_str().unwrap_or("UPSTREAM_REQUEST_FAILED"),
-                event["message"].as_str().unwrap_or("原生请求失败。"),
-            ));
-            event["status"] = wire_error["status"].clone();
-            event["error"] = wire_error["error"].clone();
-        }
+        normalize_error_event(&mut event);
         emit(&tx, &lane, event).await?;
     }
     Ok(())

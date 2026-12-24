@@ -6,7 +6,6 @@ import type { AccessConfig, SettingsOverview } from './api';
 import { AccessSettingsPage } from './AccessSettings';
 import { ConnectionSettings } from './ConnectionSettings';
 import { RequestDebug } from './RequestDebug';
-import { RequestRetention } from './RequestRetention';
 import { Diagnostics, DiagnosticHistory } from './Diagnostics';
 import { DesktopDebug } from './DesktopDebug';
 import { Tabs } from './ui';
@@ -77,17 +76,7 @@ export function SystemSettings({
 
       {currentTab === 'connection' && data.view === 'connection' ? (
         <div className="connection-settings-width connection-settings-content">
-          <ConnectionSettings
-            operations={data.operations}
-            disabled={pending || data.operations.draining || !data.operations.storageHealthy}
-            save={save}
-          >
-            <RequestRetention
-              value={data.operations.retentionDays}
-              disabled={pending || data.operations.draining || !data.operations.storageHealthy}
-              save={save}
-            />
-          </ConnectionSettings>
+          <ConnectionSettings operations={data.operations} token={token} reload={reload} />
         </div>
       ) : null}
       {currentTab === 'security' ? (

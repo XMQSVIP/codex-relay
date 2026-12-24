@@ -15,6 +15,8 @@ struct Status {
 struct Failure {
     error: Error,
     until: Option<Instant>,
+    // Replacing this status after a monitor check closes all current receivers.
+    pending: Option<tokio::sync::watch::Sender<()>>,
 }
 
 impl Status {
@@ -49,6 +51,7 @@ impl Status {
             failure: Some(Failure {
                 error: error.clone(),
                 until,
+                pending: None,
             }),
         }
     }
@@ -68,8 +71,7 @@ pub(super) fn record(saved: &Installation, result: &Result<Installation>) {
     });
 }
 
-// A request can encounter missing files before the next scheduled check.
-// Wake the monitor instead of launching discovery on every such request.
+// Wake the monitor instead of launching discovery on every missing-file request.
 pub(super) fn missing(saved: &Installation) -> bool {
     let mut status = STATUS.lock().unwrap();
     if status
@@ -80,6 +82,39 @@ pub(super) fn missing(saved: &Installation) -> bool {
         super::cache::request_check();
     }
     status.as_ref().is_some_and(|s| s.installation == *saved)
+}
+
+impl Status {
+    fn changed(&mut self, error: &Error) -> Option<tokio::sync::watch::Receiver<()>> {
+        if let Some(failure) = &self.failure {
+            return failure.pending.as_ref().map(|check| check.subscribe());
+        }
+        // A digest mismatch must force verification even with unchanged file
+        // metadata. Never authorize new work using the mismatched executable.
+        let (pending, checked) = tokio::sync::watch::channel(());
+        self.failure = Some(Failure {
+            error: error.clone(),
+            until: None,
+            pending: Some(pending),
+        });
+        super::cache::request_check();
+        Some(checked)
+    }
+}
+
+pub(super) async fn recheck_changed(saved: &Installation, error: Error) -> Result<()> {
+    let pending = STATUS
+        .lock()
+        .unwrap()
+        .as_mut()
+        .filter(|s| s.installation == *saved)
+        .and_then(|s| s.changed(&error));
+    if let Some(mut pending) = pending {
+        let _ = tokio::time::timeout(Duration::from_secs(20), pending.changed())
+            .await
+            .map_err(|_| error)?;
+    }
+    Ok(())
 }
 
 pub(super) fn missing_error() -> Error {
@@ -127,6 +162,24 @@ pub(crate) fn check_worker(installation: &Installation, host: Option<&Installati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn digest_mismatch_blocks_reuse_and_waits_only_for_the_current_check() {
+        let install = super::super::tests::cached_installation(std::path::Path::new("fixture"));
+        let mut status = Status::verified(&install);
+        let error = Error::new("CLI_VERSION", "changed");
+        let mut first = status.changed(&error).unwrap();
+        let mut second = status.changed(&error).unwrap();
+        assert!(first.same_channel(&second));
+        assert!(!status.failure.as_ref().unwrap().reusable());
+        assert!(!first.has_changed().unwrap());
+        // A rejected managed binary must release both waiters without
+        // triggering another attempt for each subsequent inspection.
+        status = Status::failed(Some(&status), &install, &error);
+        assert!(first.changed().await.is_err());
+        assert!(second.changed().await.is_err());
+        assert!(status.changed(&error).is_none());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn only_verified_installations_get_one_window_and_security_errors_end_it() {

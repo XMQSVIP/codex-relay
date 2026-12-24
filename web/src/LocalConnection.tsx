@@ -184,7 +184,10 @@ export function LocalConnection({
       }}
     >
       <p className="helper">
-        自动使用本机 Codex 当前的账户或提供方配置。检测和启用不会发送模型测试请求。
+        自动使用本机 Codex 当前的账户或提供方配置。检测配置不会发送模型请求。
+        {operations.modelTrace.schedule.enabled
+          ? '已开启自动降智检测，账户启动后会依次发送 3 个请求，消耗上游额度。并发已满时顺延。'
+          : null}
       </p>
       {chooseExisting ? (
         <div className="local-existing">
@@ -276,7 +279,7 @@ export function LocalConnection({
           {!selectedGroup?.enabled ? (
             <p className="field-error" role="alert">
               所选分组已暂停或不存在。
-              {target ? '请先在分组管理中恢复，或在账户列表调整分组。' : '请选择启用的分组。'}
+              {target ? '请先在分组与接入中恢复，或在账户列表调整分组。' : '请选择启用的分组。'}
               <a href="?view=groups">管理分组</a>
             </p>
           ) : null}

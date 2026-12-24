@@ -57,23 +57,29 @@ goals = true
 
 export const validCodexModel = (model: string) => /^[a-zA-Z0-9._:/-]{1,128}$/.test(model);
 
-type KeyScope = Pick<ClientKey, 'groupId' | 'models' | 'deniedModels'>;
+type KeyScope = Pick<ClientKey, 'groupIds' | 'models' | 'deniedModels'>;
 
 export function keyModelScope(key: KeyScope, operations: KeyOperations) {
-  const group = operations.groups.find((g) => g.id === key.groupId);
-  const lists = group ? [key, group] : [key];
-  const whitelist = lists.find((list) => list.models.length)?.models;
-  const permitted = (id: string) =>
-    lists.every(
-      (list) =>
-        (!list.models.length || list.models.includes(id)) && !list.deniedModels.includes(id),
+  const groups = key.groupIds.flatMap((id) =>
+    operations.groups.filter((g) => g.id === id && g.enabled),
+  );
+  const whitelist = key.models.length
+    ? key.models
+    : groups.every((g) => g.models.length)
+      ? [...new Set(groups.flatMap((g) => g.models))]
+      : undefined;
+  const allowsIn = (id: string, memberships?: string[]) => {
+    const target = operations.modelMappings.find((item) => item.source === id)?.target;
+    const permits = (list: Pick<KeyScope, 'models' | 'deniedModels'>, model: string) =>
+      (!list.models.length || list.models.includes(model)) && !list.deniedModels.includes(model);
+    return groups.some(
+      (group) =>
+        (!memberships || memberships.includes(group.id)) &&
+        [key, group].every((list) => permits(list, id) && (!target || permits(list, target))),
     );
-  const allows = (id: string) => {
-    const rule = operations.modelMappings.find((item) => item.source === id);
-    return permitted(id) && (!rule || permitted(rule.target));
   };
-  const filtered = !!whitelist || lists.some((list) => list.deniedModels.length);
-  return { whitelist, allows, filtered };
+  const filtered = !!whitelist || [key, ...groups].some((list) => list.deniedModels.length > 0);
+  return { whitelist, allows: (id: string) => allowsIn(id), allowsIn, filtered };
 }
 
 export function keyModelChoices(
@@ -81,41 +87,24 @@ export function keyModelChoices(
   operations: KeyOperations,
   scope = keyModelScope(key, operations),
 ) {
-  const groupEnabled = operations.groups.some((group) => group.id === key.groupId && group.enabled);
-  const routeModels = groupEnabled
-    ? [
-        ...new Set(
-          operations.accounts
-            .filter(
-              (account) =>
-                accountGroupIds(account).includes(key.groupId) &&
-                account.enabled &&
-                !account.deleting,
-            )
-            .flatMap((account) => (account.model ? [account.model] : []))
-            .filter(validCodexModel),
-        ),
-      ]
-    : [];
-  const audioTargets = new Set(
-    groupEnabled
-      ? operations.accounts
-          .filter((a) => accountGroupIds(a).includes(key.groupId) && a.enabled && !a.deleting)
-          .flatMap((a) => a.audioModels ?? [])
-          .filter(validCodexModel)
+  const accounts = operations.accounts.filter((a) => a.enabled && !a.deleting);
+  const routeModels = accounts.flatMap((a) =>
+    a.model && validCodexModel(a.model) && scope.allowsIn(a.model, accountGroupIds(a))
+      ? [a.model]
       : [],
   );
-  // Ingress resolves exactly one rule. An alias never supplies capabilities
-  // to another alias, even when it appears earlier in the settings list.
+  const candidates = new Set(accounts.flatMap((a) => a.audioModels ?? []).filter(validCodexModel));
   const mappings = new Map(operations.modelMappings.map(({ source, target }) => [source, target]));
-  const candidates = new Set(audioTargets);
   for (const source of [...mappings.keys()].sort()) candidates.add(source);
-  const audioModels = [...candidates].filter(
-    (id) => audioTargets.has(mappings.get(id) ?? id) && scope.allows(id),
+  const audioModels = [...candidates].filter((id) =>
+    accounts.some(
+      (a) =>
+        a.audioModels?.includes(mappings.get(id) ?? id) && scope.allowsIn(id, accountGroupIds(a)),
+    ),
   );
   const choices = [
     ...new Set(scope.whitelist ?? [CODEX_DEFAULT_MODEL, ...routeModels, ...audioModels]),
-  ].filter(scope.allows);
+  ].filter((id) => scope.allows(id));
   const preferred = choices.includes(CODEX_DEFAULT_MODEL)
     ? CODEX_DEFAULT_MODEL
     : (routeModels.find((model) => choices.includes(model)) ?? choices[0] ?? '');
@@ -125,11 +114,13 @@ export function keyModelChoices(
 export function keyUsageBlock(
   key: ClientKey | undefined,
   now = Date.now(),
+  canLoadSecret = false,
 ): { message: string } | null {
   if (!key || key.state === 'revoked') return { message: '密钥已删除或撤销，请选择其他密钥。' };
   if (key.state === 'expired' || (key.expiresAt !== null && key.expiresAt <= now))
     return { message: '密钥已过期，请创建新密钥。' };
   if (key.state === 'paused') return { message: '' };
-  if (!key.secret) return { message: '未取得完整密钥，无法生成配置，请刷新密钥列表。' };
+  if (!key.secret && !canLoadSecret)
+    return { message: '未取得完整密钥，无法生成配置，请刷新密钥列表。' };
   return null;
 }

@@ -5,13 +5,13 @@ test('automatic capacity follows accounts and manual capacity persists across re
   const state = await mockConsole(page, { count: 2 });
   await page.goto('/?view=settings');
   const mode = page.getByLabel('总并发模式', { exact: true });
-  const save = page.getByRole('button', { name: '保存并发', exact: true });
+  const save = page.getByRole('button', { name: '保存更改', exact: true });
   const limit = page.getByLabel('同时执行上限', { exact: true });
   await expect(mode).toHaveValue('auto');
   await expect(page.getByRole('progressbar', { name: '服务总并发：0 个执行中，上限 10', exact: true })).toBeVisible();
   await expect(limit).toHaveCount(0);
   await expect(save).toBeDisabled();
-  expect(Math.abs((await mode.boundingBox())!.y - (await save.boundingBox())!.y)).toBeLessThan(2);
+  expect((await save.boundingBox())!.y).toBeLessThan((await mode.boundingBox())!.y);
   await mode.selectOption('manual');
   for (const invalid of ['0', '257', '1.5', '']) {
     await limit.fill(invalid);
@@ -48,6 +48,7 @@ test('empty automatic capacity and narrow settings layout remain usable', async 
   await page.goto('/?view=settings');
   const meter = page.getByRole('progressbar', { name: '服务总并发：0 个执行中，上限 0', exact: true });
   await expect(meter).toHaveAttribute('max', '1');
+  await page.getByRole('button', { name: '服务总并发说明' }).click();
   await expect(page.getByText('当前账户合计可并发执行 0 个请求。', { exact: true })).toBeVisible();
   await page.getByLabel('总并发模式', { exact: true }).selectOption('manual');
   await expect(page.getByLabel('同时执行上限', { exact: true })).toBeVisible();

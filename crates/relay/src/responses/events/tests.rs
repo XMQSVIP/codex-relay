@@ -737,3 +737,143 @@ fn usage_counts_distinct_model_steps_and_rejects_conflicting_duplicates() {
         json!({"cached_tokens":80,"cache_write_tokens":20})
     );
 }
+
+fn usage_output(kind: &str, events: &[Value]) -> Output {
+    let request = Request::parse(json!({"model":"m","input":"hello","client_metadata":{
+        "x-codex-turn-metadata":json!({"request_kind":kind}).to_string()
+    }}))
+    .unwrap();
+    let mut output = Output::new(&request);
+    for event in events {
+        output.consume(event, &request).unwrap();
+    }
+    output
+}
+
+fn answer() -> Value {
+    json!({"method":"rawResponseItem/completed","params":{"item":{
+        "type":"message","id":"answer","role":"assistant","status":"completed",
+        "content":[{"type":"output_text","text":"answer"}]
+    }}})
+}
+
+fn step(id: &str, input: u64) -> Value {
+    json!({"method":"rawResponse/completed","params":{"responseId":id,"usage":{
+        "inputTokens":input,"outputTokens":2,"totalTokens":input+2,"cachedInputTokens":10
+    }}})
+}
+
+fn compact(method: &str, id: &str) -> Value {
+    json!({"method":method,"params":{"turnId":"turn","item":{"type":"contextCompaction","id":id}}})
+}
+
+fn snapshot(total: u64) -> Value {
+    json!({"method":"thread/tokenUsage/updated","params":{"turnId":"turn","tokenUsage":{
+        "last":{"inputTokens":0,"outputTokens":0,"totalTokens":total},"total":{"totalTokens":999999}
+    }}})
+}
+
+#[test]
+fn codex_turn_reports_the_latest_model_step_without_changing_accounting() {
+    let events = [
+        compact("item/started", "pre"),
+        step("compact", 250000),
+        snapshot(120000),
+        compact("item/completed", "pre"),
+        answer(),
+        step("first", 160000),
+        step("last", 167530),
+        step("first", 160000),
+        snapshot(123),
+    ];
+    let mut output = usage_output("turn", &events);
+    let total = output.summary("t", "turn").unwrap().usage.unwrap();
+    assert_eq!(total.input_tokens, 577530);
+    assert_eq!(total.cached_input_tokens, Some(30));
+    assert_eq!(
+        output.completed().unwrap()["response"]["usage"],
+        json!({
+            "input_tokens":167530,"output_tokens":2,"total_tokens":167532,
+            "input_tokens_details":{"cached_tokens":10}
+        })
+    );
+    let mut ordinary = usage_output("other", &events);
+    assert_eq!(
+        ordinary.completed().unwrap()["response"]["usage"],
+        total.responses()
+    );
+    let mut interrupted = usage_output("turn", &events);
+    interrupted.interrupted();
+    assert_eq!(
+        interrupted.completed().unwrap()["response"]["usage"],
+        total.responses()
+    );
+    let mut failed = usage_output("turn", &events);
+    assert_eq!(
+        failed.failed(&protocol())["response"]["usage"],
+        total.responses()
+    );
+}
+
+#[test]
+fn codex_post_compaction_requires_a_confirmed_context_estimate() {
+    let mut unscoped = snapshot(200);
+    unscoped["params"]["turnId"] = Value::Null;
+    let mut raw = snapshot(200);
+    raw["params"]["tokenUsage"]["last"]["inputTokens"] = json!(200);
+    for (update, end, expected) in [
+        (
+            snapshot(200),
+            "post",
+            json!({"input_tokens":200,"output_tokens":0,"total_tokens":200}),
+        ),
+        (snapshot(200), "other", Value::Null),
+        (unscoped, "post", Value::Null),
+        (raw, "post", Value::Null),
+        (snapshot(u64::MAX), "post", Value::Null),
+    ] {
+        let mut output = usage_output(
+            "turn",
+            &[
+                answer(),
+                step("generate", 10000),
+                compact("item/started", "post"),
+                step("compact", 10002),
+                update,
+                compact("item/completed", end),
+            ],
+        );
+        assert_eq!(
+            output
+                .summary("t", "turn")
+                .unwrap()
+                .usage
+                .unwrap()
+                .total_tokens,
+            20006
+        );
+        assert_eq!(output.completed().unwrap()["response"]["usage"], expected);
+    }
+}
+
+#[test]
+fn missing_step_usage_does_not_reuse_a_previous_context_size() {
+    let mut output = usage_output(
+        "turn",
+        &[
+            step("earlier", 10000),
+            answer(),
+            json!({"method":"rawResponse/completed","params":{"responseId":"new","usage":null}}),
+        ],
+    );
+    assert!(output.completed().unwrap()["response"]["usage"].is_null());
+    assert_eq!(
+        output
+            .summary("t", "turn")
+            .unwrap()
+            .usage
+            .unwrap()
+            .input_tokens,
+        10000
+    );
+}

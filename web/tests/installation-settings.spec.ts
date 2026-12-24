@@ -17,7 +17,7 @@ test('standalone Codex needs only one path and disables desktop-only actions', a
   const panel = page.getByRole('region', { name: '原生运行环境' });
   await page.getByLabel('运行模式').selectOption('standalone');
   await expect(page.getByLabel('运行模式')).toHaveValue('standalone');
-  await expect(page.getByLabel('运行模式').locator('option')).toHaveText(['自动模式', '独立模式']);
+  await expect(page.getByLabel('运行模式').locator('option')).toHaveText(['自动模式', '托管安装', '独立模式']);
   await expect(page.getByLabel('桌面程序路径', { exact: true })).toHaveCount(0);
   await expect(page.getByLabel('应用归档路径（app.asar）')).toHaveCount(0);
   await page.getByLabel('Codex 路径', { exact: true }).fill('D:\\tools\\codex.exe');
@@ -56,7 +56,9 @@ test('installation paths are visible and manual settings survive reload without 
   await expect(panel.getByText(original.archive!, { exact: true })).toBeVisible();
   await page.getByLabel('运行模式').selectOption('standalone');
   await expect(page.getByLabel('Codex 路径', { exact: true })).toHaveValue(original.appServerExecutable);
-  await expect(panel).not.toContainText('应用归档路径');
+  await expect(panel.getByText('待启用')).toBeVisible();
+  await expect(panel.getByText('当前生效 · 自动模式')).toBeVisible();
+  await expect(panel.getByText(original.archive!, { exact: true })).toBeVisible();
   const desktop = 'D:\\自定义安装\\codex.exe';
   await page.getByLabel('Codex 路径', { exact: true }).fill(`  ${desktop}  `);
   const calls = state.overviewCalls;
@@ -64,6 +66,9 @@ test('installation paths are visible and manual settings survive reload without 
   await expect(page.getByLabel('Codex 路径', { exact: true })).toHaveValue(`  ${desktop}  `);
   await panel.getByRole('button', { name: '校验并保存路径', exact: true }).click();
   await expect(panel.getByRole('status')).toHaveText('安装路径已校验并保存。');
+  await expect(panel.getByText('待启用')).toHaveCount(0);
+  await expect(panel.getByText('当前生效 · 独立模式')).toBeVisible();
+  await expect(panel).not.toContainText('应用归档路径');
   expect(submitted).toEqual({ kind: 'prepare', paths: { appServerExecutable: desktop } });
   await page.reload();
   await expect(panel.getByText(desktop, { exact: true })).toBeVisible();
@@ -91,10 +96,15 @@ test('invalid paths show inline errors, preserve saved paths and allow retry', a
   await page.getByLabel('Codex 路径', { exact: true }).fill('missing');
   await panel.getByRole('button', { name: '校验并保存路径', exact: true }).click();
   await expect(panel.getByRole('alert')).toContainText('文件绝对路径');
+  await expect(panel.getByText('待启用')).toBeVisible();
   await expect(panel.getByText(original.appServerExecutable, { exact: true })).toBeVisible();
   await expect(panel.getByRole('button', { name: '校验并保存路径', exact: true })).toBeEnabled();
   await page.getByLabel('Codex 路径', { exact: true }).fill('   ');
   await expect(panel.getByRole('button', { name: '校验并保存路径', exact: true })).toBeDisabled();
+  await panel.getByRole('button', { name: '取消切换' }).click();
+  await expect(page.getByLabel('运行模式')).toHaveValue('automatic');
+  await expect(panel.getByText('待启用')).toHaveCount(0);
+  await expect(panel.getByRole('alert')).toHaveCount(0);
 });
 
 test('automatic detection omits overrides and reports asynchronous validation failure', async ({ page }) => {

@@ -109,6 +109,7 @@ struct InferenceRegistry {
     active: HashMap<uuid::Uuid, HashMap<uuid::Uuid, CancellationToken>>,
     retained: HashMap<uuid::Uuid, HashMap<uuid::Uuid, CancellationToken>>,
     stopping: HashSet<uuid::Uuid>,
+    direct_during_switch: Option<Arc<HashSet<uuid::Uuid>>>,
 }
 
 pub(crate) struct InferenceRegistration {

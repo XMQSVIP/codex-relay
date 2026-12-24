@@ -20,6 +20,8 @@ import time
 import httpx
 from test_native_standalone_tools import Fixture, MODEL, PNG, ROOT, connection_pid
 
+from relay_fixture import disable_automatic_probes
+
 
 class Provider(Fixture):
     def do_POST(self):
@@ -157,6 +159,7 @@ experimental_bearer_token="SYNTHETIC_NATIVE_TOOLS"
                         assert response.is_success, (path, response.text)
                         return response.json()
 
+                    disable_automatic_probes(admin.get("/api/operations").json(), post)
                     account = post("/api/accounts", {"name": "Native tool fixture", "nativeConfig": True})
                     revision = admin.get("/api/operations").json()["revision"]
                     post(f"/api/accounts/{account['id']}/route", {"revision": revision, "enabled": True})

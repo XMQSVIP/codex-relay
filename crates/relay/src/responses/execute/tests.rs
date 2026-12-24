@@ -73,6 +73,7 @@ async fn namespace_supplements_are_injected_once_per_native_thread() {
             };
             let directory = tempfile::tempdir().unwrap();
             let owner = crate::operations::ClientAccess {
+                alternatives: vec![],
                 group_models: vec![],
                 denied_models: vec![],
                 fast_mode: false,
@@ -98,7 +99,7 @@ async fn namespace_supplements_are_injected_once_per_native_thread() {
                             access: &owner,
                             session: &mut session,
                             continuation: None,
-                            default_summary: None,
+                            defaults: Default::default(),
                         }),
                     ),
                 )
@@ -396,6 +397,7 @@ async fn terminal_delivery_backpressure_keeps_usage_and_releases_tool_waits() {
         };
         let directory = tempfile::tempdir().unwrap();
         let owner = crate::operations::ClientAccess {
+            alternatives: vec![],
             group_models: vec![],
             denied_models: vec![],
             fast_mode: false,
@@ -423,7 +425,7 @@ async fn terminal_delivery_backpressure_keeps_usage_and_releases_tool_waits() {
                     access: &owner,
                     session: &mut session,
                     continuation: Some(&mut continuation),
-                    default_summary: None,
+                    defaults: Default::default(),
                 }),
             ),
         )
@@ -617,6 +619,7 @@ async fn unusable_tool_output_is_interrupted_instead_of_parked() {
         };
         let directory = tempfile::tempdir().unwrap();
         let owner = crate::operations::ClientAccess {
+            alternatives: vec![],
             group_models: vec![],
             denied_models: vec![],
             fast_mode: false,
@@ -642,7 +645,7 @@ async fn unusable_tool_output_is_interrupted_instead_of_parked() {
                     access: &owner,
                     session: &mut session,
                     continuation: Some(&mut continuation),
-                    default_summary: None,
+                    defaults: Default::default(),
                 }),
             ),
         )

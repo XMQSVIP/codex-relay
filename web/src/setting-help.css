@@ -1,0 +1,51 @@
+.setting-heading {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.setting-help-trigger {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 6px;
+  color: var(--muted);
+}
+
+.setting-help-trigger:is(:hover, :focus-visible, :has(+ :popover-open)) {
+  color: var(--link);
+  background: var(--selected);
+}
+
+.setting-help {
+  --help-width: min(360px, 100vw - 24px);
+  width: var(--help-width);
+  max-height: calc(100dvh - 24px);
+  padding: 12px 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.setting-help p + p {
+  margin-top: 6px;
+}
+
+@supports (top: anchor(bottom)) {
+  .setting-help {
+    position-anchor: auto;
+    inset: auto;
+    margin: 0;
+    top: calc(anchor(bottom) + 4px);
+    left: clamp(12px, anchor(left), 100vw - var(--help-width) - 12px);
+    position-try-fallbacks: flip-block;
+    position-visibility: anchors-visible;
+  }
+}

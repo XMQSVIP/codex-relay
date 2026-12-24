@@ -520,7 +520,7 @@ export function StatisticsPage({
                   </button>
                 ) : (
                   <a className="button secondary" href="?view=keys">
-                    查看客户端接入
+                    查看分组与接入
                     <ArrowRight size={15} aria-hidden="true" />
                   </a>
                 )

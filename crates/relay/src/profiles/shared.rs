@@ -49,10 +49,9 @@ impl Profiles {
                     .tools
                     .iter()
                     .any(|t| t["type"] == "image_generation");
-            // These settings affect process startup. Request instructions, tools,
-            // keys and histories instead belong exclusively to individual threads.
-            let key_for = |installation: &crate::installation::Installation| warm::digest(&json!({"installation":installation,"proxy":proxy,
-                        "images":images,"model":(!crate::native_cache::enabled()).then_some(&job.model),"oauth":oauth,"location":location}));
+            let key_for = |installation: &crate::installation::Installation| {
+                warm::response_key(installation, &proxy, images, &job.model, oauth, location.as_ref())
+            };
             let current_key = key_for(&installation)?;
             let mut plan = responses::ReservationPlan::new(&job.access, request, history);
             let bytes = if crate::native_cache::enabled() {
@@ -94,13 +93,14 @@ impl Profiles {
                 };
                 let key = retained.as_ref().map_or(current_key, |e| e.key);
                 for backend in backends {
-                    let sessions = backend
+                    let mut sessions = backend
                         .response_worker
                         .lock()
                         .unwrap()
                         .as_ref()
                         .map(|state| state.sessions.clone())
                         .unwrap_or_default();
+                    sessions.retain(|s| s.compatible_defaults(request, |m| backend.response_defaults(m)));
                     matches.insert(backend.pid, matcher.matching_sessions(sessions)?);
                 }
                 timing.native_reuse_reason = matcher.reason();
@@ -303,7 +303,7 @@ impl Profiles {
                     _ = cancel.cancelled() => Err(cancelled()),
                     result = prepared => result,
                 };
-                let (provider, credential, default_summary) = match prepared {
+                let (provider, credential, defaults) = match prepared {
                     Ok(value) => value,
                     Err(error) => {
                         warm::retire(&slot, &backend);
@@ -401,7 +401,7 @@ impl Profiles {
                         Some(Reuse {
                             access: &job.access,
                             session: &mut session,
-                            default_summary,
+                            defaults,
                             continuation: if crate::native_cache::enabled() {
                                 Some(&mut continuation)
                             } else {
@@ -567,7 +567,7 @@ impl Profiles {
     ) -> crate::error::Result<(
         crate::provider::Provider,
         Option<crate::oauth::Credential>,
-        Option<String>,
+        crate::native_catalog::ResponseDefaults,
     )> {
         let (mut provider, credential, config) = self
             .read_route_with_config(
@@ -583,7 +583,7 @@ impl Profiles {
             .await?;
         job.check_route(ops, &provider, &job.model)?;
         provider.model.clone_from(&job.model);
-        let default_summary = responses::reuse::default_summary(&config);
+        let defaults = backend.response_defaults(&job.model).with_config(&config);
         let config = warm::inference_config_digest(&config)?;
         let route = warm::digest(&job.provider.route_identity())?;
         let mut state = backend.response_worker.lock().unwrap();
@@ -604,7 +604,7 @@ impl Profiles {
         }
         state.config = Some(config);
         state.route = Some(route);
-        Ok::<_, Error>((provider, credential, default_summary))
+        Ok::<_, Error>((provider, credential, defaults))
     }
 }
 

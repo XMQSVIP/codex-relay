@@ -108,7 +108,7 @@ try {
   if (values['verify-route']) {
     const { revision } = await admin('/api/operations');
     await admin(`/api/accounts/${values.account}/route`, { revision, enabled: true });
-    pass('OAuth access: enabled without model inference');
+    pass('OAuth access: enabled; automatic probes follow the server settings');
     report.requestedTurns++;
     await admin(`/api/accounts/${values.account}/connection-test`, { model: values.model });
     pass('Optional connection test: native real inference verified');

@@ -10,6 +10,7 @@ for (const width of [375, 1024, 1280, 1440, 1920]) {
     state.records.splice(0, state.records.length,
       { ...original, upstreamTransport: 'ws', clientTransport: 'sse' },
       { ...original, id: 'http', endpoint: '/v1/responses/compact', upstreamTransport: 'http', clientTransport: 'http' },
+      { ...original, id: 'trigger', action: 'responses.compact', upstreamTransport: 'http', clientTransport: 'ws' },
       { ...original, id: 'native', upstreamTransport: 'native', clientTransport: 'ws' },
       { ...original, id: 'unknown', endpoint: null, upstreamTransport: null, clientTransport: null },
     );
@@ -18,10 +19,12 @@ for (const width of [375, 1024, 1280, 1440, 1920]) {
     if (width > 760) for (const name of ['连接信息']) await expect(table.getByRole('columnheader', { name, exact: true })).toBeAttached();
     await expect(table.locator('thead')).not.toContainText('响应类型');
     const rows = table.locator('tbody tr');
-    await expect(rows).toHaveCount(4);
-    await expect(table.locator('.record-endpoint')).toHaveText(['/v1/responses', '/v1/responses/compact', '/v1/responses', '未知']);
-    await expect(table.locator('.record-upstream')).toHaveText(['WS', 'HTTP', '原生', '未知']);
-    await expect(table.locator('.record-client')).toHaveText(['SSE', 'HTTP', 'WS', '未知']);
+    await expect(rows).toHaveCount(5);
+    await expect(table.locator('.record-endpoint code')).toHaveText(['/v1/responses', '/v1/responses/compact', '/v1/responses', '/v1/responses', '未知']);
+    await expect(table.locator('.record-connection .record-compaction')).toHaveText(['压缩', '压缩']);
+    for (const index of [1, 2]) await expect(rows.nth(index).getByTitle('上下文压缩')).toBeVisible();
+    await expect(table.locator('.record-upstream')).toHaveText(['WS', 'HTTP', 'HTTP', '原生', '未知']);
+    await expect(table.locator('.record-client')).toHaveText(['SSE', 'HTTP', 'WS', 'WS', '未知']);
     const tokens = rows.first().locator('.record-tokens');
     const layout = await tokens.locator('.token-flow').evaluate(grid => {
       const [input, output, cache, reasoning, rate] = Array.from(grid.children, el => el.getBoundingClientRect());
@@ -34,7 +37,11 @@ for (const width of [375, 1024, 1280, 1440, 1920]) {
     expect(layout).toEqual({ aligned: true, threeRows: true, fits: true });
     if (width > 760) {
       const latency = rows.first().locator('.record-latency');
-      expect((await tokens.boundingBox())!.width).toBeGreaterThan((await latency.boundingBox())!.width);
+      expect((await tokens.boundingBox())!.width).toBeLessThanOrEqual(168);
+      if (width === 1920) {
+        const connection = table.getByRole('columnheader', { name: '连接信息' });
+        expect((await connection.boundingBox())!.width).toBeGreaterThan((await tokens.boundingBox())!.width);
+      }
       expect(await latency.locator('div').evaluateAll(items => items.every(item =>
         item.children[0].getBoundingClientRect().bottom > item.children[1].getBoundingClientRect().top
       ))).toBe(true);

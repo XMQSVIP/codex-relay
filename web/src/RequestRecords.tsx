@@ -209,6 +209,11 @@ export function RequestRows({
           <td className="record-connection">
             <div className="record-endpoint" data-label="端点">
               <code>{r.endpoint ?? (r.kind === 'inference' ? '未知' : '—')}</code>
+              {r.action === 'responses.compact' || r.endpoint === '/v1/responses/compact' ? (
+                <span className="transport-badge record-compaction" title="上下文压缩">
+                  压缩
+                </span>
+              ) : null}
             </div>
             <div className="record-transports">
               <span>

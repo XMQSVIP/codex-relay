@@ -59,12 +59,12 @@ export function KeyModels({
   id,
   draft,
   disabled,
-  group,
+  groups = [],
 }: {
   id: string;
   draft: ReturnType<typeof useModelLists>;
   disabled: boolean;
-  group?: Lists;
+  groups?: (Lists & { id: string; name: string })[];
 }) {
   return (
     <div className="model-lists">
@@ -96,14 +96,19 @@ export function KeyModels({
         })}
       </div>
       <p className="helper" id={id + '-help'}>
-        每份名单最多 32 个模型
-        ID，用逗号或换行分隔。分组和密钥都要允许，黑名单优先。映射前后的模型都需授权。
+        每份名单最多 32 个模型 ID，用逗号或换行分隔。映射前后均须分组和密钥授权，黑名单优先。
       </p>
-      {group && (group.models.length > 0 || group.deniedModels.length > 0) && (
-        <div className="model-group-scope">
-          {group.models.length > 0 && <div>分组白名单　{group.models.join('、')}</div>}
-          {group.deniedModels.length > 0 && <div>分组黑名单　{group.deniedModels.join('、')}</div>}
-        </div>
+      {groups.map(
+        (group) =>
+          (group.models.length > 0 || group.deniedModels.length > 0) && (
+            <div key={group.id} className="model-group-scope">
+              {groups.length > 1 && <strong>{group.name}</strong>}
+              {group.models.length > 0 && <div>分组白名单　{group.models.join('、')}</div>}
+              {group.deniedModels.length > 0 && (
+                <div>分组黑名单　{group.deniedModels.join('、')}</div>
+              )}
+            </div>
+          ),
       )}
     </div>
   );

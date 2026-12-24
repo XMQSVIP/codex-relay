@@ -210,6 +210,9 @@ try {
     assert.equal(records.length, 3);
     assert.equal(new Set(records.map(row => row.nativeThreadId)).size, 1);
     console.log('Responses WebSocket native compaction continuation passed');
+  } else if (mode === 'device-metadata') {
+    const response = await create(JSON.parse(process.argv[5]));
+    assert.equal(response.status, 'completed');
   } else if (mode === 'identity') {
     const metadata = (thread, parent) => ({ thread_id: thread, ...(parent ? { parent_thread_id: parent } : {}) });
     const before = new Set((await (await fetch(`${base}/api/statistics`)).json()).records.map(row => row.id));

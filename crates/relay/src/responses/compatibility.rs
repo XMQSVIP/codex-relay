@@ -3,13 +3,33 @@ use super::invalid;
 use crate::error::Result;
 use serde_json::{Value, json};
 
+// Native owns these IDs. Unknown spelling variants can otherwise be echoed as
+// custom strings in both the outgoing turn header and Responses body.
+fn native_identity_field(key: &str) -> bool {
+    let mut name = key.trim().to_ascii_lowercase();
+    name.retain(|c| !matches!(c, '-' | '_'));
+    matches!(
+        name.as_str(),
+        "sessionid"
+            | "threadid"
+            | "turnid"
+            | "windowid"
+            | "xcodexwindowid"
+            | "installationid"
+            | "xcodexinstallationid"
+            | "deviceid"
+            | "xdeviceid"
+            | "xcodexdeviceid"
+            | "oaideviceid"
+    )
+}
+
 pub(super) fn client_metadata(v: &Value) -> Option<Value> {
     let raw = v["client_metadata"]["x-codex-turn-metadata"].as_str()?;
     let mut value: Value = serde_json::from_str(raw).ok()?;
-    value.as_object_mut()?.retain(|key, value| {
-        value.is_string()
-            && !["session_id", "thread_id", "turn_id", "window_id"].contains(&key.as_str())
-    });
+    value
+        .as_object_mut()?
+        .retain(|key, value| value.is_string() && !native_identity_field(key));
     Some(value)
 }
 

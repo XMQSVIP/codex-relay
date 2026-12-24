@@ -73,6 +73,49 @@ async fn direct_upstream_preserves_subagent_metadata_in_request_records() {
 }
 
 #[tokio::test]
+async fn request_monitor_marks_only_explicit_compaction() {
+    let f = Fixture::new("http-sse").await;
+    for (path, input, action) in [
+        ("/v1/responses/compact", json!([]), "responses.compact"),
+        (
+            "/v1/responses",
+            json!([{"role":"user","content":"history"},{"type":"compaction_trigger"}]),
+            "responses.compact",
+        ),
+        (
+            "/v1/responses",
+            json!([{"type":"compaction","encrypted_content":"opaque"},
+                {"role":"user","content":"continue after compaction_trigger"}]),
+            "responses",
+        ),
+    ] {
+        let response = f
+            .request(
+                "POST",
+                path,
+                json!({"model":"test-model","input":input}).to_string(),
+                "application/json",
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let id = response.headers()["x-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        to_bytes(response.into_body(), 65536).await.unwrap();
+        let stats = f.state.operations.statistics(Default::default()).unwrap();
+        let row = stats["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap();
+        assert_eq!(row["action"], action);
+        assert_eq!(row["endpoint"], path);
+    }
+}
+
+#[tokio::test]
 async fn sse_compact_and_image_multipart_are_forwarded() {
     let f = Fixture::new("http-sse").await;
     let r = f

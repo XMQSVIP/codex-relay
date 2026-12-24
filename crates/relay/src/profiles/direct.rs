@@ -206,7 +206,7 @@ impl Profiles {
                     let work = async { match input.take().unwrap() {
                         NativeInput::Response {request, history, outgoing} => crate::responses::run_profiled(
                             &backend.rpc, &provider, &cwd, request, history, outgoing, cancel.clone(), timing.as_mut(),
-                            Some(crate::responses::reuse::Reuse {access:&job.access, session:&mut state.session, default_summary:crate::responses::reuse::default_summary(&config), continuation:None})).await,
+                            Some(crate::responses::reuse::Reuse {access:&job.access, session:&mut state.session, defaults:backend.response_defaults(&job.model).with_config(&config), continuation:None})).await,
                         NativeInput::Session {start, incoming, outgoing} => crate::native_session::run_with_turn_check(
                             &backend.rpc, &provider, &cwd, start, incoming, outgoing, cancel.clone(),
                             |target| {

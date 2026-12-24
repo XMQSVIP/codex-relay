@@ -36,6 +36,7 @@ pub(crate) async fn run(
     };
     // This scope owns its connection and never remembers response IDs.
     let access = ClientAccess {
+        alternatives: vec![],
         group_models: vec![],
         denied_models: vec![],
         fast_mode: false,

@@ -17,7 +17,7 @@ fn create(ops: &Operations, name: &str) -> codex_relay::operations::ApiKeyCreate
         denied_models: vec![],
         fast_mode: false,
         name: name.into(),
-        group_id: DEFAULT_GROUP,
+        group_ids: vec![DEFAULT_GROUP],
         models: vec!["test-model".into()],
         expires_in_days: None,
         max_concurrency: 3,
@@ -29,6 +29,61 @@ fn backup(ops: &Operations) -> Value {
 }
 fn import(value: Value) -> ApiKeyImport {
     serde_json::from_value(json!({"backup":value})).unwrap()
+}
+
+#[test]
+fn compact_and_legacy_keys_roundtrip_without_replacing_credentials() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let dir = tempfile::tempdir().unwrap();
+    let ops = Operations::open(dir.path()).unwrap();
+    let new = create(&ops, "compact");
+    assert_eq!(new.secret.len(), 46);
+    let payload = new.secret.strip_prefix("cr_").unwrap();
+    assert_eq!(URL_SAFE_NO_PAD.decode(payload).unwrap().len(), 32);
+    assert_eq!(
+        new.key.prefix,
+        format!("{}…{}", &new.secret[..11], &new.secret[42..])
+    );
+    let mut legacy = backup(&ops)["keys"][0].clone();
+    let old = format!("cr_live_{}beef", "a".repeat(60));
+    legacy["secret"] = json!(old);
+    legacy["name"] = json!("legacy");
+    let mut overlap = legacy.clone();
+    let compact = format!("cr_live_{}", "A".repeat(38));
+    overlap["name"] = json!("overlap");
+    overlap["secret"] = json!(compact);
+    let batch = json!({"version":1,"keys":[legacy,overlap]});
+    assert_eq!(ops.import_api_keys(import(batch)).unwrap().imported, 2);
+    // Simulate an existing database where the prefix was stored without the tail.
+    Connection::open(dir.path().join("operations.sqlite3"))
+        .unwrap()
+        .execute(
+            "UPDATE api_keys SET prefix='cr_live_aaaaaaaa…' WHERE name='legacy'",
+            [],
+        )
+        .unwrap();
+    drop(ops);
+    let ops = Operations::open(dir.path()).unwrap();
+    let dest_dir = tempfile::tempdir().unwrap();
+    let dest = Operations::open(dest_dir.path()).unwrap();
+    assert_eq!(
+        dest.import_api_keys(import(backup(&ops))).unwrap().imported,
+        3
+    );
+    for service in [&ops, &dest] {
+        for secret in [&new.secret, &old, &compact] {
+            assert!(service.authenticate_api_key(secret).is_ok());
+        }
+        let keys = service.list_api_keys().unwrap();
+        assert_eq!(
+            keys.iter().find(|k| k.name == "legacy").unwrap().prefix,
+            "cr_live_aaaaaaaa…beef"
+        );
+        assert_eq!(
+            keys.iter().find(|k| k.name == "compact").unwrap().prefix,
+            new.key.prefix
+        );
+    }
 }
 
 #[test]
@@ -141,6 +196,10 @@ fn imports_roll_back_missing_groups_and_invalid_rows_and_can_remap_groups() {
     let original = backup(&ops);
     for (field, value) in [
         ("secret", json!("bad-secret")),
+        ("secret", json!(format!("cr_{}=", "A".repeat(42)))),
+        ("secret", json!(format!("cr_{}+", "A".repeat(42)))),
+        ("secret", json!(format!("cr_{}B", "A".repeat(42)))),
+        ("secret", json!(format!("cr_live_{}", "Z".repeat(64)))),
         ("name", json!("\n")),
         ("maxConcurrency", json!(257)),
         ("models", json!(["invalid model"])),

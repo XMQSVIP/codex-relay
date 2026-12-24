@@ -11,6 +11,13 @@ use tokio::{
     sync::Mutex,
 };
 
+enum LaunchMode<'a> {
+    Normal,
+    Private,
+    // The caller owns temporary files and may be dropped during an await.
+    InstallationProbe { in_use: &'a mut bool },
+}
+
 pub struct Backend {
     pub rpc: Rpc,
     pub pid: u32,
@@ -23,7 +30,7 @@ pub struct Backend {
     child: Mutex<Child>,
     tree: crate::process_tree::ProcessTree,
     cached_catalog: bool,
-    response_models: std::collections::HashSet<String>,
+    response_models: std::collections::HashMap<String, crate::native_catalog::ResponseDefaults>,
     pub(crate) response_worker: std::sync::Mutex<Option<crate::profiles::warm::Worker>>,
     // Shared Responses hold a read lease until their thread has stopped. Process
     // teardown takes the write lease, so retiring a worker never kills a sibling.
@@ -100,7 +107,7 @@ impl Backend {
             false,
             proxy,
             None,
-            true,
+            LaunchMode::Private,
         )
         .await
     }
@@ -141,6 +148,30 @@ impl Backend {
             &Default::default(),
         )
         .await
+    }
+    pub(crate) async fn probe_direct(
+        installation: &Installation,
+        cwd: &Path,
+        home: &Path,
+        in_use: &mut bool,
+    ) -> Result<()> {
+        let backend = Self::start_inner_with_catalog(
+            installation,
+            cwd,
+            Some(home),
+            None,
+            true,
+            true,
+            false,
+            false,
+            &Default::default(),
+            None,
+            LaunchMode::InstallationProbe { in_use },
+        )
+        .await?;
+        backend.stop().await?;
+        *in_use = false;
+        Ok(())
     }
     pub async fn start_direct_features(
         installation: &Installation,
@@ -223,14 +254,17 @@ impl Backend {
             false,
             proxy,
             Some(&catalog.path),
-            false,
+            LaunchMode::Normal,
         )
         .await?;
         backend.response_models = catalog.models;
         Ok(backend)
     }
     pub(crate) fn supports_response_model(&self, model: &str) -> bool {
-        self.response_models.contains(model)
+        self.response_models.contains_key(model)
+    }
+    pub(crate) fn response_defaults(&self, model: &str) -> crate::native_catalog::ResponseDefaults {
+        self.response_models.get(model).cloned().unwrap_or_default()
     }
     pub fn uses_cached_catalog(&self) -> bool {
         self.cached_catalog
@@ -290,7 +324,7 @@ impl Backend {
             auth_reader,
             proxy,
             None,
-            false,
+            LaunchMode::Normal,
         )
         .await
     }
@@ -306,7 +340,7 @@ impl Backend {
         auth_reader: bool,
         proxy: &crate::app_server_proxy::ProxyConfig,
         catalog: Option<&Path>,
-        private_session: bool,
+        mut mode: LaunchMode<'_>,
     ) -> Result<Self> {
         let client_info = installation.runtime_client_info()?;
         let executable = installation
@@ -319,7 +353,7 @@ impl Backend {
             .current_dir(cwd)
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        if private_session {
+        if matches!(mode, LaunchMode::Private) {
             for override_value in [
                 "history.persistence=\"none\"",
                 "otel.log_user_prompt=false",
@@ -411,6 +445,9 @@ impl Backend {
         let mut child = command.spawn().map_err(|e| {
             crate::desktop_process::io_error("BACKEND_SPAWN", "启动原生 app-server", e)
         })?;
+        if let LaunchMode::InstallationProbe { in_use } = &mut mode {
+            **in_use = true;
+        }
         let tree = match crate::process_tree::ProcessTree::attach(&child) {
             Ok(tree) => tree,
             Err(error) => {
@@ -449,8 +486,14 @@ impl Backend {
         let initialized = match handshake {
             Ok(value) => value,
             Err(error) => {
-                rpc.close();
-                let _ = child.kill().await;
+                if let LaunchMode::InstallationProbe { in_use } = mode {
+                    if Self::stop_process(&tree, &mut child, &rpc).await.is_ok() {
+                        *in_use = false;
+                    }
+                } else {
+                    rpc.close();
+                    let _ = child.kill().await;
+                }
                 return Err(error);
             }
         };
@@ -505,18 +548,26 @@ impl Backend {
         }
         let _idle = self.response_activity.write().await;
         let mut child = self.child.lock().await;
-        self.tree.terminate()?;
-        self.rpc.close();
+        Self::stop_process(&self.tree, &mut child, &self.rpc).await?;
+        if let Some(worker) = self.response_worker.lock().unwrap().take() {
+            worker.close()?;
+        }
+        Ok(())
+    }
+
+    async fn stop_process(
+        tree: &crate::process_tree::ProcessTree,
+        child: &mut Child,
+        rpc: &Rpc,
+    ) -> Result<()> {
+        tree.terminate()?;
+        rpc.close();
         if child.try_wait()?.is_none() {
             tokio::time::timeout(Duration::from_secs(5), child.wait())
                 .await
                 .map_err(|_| Error::new("BACKEND_STOP", "拥有的后端进程未退出。"))??;
         }
-        self.tree.wait().await?;
-        if let Some(worker) = self.response_worker.lock().unwrap().take() {
-            worker.close()?;
-        }
-        Ok(())
+        tree.wait().await
     }
 
     #[cfg(all(test, any(unix, windows)))]

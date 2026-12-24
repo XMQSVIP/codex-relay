@@ -44,6 +44,7 @@ pub async fn serve_with_network(
     super::activation::start_enabled(&state);
     super::activation::maintain_enabled(&state);
     super::quota::start(&state);
+    super::model_trace::maintain(&state);
     super::native_runtime::maintain(&state);
     state.tasks.spawn(
         state

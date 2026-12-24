@@ -30,6 +30,7 @@ mod chat_test;
 mod diagnostics;
 mod local_connection;
 mod location;
+mod model_trace;
 mod native_runtime;
 mod operations;
 mod proxy;
@@ -238,6 +239,7 @@ pub fn router(state: Arc<AdminState>, web: PathBuf) -> Router {
         .route("/overview", get(overview))
         .route("/model-catalog", get(diagnostics::model_catalog))
         .route("/native-runtime/actions", post(native_runtime::start))
+        .route("/native-runtime/settings", post(native_runtime::settings))
         .route("/native-runtime/cancel", post(native_runtime::cancel))
         .route("/service/stop", post(stop_service))
         .route("/desktop/start", post(start_desktop))
@@ -251,6 +253,13 @@ pub fn router(state: Arc<AdminState>, web: PathBuf) -> Router {
             post(batch::submit).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
         .route("/accounts/export", post(batch::export))
+        .route("/settings/model-trace", post(model_trace::settings))
+        .route("/settings/model-trace/update", post(model_trace::update))
+        .route("/accounts/{id}/model-trace", post(model_trace::start))
+        .route(
+            "/accounts/{id}/model-trace/cancel",
+            post(model_trace::cancel),
+        )
         .route("/accounts/{id}/quota", get(quota::read))
         .route("/accounts/{id}/subscription", get(subscription::read))
         .route(
@@ -306,6 +315,7 @@ pub fn router(state: Arc<AdminState>, web: PathBuf) -> Router {
         .route("/requests", axum::routing::delete(clear_request_history))
         .route("/requests/{id}/cancel", post(cancel_request))
         .route("/requests/{id}/content", get(request_content))
+        .route("/settings/connection", post(operations::set_connection))
         .route("/settings/concurrency", post(set_concurrency))
         .route("/accounts/{id}/proxy", post(proxy::set_proxy))
         .route("/accounts/{id}/location", post(location::save))

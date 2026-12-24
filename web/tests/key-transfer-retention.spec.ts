@@ -18,7 +18,7 @@ test('exports all keys across filters and pages, then imports the downloaded bac
   });
   await page.goto('/?view=keys');
   await expect(page.getByLabel('第 2 页')).toBeVisible();
-  await page.getByRole('searchbox').fill('客户端 1');
+  await page.getByRole('searchbox', { name: '搜索密钥名称、前缀或分组' }).fill('客户端 1');
   const downloadPromise = page.waitForEvent('download');
   await page.getByRole('button', { name: '全部导出' }).click();
   const download = await downloadPromise;
@@ -33,7 +33,7 @@ test('exports all keys across filters and pages, then imports the downloaded bac
   await expect(dialog).not.toBeVisible();
   expect(imported).toEqual({ backup: exported });
   await expect(page.getByRole('status').filter({ hasText: '跳过 25 个重复密钥' })).toBeVisible();
-  await expect(page.getByRole('searchbox')).toHaveValue('');
+  await expect(page.getByRole('searchbox', { name: '搜索密钥名称、前缀或分组' })).toHaveValue('');
 });
 
 test('invalid JSON stays local and server validation can be corrected with a destination group', async ({ page }, testInfo) => {
@@ -87,7 +87,7 @@ test('import prevents duplicate submissions and leaves backup available after a 
 test('retention defaults to 30, validates input, persists and updates statistics', async ({ page }, testInfo) => {
   const state = await mockConsole(page);
   const writes: unknown[] = [];
-  await page.route('**/api/settings/retention', route => {
+  await page.route('**/api/settings/connection', route => {
     const body = route.request().postDataJSON(); writes.push(body);
     state.data.operations.retentionDays = body.retentionDays;
     state.data.operations.revision++;
@@ -95,14 +95,14 @@ test('retention defaults to 30, validates input, persists and updates statistics
   });
   await page.goto('/?view=settings');
   const field = page.getByLabel('请求记录保存时长');
-  const save = page.getByRole('button', { name: '保存时长' });
+  const save = page.getByRole('button', { name: '保存更改' });
   await expect(field).toHaveValue('30');
   await expect(save).toBeDisabled();
   for (const value of ['', '0', '1.5', '366', '3650']) { await field.fill(value); await expect(save).toBeDisabled(); }
   for (const value of ['1', '365']) { await field.fill(value); await expect(save).toBeEnabled(); }
   await field.fill('90');
   await save.click();
-  await expect(page.getByRole('status').filter({ hasText: '已设为 90 天' })).toBeVisible();
+  await expect(page.getByRole('status').filter({ hasText: '连接与调度设置已保存。' })).toBeVisible();
   expect(writes).toEqual([{ revision: 1, retentionDays: 90 }]);
   await page.reload();
   await expect(field).toHaveValue('90');
@@ -113,13 +113,14 @@ test('retention defaults to 30, validates input, persists and updates statistics
 
 test('retention save conflicts preserve the draft and mobile controls fit the viewport', async ({ page }, testInfo) => {
   await mockConsole(page);
-  await page.route('**/api/settings/retention', route => route.fulfill({ status: 409, json: { error: { code: 'CONFIG_CONFLICT', message: '配置已更新，请刷新后重试。' } } }));
+  await page.route('**/api/settings/connection', route => route.fulfill({ status: 409, json: { error: { code: 'CONFIG_CONFLICT', message: '配置已更新，请刷新后重试。' } } }));
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/?view=settings');
   await page.getByLabel('请求记录保存时长').fill('7');
-  await page.getByRole('button', { name: '保存时长' }).click();
+  await page.getByRole('button', { name: '保存更改' }).click();
   await expect(page.getByRole('alert')).toContainText('配置已更新');
   await expect(page.getByLabel('请求记录保存时长')).toHaveValue('7');
+  await page.getByRole('button', { name: '撤销更改' }).click();
   await page.goto('/?view=keys');
   await page.getByRole('button', { name: '批量导入', exact: true }).click();
   const dialog = page.getByRole('dialog');

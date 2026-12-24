@@ -34,7 +34,9 @@ pub(crate) struct Raw {
     pub value: Value,
 }
 pub(crate) fn has_routes(state: &AdminState, access: &ClientAccess) -> bool {
-    state.operations.has_api_key_routes(access.group_id)
+    access
+        .scopes()
+        .any(|s| state.operations.has_api_key_routes(s.group_id))
 }
 impl Raw {
     pub(crate) fn json(path: &str, mut value: Value) -> Result<Self> {
@@ -177,7 +179,7 @@ fn bound_account(
     access: &ClientAccess,
     value: &Value,
     model: &str,
-) -> Result<(Option<uuid::Uuid>, Vec<String>)> {
+) -> Result<(Option<uuid::Uuid>, Vec<String>, Option<uuid::Uuid>)> {
     let mut keys = crate::responses::Store::routing_keys(
         value["input"]
             .as_array()
@@ -186,10 +188,11 @@ fn bound_account(
     );
     let previous = value["previous_response_id"]
         .as_str()
-        .map(|id| bindings::lookup(&state.operations, access, id))
+        .map(|id| bindings::lookup_route(&state.operations, access, id, "upstream"))
         .transpose()?
         .flatten();
-    let pinned = if let Some(previous) = &previous {
+    let pinned = if let Some((group, previous)) = &previous {
+        let bound = access.clone().narrow(*group);
         if previous.model != model {
             return Err(Error::new(
                 "RESPONSE_CHAIN_MISMATCH",
@@ -198,7 +201,7 @@ fn bound_account(
         }
         state.operations.check_inference_route(
             previous.account,
-            access,
+            &bound,
             &previous.provider,
             model,
         )?;
@@ -223,7 +226,7 @@ fn bound_account(
     // Direct delivery only binds accepted encrypted inputs, never IDs supplied
     // by the client. Reuse the immutable digests computed before admission.
     keys.retain(|key| key.starts_with("encrypted:"));
-    Ok((pinned, keys))
+    Ok((pinned, keys, previous.map(|(group, _)| group)))
 }
 
 /// Local prewarm has no model work and must not occupy a scheduling lease.
@@ -249,14 +252,24 @@ pub(crate) fn native_prewarm_route(
             .ok_or_else(|| Error::new("ROUTE_CHANGED", "原响应路由已改变。"))?;
         (account, provider)
     } else {
-        match state
-            .operations
-            .native_inference_route(access.group_id, model)
-        {
-            Ok(route) => route,
-            Err(error) if error.code == "INFERENCE_DISABLED" => return Ok(None),
-            Err(error) => return Err(error),
+        let mut selected = None;
+        for scope in access.scopes().filter(|s| s.allows_here(model)) {
+            match state
+                .operations
+                .native_inference_route(scope.group_id, model)
+            {
+                Ok(route) => {
+                    selected = Some(route);
+                    break;
+                }
+                Err(error) if error.code == "INFERENCE_DISABLED" => continue,
+                Err(error) => return Err(error),
+            }
         }
+        let Some(selected) = selected else {
+            return Ok(None);
+        };
+        selected
     };
     if selected.1.execution != Execution::Native {
         return Ok(None);
@@ -288,7 +301,10 @@ pub(crate) async fn prepare(
     raw: &mut Raw,
 ) -> Result<Lease> {
     // Recheck after the upload in case a native route was enabled meanwhile.
-    if matches!(raw.body, Payload::Wire(..)) && state.operations.has_native_routes(access.group_id)
+    if matches!(raw.body, Payload::Wire(..))
+        && access
+            .scopes()
+            .any(|s| state.operations.has_native_routes(s.group_id))
     {
         raw.body.materialize(&mut raw.value).await?;
     }
@@ -299,7 +315,9 @@ pub(crate) async fn prepare(
     if !access.allows(model) {
         return Err(Error::new("MODEL_NOT_ALLOWED", "此密钥未授权该模型。"));
     }
-    let (pinned, keys) = bound_account(state, access, &raw.value, model)?;
+    let (pinned, keys, group) = bound_account(state, access, &raw.value, model)?;
+    let bound = group.map(|id| access.clone().narrow(id));
+    let access = bound.as_ref().unwrap_or(access);
     raw.encrypted_keys = keys;
     let mut features = vec![];
     let mut class = if raw.value["tools"].as_array().is_some_and(|v| !v.is_empty()) {
@@ -330,14 +348,17 @@ pub(crate) async fn prepare(
         && !matches!(raw.body, Payload::Wire(..))
         && crate::native_cache::enabled()
     {
-        native_preview(&state.operations, access.group_id, &raw.value).map(|mut request| {
-            if let Some(effort) = &reasoning_effort {
-                request.reasoning["effort"] = json!(effort);
-            }
-            crate::responses::affinity::apply(&mut request, context.identity_headers);
-            request.native_observation = context.native_observation.clone();
-            request
-        })
+        access
+            .scopes()
+            .find_map(|s| native_preview(&state.operations, s.group_id, &raw.value))
+            .map(|mut request| {
+                if let Some(effort) = &reasoning_effort {
+                    request.reasoning["effort"] = json!(effort);
+                }
+                crate::responses::affinity::apply(&mut request, context.identity_headers);
+                request.native_observation = context.native_observation.clone();
+                request
+            })
     } else {
         None
     };
@@ -356,6 +377,12 @@ pub(crate) async fn prepare(
             model: model.into(),
             original_model: context.original_model.clone(),
             streaming: raw.value["stream"] == true,
+            compaction: raw.path == "responses/compact"
+                || (raw.path == "responses"
+                    && raw.value["input"]
+                        .as_array()
+                        .and_then(|items| items.last())
+                        .is_some_and(|item| item["type"] == "compaction_trigger")),
             endpoint: context.endpoint.clone(),
             client_transport: context.endpoint.as_ref().map(|_| {
                 if context.websocket {
@@ -377,7 +404,16 @@ pub(crate) async fn prepare(
             parent_affinity: native_request
                 .as_ref()
                 .and_then(|request| crate::responses::affinity::parent(context, request)),
-            soft_affinity: if crate::native_cache::enabled() || pinned.is_none() {
+            soft_affinity: if raw.path == "responses/compact"
+                && crate::native_cache::enabled()
+                && access
+                    .scopes()
+                    .any(|s| state.operations.has_native_routes(s.group_id))
+            {
+                let identity = crate::responses::affinity::identity::Body::parse(&raw.value)
+                    .resolve(context.identity_headers);
+                crate::responses::affinity::compaction_routing(identity)
+            } else if crate::native_cache::enabled() || pinned.is_none() {
                 native_request.as_ref().and_then(|request| {
                     crate::responses::affinity::routing(context, request, &request.input)
                 })
@@ -423,8 +459,10 @@ pub(crate) async fn middleware(
         && path.starts_with("responses/")
         && path != "responses/compact"
     {
-        return match bindings::lookup(&state.operations, &access, &path[10..]) {
-            Ok(Some(binding)) => retrieve(state, access, context, request, path, binding).await,
+        return match bindings::lookup_route(&state.operations, &access, &path[10..], "upstream") {
+            Ok(Some((group, binding))) => {
+                retrieve(state, access.narrow(group), context, request, path, binding).await
+            }
             Ok(None) => next.run(request).await,
             Err(e) => crate::client_api::client_error(e),
         };
@@ -443,7 +481,10 @@ pub(crate) async fn middleware(
     let uri = request.uri().clone();
     let version = request.version();
     let mut extensions = request.extensions().clone();
-    let direct = !access.fast_mode && !state.operations.has_native_routes(access.group_id);
+    let direct = !access.fast_mode
+        && !access
+            .scopes()
+            .any(|s| state.operations.has_native_routes(s.group_id));
     let mut raw = match Raw::read(request, path, direct).await {
         Ok(v) => v,
         Err(e) => return crate::client_api::client_error(e),
@@ -701,6 +742,7 @@ pub(crate) async fn forward(
     mut raw: Raw,
     lease: Lease,
 ) -> Response {
+    let access = lease.dispatched_access(access);
     let account = lease.account_id.unwrap();
     let provider = lease.provider.clone().unwrap();
     let cancel = state.shutdown.child_token();

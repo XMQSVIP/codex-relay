@@ -148,14 +148,21 @@ jobs:
           node scripts/cargo-with-memory.mjs build --release --locked --target "$RUST_TARGET"
           python3 scripts/package_linux.py --skip-build
 
+      - name: Record ZIP digest in the artifact name
+        id: digest
+        shell: python
+        run: |
+          import hashlib, os, pathlib
+          archive, = pathlib.Path('dist').glob('*.zip')
+          with archive.open('rb') as stream, open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('sha256=' + hashlib.file_digest(stream, 'sha256').hexdigest(), file=output)
+
       - name: Upload verified portable package
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: CodexRelay-${{ matrix.platform }}-${{ github.sha }}
-          path: |
-            dist/*.zip
-            dist/*.zip.sha256
+          name: CodexRelay-${{ matrix.platform }}-${{ github.sha }}-${{ steps.digest.outputs.sha256 }}
+          path: dist/*.zip
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
@@ -167,7 +174,7 @@ jobs:
           ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
           SOURCE_SHA: ${{ github.sha }}
         run: |
-          printf '### %s\n\n[Download ZIP and SHA-256](%s)\n\nCommit: `%s`\n' \
+          printf '### %s\n\n[Download ZIP](%s)\n\nCommit: `%s`\n' \
             "$PLATFORM" "$ARTIFACT_URL" "$SOURCE_SHA" >> "$GITHUB_STEP_SUMMARY"
 
   release:
@@ -208,17 +215,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          gh run download "$RUN_ID" --name "CodexRelay-windows-x64-$SOURCE_SHA" --dir packages
-          gh run download "$RUN_ID" --name "CodexRelay-macos-arm64-$SOURCE_SHA" --dir packages
-          gh run download "$RUN_ID" --name "CodexRelay-linux-x64-$SOURCE_SHA" --dir packages
-          gh run download "$RUN_ID" --name "CodexRelay-linux-arm64-$SOURCE_SHA" --dir packages
+          gh run download "$RUN_ID" --pattern "CodexRelay-*-$SOURCE_SHA-*" --dir downloaded
           shopt -s nullglob
-          archives=(packages/*.zip)
-          test "${#archives[@]}" -eq 4
-          for archive in "${archives[@]}"; do
-            test -s "$archive.sha256"
+          mkdir packages
+          for platform in windows-x64 macos-arm64 linux-x64 linux-arm64; do
+            archives=(downloaded/CodexRelay-"$platform-$SOURCE_SHA"-*/CodexRelay-*-"$platform"-*.zip)
+            test "${#archives[@]}" -eq 1
+            archive=${archives[0]}
+            artifact=${archive%/*}
+            printf '%s  %s\n' "${artifact##*-}" "$archive" | sha256sum --check --strict
+            mv "$archive" packages/
           done
-          (cd packages && sha256sum --check --strict -- *.zip.sha256)
 
       - name: Create automatic version tag
         if: steps.prepare.outputs.publish == 'true' && github.ref == 'refs/heads/main'
@@ -235,7 +242,7 @@ jobs:
           set -euo pipefail
           tag="$REF_NAME"
           title="$REF_NAME"
-          printf 'Commit: `%s`\n\nWindows x64, macOS Apple Silicon, and static Linux x64/ARM64 packages.\nIncludes SHA-256 checksums.\n' "$SOURCE_SHA" > notes.md
+          printf 'Commit: `%s`\n\nWindows x64, macOS Apple Silicon, and static Linux x64/ARM64 packages.\n' "$SOURCE_SHA" > notes.md
           existing_id=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
             --jq '.[] | select(.tag_name == env.REF_NAME) | .id')
           if [[ -z "$existing_id" ]]; then

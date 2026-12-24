@@ -1,52 +1,97 @@
 //! Parse desktop ASAR data without executing package scripts.
 use super::{ArchiveInspection, Error, NativeClientInfo, Result, SourceFile};
+use regex::Regex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Seek, SeekFrom},
     path::Path,
+    sync::LazyLock,
 };
 
 #[cfg(test)]
 mod tests;
 
-fn has_native_client_info(network_source: &str) -> bool {
-    // Match observed desktop identity declarations, without executing bundle code.
-    // 26.1016 embeds clientInfo in initialize; 26.1021 serializes the same identity
-    // as --startup-client-info when reading the native startup configuration.
-    // 26.1027 keeps the startup declaration but moves it into early-bootstrap chunks.
-    ['`', '"', '\''].iter().any(|q| {
-        network_source.contains(&format!(
-            "clientInfo:{{name:{q}codex_desktop{q},title:{q}Codex Desktop{q},version:"
-        ))
-            || network_source.contains(&format!(
-                "{q}--startup-client-info{q},JSON.stringify({{name:{q}codex_desktop{q},title:{q}Codex Desktop{q},version:"
-            ))
-    })
+// Only inspect flat literals at the two desktop initialization sites. Bundlers
+// can reorder the properties, quote keys, or use version shorthand.
+fn has_native_client_info(source: &str, version: &str) -> bool {
+    static INITIALIZER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?x)
+            (?:^|[\s,{\[(])
+            (?: (?:clientInfo|"clientInfo"|'clientInfo') \s* :
+              | (?P<flag>"--startup-client-info"|'--startup-client-info'|`--startup-client-info`)
+                \s* , \s* JSON \s* \. \s* stringify \s* \(
+            )
+            \s* \{ (?P<fields>[^{}]*) \}
+        "#,
+        )
+        .unwrap()
+    });
+    source.contains("codex_desktop")
+        && INITIALIZER.captures_iter(source).any(|matched| {
+            let end = matched.get(0).unwrap().end();
+            (matched.name("flag").is_none() || source[end..].trim_start().starts_with(')'))
+                && identity_fields(&matched["fields"], version)
+        })
 }
 
-fn native_client_info(package: &Value, network_source: &str) -> Result<NativeClientInfo> {
-    let version = package["version"].as_str().filter(|v| {
-        !v.is_empty()
-            && v.len() <= 128
-            && v.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
-    });
-    if !has_native_client_info(network_source)
-        || package["name"] != "openai-codex-electron"
-        || package["productName"] != "Codex"
-        || version.is_none()
-    {
-        return Err(Error::new(
-            "NATIVE_CLIENT_INFO",
-            "无法识别安装包的原生桌面客户端信息；需要适配当前版本。",
-        ));
+fn identity_fields(fields: &str, package_version: &str) -> bool {
+    fn literal(text: &str) -> Option<&str> {
+        let quote = text.chars().next()?;
+        match quote {
+            '\'' | '"' | '`' => text.strip_prefix(quote)?.strip_suffix(quote),
+            _ => None,
+        }
     }
-    Ok(NativeClientInfo {
+    static VERSION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[a-zA-Z_$][a-zA-Z0-9_$]*(?:\.[a-zA-Z_$][a-zA-Z0-9_$]*)*(?:\(\))?$").unwrap()
+    });
+    let fields = fields.trim_end();
+    let mut name = false;
+    let mut title = false;
+    let mut version = false;
+    for field in fields.strip_suffix(',').unwrap_or(fields).split(',') {
+        let (key, value) = match field.trim().split_once(':') {
+            Some((key, value)) => (key.trim(), value.trim()),
+            None if field.trim() == "version" => ("version", "version"),
+            None => return false,
+        };
+        match literal(key).unwrap_or(key) {
+            "name" if !name && literal(value) == Some("codex_desktop") => name = true,
+            "title" if !title && literal(value) == Some("Codex Desktop") => title = true,
+            "version" if !version => {
+                version = literal(value) == Some(package_version)
+                    || VERSION.is_match(value)
+                        && !matches!(value, "null" | "true" | "false" | "undefined");
+                if !version {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    name && title && version
+}
+
+fn native_client_info(package: &Value, source: &str) -> Option<NativeClientInfo> {
+    // Electron app.getVersion() reads package.json, not the Appx or CLI version.
+    let version = package["version"].as_str()?;
+    if version.is_empty()
+        || version.len() > 128
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+        || package["name"] != "openai-codex-electron"
+        || !matches!(package["productName"].as_str(), Some("Codex" | "ChatGPT"))
+        || !has_native_client_info(source, version)
+    {
+        return None;
+    }
+    Some(NativeClientInfo {
         name: "codex_desktop".into(),
         title: "Codex Desktop".into(),
-        // Electron app.getVersion() reads package.json, not the Appx or CLI version.
-        version: version.unwrap().into(),
+        version: version.into(),
     })
 }
 
@@ -151,13 +196,14 @@ pub fn inspect_archive(path: &Path) -> Result<ArchiveInspection> {
         sha256: hex::encode(Sha256::digest(&package_bytes)),
     }];
     let mut websocket = false;
-    let mut network_source = None;
+    let mut identity = None;
     for (path, offset, size) in entries {
         let bytes = read_archive_bytes(&mut file, data_start, offset, size, length)?;
         let source = String::from_utf8_lossy(&bytes);
         websocket |= source.contains("CODEX_APP_SERVER_WS_URL")
             && source.contains("CODEX_APP_SERVER_FORCE_CLI");
-        if has_native_client_info(&source) && network_source.replace(source.into_owned()).is_some()
+        if let Some(info) = native_client_info(&package, &source)
+            && identity.replace(info).is_some()
         {
             return Err(Error::new(
                 "ASAR_AMBIGUOUS",
@@ -173,7 +219,12 @@ pub fn inspect_archive(path: &Path) -> Result<ArchiveInspection> {
     Ok(ArchiveInspection {
         source_files: files,
         shared_websocket: websocket,
-        native_client_info: native_client_info(&package, network_source.as_deref().unwrap_or(""))?,
+        native_client_info: identity.ok_or_else(|| {
+            Error::new(
+                "NATIVE_CLIENT_INFO",
+                "无法识别安装包的原生桌面客户端信息；需要适配当前版本。",
+            )
+        })?,
     })
 }
 

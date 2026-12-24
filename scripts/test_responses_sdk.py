@@ -24,6 +24,8 @@ import httpx
 from openai import OpenAI, NotFoundError, APIStatusError
 from responses_native_client import native_turn
 
+from relay_fixture import disable_automatic_probes
+
 ROOT = Path(__file__).resolve().parent.parent
 seen = []
 INSTRUCTION_SNAPSHOT = "SYNTHETIC_INSTRUCTION_SNAPSHOT_"
@@ -176,6 +178,73 @@ def check_native_instructions(sdk):
     print("Native JSON mode sends one fixed developer prompt before each independent snapshot", flush=True)
 
 
+def receive(ws, lane=None):
+    while True:
+        event = json.loads(ws.recv())
+        assert event.get("stream_id") == lane, event
+        if event["type"] in ("response.completed", "response.failed", "response.incomplete", "error"):
+            assert event["type"] == "response.completed", event
+            return event["response"]
+
+
+def check_native_steering(root, base, key, admin):
+    def records():
+        return [r for r in admin.get("/api/statistics").json()["records"] if r["action"] == "responses"]
+
+    url = base.replace("http://", "ws://") + "/v1/responses"
+    create = {"type": "response.create", "model": "gpt-6.1-sol", "store": False}
+    headers = [f"Authorization: Bearer {key}", "session-id: sdk-steering"]
+    with closing(websocket.create_connection(url, header=headers, suppress_origin=True,
+                                             timeout=30, http_no_proxy=["127.0.0.1"])) as ws:
+        ws.send(json.dumps({**create, "input": "STEER_HOLD"}))
+        first = json.loads(ws.recv())
+        assert first["type"] == "response.created", first
+        # Steer a submitted request, not one still in preparation.
+        deadline = time.monotonic() + 15
+        while not seen:
+            assert time.monotonic() < deadline, "Initial model request never started"
+            time.sleep(0.01)
+        ws.send(json.dumps({"type": "response.steer", "response_id": first["response"]["id"],
+                            "input": "STEER_ADDED"}))
+        steered = receive(ws)
+        ws.send(json.dumps({**create, "previous_response_id": steered["id"], "input": "STEER_NEXT"}))
+        receive(ws)
+    original, appended, continued = seen  # No automatic retry or replay.
+    assert original["input"] == appended["input"][:-1]
+    reuse = os.environ.get("BRIDGE_NATIVE_CACHE_REUSE") != "0"
+    cache_key = original["prompt_cache_key"]
+    assert cache_key and cache_key == appended["prompt_cache_key"]
+    assert (continued["prompt_cache_key"] == cache_key) == reuse
+    if reuse:
+        assert appended["input"] == continued["input"][:-2]
+    assert [(item["role"], part["text"]) for item in continued["input"] for part in item["content"]] == [
+        ("user", "STEER_HOLD"), ("user", "STEER_ADDED"), ("assistant", "SDK verified"), ("user", "STEER_NEXT")]
+    rows = records()
+    assert len(rows) == 2 and all(r["status"] == "succeeded" for r in rows)
+    assert {r["nativeThreadId"] for r in rows} == {cache_key, continued["prompt_cache_key"]}
+    print(f"PASS: explicit response.steer, exact history, three model requests, reuse={reuse}", flush=True)
+
+    # The official desktop RPC client can translate turn/steer into a disconnect
+    # or an interrupt followed by a new response.create. Neither is a WS steer.
+    installation = json.loads((root / ".cache/launch-config.json").read_text(encoding="utf-8-sig"))
+    for transport in ("sse", "ws"):
+        before = len(seen)
+        known = {r["id"] for r in records()}
+        replies = native_turn(root, installation, base + "/v1", key, "desktop-steer-" + transport,
+                              use_ws=transport == "ws", steer_when=lambda: len(seen) > before)
+        assert len(replies) == 1 and replies[0]["content"][0]["text"] == "SDK verified"
+        interrupted, replacement = seen[before:]
+        assert interrupted["prompt_cache_key"] != replacement["prompt_cache_key"]
+        history = json.dumps(replacement["input"])
+        assert history.count("STEER_HOLD") == history.count("STEER_ADDED") == 1
+        assert "SDK verified" not in history and "<turn_aborted>" not in history
+        rows = [r for r in records() if r["id"] not in known]
+        assert sorted(r["status"] for r in rows) == ["cancelled", "succeeded"]
+        assert all(r["clientTransport"] == transport for r in rows)
+        assert admin.get("/api/operations").json()["active"] == 0
+        print(f"PASS: desktop {transport} cancellation, fresh thread, one reply, no active lease", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-host", required=True)
@@ -184,6 +253,7 @@ def main():
     checks = parser.add_mutually_exclusive_group()
     checks.add_argument("--compact-only", action="store_true", help="verify SDK explicit compaction with synthetic upstream")
     checks.add_argument("--instructions-only", action="store_true", help="verify native fixed instructions on independent requests")
+    checks.add_argument("--steering-only", action="store_true", help="compare explicit WS steer with desktop cancellation and resubmission")
     args = parser.parse_args()
     assert ipaddress.ip_address(args.model_host).is_private
     model = http.server.ThreadingHTTPServer((args.model_host, 0), Model)
@@ -245,11 +315,18 @@ remote_compaction="v2"
                     response.raise_for_status()
                     return response.json()
 
+                disable_automatic_probes(admin.get("/api/operations").json(), post)
                 account = post("/api/accounts", {"name": "SDK fixture", "nativeConfig": True})
                 revision = admin.get("/api/operations").json()["revision"]
                 post(f"/api/accounts/{account['id']}/route", {"revision": revision, "enabled": True})
                 key = post("/api/api-keys", {"name": "SDK caller", "groupId": "00000000-0000-0000-0000-000000000000"})["secret"]
                 sdk = OpenAI(base_url=base + "/v1", api_key=key, max_retries=0, timeout=90, http_client=httpx.Client(trust_env=False))
+                if args.steering_only:
+                    check_native_steering(root, base, key, admin)
+                    sdk.close()
+                    model.shutdown()
+                    model.server_close()
+                    return
                 if args.compact_only:
                     compacted = sdk.responses.compact(model="gpt-6.1-sol", input="SYNTHETIC_NO_DISK_HISTORY")
                     assert compacted.object == "response.compaction"
@@ -542,14 +619,6 @@ remote_compaction="v2"
                 ws_url = base.replace("http://", "ws://") + "/v1/responses"
                 def connect(bearer=key):
                     return websocket.create_connection(ws_url, header=[f"Authorization: Bearer {bearer}"], suppress_origin=True, timeout=90, http_no_proxy=["127.0.0.1"])
-                def receive(ws, lane=None):
-                    events = []
-                    while True:
-                        event = json.loads(ws.recv()); events.append(event)
-                        assert event.get("stream_id") == lane, event
-                        if event["type"] in ("response.completed", "response.failed", "error"):
-                            assert event["type"] == "response.completed", event
-                            return event["response"]
                 with closing(connect()) as ws:
                     count = len(seen)
                     ws.send(json.dumps({"type":"response.create","model":"gpt-6.1-sol","input":"Warm input","generate":False,"store":False,"stream_id":"coding"}))

@@ -1,10 +1,20 @@
 import { useId, useState } from 'react';
-import { Check, ChevronDown, Copy, Globe2, LoaderCircle, Monitor, Radio } from 'lucide-react';
+import {
+  ArrowLeft,
+  Check,
+  ChevronDown,
+  Copy,
+  Globe2,
+  LoaderCircle,
+  Monitor,
+  Radio,
+} from 'lucide-react';
 import type { ClientKeys } from './api';
 import { copyText } from './clipboard';
 import { useToast } from './Toast';
 import { clientEndpoints } from './clientEndpoints';
 import { ModelCatalogDownload } from './ModelCatalogDownload';
+import { useKeyResource } from './useApiKeyList';
 import './client-examples.css';
 
 const firstInput = [{ role: 'user', content: '什么是缓存？' }];
@@ -34,6 +44,41 @@ const multiTurnRequest = (continuing: boolean) =>
     null,
     2,
   );
+
+export function AccessGuide({
+  token,
+  refreshVersion,
+  allowPublicAccess,
+}: {
+  token: string;
+  refreshVersion: number;
+  allowPublicAccess: boolean;
+}) {
+  const { data, loadError, refreshList } = useKeyResource<ClientKeys>(
+    token,
+    '/api-keys?connectionOnly=true',
+    refreshVersion,
+  );
+  const params = new URLSearchParams(location.search);
+  params.delete('tab');
+  return (
+    <>
+      <a className="text-button access-return" href={'?' + params}>
+        <ArrowLeft size={16} aria-hidden="true" />
+        返回密钥列表
+      </a>
+      {loadError && (
+        <div className="message error" role="alert">
+          {loadError}
+          <button className="text-button" onClick={refreshList}>
+            重试
+          </button>
+        </div>
+      )}
+      <ClientConnection token={token} data={data} allowPublicAccess={allowPublicAccess} />
+    </>
+  );
+}
 
 export function ClientConnection({
   token,
@@ -92,7 +137,7 @@ export function ClientConnection({
         <div className="client-connection-heading">
           <div>
             <h2 id={`${id}-heading`}>连接你的客户端</h2>
-            <p>复制地址，使用“API 密钥”中创建的密钥发起请求。</p>
+            <p>复制地址，使用“分组与接入”中创建的密钥发起请求。</p>
           </div>
           <div className="client-connection-status">
             <span className="client-access-scope">

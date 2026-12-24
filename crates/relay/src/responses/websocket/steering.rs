@@ -127,7 +127,10 @@ mod tests {
         cancel.cancel();
         worker.await.unwrap();
         control.finish();
-        assert!(!control.cache_reusable());
+        assert!(matches!(
+            control.cache_history(&Default::default()),
+            crate::responses::control::CacheHistory::Uncertain
+        ));
         let (items, limits) = control.take_additions();
         assert_eq!(items[0]["content"][0]["text"], "first");
         assert_eq!(limits.len(), 1);

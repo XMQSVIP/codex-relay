@@ -110,6 +110,21 @@ export type KeyOperations = Snapshot<'keys'>['operations'];
 export type GroupOperations = Snapshot<'groups'>['operations'];
 export type QueueOperations = Snapshot<'queue'>['operations'];
 export type ConnectionOperations = Snapshot<'connection'>['operations'];
+export type ConnectionEdits = Partial<
+  Pick<
+    ConnectionOperations,
+    | 'globalLimitAuto'
+    | 'globalLimit'
+    | 'queueLimit'
+    | 'queueTimeoutSeconds'
+    | 'nativeAffinityTtlHours'
+    | 'nativeAffinityWaitSeconds'
+    | 'requestBodyLimitMiB'
+    | 'retentionDays'
+    | 'modelMappings'
+  > &
+    Pick<ConnectionOperations['modelTrace'], 'schedule' | 'autoUpdate' | 'skipDegraded'>
+>;
 export type HistoryOperations = Snapshot<'history'>['operations'];
 
 export type Group = GroupOperations['groups'][number];
@@ -136,6 +151,7 @@ export interface AccountPolicy extends AccountMembership {
   disabledFeatures?: NativeFeature[];
   capabilities?: NativeCapabilities | null;
   health?: NativeHealth;
+  modelTrace?: import('../contracts/admin').AccountModelTrace;
   deleting?: boolean;
   id: string;
   name: string;
@@ -156,6 +172,7 @@ export interface ProxyStatus {
 export interface Operations extends NativeAffinitySettings {
   requestBodyLimitMiB: ConnectionOperations['requestBodyLimitMiB'];
   modelMappings: ConnectionOperations['modelMappings'];
+  modelTrace: ConnectionOperations['modelTrace'];
   responseBindings?: { persistent: true; bodiesStored: false } & (
     { count: number; bytes: number; maxBytes: number; ttlSeconds: number } | { error: string }
   );

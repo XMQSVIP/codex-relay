@@ -157,7 +157,7 @@ export function AccountAccess({
           <p className="helper">所有所属分组均已暂停，恢复任一分组后即可接收该组的新请求。</p>
         ) : null}
         <p className="helper">
-          启用不发送模型请求，模型由客户端选择。
+          如已开启自动降智检测，账户启动后会依次发送 3 个请求，消耗上游额度。并发已满时顺延。
           {policy?.route ? '同分组已有 API Key 可继续使用。' : ''}
         </p>
 

@@ -32,6 +32,7 @@ pub(super) async fn collect(
     let can_keep_tools = *can_keep_tools;
     let TurnOutput {
         output,
+        steering,
         callbacks,
         turn_ended,
     } = state;
@@ -92,6 +93,9 @@ pub(super) async fn collect(
             *turn_ended = true;
         }
         native_context.observe(method, p, output.has_calls() || !callbacks.is_empty())?;
+        if request.control.is_some() {
+            steering.observe(method, p, turn);
+        }
         if method == "rawResponseItem/completed"
             && matches!(
                 p["item"]["type"].as_str(),

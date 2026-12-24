@@ -14,15 +14,9 @@ export function useConsoleSession(
   const [sessionError, setSessionError] = useState('');
   const [sessionAttempt, setSessionAttempt] = useState(0);
   const [snapshot, setData] = useState<ConsoleOverview | null>(null);
-  // These two tabs share an editor and connection examples. Keep them mounted
-  // across tab changes, but never reuse a menu payload on an unrelated page.
-  const switchingKeyTabs =
-    (view === 'keys' || view === 'guide') &&
-    (snapshot?.view === 'keys' || snapshot?.view === 'guide');
   const [loadedAccount, setLoadedAccount] = useState<string | null>(null);
   const data =
-    (snapshot?.view === view && (view !== 'accounts' || loadedAccount === accountId)) ||
-    switchingKeyTabs
+    snapshot?.view === view && (view !== 'accounts' || loadedAccount === accountId)
       ? snapshot
       : null;
   const quotaVersion = useRef(0);

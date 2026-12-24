@@ -1,6 +1,10 @@
 //! Native turn orchestration: prepare once, collect events, then settle ownership.
 //! HTTP delivery and request leases remain in the Responses adapter.
-use super::{Request, continuation, events, reuse, send};
+use super::{
+    Request, continuation,
+    control::{CacheHistory, Steering},
+    events, reuse, send,
+};
 use crate::{error::Result, provider::Provider, rpc::Rpc, streaming::StreamSummary};
 use serde_json::Value;
 use std::{
@@ -32,6 +36,7 @@ struct PreparedTurn {
 
 struct TurnOutput {
     output: events::Output,
+    steering: Steering,
     callbacks: Vec<continuation::Call>,
     turn_ended: bool,
 }
@@ -71,6 +76,7 @@ pub(crate) async fn run_profiled(
     .await?;
     let mut collected = TurnOutput {
         output: events::Output::new(request),
+        steering: Steering::default(),
         callbacks: Vec::new(),
         turn_ended: false,
     };
@@ -100,6 +106,7 @@ pub(crate) async fn run_profiled(
     let turn = turn_guard.turn.clone();
     let TurnOutput {
         mut output,
+        steering,
         callbacks,
         turn_ended,
     } = collected;
@@ -112,14 +119,14 @@ pub(crate) async fn run_profiled(
     // A shared host cannot be killed to cancel one caller. Wait for that turn's
     // completion event; an uncertain interruption retires the host after draining.
     let mut cleanup_confirmed = turn_ended;
-    let history_changed = request
+    let cache_history = request
         .control
         .as_ref()
-        .is_some_and(|control| !control.cache_reusable());
+        .map_or(CacheHistory::Original, |c| c.cache_history(&steering));
     let replayable = reuse::has_replay_identity(request, output.items());
     let parked = can_keep_tools
         && replayable
-        && !history_changed
+        && matches!(cache_history, CacheHistory::Original)
         && native_context.reusable()
         && !turn_ended
         && work.is_ok()
@@ -170,22 +177,34 @@ pub(crate) async fn run_profiled(
     }
     let completed = output.completed()?;
     if let Some(reuse) = &mut reuse {
+        let additions = match &cache_history {
+            CacheHistory::Original => Some([].as_slice()),
+            CacheHistory::Appended(items)
+                if turn_ended && !output.has_calls() && native_context.checkpoint().is_none() =>
+            {
+                Some(items.as_slice())
+            }
+            _ => None,
+        };
         if summary.outcome == "completed"
             && request.reuse_allowed
             && replayable
-            && !history_changed
+            && let Some(extra) = additions
             && (!output.has_calls() || parked)
             && native_context.reusable()
             && (crate::native_cache::enabled()
                 || (request.tools.is_empty() && reuse::text_history(history)))
-            && history.len() + completed["response"]["output"].as_array().unwrap().len() <= 1024
+            && history.len()
+                + extra.len()
+                + completed["response"]["output"].as_array().unwrap().len()
+                <= 1024
         {
             *reuse.session = Some(reuse::Session::new(
                 thread,
                 directory.take().unwrap(),
                 reuse.access,
                 request,
-                history,
+                history.iter().chain(extra),
                 completed["response"]["output"].as_array().unwrap(),
             )?);
             reuse.session.as_mut().unwrap().default_effort = default_effort;

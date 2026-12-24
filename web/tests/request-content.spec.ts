@@ -10,10 +10,16 @@ test('request errors show Chinese reasons and retain their codes in details', as
   const state = await mockConsole(page);
   Object.assign(state.records[0], { status: 'rejected', errorCode: 'INFERENCE_DISABLED' });
   state.records.push({ ...state.records[0], id: '50000000-0000-0000-0000-000000000001', errorCode: 'FUTURE_ERROR' });
+  state.records.push({ ...state.records[0], id: '60000000-0000-0000-0000-000000000001', errorCode: 'UPSTREAM_SESSION_BUDGET_EXHAUSTED' });
+  state.records.push({ ...state.records[0], id: '70000000-0000-0000-0000-000000000001', errorCode: 'UPSTREAM_QUOTA_EXHAUSTED' });
+  state.records.push({ ...state.records[0], id: '80000000-0000-0000-0000-000000000001', errorCode: 'UPSTREAM_CONTEXT_LENGTH_EXCEEDED' });
   await page.goto('/?view=requests');
   const table = page.locator('.records-table');
   await expect(table.getByText('无可用模型路由', { exact: true })).toBeVisible();
   await expect(table.getByText('原因未识别', { exact: true })).toBeVisible();
+  await expect(table.getByText('当前会话的使用预算已用尽', { exact: true })).toBeVisible();
+  await expect(table.getByText('上游额度已用尽', { exact: true })).toBeVisible();
+  await expect(table.getByText('对话历史超过模型上下文窗口', { exact: true })).toBeVisible();
 
   const dialog = page.getByRole('dialog');
   await page.getByRole('button', { name: '查看请求详情 40000000', exact: true }).click();

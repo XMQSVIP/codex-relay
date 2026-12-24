@@ -45,6 +45,7 @@
     "legacy:check": "tsc -p legacy/tsconfig.json --noEmit && pnpm legacy:test",
     "test:web": "pnpm --filter @codex-relay/console test",
     "check:memory": "node scripts/cargo-with-memory.mjs --memory-check",
+    "check:native": "node scripts/check-native.mjs",
     "test:build-memory": "node --test scripts/test_cargo_memory.mjs"
   },
   "dependencies": {

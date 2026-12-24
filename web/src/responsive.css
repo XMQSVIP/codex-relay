@@ -32,7 +32,8 @@
     padding-inline: 20px;
   }
   main#main {
-    padding: 22px 20px;
+    padding-inline: 20px;
+    padding-bottom: 22px;
   }
   .account-console-toolbar,
   .key-table-toolbar {
@@ -118,7 +119,7 @@
     height: 44px;
   }
   main#main {
-    padding: 20px 16px;
+    padding: 12px 16px 20px;
   }
   .section-heading,
   .account-console-heading,

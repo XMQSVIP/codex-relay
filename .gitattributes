@@ -1,0 +1,3 @@
+# Preserve upstream blob IDs for the ModelTrace bundle on every checkout.
+crates/relay/modeltrace/* text eol=lf
+web/public/modeltrace-LICENSE.txt text eol=lf

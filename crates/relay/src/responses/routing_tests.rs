@@ -22,7 +22,7 @@ fn default_model_changes_preserve_live_and_persisted_response_bindings() {
             .create_api_key(ApiKeyCreate {
                 denied_models: vec![],
                 name: "owner".into(),
-                group_id: DEFAULT_GROUP,
+                group_ids: vec![DEFAULT_GROUP],
                 models: vec![],
                 expires_in_days: None,
                 max_concurrency: 1,
@@ -108,5 +108,62 @@ fn default_model_changes_preserve_live_and_persisted_response_bindings() {
                 "RESPONSE_CHAIN_MISMATCH"
             );
         }
+    }
+}
+
+#[test]
+fn native_context_overflow_is_terminal_for_responses_clients() {
+    let error =
+        crate::execution::native_failure(&json!({"codexErrorInfo":"contextWindowExceeded"}));
+    assert_eq!(error.code, "UPSTREAM_CONTEXT_LENGTH_EXCEEDED");
+    let event = failure_event(
+        Some(json!({"response":{"output":[]}})),
+        &error,
+        Uuid::new_v4(),
+        0,
+    );
+    assert_eq!(
+        event["response"]["error"]["code"],
+        "context_length_exceeded"
+    );
+    let ws = websocket::error_event(error.clone());
+    assert_eq!(ws["status"], 400);
+    assert_eq!(ws["code"], "context_length_exceeded");
+    let id = Uuid::new_v4();
+    let mut early = failure_event(None, &error, id, 7);
+    assert_eq!(early["code"], "UPSTREAM_CONTEXT_LENGTH_EXCEEDED");
+    websocket::normalize_error_event(&mut early);
+    assert_eq!(early["status"], 400);
+    assert_eq!(early["code"], "context_length_exceeded");
+    assert_eq!(early["error"]["code"], early["code"]);
+    assert_eq!(early["request_id"], id.to_string());
+    assert_eq!(early["sequence_number"], 7);
+    let (status, body) = crate::client_api::client_error_payload(&error);
+    assert_eq!(status, 400);
+    assert_eq!(body["error"]["code"], "context_length_exceeded");
+}
+
+#[test]
+fn failed_responses_and_early_errors_include_the_safe_reason_and_relay_request_id() {
+    let id = Uuid::new_v4();
+    let error = crate::execution::native_failure(
+        &json!({"codexErrorInfo":"usageLimitExceeded","message":"PRIVATE_TOKEN"}),
+    );
+    let terminal = json!({"type":"response.failed", "sequence_number":7,"response":{"output":[],"usage":{"total_tokens":12}}});
+    let event = failure_event(Some(terminal), &error, id, 8);
+    assert_eq!(event["type"], "response.failed");
+    assert_eq!(event["sequence_number"], 7);
+    let response = &event["response"];
+    assert_eq!(response["status"], "failed");
+    assert_eq!(response["usage"]["total_tokens"], 12);
+    let early = failure_event(None, &error, id, 0);
+    assert_eq!(early["type"], "error");
+    assert_eq!(early["request_id"], id.to_string());
+    for body in [&response["error"], &early] {
+        assert_eq!(body["code"], "UPSTREAM_QUOTA_EXHAUSTED");
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("账户额度已用尽"));
+        assert!(message.contains(&id.to_string()));
+        assert!(!message.contains("PRIVATE_TOKEN"));
     }
 }

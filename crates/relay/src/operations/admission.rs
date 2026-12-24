@@ -26,6 +26,8 @@ pub struct RoutingRequest {
     /// Client-supplied ID only when a mapping changed it. Routing uses `model`.
     pub original_model: Option<String>,
     pub streaming: bool,
+    /// Journal explicit compression separately without changing the scheduling class.
+    pub compaction: bool,
     pub endpoint: Option<String>,
     pub client_transport: Option<String>,
     pub reasoning_effort: Option<String>,
@@ -116,6 +118,24 @@ fn first_recovery<'a>(
     result
 }
 
+// Isolated model probes and client requests each use one shared slot.
+// Account-wide operations stay exclusive, including maintenance while paused.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Slot {
+    Shared,
+    Exclusive,
+    Maintenance,
+}
+impl Slot {
+    pub(super) fn regular(client: Option<&ClientAccess>) -> Self {
+        if client.is_some() {
+            Self::Shared
+        } else {
+            Self::Exclusive
+        }
+    }
+}
+
 impl Operations {
     pub(super) fn active_count(inner: &Inner, account: Option<Uuid>, group: Option<Uuid>) -> usize {
         inner
@@ -128,7 +148,7 @@ impl Operations {
             })
             .count()
     }
-    fn global_full(inner: &Inner) -> bool {
+    pub(super) fn global_full(inner: &Inner) -> bool {
         // Keep one administrative slot before any accounts exist.
         Self::active_count(inner, None, None)
             >= inner.settings.effective_global_limit().max(1) as usize
@@ -137,8 +157,7 @@ impl Operations {
         inner: &Inner,
         account: Option<&AccountPolicy>,
         group: Option<&Group>,
-        maintenance: bool,
-        exclusive: bool,
+        slot: Slot,
         global_full: bool,
     ) -> Option<Error> {
         if account.is_some_and(|a| inner.proxy_changes.contains_key(&a.id)) {
@@ -147,10 +166,16 @@ impl Operations {
                 "账户代理正在切换，等待恢复。",
             ));
         }
-        if !maintenance
+        if slot != Slot::Maintenance
             && (account.is_some_and(|a| !a.enabled) || group.is_some_and(|g| !g.enabled))
         {
             return Some(Error::new("ROUTE_DISABLED", "账户或分组已暂停。"));
+        }
+        if account.is_some_and(|a| inner.native_paused(a.id)) {
+            return Some(Error::new(
+                "CONCURRENCY_LIMIT",
+                "原生版本正在切换，等待恢复。",
+            ));
         }
         if global_full {
             return Some(Error::new("CONCURRENCY_LIMIT", "已达到全局并发上限。"));
@@ -158,7 +183,9 @@ impl Operations {
         // 登录、凭据导入和实例维护改变整个账户；它们与客户端推理互斥，不能按普通并发叠加。
         if account.is_some_and(|a| {
             inner.active.values().any(|active| {
-                active.limited && active.account == Some(a.id) && (exclusive || active.exclusive)
+                active.limited
+                    && active.account == Some(a.id)
+                    && (slot != Slot::Shared || active.exclusive)
             })
         }) {
             return Some(Error::new(
@@ -173,6 +200,28 @@ impl Operations {
         }
         None
     }
+    pub(super) fn shared_account_slot_available(inner: &Inner, a: &AccountPolicy) -> bool {
+        // The scanner checks the global limit once for the entire batch.
+        Self::denial(inner, Some(a), None, Slot::Shared, false).is_none()
+    }
+    fn has_unwarned_alternative(
+        inner: &Inner,
+        account: &AccountPolicy,
+        group: &Group,
+        routing: Option<&RoutingRequest>,
+    ) -> bool {
+        inner.settings.accounts.iter().any(|candidate| {
+            candidate.id != account.id
+                && candidate.id != DESKTOP_ACCOUNT
+                && candidate.belongs_to(group.id)
+                && candidate.enabled
+                && !candidate.deleting
+                && !inner.runtime.model_trace.has_warning(candidate.id)
+                && routing.is_none_or(|request| {
+                    candidate.route.is_some() && runtime::requirements(inner, candidate, request)
+                })
+        })
+    }
     pub(super) fn select(
         inner: &Inner,
         account_id: Option<Uuid>,
@@ -180,19 +229,87 @@ impl Operations {
         limited: bool,
         client: Option<&ClientAccess>,
         routing: Option<&RoutingRequest>,
-        maintenance: bool,
+        slot: Slot,
     ) -> Result<Selection> {
-        let key = client
-            .map(|access| api_keys::validate_access(inner, access))
-            .transpose()?;
-        if key.as_ref().is_some_and(|k| Some(k.group_id) != group_id) {
-            return Err(Error::new("ROUTE_CHANGED", "请求不属于密钥授权分组。"));
-        }
-        if let Some(request) = routing {
-            if !client.is_some_and(|c| c.allows(&request.model)) {
+        let Some(access) = client else {
+            if routing.is_some() {
                 return Err(Error::new("MODEL_NOT_ALLOWED", "此密钥未授权该模型。"));
             }
+            return Self::select_group(inner, account_id, group_id, limited, None, routing, slot);
+        };
+        // Validate once and scan the entire priority list under the same reservation lock.
+        let key = api_keys::validate_access(inner, access)?;
+        if !access.scopes().any(|s| Some(s.group_id) == group_id) {
+            return Err(Error::new("ROUTE_CHANGED", "请求不属于密钥授权分组。"));
         }
+        let mut unavailable = None;
+        let mut waiting: Option<Selection> = None;
+        let mut permitted = false;
+        for scope in access.scopes() {
+            if routing.is_some_and(|r| {
+                !scope.allows_here(&r.model)
+                    || r.original_model
+                        .as_deref()
+                        .is_some_and(|m| !scope.allows_here(m))
+            }) {
+                continue;
+            }
+            permitted = true;
+            // A continuation can never fail over to an unrelated account.
+            if let Some(id) = account_id
+                && inner
+                    .settings
+                    .accounts
+                    .iter()
+                    .any(|a| a.id == id && !a.belongs_to(scope.group_id))
+            {
+                continue;
+            }
+            let choice = Self::select_group(
+                inner,
+                account_id,
+                Some(scope.group_id),
+                limited,
+                Some((scope, &key)),
+                routing,
+                slot,
+            )?;
+            if choice.rejection.is_none() || choice.key_full {
+                return Ok(choice);
+            }
+            if choice
+                .rejection
+                .as_ref()
+                .is_some_and(|e| e.code == "CONCURRENCY_LIMIT")
+            {
+                if waiting
+                    .as_ref()
+                    .is_none_or(|w| choice.cooldown.map(|c| c.until) < w.cooldown.map(|c| c.until))
+                {
+                    waiting = Some(choice);
+                }
+            } else if unavailable.is_none() {
+                unavailable = Some(choice);
+            }
+        }
+        waiting.or(unavailable).ok_or_else(|| {
+            if permitted {
+                Error::new("ROUTE_CHANGED", "账户已不属于请求授权的分组。")
+            } else {
+                Error::new("MODEL_NOT_ALLOWED", "此密钥未授权该模型。")
+            }
+        })
+    }
+    fn select_group(
+        inner: &Inner,
+        account_id: Option<Uuid>,
+        group_id: Option<Uuid>,
+        limited: bool,
+        policy: Option<(&ClientAccess, &api_keys::ApiKeyView)>,
+        routing: Option<&RoutingRequest>,
+        slot: Slot,
+    ) -> Result<Selection> {
+        let (client, key) = policy.unzip();
         let mut account = account_id
             .map(|id| {
                 inner
@@ -282,6 +399,12 @@ impl Operations {
                     })
                 })
                 .collect();
+            let skip_degraded = client.is_some() && inner.settings.model_trace_skip_degraded;
+            let all_degraded = skip_degraded
+                && !candidates.is_empty()
+                && candidates
+                    .iter()
+                    .all(|a| inner.runtime.model_trace.has_warning(a.id));
             let start = inner
                 .cursor
                 .get(&g.id)
@@ -293,16 +416,10 @@ impl Operations {
             let available: Vec<_> = (0..candidates.len())
                 .map(|offset| candidates[(start + offset) % candidates.len()])
                 .filter(|a| {
-                    if Self::denial(
-                        inner,
-                        Some(a),
-                        Some(g),
-                        maintenance,
-                        client.is_none(),
-                        global_full,
-                    )
-                    .is_some()
-                    {
+                    if skip_degraded && inner.runtime.model_trace.has_warning(a.id) {
+                        return false;
+                    }
+                    if Self::denial(inner, Some(a), Some(g), slot, global_full).is_some() {
                         return false;
                     }
                     capacity_blocked = false;
@@ -373,28 +490,19 @@ impl Operations {
                             Error::new("NO_ELIGIBLE_ACCOUNT", "分组没有启用的账户。")
                         },
                     )
+                } else if all_degraded {
+                    Some(Error::new(
+                        "INFERENCE_DISABLED",
+                        "此分组的账户均检测为疑似降智，已按设置跳过。",
+                    ))
                 } else {
-                    Self::denial(
-                        inner,
-                        None,
-                        Some(g),
-                        maintenance,
-                        client.is_none(),
-                        global_full,
-                    )
-                    .or_else(|| Some(Error::new("CONCURRENCY_LIMIT", "组内账户并发已满。")))
+                    Self::denial(inner, None, Some(g), slot, global_full)
+                        .or_else(|| Some(Error::new("CONCURRENCY_LIMIT", "组内账户并发已满。")))
                 };
             }
         }
         if limited && rejection.is_none() {
-            rejection = Self::denial(
-                inner,
-                account.as_ref(),
-                group.as_ref(),
-                maintenance,
-                client.is_none(),
-                global_full,
-            );
+            rejection = Self::denial(inner, account.as_ref(), group.as_ref(), slot, global_full);
             capacity_blocked = rejection.is_some();
         }
         if client.is_some()
@@ -461,7 +569,9 @@ impl Operations {
                 p.client.is_none(),
                 p.routing.as_ref().map(|r| (r.class, r.features.as_slice())),
             );
-            if blocked.contains(&route) {
+            // Two otherwise identical primary routes may have different fallback groups.
+            let single = p.client.as_ref().is_none_or(|c| c.alternatives.is_empty());
+            if single && blocked.contains(&route) {
                 continue;
             }
             let Ok(selection) = Self::select(
@@ -471,14 +581,14 @@ impl Operations {
                 true,
                 p.client.as_ref(),
                 p.routing.as_ref(),
-                false,
+                Slot::regular(p.client.as_ref()),
             ) else {
                 continue;
             };
             if selection.rejection.is_none() && !selection.waiting_for_home(p.affinity_until) {
                 return Some(p);
             }
-            if selection.capacity_blocked {
+            if single && selection.capacity_blocked {
                 blocked.insert(route);
             }
             if selection.key_full {
@@ -643,6 +753,7 @@ impl Operations {
             super::RequestClass::ImageGeneration => "images.generations",
             super::RequestClass::ImageEdit => "images.edits",
             super::RequestClass::Search => "web.search",
+            _ if request.compaction => "responses.compact",
             _ => "responses",
         };
         match self.enter(
@@ -691,20 +802,66 @@ impl Operations {
                 "统计写入曾失败，请检查磁盘并重启服务。",
             ));
         }
+        let trace = (kind == "diagnostic" && action == "model_trace")
+            .then(|| super::model_trace::admission(&inner, account_id))
+            .transpose()?;
+        let slot = if maintenance {
+            Slot::Maintenance
+        } else if trace.is_some() {
+            Slot::Shared
+        } else {
+            Slot::regular(client.as_ref())
+        };
         let mut selected = Self::select(
             &inner,
             account_id,
-            group_id,
+            trace.as_ref().map(|probe| probe.group).or(group_id),
             limited,
             client.as_ref(),
             routing.as_ref(),
-            maintenance,
+            slot,
         )?;
+        // Non-queued maintenance (including quota and subscription readers)
+        // can also start an account process, even without a capacity reservation.
+        if !limited
+            && selected
+                .account
+                .as_ref()
+                .is_some_and(|a| inner.native_paused(a.id))
+        {
+            return Err(Error::new("BUSY", "原生版本正在切换，请稍后重试。"));
+        }
         if limited && selected.rejection.is_none() && Self::first_eligible(&inner).is_some() {
             selected.rejection = Some(Error::new(
                 "CONCURRENCY_LIMIT",
                 "等待先进入队列的可执行请求。",
             ));
+        }
+        let bound_degraded = client.is_some()
+            && inner.settings.model_trace_skip_degraded
+            && selected
+                .account
+                .as_ref()
+                .is_some_and(|a| inner.runtime.model_trace.has_warning(a.id));
+        let has_alternative = bound_degraded
+            && selected.account.as_ref().is_some_and(|account| {
+                selected.group.as_ref().is_some_and(|group| {
+                    Self::has_unwarned_alternative(&inner, account, group, routing.as_ref())
+                })
+            });
+        if has_alternative && selected.rejection.is_none() {
+            selected.rejection = Some(Error::new(
+                "INFERENCE_DISABLED",
+                "续聊已绑定疑似降智账户，无法切换账户。请重新开始会话。",
+            ));
+        }
+        // A deferred background probe has not issued a request. Do not create
+        // a rejected history row on each capacity notification.
+        if trace.as_ref().is_some_and(|probe| probe.automatic)
+            && let Some(error) = selected.rejection.take()
+        {
+            inner.runtime.model_trace.waiting_for_capacity = true;
+            return Err(error);
         }
         let now = tokio::time::Instant::now();
         let timeout = Duration::from_secs(u64::from(inner.settings.queue_timeout_seconds));
@@ -804,8 +961,9 @@ impl Operations {
                     rejection.as_ref().map(|e|e.code.as_str()),
                     (!queued).then_some(0),
                     key_id.map(|id|id.to_string()),
-                    request.map(|r|r.model.as_str()),
-                    request.map(|r|r.reasoning_effort.as_deref().unwrap_or("default")),
+                    request.map(|r|r.model.as_str()).or_else(||trace.as_ref().map(|probe|probe.model.as_str())),
+                    request.map(|r|r.reasoning_effort.as_deref().unwrap_or("default"))
+                        .or_else(||trace.as_ref().map(|probe|probe.reasoning_effort.as_deref().unwrap_or("default"))),
                     request.and_then(|r|r.user_agent.as_deref()),
                     request.map(|r|r.streaming),
                     routing_snapshot(request.and_then(|r| r.original_model.as_deref()), scheduling.as_ref()),
@@ -869,7 +1027,14 @@ impl Operations {
         if let (Some(access), Some(request), Some(account), Some(decision)) =
             (&client, &routing, account_id, &scheduling)
         {
-            super::scheduler::admitted(&mut inner, id, access, request, account, decision);
+            super::scheduler::admitted(
+                &mut inner,
+                id,
+                access.scope(group_id.unwrap()),
+                request,
+                account,
+                decision,
+            );
         }
         inner.active.insert(
             id,
@@ -878,11 +1043,12 @@ impl Operations {
                 group: group_id,
                 limited,
                 key_id,
-                exclusive: limited && client.is_none(),
+                exclusive: limited && slot != Slot::Shared,
                 stale_proxy: false,
             },
         );
         Ok(Entry::Ready(Lease {
+            group_id,
             journaled,
             model: routing.map(|r| r.model),
             retry_after: None,

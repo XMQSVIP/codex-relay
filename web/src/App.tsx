@@ -11,7 +11,7 @@ import { PasswordLogin } from './AccessSettings';
 import { Accounts } from './Accounts';
 import { AccountDetails } from './AccountDetails';
 import { Groups } from './Operations';
-import { ApiKeys } from './ApiKeys';
+import { AccessGuide } from './ClientConnection';
 import { StatisticsPage } from './Statistics';
 import { QueuePanel } from './QueuePanel';
 import { SystemSettings } from './SystemSettings';
@@ -43,7 +43,7 @@ export function App() {
           : view === 'keys' && tab === 'guide'
             ? 'guide'
             : view === 'groups' || view === 'keys'
-              ? view
+              ? 'groups'
               : 'accounts';
   const state = useConsoleSession(stopAccepted, scope, scope === 'accounts' ? selected : null);
   const { token, session, requiresToken, data, snapshot, connectionError, reload, refresh } = state;
@@ -140,7 +140,7 @@ export function App() {
   return (
     <div onClick={navigate}>
       <ConsoleShell
-        view={view}
+        view={view === 'groups' ? 'keys' : view}
         theme={theme}
         connected={!!snapshot}
         failed={!!connectionError}
@@ -221,18 +221,14 @@ export function App() {
                 operations={data.operations}
                 refreshVersion={refresh}
                 reload={reload}
+                defaultGroup={view === 'groups'}
+                allowPublicAccess={session?.allowPublicAccess ?? false}
               />
             ) : null}
-            {data.view === 'keys' || data.view === 'guide' ? (
-              <ApiKeys
+            {data.view === 'guide' ? (
+              <AccessGuide
                 token={token}
-                operations={
-                  data.view === 'keys'
-                    ? data.operations
-                    : { ...data.operations, groups: [], accounts: [], modelMappings: [] }
-                }
                 refreshVersion={refresh}
-                onChange={reload}
                 allowPublicAccess={session?.allowPublicAccess ?? false}
               />
             ) : null}

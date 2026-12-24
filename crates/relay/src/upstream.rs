@@ -154,7 +154,7 @@ pub(crate) async fn refresh_models(
     access: &crate::operations::ClientAccess,
 ) {
     use futures_util::{StreamExt, stream};
-    stream::iter(state.operations.catalog_candidates(access.group_id))
+    stream::iter(state.operations.catalog_candidates(access))
         .for_each_concurrent(4, |(id, base, checked)| async move {
             if !state.upstream_connections.catalog_due(id, checked).await
                 || state.check_route_loop(&base).await.is_err()

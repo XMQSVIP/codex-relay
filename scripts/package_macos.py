@@ -137,7 +137,6 @@ def main():
     finally:
         pending.unlink(missing_ok=True)
     digest = sha(archive)
-    archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
     validation.update(archive=archive.name, sha256=digest)
     print(json.dumps(validation, ensure_ascii=False, indent=2))
     prune_previous_packages(destination, archive, f'macos-{architecture}')

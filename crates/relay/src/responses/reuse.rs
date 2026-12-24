@@ -15,6 +15,9 @@ pub(crate) struct Session {
     pub thread: String,
     pub directory: std::path::PathBuf,
     owner: Uuid,
+    // Only used to scope a direct HTTP compaction hint. Ordinary continuation
+    // still checks the key's current permissions independently of its old group.
+    compaction_group: Uuid,
     settings: [u8; 32],
     thread_settings: [u8; 32],
     pending_settings: [u8; 32],
@@ -39,15 +42,7 @@ pub(crate) struct Reuse<'a> {
     pub access: &'a ClientAccess,
     pub session: &'a mut Option<Session>,
     pub continuation: Option<&'a mut super::continuation::Continuation>,
-    pub default_summary: Option<String>,
-}
-
-pub(crate) fn default_summary(config: &Value) -> Option<String> {
-    match config["model_reasoning_summary"].as_str() {
-        Some(value @ ("auto" | "concise" | "detailed" | "none")) => Some(value.into()),
-        None if config["model_reasoning_summary"].is_null() => Some("auto".into()),
-        _ => None,
-    }
+    pub defaults: crate::native_catalog::ResponseDefaults,
 }
 
 fn digest(value: &impl serde::Serialize) -> Result<[u8; 32]> {
@@ -101,9 +96,17 @@ fn digest_settings(request: &Request, fields: Value) -> Result<[u8; 32]> {
 pub(super) fn settings(request: &Request) -> Result<[u8; 32]> {
     digest_settings(request, settings_value(request))
 }
+// With no tools, tool_policy emits no parallelism instruction. Keep the raw
+// flag for response delivery and for matching pending tool calls.
+fn thread_parallel_tool_calls(request: &Request) -> Option<bool> {
+    request
+        .parallel_tool_calls
+        .filter(|_| !request.declared_tools().is_empty())
+}
 pub(super) fn thread_settings(request: &Request) -> Result<[u8; 32]> {
     let mut settings = settings_value(request);
     if crate::native_cache::enabled() {
+        settings["parallelToolCalls"] = thread_parallel_tool_calls(request).into();
         settings.as_object_mut().unwrap().remove("model");
         settings["reasoning"]
             .as_object_mut()
@@ -196,8 +199,68 @@ pub(super) fn has_replay_identity(request: &Request, output: &[Value]) -> bool {
 }
 
 impl Session {
+    /// Return only an upstream prompt cache hint, never a claim on a thread.
+    /// Compare the whole pre-compaction transcript, with no relaxed ID matching.
+    pub(crate) fn compaction_hint(
+        sessions: &[Self],
+        access: &ClientAccess,
+        request: &Request,
+        history: &[Value],
+    ) -> Result<Option<Uuid>> {
+        if !crate::native_cache::enabled()
+            || !request.compact
+            || !request.reuse_allowed
+            || !request.session_cache_hint()
+            || request.scoped_fork
+        {
+            return Ok(None);
+        }
+        let history = match history {
+            [prior @ .., trigger] if trigger["type"] == "compaction_trigger" => prior,
+            other => other,
+        };
+        let mut candidates = sessions
+            .iter()
+            .filter(|s| {
+                s.owner == access.key_id
+                    && s.compaction_group == access.group_id
+                    && s.reusable
+                    && s.calls.is_empty()
+                    && s.native_checkpoint.is_none()
+                    && s.count == history.len()
+                    && !s.model_changed(request)
+            })
+            .peekable();
+        if candidates.peek().is_none() {
+            return Ok(None);
+        }
+        let settings = settings(request)?;
+        let prefix = transcript::fingerprint(history, &[], false)?.exact;
+        let mut matches = candidates.filter(|s| s.settings == settings && s.prefix == prefix);
+        Ok(match (matches.next(), matches.next()) {
+            (Some(s), None) => Uuid::try_parse(&s.thread).ok(),
+            _ => None,
+        })
+    }
+
     pub(super) fn model_changed(&self, request: &Request) -> bool {
         self.model != request.model
+    }
+    // Thread instructions and the saved summary reset value belong to the
+    // starting model. Only a switch with compatible defaults can keep them.
+    pub(crate) fn compatible_defaults(
+        &self,
+        request: &Request,
+        defaults: impl Fn(&str) -> crate::native_catalog::ResponseDefaults,
+    ) -> bool {
+        if !self.model_changed(request) {
+            return true;
+        }
+        let old = defaults(&self.model);
+        let new = defaults(&request.model);
+        old.summary == new.summary
+            && (thread_parallel_tool_calls(request) != Some(false)
+                || old.use_responses_lite == new.use_responses_lite)
     }
     fn matches_settings(
         &self,
@@ -285,13 +348,13 @@ impl Session {
         }
     }
 
-    pub fn new(
+    pub fn new<'a>(
         thread: String,
         directory: std::path::PathBuf,
         access: &ClientAccess,
         request: &Request,
-        history: &[Value],
-        output: &[Value],
+        history: impl IntoIterator<Item = &'a Value>,
+        output: &'a [Value],
     ) -> Result<Self> {
         let fingerprint = transcript::fingerprint(
             history,
@@ -304,6 +367,7 @@ impl Session {
             thread,
             directory,
             owner: access.key_id,
+            compaction_group: access.group_id,
             settings: settings(request)?,
             thread_settings: thread_settings(request)?,
             pending_settings: pending_settings(request)?,
@@ -316,7 +380,7 @@ impl Session {
             default_service_tier: None,
             prefix: fingerprint.exact,
             plain_reply: fingerprint.plain_reply,
-            count: history.len() + output.len(),
+            count: fingerprint.count,
             native_checkpoint: None,
             calls: vec![],
             reusable: request.reuse_allowed && has_replay_identity(request, output),
@@ -344,6 +408,7 @@ mod tests {
             return;
         }
         let access = ClientAccess {
+            alternatives: vec![],
             group_models: vec![],
             denied_models: vec![],
             fast_mode: false,
@@ -398,6 +463,7 @@ mod tests {
     #[test]
     fn exact_continuations_are_scoped_and_settings_never_leak() {
         let access = ClientAccess {
+            alternatives: vec![],
             group_models: vec![],
             denied_models: vec![],
             fast_mode: false,

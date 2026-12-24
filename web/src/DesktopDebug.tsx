@@ -104,7 +104,7 @@ export function DesktopDebug({
           </button>
           <p>
             停止会断开调试连接并回收本服务启动的后端进程，桌面窗口保留。再次启动前，请先退出该窗口。客户端
-            API 使用“客户端接入”中的本机配置实例或独立 OAuth 账户。
+            API 使用“分组与接入”中的本机配置实例或独立 OAuth 账户。
           </p>
         </details>
       </div>

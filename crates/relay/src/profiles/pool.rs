@@ -1,4 +1,4 @@
-//! 账户内有界进程池：普通 Responses 共享进程，原生长会话与压缩独占执行槽位。
+//! 账户内有界进程池。普通 Responses 共享进程，原生长会话与临时认证进程独占槽位。
 use super::{InferenceRegistry, Profiles, Slot};
 use crate::{
     backend::Backend,
@@ -288,6 +288,34 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn temporary_auth_prefers_a_spare_slot_to_an_idle_shared_process() {
+        let directory = tempfile::tempdir().unwrap();
+        let profiles = Profiles::open(directory.path().join("accounts"))
+            .await
+            .unwrap();
+        let account = profiles.create("warm account").await.unwrap().id;
+        let primary = profiles.slot(account).await.unwrap();
+        let host = Arc::new(Backend::test_backend());
+        *primary.lock().await = Some(host.clone());
+        let (spare, guard) = profiles
+            .response_slot(account, 2, |_| Ok(false))
+            .await
+            .unwrap();
+        assert!(guard.is_none() && !Arc::ptr_eq(&spare, &primary));
+        drop(guard);
+        let (again, guard) = profiles
+            .response_slot(account, 2, |_| Ok(false))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&spare, &again));
+        assert!(Arc::ptr_eq(primary.lock().await.as_ref().unwrap(), &host));
+        assert!(host.alive().await);
+        drop(guard);
+        profiles.stop(account).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn exclusive_selection_skips_shared_activity_and_prefers_an_empty_slot() {
         let directory = tempfile::tempdir().unwrap();
         let profiles = Profiles::open(directory.path().join("accounts"))
@@ -407,6 +435,7 @@ mod tests {
             }),
         ));
         let access = ClientAccess {
+            alternatives: vec![],
             group_models: vec![],
             denied_models: vec![],
             key_id: Uuid::new_v4(),

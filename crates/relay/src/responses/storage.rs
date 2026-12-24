@@ -30,6 +30,7 @@ mod tests {
     fn cached_output_is_stored_once_and_joined_only_on_replay() {
         let cache = Store::default();
         let access = ClientAccess {
+            alternatives: vec![],
             group_models: vec![],
             denied_models: vec![],
             fast_mode: false,
@@ -77,6 +78,7 @@ mod tests {
     fn deletion_invalidates_live_caches_and_closed_connections_release_capacity() {
         let global = Store::default();
         let access = ClientAccess {
+            alternatives: vec![],
             group_models: vec![],
             denied_models: vec![],
             fast_mode: false,
@@ -106,6 +108,7 @@ mod tests {
     fn encrypted_history_affinity_is_scoped_and_mixed_accounts_are_rejected() {
         let store = Store::default();
         let access = ClientAccess {
+            alternatives: vec![],
             group_models: vec![],
             denied_models: vec![],
             fast_mode: false,
@@ -188,6 +191,7 @@ mod tests {
     fn full_text_history_does_not_require_its_original_account_but_item_references_do() {
         let store = Store::default();
         let access = ClientAccess {
+            alternatives: vec![],
             group_models: vec![],
             denied_models: vec![],
             fast_mode: false,
@@ -235,6 +239,7 @@ mod tests {
     fn a_full_protected_connection_cache_does_not_fail_a_completed_response() {
         let cache = Store::default();
         let access = ClientAccess {
+            alternatives: vec![],
             group_models: vec![],
             denied_models: vec![],
             fast_mode: false,

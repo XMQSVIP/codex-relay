@@ -59,6 +59,9 @@ test('key name search filters all pages and can be cleared', async ({ page }) =>
   expect(state.statisticsQueries.at(-1)?.get('keyName')).toBe('%_');
   await pager.getByRole('button', { name: '下一页' }).click();
   await expect(page.locator('.records-table tbody tr')).toHaveCount(2);
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  const search = page.getByRole('search', { name: '筛选请求记录' });
+  expect(await search.evaluate((element) => element.clientWidth)).toBeLessThanOrEqual(280);
   await page.screenshot({ path: '../.cache/request-filters-desktop.png' });
   await page.getByLabel('已应用筛选', { exact: true }).click();
   await page.getByRole('button', { name: '移除密钥名称筛选' }).click();

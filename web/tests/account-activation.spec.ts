@@ -82,7 +82,7 @@ test('group pause does not change the account switch and credentials are require
   await page.goto('/');
   const native = page.getByRole('switch', { name: '启用账户：本机 Codex', exact: true });
   await expect(native).toBeChecked();
-  await expect(page.locator(`#account-${nativeId}`)).toContainText('在“分组管理”恢复分组');
+  await expect(page.locator(`#account-${nativeId}`)).toContainText('在“分组与接入”恢复分组');
   await native.click();
   await expect(native).not.toBeChecked();
   await native.click();

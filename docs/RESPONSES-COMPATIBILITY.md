@@ -43,7 +43,7 @@ curl "$BRIDGE_BASE_URL/responses" \
 | 历史及扩展输入 | 按顺序 `thread/inject_items`；按 RPC 字节预算分批 |
 | 模型生成 | `turn/start`；reasoning、service tier、JSON Schema 映射到原生轮次参数 |
 | 已完成轮次的参数变化 | 同一 thread 的下一 turn 可调整强度、摘要、服务等级和 JSON Schema；省略覆盖值时恢复已确认默认值 |
-| 已完成轮次的模型切换 | 完整历史和所有权匹配、显式提供 `reasoning.effort`，且新模型在进程已净化目录内时，通过 `turn/start.model` 继续同一 thread；否则重建，缓存用量仍以上游报告为准 |
+| 已完成轮次的模型切换 | 完整历史和所有权匹配、显式提供 `reasoning.effort`，新模型在进程已净化目录内且模型默认摘要和串行工具提示规则兼容时，通过 `turn/start.model` 继续同一 thread；否则重建，缓存用量仍以上游报告为准 |
 | 工具待答时的参数变化 | 开启 `step_model_switching`，校验整批结果后 `turn/settings/update`，确认 applied 才回复回调；只允许强度、摘要和服务等级 |
 | 在途 user 文本、图片、音频 | `turn/steer`，携带 expectedTurnId；仅记录原生已确认的输入 |
 | 客户端函数/custom/搜索 | 在真实上游响应边界向调用方返回全部工具调用；匹配等待状态时回复原生回调，其他情况按完整历史执行，不在中转站执行业务工具 |
@@ -88,11 +88,19 @@ curl "$BRIDGE_BASE_URL/responses" \
 
 显式压缩保留客户端明确给出的 `instructions` 和 `tools`，缺省时省略。中转站使用 app-server 提供的 UA 和来源，按当前请求生成追踪 ID，只从客户端的压缩元数据中取已识别的压缩选项和窗口编号。客户端安装标识、内部功能头、路由提示和认证头不透传。
 
-启用原生缓存优化并能明确识别逻辑会话时，中转站按接入 Key、分组、账户、提供方路由、模型及逻辑会话生成独立的上游标识。请求头和 `client_metadata` 使用同一标识。只有客户端的 `prompt_cache_key` 与该逻辑身份匹配时，显式压缩才使用这个隔离后的值作为上游缓存提示。它不授予线程复用权限，也不保证与普通生成共享缓存。
+启用原生缓存优化时，显式压缩可沿用当前逻辑会话的账户软亲和。调度仍优先校验加密历史绑定、当前授权和容量。匿名请求、身份冲突或仅有缓存提示时，不依靠历史前缀或父会话为压缩选路。压缩请求头和 `client_metadata` 使用按接入 Key、分组、账户、提供方路由、模型和逻辑会话隔离的标识。
+
+仅当客户端的 `prompt_cache_key` 与逻辑会话身份一致时，显式压缩才发送缓存提示。若同一 Key 和分组在该账户及路由下只有一个空闲线程与模型、设置、工具目录和压缩前完整历史精确匹配，且没有待答工具或内部压缩检查点，就使用该线程的原生 UUID 作为 `prompt_cache_key`。其他情况沿用独立的压缩标识。这个提示只影响上游缓存选路，不领取线程或替换历史。缓存读取量以上游报告的 `cached_tokens` 为准。
 
 [显式压缩连接](../crates/relay/src/profiles/compaction/transport.rs)在 macOS 默认使用系统 TLS，其他平台使用 rustls。设置了 `CODEX_CA_CERTIFICATE` 或 `SSL_CERT_FILE` 时使用 rustls 加载额外的 PEM 证书，前者优先，空值跳过，证书文件最大 1 MiB。所有路径均校验证书。支持流式解码 gzip 和 zstd 响应，解压后上限为 64 MiB。
 
 `POST /v1/responses/compact` 返回 `response.compaction` 对象；普通 Responses 的 JSON/SSE 及 WebSocket `compaction_trigger` 返回 Responses 事件。加密条目沿用原有 Key、分组、模型、账户及路由代次绑定。普通生成与内部自动压缩仍由官方 app-server 执行。导出配置启用 `capabilities.remote_compaction = "v2"`；API Key 直连 compact 保持原行为。
+
+原生账户的远程压缩使用 SSE 时，HTTP 200 只表示已开始传输。客户端需要收到 `response.output_item.done` 中的压缩条目和 `response.completed`。上游仅在完整 JSON 或完成事件中给出压缩条目时，中转站先用原条目补发条目事件。仅收到部分条目或 `[DONE]` 不算成功。
+
+流开始后压缩失败时，中转站通过 `response.failed` 返回错误，保留已知用量。若上游在流开始前以 HTTP 400 拒绝压缩并报告上下文超限，WebSocket 的 `error` 帧返回 `status: 400`，顶层 `code` 与 `error.code` 均为 `context_length_exceeded`。管理台请求记录仍显示 `UPSTREAM_CONTEXT_LENGTH_EXCEEDED`。此时应精简历史，或在新对话中提供任务摘要和当前工作进度。若仍看到 `stream closed before response.completed`，可用响应头 `x-request-id` 对照请求记录，并检查中间网关是否保留了完整的 SSE 终态。该提示本身不能区分超长、上游拒绝和网络中断。
+
+普通原生对话收到 `contextWindowExceeded` 时，管理台同样记录 `UPSTREAM_CONTEXT_LENGTH_EXCEEDED`，Responses 的 `response.failed` 事件返回 `context_length_exceeded`。客户端应缩短或压缩历史后再提交。普通参数错误仍按上游拒绝处理。
 
 原生 function 调用适配为 custom 或工具搜索调用时，输出使用对应类型的 `ctc_` 或 `tsc_` 条目 ID，所有相关事件保持同一 ID；配对工具结果的 `call_id` 不变。显式压缩会省略这两种调用中误带的 `fc_` 可选条目 ID，使已有完整历史仍可提交；工具内容、调用配对、正确类型的 ID 和加密字段保持原值。
 

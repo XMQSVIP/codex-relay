@@ -105,6 +105,24 @@ impl Installation {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) struct Stamp {
+    length: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(Stamp {
+        length: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        inode: std::os::unix::fs::MetadataExt::ino(&meta),
+    })
+}
+
 async fn backend_digest(path: &Path) -> Result<String> {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || hash_file(&path))
@@ -127,14 +145,25 @@ pub fn hash_file(path: &Path) -> Result<String> {
 }
 
 pub async fn version(executable: &Path) -> Result<String> {
+    query_version(executable, &mut false).await
+}
+
+async fn query_version(executable: &Path, in_use: &mut bool) -> Result<String> {
+    use std::process::Stdio;
     let mut command = tokio::process::Command::new(executable);
     platform::hide(&mut command);
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        command.arg("--version").kill_on_drop(true).output(),
-    )
-    .await
-    .map_err(|_| Error::new("VERSION_TIMEOUT", "版本查询超时。"))??;
+    let child = command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    *in_use = true;
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait_with_output())
+        .await
+        .map_err(|_| Error::new("VERSION_TIMEOUT", "版本查询超时。"))??;
+    *in_use = false;
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !output.status.success() || !text.starts_with("codex-cli ") || text.len() > 128 {
         return Err(Error::new("VERSION_INVALID", "无法识别原生版本。"));
@@ -255,6 +284,37 @@ async fn inspect_paths(
     paths: InstallationPaths,
     manually_configured: bool,
 ) -> Result<Installation> {
+    inspect_checked_paths(paths, manually_configured, None, &mut ProbeFiles::default()).await
+}
+
+// A dropped future can signal a kill, but cannot confirm exit. Preserve only
+// the directories of this probe while a process may still be using them.
+#[derive(Default)]
+struct ProbeFiles {
+    staging: Option<tempfile::TempDir>,
+    workspace: Option<tempfile::TempDir>,
+    in_use: bool,
+}
+
+impl Drop for ProbeFiles {
+    fn drop(&mut self) {
+        if self.in_use {
+            for dir in [self.staging.take(), self.workspace.take()]
+                .into_iter()
+                .flatten()
+            {
+                let _ = dir.keep();
+            }
+        }
+    }
+}
+
+async fn inspect_checked_paths(
+    paths: InstallationPaths,
+    manually_configured: bool,
+    expected_digest: Option<&str>,
+    files: &mut ProbeFiles,
+) -> Result<Installation> {
     paths.validate()?;
     let InstallationPaths {
         desktop_executable,
@@ -278,7 +338,16 @@ async fn inspect_paths(
         } else {
             (vec![], None)
         };
-    let app_server_version = version(&app_server_executable).await?;
+    // Check managed binaries before even running --version. Reuse this digest for the record.
+    let before = stamp(&app_server_executable);
+    let app_server_sha256 = backend_digest(&app_server_executable).await?;
+    if expected_digest.is_some_and(|expected| expected != app_server_sha256) {
+        return Err(Error::new(
+            "CODEX_INTEGRITY",
+            "已安装程序的校验值不一致，请修复此版本。",
+        ));
+    }
+    let app_server_version = query_version(&app_server_executable, &mut files.in_use).await?;
     let native_client_info = match native_client_info {
         Some(info) => info,
         None => standalone_client_info(&app_server_version)?,
@@ -288,7 +357,7 @@ async fn inspect_paths(
         manually_configured,
         prepared_at: crate::now_ms().into(),
         desktop_executable,
-        app_server_sha256: backend_digest(&app_server_executable).await?,
+        app_server_sha256,
         app_server_version: Some(app_server_version),
         app_server_executable,
         archive,
@@ -296,7 +365,13 @@ async fn inspect_paths(
         native_client_info: Some(native_client_info),
     };
     if result.desktop_executable.is_none() {
-        verify_standalone(&result).await?;
+        verify_standalone(&result, files).await?;
+    }
+    if before.is_none() || stamp(&result.app_server_executable) != before {
+        return Err(Error::new(
+            "CODEX_CHANGED",
+            "校验期间原生程序发生变化，请重试。",
+        ));
     }
     Ok(result)
 }
@@ -318,19 +393,19 @@ fn standalone_client_info(version: &str) -> Result<NativeClientInfo> {
     })
 }
 
-async fn verify_standalone(installation: &Installation) -> Result<()> {
-    // Keep the directory on failed/cancelled startup; it must not be deleted before
-    // the owned process tree has confirmed exit. No account or model is used here.
+async fn verify_standalone(installation: &Installation, files: &mut ProbeFiles) -> Result<()> {
     let directory = tempfile::Builder::new()
         .prefix("relay-installation-check-")
-        .tempdir()?
-        .keep();
-    let home = directory.join("home");
+        .tempdir()?;
+    let home = directory.path().join("home");
     tokio::fs::create_dir(&home).await?;
-    let backend =
-        crate::backend::Backend::start_direct(installation, &directory, Some(&home)).await?;
-    backend.stop().await?;
-    tokio::fs::remove_dir_all(&directory).await?;
+    let workspace = files.workspace.insert(directory);
+    crate::backend::Backend::probe_direct(installation, workspace.path(), &home, &mut files.in_use)
+        .await?;
+    let workspace = files.workspace.take().unwrap();
+    tokio::task::spawn_blocking(move || workspace.close())
+        .await
+        .map_err(|_| Error::new("CODEX_CLEANUP", "清理安装校验目录的任务异常退出。"))??;
     Ok(())
 }
 

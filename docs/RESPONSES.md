@@ -70,6 +70,8 @@ API Key 直连将上游 SSE 转给 WebSocket 客户端时，收到完成、未�
 
 SDK 调用 `responses.create(...)` 时可省略 `stream`，默认读取完整 JSON；需要流式响应时显式传 `stream=True`，或使用 `responses.stream(...)`。流式开关不改变 `reasoning.effort`；`high` 仍原样传给原生后端。请求记录中的“响应类型”保存实际采用的流式/非流式设置，原生 WebSocket 会话记为流式；没有该字段时显示“未知”。
 
+原生模型请求失败时，中转站按上游的结构化错误给出中文原因、处理建议和请求 ID。流式客户端可读取 `response.failed` 事件的 `response.error.message` 或 `error` 事件的 `message`，非流式客户端读取 `error.message`。账户额度耗尽、会话预算用尽、请求过于频繁和对话过长各有对应提示。缺少可靠原因时，提示原因未知，用户可把报错发给管理员查询请求记录。提示不包含上游错误原文。API Key 直连沿用上游错误处理规则。
+
 `text.format` 是对象，例如 `{"text":{"format":{"type":"json_object"},"verbosity":"low"}}`。省略 `format` 或传 `null` 时使用普通文本。`text.verbosity` 支持 `low/medium/high`，映射到原生 `model_verbosity`；`service_tier` 支持 `auto/default/flex/fast/priority`，`auto` 沿用原生配置，其余在缓存优化开启时映射到原生 `serviceTierForTurn`，只作用于当前轮，避免改变后续独立请求的默认等级。关闭优化时使用原有 `serviceTier` 映射。这些设置真实传给原生后端，模型及提供方是否支持仍由上游决定；中转站不伪造实际计费等级。
 
 `json_object` 是适配层模式：保留调用方 instructions，追加 JSON 对象输出指令，在收到完整原生消息后用 JSON 解析器校验。它不等于原生 JSON 解码模式，也不使用上游不接受的宽松 strict Schema。只返回合法 JSON 对象，不剥 Markdown、不改写答案；无效结果返回 `UPSTREAM_INVALID_RESPONSE`。SSE 保留事件协议，但正文在校验通过后整段发送，原生 commentary 不作为 JSON 正文发送；真实函数调用照常返回，调用方提交工具结果后再继续。普通文本和 `json_schema` 的流式行为不变。
@@ -109,6 +111,8 @@ Responses HTTP 和 WebSocket 共用 custom 适配：裸工具及 namespace 内�
 
 ## 原生传输与兼容范围
 
+原生 HTTP SSE 收到上游或中转生成的响应 ID 后，连续 15 秒没有新事件时会发送同一 ID 的 `response.in_progress`，让客户端在长时间生成期间保持连接。进度事件和正文共用连续的序号，不重复发送工具定义或正文，不计入用量，也不延长原生请求总时限。响应开始前只发送 SSE 注释。WebSocket 和 API Key 直连的事件保持原样。
+
 本节仅描述原生账户的执行与资源回收；API Key 直连不使用这些原生进程和线程缓存。
 
 ```text
@@ -117,7 +121,7 @@ Responses HTTP 和 WebSocket 共用 custom 适配：裸工具及 namespace 内�
 
 普通 Responses HTTP/SSE 和 Responses WebSocket 请求在同一账户内共享兼容的 app-server 进程，每个独立对话创建自己的原生 thread，允许多个 thread 同时推理；Key、账户、历史、指令与工具仍按请求校验，分组使用当前授权重新检查。成功请求后释放并发额度，新对话或不同 Key 不再要求重启进程。原生安装信息、代理、生图模式或有效配置变化时使用兼容的新进程；缓存优化开启时，目录内模型切换可沿用同一进程，目标模型不在已净化目录中则仅在准备阶段重建进程；在途请求不因其他对话切换而被终止。原生 `/v1/native` 长会话仍使用独占执行器；原生显式压缩复用账户认证，以 HTTP 在内存中收发上游条目。
 
-共享进程可保留多个临时线程。同一 API Key、账户路由、instructions、工具及线程设置一致，当前分组仍有权使用该账户和模型，且调用方提交的历史完整匹配上一轮输入和输出时，追加 user 消息可沿用空闲线程。优化开启时，已完成轮次之后允许修改 `reasoning.effort`、`reasoning.summary`、`service_tier` 和 JSON Schema，由下一次 `turn/start` 应用；文本与 Schema 可互换，`json_object` 涉及线程指令而需重建。新增 system/developer 消息及推理强度 `configuration_update` 可随 user 消息一起注入，显式请求强度优先于历史设置。显式客户端会话头也参与线程隔离，单独的 `prompt_cache_key` 只参与账户选路。支持同一 WebSocket 内的 `previous_response_id` 和自行回传完整历史；分叉、修改旧历史或改变工具、顶层 instructions、verbosity 等线程设置会建立独立线程，跨 Key 不复用线程。完成轮次后切换模型时，优化开启、显式提供 `reasoning.effort`，且目标模型在进程已净化目录中，才可沿用原线程；工具待答期间切换模型或省略新模型的推理强度时按完整历史重建。官方能力及本项目边界见 [原生会话能力对照](NATIVE-CACHE-CAPABILITIES.md)。
+共享进程可保留多个临时线程。同一 API Key、账户路由、instructions、工具及线程设置一致，当前分组仍有权使用该账户和模型，且调用方提交的历史完整匹配上一轮输入和输出时，追加 user 消息可沿用空闲线程。优化开启时，已完成轮次之后允许修改 `reasoning.effort`、`reasoning.summary`、`service_tier` 和 JSON Schema，由下一次 `turn/start` 应用；文本与 Schema 可互换，`json_object` 涉及线程指令而需重建。新增 system/developer 消息及推理强度 `configuration_update` 可随 user 消息一起注入，显式请求强度优先于历史设置。显式客户端会话头也参与线程隔离，单独的 `prompt_cache_key` 只参与账户选路。支持同一 WebSocket 内的 `previous_response_id` 和自行回传完整历史；分叉、修改旧历史或改变工具、顶层 instructions、verbosity 等线程设置会建立独立线程，跨 Key 不复用线程。完成轮次后切换模型时，优化开启、显式提供 `reasoning.effort`，目标模型在进程已净化目录中，并且模型默认摘要和串行工具提示规则兼容，才可沿用原线程；工具待答期间切换模型或省略新模型的推理强度时按完整历史重建。官方能力及本项目边界见 [原生会话能力对照](NATIVE-CACHE-CAPABILITIES.md)。
 
 优化开启时，先从原始请求提取逻辑线程、会话和明确父线程身份，再按原规则过滤并映射 `client_metadata` 到原生 turn。逻辑身份参与线程隔离，逐轮追踪元数据不作为线程稳定参数。历史摘要忽略 `internal_chat_message_metadata_passthrough` 中已知的消息追踪和内容来源字段（`turn_id`、`create_time`、`content_item_kinds`、`content_item_metadata`），兼容 Codex 桌面端回传历史时去除这些字段的行为。只调整匹配摘要，不改写发送的历史；正文、消息 phase、加密内容、工具调用与结果以及工具执行元数据仍需匹配，未知历史元数据变化仍回退完整历史。
 
@@ -133,7 +137,7 @@ Responses HTTP 和 WebSocket 共用 custom 适配：裸工具及 namespace 内�
 
 推理条目的 `content` 缺失、`null` 和空数组也按同一种无明文内容的形式计算匹配摘要。官方客户端可能在回传时补上 `content: null`，不应因此重建线程；非空推理内容、摘要和加密内容仍严格比较。此规则只用于优化开启时的线程匹配，不修改响应或注入的历史。
 
-参数摘要按已确认的原生执行语义合并等价表示：`reasoning.effort/summary`、`text.verbosity` 的缺省与 `null` 等价；未提供 instructions 与空字符串等价；未提供 service_tier 与继承账户配置的 `auto` 等价。无显式会话标识时的账户亲和使用线程设置摘要，调整逐轮设置不改变亲和提示。省略之前显式设置的强度时，恢复 `thread/start` 报告的默认值；摘要恢复配置读取结果，未配置时使用官方默认 `auto`。默认值无法确认则重建，避免继承旧请求的覆盖值。不递归删除工具或 Schema 内有意义的 `null`。
+参数摘要按已确认的原生执行语义合并等价表示：`reasoning.effort/summary`、`text.verbosity` 的缺省与 `null` 等价；未提供 instructions 与空字符串等价；未提供 service_tier 与继承账户配置的 `auto` 等价。无显式会话标识时的账户亲和使用线程设置摘要，调整逐轮设置不改变亲和提示。省略之前显式设置的强度时，恢复 `thread/start` 报告的默认值；摘要优先恢复账户配置的 `model_reasoning_summary`。未配置时采用该进程启动目录中当前模型的 `default_reasoning_summary`，模型省略此字段时才按原生默认值 `auto` 处理。默认值无法确认则重建，避免继承旧请求的覆盖值。不递归删除工具或 Schema 内有意义的 `null`。
 
 工具等待期间允许修改推理强度、摘要和服务等级：通过官方 `features.step_model_switching` 启用 `turn/settings/update`，在新请求准入、领取及整批结果校验完成后更新，收到 `status: applied` 才回答任何回调。服务等级恢复到新建线程报告的默认值；未知默认值需要重建。该更新不改写未来轮次的线程默认值。模型、工具、历史、输出格式、verbosity 等仍严格匹配；更新被拒绝、目标消失或连接异常时清理该 turn，不自动重放。
 
@@ -143,7 +147,7 @@ Responses HTTP 和 WebSocket 共用 custom 适配：裸工具及 namespace 内�
 
 原生自动压缩完成后可以继续复用同一线程。桥保留客户端完整输入与已交付输出的摘要，并将其与当前原生线程、已确认的压缩检查点一起保存；该摘要用于验证客户端续聊，不要求它等于原生压缩后的模型输入。下一请求仍须完整匹配客户端历史，只追加新消息或回复已核对的工具回调，不重新注入压缩前历史。HTTP JSON、SSE 和 WebSocket 展开后的历史共用这一规则；可跨多次原生自动压缩继续对话，压缩摘要由原生管理，桥不额外保存正文。
 
-压缩开始与完成通知必须属于当前 thread/turn 且条目标识匹配；未确认完成、通知不一致、线程关闭或在途历史被 steer 修改时不保留线程。工具调用交还客户端前已经完成的压缩，以及回复工具结果后原生执行的压缩，均可继续保留同一 thread/turn；待答期间未经新请求领取便出现压缩或新的模型输出时撤销待答状态，领取时也检查事件，避免与后台检查竞态。客户端自行改写、缩短或替换历史仍走完整历史重建；原生显式 `/responses/compact` 与客户端 `compaction_trigger` 使用账户认证的 HTTP 压缩传输，不创建持久线程，返回真实加密条目。原生线程复用不表示压缩前的 Token 缓存原样保留，实际缓存命中仍以上游用量为准。
+压缩开始与完成通知必须属于当前 thread/turn 且条目标识匹配；未确认完成、通知不一致、线程关闭或带压缩检查点的线程收到在途追加输入时不保留线程。工具调用交还客户端前已经完成的压缩，以及回复工具结果后原生执行的压缩，均可继续保留同一 thread/turn；待答期间未经新请求领取便出现压缩或新的模型输出时撤销待答状态，领取时也检查事件，避免与后台检查竞态。客户端自行改写、缩短或替换历史仍走完整历史重建；原生显式 `/responses/compact` 与客户端 `compaction_trigger` 使用账户认证的 HTTP 压缩传输，不创建持久线程，返回真实加密条目。原生线程复用不表示压缩前的 Token 缓存原样保留，实际缓存命中仍以上游用量为准。
 
 启动环境变量 `BRIDGE_NATIVE_CACHE_REUSE=0` 可关闭上述优化，使用纯文本摘要亲和，并在工具交还后中断原生 turn；默认 `1` 启用优化。它不改变官方 app-server、不绕过响应链绑定，也不保证上游实际缓存命中。实际效果以返回的 cached tokens 和现有管理台统计为准。
 
@@ -174,7 +178,9 @@ Responses HTTP 和 WebSocket 共用 custom 适配：裸工具及 namespace 内�
 
 HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重复执行程序哈希、发布者签名和应用归档的完整安装校验。服务启动、账户接入及后台校验的触发条件见 [Codex 安装与更新](../README.md#codex-安装与更新)。切换版本后，已启用原生账户的旧能力记录会标为过期，预热时按新后端重新读取模型、推理等级、服务等级和工具能力。此过程不发起模型推理。
 
-切换后，新请求按新安装选择进程。原有请求继续持有自己的活动租约。仍在等待工具结果的原生轮次可在原进程完成，仍须匹配原 Key、账户、路由、启动参数与会话历史，并复核当前权限。旧进程占满槽位且仍在等待回调时，新请求可能返回 `CONCURRENCY_LIMIT`。旧进程空闲后自动回收。
+托管安装手动切换会中断在途原生请求和待答工具回调。自动升级只等待原生账户空闲，API Key 直连流量不影响切换。两种方式都在旧版账户进程全部退出后才启用所选版本，已发出的请求不会自动重放。
+
+自动检测或独立模式刷新安装后，新请求按新安装选择进程。原有请求继续持有自己的活动租约。仍在等待工具结果的原生轮次可在原进程完成，仍须匹配原 Key、账户、路由、启动参数与会话历史，并复核当前权限。旧进程占满槽位且仍在等待回调时，新请求可能返回 `CONCURRENCY_LIMIT`。旧进程空闲后自动回收。
 
 独立 OAuth 推理进程可以复用该账户目录中最近 24 小时、原生版本匹配且包含请求模型的 `models_cache.json`。桥仅把原始模型定义写入本次临时目录，通过原生 [`model_catalog_json`](https://learn.chatgpt.com/docs/config-file/config-reference) 启动选项装载。模型目录是模型能力及默认配置元数据，不是回答缓存，也不代替每轮认证或改变调用方指定的 `reasoning.effort`。目录缺失、超过上限、版本不匹配、已有自定义目录或原生拒绝装载时回退原路径。显式账户接入检查与诊断继续使用原生模型发现。
 
@@ -220,7 +226,7 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 | `stream`、`store`、`previous_response_id`、`metadata` | 中转站实现 SSE 和同一 WebSocket 内的历史续接；store=true 被忽略，响应返回 store=false；metadata 仅随响应返回 |
 | `tools`、`tool_choice` | 支持函数、命名空间、custom、客户端操作、搜索、生图和 input.additional_tools。auto/none 保持原语义。required 校验至少一次调用，指定工具时只注册唯一匹配项，未声明或有歧义时拒绝。未知选择仍回退 auto |
 | `web_search.search_context_size/filters/user_location/external_web_access` | 映射到独立原生线程：搜索上下文 low/medium/high、最多 100 个域名、approximate 位置及实时访问布尔值；false 使用 cached，默认 live。账户位置策略优先；参数改变会重建线程，避免继承旧限制。生图工具选项仍未映射 |
-| `parallel_tool_calls` | false 限制每条响应最多一个客户端调用，true 允许多个。原生程序决定实际并行调度 |
+| `parallel_tool_calls` | false 限制每条响应最多一个客户端调用，true 允许多个。原生程序决定实际并行调度。Responses Lite 已将该值设为 false 时，Bridge 不再追加串行提示，仍会拒绝交付额外调用。工具为空或禁用时不追加并行或串行提示。开启缓存优化且合并历史后的工具目录为空时，切换此参数不会单独触发线程重建。已声明工具时仍校验该参数，即使 `tool_choice=none` |
 | `include` | 忽略选择列表，不能用它要求额外返回或过滤字段；原生已提供且适配器支持的输出及用于续接的加密推理历史仍保留 |
 | `background`、`truncation` | 忽略，实际为 false / disabled，不提供后台任务或自动截断 |
 | `stream_options` | 忽略；适配层 SSE 当前不生成混淆填充 |
@@ -228,7 +234,7 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 | `temperature`、`top_p`、`top_logprobs` | 忽略，不控制原生采样 |
 | `prompt`、`conversation` | 原生适配路径忽略，不加载模板或 Conversations |
 | `context_management` | 原生适配路径忽略；API Key 直连路径保留并交给上游处理，见下文 |
-| `prompt_cache_key` | 普通原生生成将它用于本地账户亲和及辅助区分分支。[显式压缩](RESPONSES-COMPATIBILITY.md#压缩与终态)在提示与逻辑会话匹配时使用隔离后的标识。关闭优化时忽略 |
+| `prompt_cache_key` | 普通原生生成将它用于本地账户亲和及辅助区分分支。[显式压缩](RESPONSES-COMPATIBILITY.md#压缩与终态)只在提示与逻辑身份一致时发送隔离的提示，精确匹配唯一空闲线程时沿用原生缓存键。关闭优化时忽略 |
 | `prompt_cache_retention` | 忽略，不能控制原生或上游保留策略；不代表关闭缓存 |
 | `prompt_cache_options`、`prompt_cache_breakpoint` | 原生 app-server 线路在发出 turn 前返回 HTTP 400／`INVALID_INPUT`（WebSocket 返回同码错误事件）。API Key 直连将字段交给上游，是否支持由上游决定 |
 | `safety_identifier`、`user` | 忽略，不更改原生安全标识 |
@@ -248,7 +254,9 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 
 工具结果支持可选 name/namespace，并校验其与对应 call_id 的身份一致。官方 code-mode 的具名 functions.exec notify() 补充输出按顺序保留，既不提前完成调用，也不重新打开已经完成的调用；普通最终结果仍须唯一匹配。
 
-原生请求详情的 parameterHandling 只记录字段路径、处理方式及原因，不记录参数值，也不向标准 SSE 插入警告事件。`client_metadata` 只提取 `x-codex-turn-metadata` JSON 字符串中的非保留字符串字段；session_id/thread_id/turn_id/window_id 由原生生成。`access_programs.cyber` 映射到原生 cyberAccessProgram；原生只向 OpenAI 提供方发送，原生进程自身使用 API Key 认证时还受其功能开关约束。此处指原生进程的认证方式，不是管理台 API Key 直连账户；授权是否可用由上游决定。
+原生请求详情的 parameterHandling 只记录字段路径、处理方式及原因，不记录参数值，也不向标准 SSE 插入警告事件。`client_metadata` 只提取 `x-codex-turn-metadata` JSON 字符串中的非保留字符串字段。原生 Responses 的 HTTP 和 WebSocket 入口均在映射到原生 turn 前移除客户端的 `device_id`、`installation_id`、`session_id`、`thread_id`、`turn_id`、`window_id` 及已知请求头别名（如 `x-codex-installation-id`），匹配时忽略大小写、连字符和下划线。安装和会话标识由原生进程管理，不同对话保留各自的线程。其他自定义字符串标签仍可发送给上游，请勿在其中放入敏感信息。
+
+`access_programs.cyber` 映射到原生 cyberAccessProgram；原生只向 OpenAI 提供方发送，原生进程自身使用 API Key 认证时还受其功能开关约束。此处指原生进程的认证方式，不是管理台 API Key 直连账户；授权是否可用由上游决定。
 
 ### 如何理解参数兼容说明
 
@@ -256,7 +264,8 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 
 - **附加输出与续聊**：`include` 被忽略不等于删除推理历史；适配器保留原生返回的受支持条目，但不会因为 include 中指定了某项就补出原生未提供的数据。普通 HTTP 续聊仍需客户端回传历史。
 - **工具并行**：响应回显调用方开关，省略时默认 true。false 时会阻止第二个客户端调用并返回失败。模型漏调必选工具、选择未注册工具或严格参数校验失败时也会报告失败，不自动重放模型请求。客户端应检查响应终态再执行工具。
-- **缓存与速度**：`prompt_cache_key` 用于本地选路及辅助区分分支。实际命中以原生报告的缓存读取 Token 为准，可查看管理台或 `usage.input_tokens_details.cached_tokens`。原生报告的缓存写入量单独返回为同级 `cache_write_tokens`，不计入命中。未报告时保留未知。同一轮内按模型步骤累计。没有新模型输出时，相同响应 ID 和用量的重复完成通知只计一次。执行托管工具后出现新的模型输出时，即使上游复用响应 ID，也累计新步骤的用量。需要显式缓存断点的调用方可选择确认支持该参数的 API Key 直连。用 `node scripts/cargo-with-memory.mjs test --locked --test responses_api --test api_key_upstreams` 验证原生拒绝和直连字段保留，测试使用本地合成上游。
+- **缓存与速度**：`prompt_cache_key` 用于本地选路及辅助区分分支。实际命中以原生报告的缓存读取 Token 为准，可查看管理台或 `usage.input_tokens_details.cached_tokens`。原生报告的缓存写入量单独返回为同级 `cache_write_tokens`，不计入命中。未报告时保留未知。管理台统计和普通 SDK 的 `usage` 按本次请求中的模型步骤累计。没有新模型输出时，相同响应 ID 和用量的重复完成通知只计一次。执行托管工具后出现新的模型输出时，即使上游复用响应 ID，也累计新步骤的用量。需要显式缓存断点的调用方可选择确认支持该参数的 API Key 直连。用 `node scripts/cargo-with-memory.mjs test --locked --test responses_api --test api_key_upstreams` 验证原生拒绝和直连字段保留，测试使用本地合成上游。
+- **Codex 上下文用量**：原生路径收到的 `client_metadata["x-codex-turn-metadata"]` 解析出 `request_kind="turn"` 时，成功响应的 `usage` 供客户端判断何时压缩，只返回最后一次生成的用量，避免把压缩前后的历史相加。若生成后又完成原生压缩，使用原生报告的压缩后上下文估计值作为 `input_tokens` 和 `total_tokens`，`output_tokens` 为 0，不推算缓存明细。缺少可信的当前用量时返回 `usage: null`。核对整次请求消耗请使用管理台请求记录，其中仍计入原生压缩和各次生成的实际用量。该规则不改变失败或未完成响应、显式压缩及 API Key 直连的用量。
 - **元数据与追踪**：`client_metadata` 的其他顶层字段、非字符串值及保留的身份字段不按原值转发，可能影响依赖这些字段的追踪关联。中转站本地识别子代理标记是独立逻辑，可识别的字段范围不等于转发范围，见[子代理请求标记](OPERATIONS.md#子代理请求标记)。
 - **custom 工具与 grammar**：工具仍可调用，原始输入文本交给客户端执行；grammar 仅作为工具说明，不提供约束解码。客户端仍需处理格式或解析失败，不能把出现该提示当作已经发生工具错误。所有 custom 声明都会记录这项适配说明，即使没有设置 grammar。
 
@@ -288,7 +297,7 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 
 原生映射复验入口是 `python scripts/probe_native_context_management.py`：使用隔离配置和模拟上游，对比字段是否进入上游请求、原生阈值的触发时机，以及压缩条目是否通过 RPC 返回。只设置原生自动压缩阈值不能替代完整的 `context_management` 语义；升级原生程序后应按实际行为重新核对。报告写入 `.cache/native-context-management-probe.json`，无需真实凭据或模型用量。
 
-原生自动压缩后的线程续用验收使用 `python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --compaction-only`；加上 `--compaction-position after` 验证轮次结束后的压缩。安装版 app-server 连接本地模拟上游，验证多次压缩后的 JSON/SSE 和 WebSocket 续聊、并行工具回调、线程及缓存身份、压缩后前缀、历史编辑和跨 Key／逻辑线程隔离。配置阈值仅用于隔离测试触发原生压缩，不是对外 `context_management` 参数映射，也不使用模拟缓存数值宣称真实命中率改善。
+原生自动压缩后的线程续用验收使用 `python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --compaction-only`；加上 `--compaction-position after` 验证轮次结束后的压缩。安装版 app-server 连接本地模拟上游，验证 Codex 连续两轮不因累计用量重复压缩、管理台统计完整，以及多次压缩后的 JSON/SSE 和 WebSocket 续聊、并行工具回调、线程及缓存身份、压缩后前缀、历史编辑和跨 Key／逻辑线程隔离。配置阈值仅用于隔离测试触发原生压缩，不是对外 `context_management` 参数映射，也不使用模拟缓存数值宣称真实命中率改善。
 
 ChatGPT/OAuth 账户的普通 Responses 生成仍通过 app-server 执行；账户认证的 HTTP 显式压缩是独立路径，不代表普通生成支持直接转发或 `context_management`。请求发出后不自动切换执行路径。
 
@@ -334,6 +343,10 @@ SQLite 中的续聊绑定只保存条目指纹及 Key/分组/账户/提供方/�
 能力策略使用 disabledFeatures，明确列出关闭的图片、音频、搜索或生图能力；features 只表示响应中的有效能力列表。普通 Responses API 请求无需这些管理参数。刷新目录、重启和诊断不会重新开启关闭项。Key 的模型授权、分组隔离、账户启停、额度、并发及历史绑定继续生效。
 
 图片使用 user 消息中的 `{"type":"input_image","image_url":"data:image/png;base64,..."}`。支持 PNG、JPEG、WebP。中转站不另设单图字节数、图片总字节数或张数上限。仍校验 Base64、文件格式和完整解码，保留解码器的内存保护。不接收服务器文件路径或远程 URL。在途 `response.steer` 支持 user 文本、图片和音频。追加媒体时复核当前 Key、分组、账户开关和目标模型输入模态。只有原生确认的内容才追加到会话历史。
+
+开启原生缓存优化后，WebSocket 客户端可以在首个模型输出前向活动响应发送一次 `response.steer`，追加一条只有一个非空文本段的 user 消息。中转站核对原生轮次、追加标识和实际写入的文本，确认本轮正常完成、没有工具调用及压缩检查点后，按“原始输入、追加消息、助手输出”的顺序匹配下一轮历史。使用同连接的 `previous_response_id` 时只发送新输入，手动回传完整历史时须保留追加消息。多次追加、追加媒体、已经输出或无法确认追加顺序时，下一轮按完整历史重建。
+
+断开 SSE 或发送 `response.interrupt` 会触发取消。桌面端若先取消再提交新请求，中转站不会把它推断为 `response.steer`，也不会延迟取消或重放模型请求。仅切换为 WebSocket 不能改变这种客户端行为。
 
 namespace 工具格式为 `{"type":"namespace","name":"client","description":"...","tools":[{"type":"function","name":"echo","parameters":{"type":"object"},"strict":false}]}`。返回的 function_call 保留 namespace、name 和 call_id，调用方执行真实函数后回传 function_call_output。
 

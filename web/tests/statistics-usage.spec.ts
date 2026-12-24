@@ -126,7 +126,12 @@ for (const width of [375, 800, 801, 1280, 1440, 1920]) for (const theme of ['lig
     await expect(keys.getByRole('button', { name: '请求次数', exact: true })).toBeInViewport();
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
     const scroll = keys.getByRole('region', { name: 'API 密钥用量，可滚动', exact: true });
-    if (width >= 1920) expect(await scroll.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    if (width >= 1440) expect(await scroll.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    const readout = page.locator('.usage-trend-readout dd');
+    await expect(readout).toHaveCount(5);
+    expect(await readout.evaluateAll(values => values.every(value =>
+      value.clientHeight <= Math.ceil(parseFloat(getComputedStyle(value).lineHeight))
+    ))).toBe(true);
     await scroll.focus();
     await expect(scroll).toBeFocused();
     const rankingBounds = await keys.boundingBox();
@@ -186,6 +191,23 @@ for (const width of [375, 800, 801, 1280, 1440, 1920]) for (const theme of ['lig
     await page.screenshot({ path: info.outputPath('usage-page.png'), fullPage: true });
   });
 }
+
+test('request metrics share a row on wide cards and wrap in pairs on narrow cards', async ({ page }) => {
+  const state = await mockConsole(page);
+  Object.assign(state.records[0], { firstResponseMs: 68490, firstDeltaMs: 68460, totalMs: 70000 });
+  await page.setViewportSize({ width: 1920, height: 1000 });
+  await page.goto('/?view=statistics');
+  const footer = page.locator('.usage-request-footer');
+  await expect(footer.locator('b')).toHaveText(['1', '0', '68.49 s', '68.46 s']);
+  for (const [width, rows] of [[1920, 1], [375, 2]]) {
+    await page.setViewportSize({ width, height: 1000 });
+    const tops = await footer.locator(':scope > span').evaluateAll(items => items.map(item => item.getBoundingClientRect().top));
+    expect(new Set(tops).size).toBe(rows);
+    expect(tops[0]).toBe(tops[1]);
+    expect(tops[2]).toBe(tops[3]);
+    expect(await footer.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  }
+});
 
 test('usage overview distinguishes model requests, partial coverage and cached input', async ({ page }) => {
   const state = await mockConsole(page);

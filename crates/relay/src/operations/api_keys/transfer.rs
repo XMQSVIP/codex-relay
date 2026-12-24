@@ -1,7 +1,7 @@
 //! Portable client keys: preserve credentials and scopes without overwriting existing keys.
 
 use super::{
-    COLUMNS, NEVER_EXPIRES, Operations, PREFIX, decode, storage, valid_model_list, valid_name,
+    COLUMNS, NEVER_EXPIRES, Operations, decode, key_preview, storage, valid_model_list, valid_name,
     valid_secret,
 };
 use crate::error::{Error, Result};
@@ -16,6 +16,8 @@ pub struct BackupKey {
     name: String,
     secret: String,
     group_id: Uuid,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fallback_group_ids: Vec<Uuid>,
     models: Vec<String>,
     #[serde(default)]
     denied_models: Vec<String>,
@@ -59,7 +61,8 @@ impl Operations {
                 let key = decode(row)?;
                 Ok(BackupKey {
                     name: key.name,
-                    secret: row.get(12)?,
+                    secret: row.get(13)?,
+                    fallback_group_ids: key.group_ids[1..].to_vec(),
                     group_id: key.group_id,
                     models: key.models,
                     denied_models: key.denied_models,
@@ -141,7 +144,11 @@ impl Operations {
                 continue;
             }
             let group_id = input.group_id.unwrap_or(key.group_id);
-            if !groups.iter().any(|g| g.id == group_id) {
+            let mut ids = vec![group_id];
+            if input.group_id.is_none() {
+                ids.extend(key.fallback_group_ids);
+            }
+            if super::validate_groups(&groups, &ids, &ids).is_err() {
                 return Err(Error::new(
                     "INVALID_INPUT",
                     &format!(
@@ -160,9 +167,11 @@ impl Operations {
             key.models.dedup();
             key.denied_models.sort();
             key.denied_models.dedup();
-            let prefix = format!("{}…", &key.secret[..PREFIX.len() + 8]);
+            let prefix = key_preview(&key.secret);
+            let id = Uuid::new_v4();
             tx.execute("INSERT INTO api_keys(id,name,prefix,secret_hash,group_id,models,state,created_at,expires_at,revision,max_concurrency,secret,fast_mode) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,1,?10,?11,?12)",
-                params![Uuid::new_v4().to_string(),key.name.trim(),prefix,hash.as_slice(),group_id.to_string(),super::encode_models(&key.models, &key.denied_models)?,key.state,key.created_at as i64,key.expires_at.unwrap_or(NEVER_EXPIRES) as i64,key.max_concurrency,key.secret,key.fast_mode]).map_err(storage)?;
+                params![id.to_string(),key.name.trim(),prefix,hash.as_slice(),group_id.to_string(),super::encode_models(&key.models, &key.denied_models)?,key.state,key.created_at as i64,key.expires_at.unwrap_or(NEVER_EXPIRES) as i64,key.max_concurrency,key.secret,key.fast_mode]).map_err(storage)?;
+            super::write_fallbacks(&tx, id, &ids).map_err(storage)?;
             result.imported += 1;
         }
         tx.commit().map_err(storage)?;

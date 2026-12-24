@@ -13,6 +13,7 @@ const ACTIVE_REFRESH_MS: u64 = 5 * 60_000;
 const IDLE_REFRESH_MS: u64 = 15 * 60_000;
 const IDLE_AFTER_MS: u64 = 30 * 60_000;
 const TRANSIENT_RETRY_MS: u64 = 60_000;
+const MIN_REFRESH_MS: u64 = 30_000;
 
 fn refresh_due(quota: &Value, now: u64, recently_used: impl FnOnce() -> bool) -> bool {
     let Some(last) = quota["lastAttemptAt"].as_u64().filter(|at| *at > 0) else {
@@ -33,8 +34,10 @@ fn refresh_due(quota: &Value, now: u64, recently_used: impl FnOnce() -> bool) ->
     }
     if age >= IDLE_REFRESH_MS
         || (quota["blocked"] == true
-            && quota["retryAt"].as_u64().is_some_and(|at| at <= now)
-            && age >= 30_000)
+            && (quota["refreshRequested"] == true
+                || quota["confirming"] == true && quota["status"] == "supported"
+                || quota["retryAt"].as_u64().is_some_and(|at| at <= now))
+            && age >= MIN_REFRESH_MS)
     {
         return true;
     }
@@ -206,6 +209,10 @@ async fn auto_reset(state: &Arc<AdminState>, id: Uuid) -> Result<()> {
     lease.complete(result)
 }
 pub(super) async fn refresh_one(state: &Arc<AdminState>, id: Uuid) -> Result<()> {
+    refresh_account(state, id, false).await
+}
+
+async fn refresh_account(state: &Arc<AdminState>, id: Uuid, requested_only: bool) -> Result<()> {
     if state.profiles.is_api_key(id).await? {
         return Ok(());
     }
@@ -218,15 +225,21 @@ pub(super) async fn refresh_one(state: &Arc<AdminState>, id: Uuid) -> Result<()>
         .or_default()
         .clone();
     let mut last = slot.lock().await;
-    let recently_read = || {
+    let skip = || {
         let now = crate::now_ms();
-        now.saturating_sub(*last) < 30_000
+        now.saturating_sub(*last) < MIN_REFRESH_MS
             || state
                 .operations
                 .last_quota_attempt(id)
-                .is_some_and(|t| now.saturating_sub(t) < 30_000)
+                .is_some_and(|t| now.saturating_sub(t) < MIN_REFRESH_MS)
+            || requested_only
+                && (state.shutdown.is_cancelled()
+                    || state
+                        .operations
+                        .quota_refresh_state(id)
+                        .is_none_or(|q| q["refreshRequested"] != true))
     };
-    if recently_read() {
+    if skip() {
         return Ok(());
     }
     let _permit = state
@@ -238,7 +251,7 @@ pub(super) async fn refresh_one(state: &Arc<AdminState>, id: Uuid) -> Result<()>
     let _setup = state.inspection_guard(id).await?;
     // Another route for the same identity may have delivered an update while
     // we waited for a worker or for the credential guard.
-    if recently_read() {
+    if skip() {
         return Ok(());
     }
     let provider = state
@@ -265,6 +278,28 @@ pub(super) async fn refresh_one(state: &Arc<AdminState>, id: Uuid) -> Result<()>
     lease.complete(result)
 }
 pub(super) fn start(state: &Arc<AdminState>) {
+    // Wake independently of the periodic scan, which may be busy with other
+    // accounts. A request inside the 30s cooldown stays due for the next scan.
+    let signal = state.operations.quota_refresh_signal();
+    let weak = Arc::downgrade(state);
+    let cancel = state.shutdown.clone();
+    state.tasks.spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = signal.notified() => {}
+            }
+            let Some(state) = weak.upgrade() else {
+                return;
+            };
+            for id in state.operations.requested_quota_refreshes() {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let _ = refresh_account(&state, id, true).await;
+            }
+        }
+    });
     let weak = Arc::downgrade(state);
     let cancel = state.shutdown.clone();
     state.tasks.spawn(async move {
@@ -308,6 +343,80 @@ pub(super) fn start(state: &Arc<AdminState>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn exhausted_lease_wakes_refresh_immediately_and_rechecks_after_waiting() {
+        use crate::operations::{ApiKeyCreate, DEFAULT_GROUP};
+        let dir = tempfile::tempdir().unwrap();
+        let state = AdminState::new_with_network(4317, dir.path().join("accounts"), None, vec![])
+            .await
+            .unwrap();
+        let account = state
+            .profiles
+            .create_native_config("quota fixture")
+            .await
+            .unwrap();
+        let id = account.id;
+        let ops = &state.operations;
+        ops.register_accounts(&[(id, account.name)]).unwrap();
+        let provider: crate::provider::Provider = serde_json::from_value(json!({"id":"openai","model":"m","baseUrl":"http://127.0.0.1:9/v1","auth":"chatgpt","forwardHeaders":[],"requiredHeaders":[],"mcpServers":[]})).unwrap();
+        ops.set_inference_route(
+            id,
+            ops.snapshot()["revision"].as_u64().unwrap(),
+            Some(provider.clone()),
+        )
+        .unwrap();
+        let key = ops
+            .create_api_key(ApiKeyCreate {
+                name: "fixture".into(),
+                group_ids: vec![DEFAULT_GROUP],
+                models: vec![],
+                denied_models: vec![],
+                expires_in_days: None,
+                max_concurrency: 0,
+                fast_mode: false,
+            })
+            .unwrap();
+        let access = ops.authenticate_api_key(&key.secret).unwrap();
+        let lease = ops.acquire_client(id, &access).await.unwrap();
+        // Stop the automatic read at the same semaphore used by manual reads.
+        let permits = state.quota_refreshes.permits.acquire_many(2).await.unwrap();
+        start(&state);
+        lease
+            .complete::<()>(Err(Error::new("UPSTREAM_QUOTA_EXHAUSTED", "fixture")))
+            .unwrap_err();
+        let slot = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Some(slot) = state.quota_refreshes.slots.lock().await.get(&id).cloned()
+                    && slot.try_lock().is_err()
+                {
+                    break slot;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(ops.snapshot()["active"], 0);
+        // The native notification satisfies the pending read before it can launch a backend.
+        ops.publish_quota(
+            id,
+            &provider,
+            "identity".into(),
+            crate::operations::quota::normalize(
+                &json!({"rateLimits":{"primary":{"usedPercent":5}}}),
+            ),
+        )
+        .unwrap();
+        drop(permits);
+        assert_eq!(*slot.lock().await, 0);
+        assert!(ops.requested_quota_refreshes().is_empty());
+        assert_eq!(ops.quota(id).unwrap()["blocked"], true);
+        state.shutdown.cancel();
+        state.tasks.close();
+        state.tasks.wait().await;
+        assert_eq!(state.quota_refreshes.permits.available_permits(), 2);
+    }
 
     #[tokio::test]
     async fn disconnect_does_not_abandon_quota_work_or_duplicate_the_next_refresh() {
@@ -395,6 +504,12 @@ mod tests {
         assert!(refresh_due(&quota, last + 30_000, || false));
         quota["retryAt"] = json!(last + 60_000);
         assert!(!refresh_due(&quota, last + 30_000, || false));
+        for flag in ["refreshRequested", "confirming"] {
+            let mut pending = json!({"blocked":true,"lastAttemptAt":last,"status":"supported"});
+            pending[flag] = json!(true);
+            assert!(!refresh_due(&pending, last + 29_999, || false));
+            assert!(refresh_due(&pending, last + 30_000, || false));
+        }
     }
 
     #[test]

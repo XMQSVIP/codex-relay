@@ -1,7 +1,9 @@
 const actions: Record<string, string> = {
   chat_test: '账户测试对话',
+  model_trace: '模型降智检测',
   connection_test: '连接测试',
   responses: '客户端推理',
+  'responses.compact': '上下文压缩',
   'responses.retrieve': '查询响应',
   'responses.delete': '删除响应',
   'web.search': '网页搜索',

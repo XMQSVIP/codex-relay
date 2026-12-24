@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { effortLabels, traceEffortLabels } from './reasoning';
 
 export const accessConfigSchema = z.strictObject({
   passwordEnabled: z.boolean(),
@@ -47,6 +48,11 @@ export const clientKeySchema = z.strictObject({
   prefix: z.string(),
   secret: z.string().nullable().optional(),
   groupId: z.string().uuid(),
+  groupIds: z
+    .array(z.string().uuid())
+    .min(1)
+    .max(64)
+    .refine((ids) => new Set(ids).size === ids.length),
   ...modelLists,
   state: z.enum(['active', 'paused', 'expired', 'revoked']),
   createdAt: z.number(),
@@ -518,23 +524,33 @@ export type InstallationError = z.infer<typeof installationErrorSchema>;
 
 export const managedCodexSchema = z.object({
   supported: z.boolean(),
+  autoUpgrade: z.boolean(),
+  platform: z.enum(['windows', 'macos', 'linux']),
   architecture: z.enum(['x64', 'arm64']).nullable(),
   activeVersion: z.string().nullable(),
   latestVersion: z.string().nullable(),
   downloadUrl: z.string().nullable(),
   checkedAt: z.number().nullable(),
   lastAttemptAt: z.number().nullable(),
-  versions: z.array(z.object({ version: z.string(), installedAt: z.number(), inUse: z.boolean() })),
+  versions: z.array(
+    z.object({
+      version: z.string(),
+      installedAt: z.number(),
+      inUse: z.boolean(),
+      needsRepair: z.boolean(),
+    }),
+  ),
   operation: z
     .object({
       id: z.string(),
-      action: z.enum(['check', 'install', 'activate', 'remove']),
+      action: z.enum(['check', 'install', 'activate', 'repair', 'remove']),
       phase: z.enum([
         'checking',
         'downloading',
         'verifying',
         'extracting',
         'starting',
+        'waiting',
         'activating',
         'removing',
         'completed',
@@ -576,6 +592,58 @@ const capacity = status.extend({
 });
 const base = z.strictObject({ version: z.string(), accountCount: z.number().int().nonnegative() });
 const membership = { groupIds: accountMembershipSchema.shape.groupIds };
+const probability = z.number().min(0).max(1);
+const traceRevision = z.string().regex(/^[a-f0-9]{40}$/);
+const traceEffort = z.enum(traceEffortLabels.map(([value]) => value)).nullable();
+export const modelTraceSchema = z.object({
+  revision: traceRevision,
+  autoUpdate: z.boolean(),
+  skipDegraded: z.boolean().default(false),
+  builtin: z.boolean(),
+  builtinHasTarget: z.boolean(),
+  builtAt: z.number().int(),
+  checkedAt: z.number().int().nullable(),
+  availableRevision: traceRevision.nullable(),
+  updating: z.enum(['check', 'update']).nullable(),
+  updateError: z.string().nullable(),
+  models: z.array(z.string()).nonempty(),
+  schedule: z.object({
+    enabled: z.boolean(),
+    intervalHours: z.number().int().min(1).max(720),
+    reasoningEffort: traceEffort,
+    model: z.string(),
+  }),
+});
+const traceReport = z.object({
+  model: z.string(),
+  reasoningEffort: z.enum(effortLabels.map(([value]) => value)).nullable(),
+  checkedAt: z.number(),
+  automatic: z.boolean(),
+  revision: traceRevision,
+  errorCode: z.string().nullable(),
+  score: z
+    .object({
+      accepted: z.string().nullable(),
+      probability,
+      targetProbability: probability,
+      unknownProbability: probability,
+      valid: z.number().int().min(0).max(3),
+    })
+    .nullable(),
+});
+export const accountModelTraceSchema = z.object({
+  running: z
+    .object({
+      model: z.string(),
+      revision: traceRevision,
+      reasoningEffort: traceEffort,
+      automatic: z.boolean(),
+      round: z.number().int().min(1).max(3),
+    })
+    .nullable(),
+  report: z.object({ latest: traceReport, warnings: z.array(traceReport) }).nullable(),
+});
+export type AccountModelTrace = z.infer<typeof accountModelTraceSchema>;
 const nativeHealthSchema = z.object({
   state: z.enum(['available', 'cooling', 'halfOpen']),
   consecutiveFailures: z.number().int().nonnegative(),
@@ -589,6 +657,10 @@ const nativeHealthSchema = z.object({
   lastVerifiedAt: z.number().nullable(),
 });
 export type NativeHealth = z.infer<typeof nativeHealthSchema>;
+export const connectionOperationsSchema = capacity.extend({
+  modelMappings: modelMappingsSchema,
+  modelTrace: modelTraceSchema,
+});
 export const consoleOverviewSchema = z.discriminatedUnion('view', [
   base.extend({
     view: z.literal('accounts'),
@@ -601,10 +673,12 @@ export const consoleOverviewSchema = z.discriminatedUnion('view', [
     }),
     operations: capacity.extend({
       modelMappings: modelMappingsSchema,
+      modelTrace: modelTraceSchema,
       groups: z.array(members),
       accounts: z.array(
         accountMembershipSchema.extend({
           health: nativeHealthSchema,
+          modelTrace: accountModelTraceSchema,
           id: z.string(),
           name: z.string(),
           active: z.number(),
@@ -671,7 +745,7 @@ export const consoleOverviewSchema = z.discriminatedUnion('view', [
   }),
   base.extend({
     view: z.literal('connection'),
-    operations: capacity.extend({ modelMappings: modelMappingsSchema }),
+    operations: connectionOperationsSchema,
   }),
   base.extend({ view: z.literal('guide'), operations: status }),
   base.extend({ view: z.literal('security'), operations: status }),

@@ -77,16 +77,45 @@ pub async fn read_with_refresh() -> Result<Installation> {
     refresh_installation(false, read().await, discover_installation()).await
 }
 
-/// Account setup already performs a full check. Recover an automatic install
-/// updated in place since the last monitor poll, without changing manual paths.
+/// Account setup can discover an in-place update before the next monitor poll.
 pub(crate) async fn read_for_inspection() -> Result<Installation> {
-    let saved = read_with_refresh().await?;
-    if saved.manually_configured {
-        validate(&saved).await?;
-        Ok(saved)
-    } else {
-        check_cached(&saved, false).await
+    let cached = read().await;
+    // Join a concurrent inspection. Ordinary inference never waits for a check.
+    if let Ok(saved) = &cached
+        && saved.manually_configured
+        && let Some(error) = validation_error(saved)
+        && error.code == "CLI_VERSION"
+    {
+        return rechecked_installation(saved, error).await;
     }
+    let saved = refresh_installation(false, cached, discover_installation()).await?;
+    if !saved.manually_configured {
+        return check_cached(&saved, false).await;
+    }
+    match validate(&saved).await {
+        Ok(()) => Ok(saved),
+        Err(error) if saved.format == 1 && error.code == "CLI_VERSION" => {
+            rechecked_installation(&saved, error).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn rechecked_installation(saved: &Installation, error: Error) -> Result<Installation> {
+    // Managed binaries also have manually_configured set. Only the monitor
+    // owns the management gate and can decide to re-prepare the same path.
+    validation::recheck_changed(saved, error).await?;
+    let current = read().await?;
+    if !current.manually_configured || current.app_server_executable != saved.app_server_executable
+    {
+        return Err(Error::new(
+            "DESKTOP_INSTALLATION_STALE",
+            "检测期间原生安装已切换，请重新检测。",
+        ));
+    }
+    check_worker(&current, None)?;
+    validate(&current).await?;
+    Ok(current)
 }
 
 pub(crate) async fn read_for_reuse() -> Result<Installation> {

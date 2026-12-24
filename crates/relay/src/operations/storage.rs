@@ -159,6 +159,7 @@ impl Operations {
                 pending: VecDeque::new(),
                 changed: changed.clone(),
                 draining: false,
+                direct_during_switch: None,
             }),
             history_cleanup: Mutex::new(()),
             history_db: reader()?,

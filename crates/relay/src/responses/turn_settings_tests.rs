@@ -2,6 +2,7 @@ use super::*;
 
 fn access() -> ClientAccess {
     ClientAccess {
+        alternatives: vec![],
         group_models: vec![],
         denied_models: vec![],
         fast_mode: false,
@@ -71,6 +72,59 @@ fn model_switch_requires_explicit_effort_and_a_completed_owned_turn() {
         settings(&changed).unwrap(),
         thread_settings(&changed).unwrap()
     ));
+}
+
+#[test]
+fn model_switch_rechecks_the_source_of_thread_instructions_and_summary_defaults() {
+    let original = Request::parse(json!({
+        "model":"first", "input":"hello", "parallel_tool_calls":false,
+        "tools":[{"type":"function", "name":"echo"}]
+    }))
+    .unwrap();
+    let session = Session::new(
+        "thread".into(),
+        "directory".into(),
+        &access(),
+        &original,
+        &original.input,
+        &[answer()],
+    )
+    .unwrap();
+    let lookup = |name: &str| crate::native_catalog::ResponseDefaults {
+        use_responses_lite: name != "legacy",
+        summary: Some(if name == "summarized" { "auto" } else { "none" }.into()),
+    };
+    let mut next = original.clone();
+    for (target, compatible) in [
+        ("first", true),
+        ("peer", true),
+        ("legacy", false),
+        ("summarized", false),
+    ] {
+        next.model = target.into();
+        assert_eq!(
+            session.compatible_defaults(&next, lookup),
+            compatible,
+            "{target}"
+        );
+    }
+
+    let plain = Request::parse(json!({"model":"first","input":"hello"})).unwrap();
+    let plain_session = Session::new(
+        "plain".into(),
+        "directory".into(),
+        &access(),
+        &plain,
+        &plain.input,
+        &[answer()],
+    )
+    .unwrap();
+    let mut next = plain;
+    next.model = "legacy".into();
+    next.parallel_tool_calls = Some(false);
+    assert!(plain_session.compatible_defaults(&next, lookup));
+    next.model = "summarized".into();
+    assert!(!plain_session.compatible_defaults(&next, lookup));
 }
 
 #[test]
@@ -338,15 +392,6 @@ fn summaries_restore_the_configured_default_and_unknown_defaults_rebuild() {
     if !crate::native_cache::enabled() {
         return;
     }
-    assert_eq!(default_summary(&json!({})).as_deref(), Some("auto"));
-    assert_eq!(
-        default_summary(&json!({"model_reasoning_summary":"none"})).as_deref(),
-        Some("none")
-    );
-    assert_eq!(
-        default_summary(&json!({"model_reasoning_summary":"future-unknown"})),
-        None
-    );
     let owner = access();
     let original =
         Request::parse(json!({"model":"m","input":"first","reasoning":{"summary":"detailed"}}))
@@ -585,9 +630,15 @@ async fn completed_native_turns_apply_overrides_and_defaults_without_restarting_
             match frame["method"].as_str() {
                 Some("thread/start") => {
                     starts += 1;
+                    assert_eq!(frame["params"]["developerInstructions"], "keep caller text");
                     out.push(json!({"id":frame["id"],"result":{"thread":{"id":"thread"},"model":"m","modelProvider":"p","sandbox":{"type":"readOnly"},"approvalPolicy":"untrusted","reasoningEffort":"medium"}}));
                 }
-                Some("thread/inject_items") => out.push(json!({"id":frame["id"],"result":{}})),
+                Some("thread/inject_items") => {
+                    let items = frame["params"]["items"].as_array().unwrap();
+                    assert_eq!(items.iter().filter(|i| i["role"] == "user").count(), 1);
+                    assert!(!items.iter().any(|i| i["role"] == "assistant"));
+                    out.push(json!({"id":frame["id"],"result":{}}));
+                }
                 Some("turn/start") => {
                     let expected = [
                         ("low", json!("priority")),
@@ -596,6 +647,10 @@ async fn completed_native_turns_apply_overrides_and_defaults_without_restarting_
                         ("high", Value::Null),
                     ];
                     assert_eq!(frame["params"]["effort"], expected[turns].0);
+                    assert_eq!(
+                        frame["params"]["summary"].as_str(),
+                        [None, Some("detailed"), Some("none"), Some("none")][turns]
+                    );
                     assert_eq!(frame["params"]["serviceTierForTurn"], expected[turns].1);
                     assert!(frame["params"].get("serviceTier").is_none());
                     turns += 1;
@@ -632,19 +687,23 @@ async fn completed_native_turns_apply_overrides_and_defaults_without_restarting_
     };
     let mut session = None;
     let mut history = vec![];
-    for (effort, tier, all_turns) in [
-        (json!("low"), json!("priority"), false),
-        (json!("high"), json!("default"), false),
-        (Value::Null, json!("auto"), false),
-        (json!("low"), json!("auto"), true),
+    for (effort, tier, summary, all_turns) in [
+        (json!("low"), json!("priority"), None, false),
+        (json!("high"), json!("default"), Some("detailed"), false),
+        (Value::Null, json!("auto"), None, false),
+        (json!("low"), json!("auto"), None, true),
     ] {
         history.push(json!({"type":"message","role":"user","content":"next"}));
         if all_turns {
             history.push(json!({"type":"configuration_update","reasoning":{"effort":"medium"}}));
             history.push(json!({"type":"configuration_update","reasoning":{"effort":"high"}}));
         }
-        let mut body =
-            json!({"model":"m","input":history,"reasoning":{"effort":effort},"service_tier":tier});
+        let mut body = json!({"model":"m","input":history,"reasoning":{"effort":effort},"service_tier":tier,
+            "tools":[{"type":"function","name":"echo"}],"parallel_tool_calls":false,
+            "instructions":"keep caller text"});
+        if let Some(summary) = summary {
+            body["reasoning"]["summary"] = json!(summary);
+        }
         if all_turns {
             body["reasoning"]["context"] = json!("all_turns");
         }
@@ -663,7 +722,10 @@ async fn completed_native_turns_apply_overrides_and_defaults_without_restarting_
                 tokio_util::sync::CancellationToken::new(),
                 None,
                 Some(Reuse {
-                    default_summary: Some("auto".into()),
+                    defaults: crate::native_catalog::ResponseDefaults {
+                        use_responses_lite: true,
+                        summary: Some("none".into()),
+                    },
                     access: &access,
                     session: &mut session,
                     continuation: None,

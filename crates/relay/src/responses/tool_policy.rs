@@ -54,16 +54,23 @@ pub(super) fn select(tools: &mut Vec<Value>, choice: &Value) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn instructions(r: &Request, out: &mut String) {
+pub(super) fn instructions(r: &Request, out: &mut String, use_responses_lite: bool) {
     if r.tool_choice == "required" || r.tool_choice.is_object() {
         out.push_str(
             "\nYou must call a registered tool in this response. Do not answer with text alone.",
         );
     }
-    match r.parallel_tool_calls{
-        Some(false)=>out.push_str("\nMake at most one client tool call in this response. Wait for its result before the next call."),
-        Some(true)=>out.push_str("\nYou may call independent client tools in parallel."),
-        _=>{}
+    if r.tool_choice == "none" || r.tools.is_empty() {
+        return;
+    }
+    // Core forces parallel_tool_calls=false on Responses Lite. Do not repeat
+    // that setting in the prompt. Output::call_id still enforces it locally.
+    match r.parallel_tool_calls {
+        Some(false) if !use_responses_lite => out.push_str(
+            "\nMake at most one client tool call in this response. Wait for its result before the next call.",
+        ),
+        Some(true) => out.push_str("\nYou may call independent client tools in parallel."),
+        _ => {}
     }
 }
 fn member<'a>(tools: &'a [Value], ns: Option<&str>, name: &str) -> Option<&'a Value> {
@@ -108,6 +115,41 @@ mod tests {
     fn raw(name: &str, args: Value, id: &str) -> Value {
         json!({"method":"rawResponseItem/completed","params":{"item":{"type":"function_call","name":name,"call_id":id,"id":id,"arguments":args.to_string()}}})
     }
+    #[test]
+    fn serial_delivery_is_enforced_even_without_the_text_hint() {
+        let mut request = Request::parse(json!({
+            "model":"m", "input":"test", "instructions":"keep caller text",
+            "tools":[{"type":"function","name":"echo"}], "parallel_tool_calls":false
+        }))
+        .unwrap();
+        let instructions = |r: &Request, lite| {
+            let mut params = json!({"config":{}});
+            r.apply_thread_for_model(&mut params, lite);
+            params["developerInstructions"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(instructions(&request, true), "keep caller text");
+        assert!(instructions(&request, false).contains("at most one"));
+        let mut output = Output::new(&request);
+        output
+            .consume(&raw("echo", json!({}), "a"), &request)
+            .unwrap();
+        assert!(
+            output
+                .consume(&raw("echo", json!({}), "b"), &request)
+                .is_err()
+        );
+        assert_eq!(output.items().len(), 1);
+        request.tool_choice = json!("required");
+        assert!(instructions(&request, true).contains("must call"));
+        request.tool_choice = json!("none");
+        assert_eq!(instructions(&request, false), "keep caller text");
+        request.tool_choice = json!("auto");
+        request.parallel_tool_calls = Some(true);
+        assert!(instructions(&request, true).contains("in parallel"));
+        request.tools.clear();
+        assert_eq!(instructions(&request, false), "keep caller text");
+    }
+
     #[test]
     fn forced_choice_restricts_registration_and_delivery() {
         let choice = json!({"type":"function","name":"chosen"});

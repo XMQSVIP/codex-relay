@@ -16,6 +16,8 @@ import uuid
 
 import httpx
 
+from relay_fixture import disable_automatic_probes
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -62,6 +64,7 @@ def main():
                     result.raise_for_status()
                     return result.json()
 
+                disable_automatic_probes(admin.get("/api/operations").json(), post)
                 account = post("/api/accounts", {"name":"Real tool regression", "nativeConfig":True})
                 revision = admin.get("/api/operations").json()["revision"]
                 post(f"/api/accounts/{account['id']}/route", {"revision":revision, "enabled":True})

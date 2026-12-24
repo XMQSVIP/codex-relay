@@ -16,6 +16,13 @@
 .key-edit-field {
   min-width: 0;
 }
+.key-limit-heading label {
+  margin: 0;
+}
+.key-limit-heading .setting-help-trigger {
+  margin-block: -7px;
+}
+.key-limit-heading,
 .key-edit-field > label {
   margin: 0 0 8px;
 }
@@ -139,9 +146,12 @@
 .key-create-dialog .helper {
   text-wrap: balance;
 }
+.key-create-dialog .model-lists > .helper {
+  text-wrap: wrap;
+}
 .key-create-fields {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 128px;
+  grid-template-columns: minmax(0, 1fr) 140px;
   gap: 8px 12px;
 }
 .key-create-fields > .helper {
@@ -157,10 +167,6 @@
   .key-create-fields {
     grid-template-columns: minmax(0, 1fr) 112px;
   }
-  .key-create-fields > :first-child {
-    grid-column: 1 / -1;
-    margin-bottom: 8px;
-  }
 }
 @media (max-width: 360px) {
   .key-create-fields {
@@ -168,5 +174,70 @@
   }
   .key-create-fields > .key-edit-field:nth-child(2) {
     margin-bottom: 8px;
+  }
+}
+
+.key-group-heading,
+.key-priority {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.key-group-heading {
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+.key-group-heading label {
+  margin: 0;
+}
+.key-group-heading select {
+  width: auto;
+  max-width: 60%;
+  font-size: 13px;
+  color: var(--link);
+  min-height: 36px;
+  padding: 4px 8px;
+}
+.key-priorities {
+  display: grid;
+  gap: 6px;
+  max-height: 204px;
+  overflow: auto;
+  padding: 3px;
+  margin: -3px;
+}
+.key-priority > span {
+  flex: 0 0 52px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.key-priority:first-child > span {
+  color: var(--link);
+  font-weight: 600;
+}
+.key-priority select {
+  flex: 1;
+  min-width: 0;
+  width: 0;
+  min-height: 42px;
+}
+.key-priority .icon-action {
+  flex-shrink: 0;
+}
+.key-table .key-group-order {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 480px) {
+  .key-priority {
+    gap: 0;
+  }
+  .key-priority > span {
+    flex-basis: 44px;
+  }
+  .key-priority .icon-action {
+    min-width: 36px;
+    width: 36px;
+    padding: 0;
   }
 }

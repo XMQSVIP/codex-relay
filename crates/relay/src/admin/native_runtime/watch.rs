@@ -1,34 +1,15 @@
 //! Keep installation checks off the inference path, including when an updater
 //! replaces the bundle in place. Management operations share the same gate.
 use super::{AdminState, Busy};
-use crate::installation::{self, Installation};
+use crate::installation::{self, Installation, Stamp, stamp};
 use std::{
-    path::Path,
     sync::{Arc, atomic::Ordering},
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 const INTERVAL: Duration = Duration::from_secs(30 * 60);
 const CLEANUP: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_secs(60);
-
-#[derive(Debug, PartialEq)]
-struct Stamp {
-    length: u64,
-    modified: Option<SystemTime>,
-    #[cfg(unix)]
-    inode: u64,
-}
-
-fn stamp(path: &Path) -> Option<Stamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some(Stamp {
-        length: meta.len(),
-        modified: meta.modified().ok(),
-        #[cfg(unix)]
-        inode: std::os::unix::fs::MetadataExt::ino(&meta),
-    })
-}
 
 fn files(install: &Installation) -> Vec<Option<Stamp>> {
     std::iter::once(&install.app_server_executable)

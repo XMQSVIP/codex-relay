@@ -27,10 +27,7 @@ fn startup_client_info_accepts_observed_identity_and_rejects_unrelated_literals(
         source.replace("Codex Desktop", "Other Client"),
         "let name=`codex_desktop`,title=`Codex Desktop`,flag=`--startup-client-info`;".into(),
     ] {
-        assert_eq!(
-            native_client_info(&package, &source).unwrap_err().code,
-            "NATIVE_CLIENT_INFO"
-        );
+        assert!(native_client_info(&package, &source).is_none());
     }
     for (field, value) in [
         ("name", "other-package"),
@@ -40,8 +37,44 @@ fn startup_client_info_accepts_observed_identity_and_rejects_unrelated_literals(
     ] {
         let mut invalid = package.clone();
         invalid[field] = value.into();
-        assert!(native_client_info(&invalid, source).is_err());
+        assert!(native_client_info(&invalid, source).is_none());
     }
+}
+
+#[test]
+fn desktop_identity_accepts_reordered_fields_only_in_recognized_initializers() {
+    let package = json!({"name":"openai-codex-electron","productName":"ChatGPT","version":"26.12"});
+    let startup = r#"[ '--startup-client-info', JSON . stringify (
+        { 'title': "Codex Desktop", version: app.getVersion(), "name": `codex_desktop`, }
+    ) ]"#;
+    let inline = r#"{ "clientInfo": { version, name: 'codex_desktop', title: "Codex Desktop" } }"#;
+    let literal_version = startup.replace("app.getVersion()", "'26.12'");
+    for source in [startup, inline, &literal_version] {
+        assert_eq!(
+            native_client_info(&package, source).unwrap().version,
+            "26.12"
+        );
+    }
+    for source in [
+        startup.replace("JSON . stringify", "other.stringify"),
+        startup.replace("app.getVersion()", ""),
+        startup.replace("app.getVersion()", "'other-version'"),
+        startup.replace("app.getVersion()", "null"),
+        startup.replace("'title'", "'other'"),
+        inline.replace("version,", "version, ...other,"),
+        inline.replace("version,", "name:'other', version,"),
+        inline.replace("version,", ""),
+        inline.replace("\"clientInfo\"", "otherclientInfo"),
+        inline.replace("'codex_desktop'", "'codex_desktop' + suffix"),
+        inline.replace("'codex_desktop'", "'codex_desktop\""),
+    ] {
+        assert!(native_client_info(&package, &source).is_none(), "{source}");
+    }
+    let (_dir, archive) = bootstrap_archive_fixture(&[("main.js", startup), ("chunk.js", inline)]);
+    assert_eq!(
+        inspect_archive(&archive).err().unwrap().code,
+        "ASAR_AMBIGUOUS"
+    );
 }
 
 #[test]
@@ -256,12 +289,12 @@ fn native_identity_uses_desktop_package_version_and_requires_known_initializer()
     let info = native_client_info(&package, source).unwrap();
     assert_eq!(info.version, "26.1016.51333");
     assert_eq!(info.name, "codex_desktop");
-    assert!(native_client_info(&package, "").is_err());
+    assert!(native_client_info(&package, "").is_none());
     assert!(
-        native_client_info(&package, &source.replace("codex_desktop", "unrecognized")).is_err()
+        native_client_info(&package, &source.replace("codex_desktop", "unrecognized")).is_none()
     );
-    assert!(native_client_info(&json!({"version":"0.163.0"}), source).is_err());
+    assert!(native_client_info(&json!({"version":"0.163.0"}), source).is_none());
     let mut invalid = package;
     invalid["version"] = "bad\r\nheader".into();
-    assert!(native_client_info(&invalid, source).is_err());
+    assert!(native_client_info(&invalid, source).is_none());
 }

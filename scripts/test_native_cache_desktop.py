@@ -369,14 +369,24 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
             assert [event["nativeReuseReason"] for event in preflights] == [
                 "no_candidate", "reused_tool", "reused_thread", "reused_thread"]
         if case == "persistent":
+            def developer_messages(body):
+                return [item["content"] for item in body["input"]
+                        if item["type"] == "message" and item.get("role") == "developer"]
+
             for incoming, outgoing in zip(ingress, model_wire):
                 original, forwarded = incoming["body"], outgoing["body"]
                 assert original["model"] == forwarded["model"] == model
                 assert original["reasoning"]["effort"] in ("persistent", "disabled")
+                assert forwarded["reasoning"].get("summary") == original["reasoning"].get("summary"), (
+                    "reusing a thread must not enable reasoning summaries")
                 if original["reasoning"]["effort"] == "disabled":
                     assert forwarded["reasoning"]["effort"] == "disabled"
                     modes = json.dumps(original["input"]).count("<persistent_mode>")
                     assert modes and json.dumps(forwarded["input"]).count("<persistent_mode>") == modes
+                    # This fixture has no extra output or tool-choice instructions.
+                    # The official client has already rendered its developer context.
+                    assert developer_messages(forwarded) == developer_messages(original), (
+                        "native context changed or gained a duplicate tool instruction")
         if case == "turn_model":
             expected_models = ["gpt-6.1-sol", "gpt-6-luna", "gpt-6.1-sol"]
             assert [entry["body"]["model"] for entry in model_wire] == expected_models

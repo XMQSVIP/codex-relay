@@ -41,17 +41,7 @@ macOS 构建检查使用 Node.js 的 `process.availableMemory()`，包含空闲�
 - 检查脚本、命令或文档：验证受影响的脚本/入口、命令有效性及文档链接，不为这些改动重跑全部业务测试。依赖、工具链或构建配置变更按受影响的一侧升级；两侧均受影响且无法隔离时运行完整检查。
 - 发布前、用户明确要求全量验证或无法隔离影响的全栈基础设施变更：运行 `pnpm check`。扩大范围前说明具体原因。CI 继续执行完整检查，不降低持续集成覆盖。
 
-开发中先完成一组相关修改，再执行回归。同一范围检查通过后，不在交付前追加无关全量检查；只有后续修改影响该范围、出现失败或疑点时才重跑。报告须区分定向检查与完整检查。
-
-例如，仅调整调度、统计 SQL 和 API Key 路由判断，且未改变接口字段时，可以运行：
-
-```sh
-pnpm check:quick:rust
-node scripts/cargo-with-memory.mjs test --locked --test operations --test queue --test queue_control --test key_concurrency --test statistics_usage --test statistics_dates --test cache_usage --test request_details --test api_key_upstreams --test client_api
-node scripts/cargo-with-memory.mjs test --locked --lib operations::
-```
-
-不需要同时重跑完整浏览器套件。性能优化另跑与目标相关的性能基准，不以功能测试代替性能测量。需要 Clippy 时按目标运行，例如 `node scripts/cargo-with-memory.mjs clippy --locked --lib --test queue -- -D warnings`；所有 target 的 lint 保留在完整后端检查及 CI 中。
+按改动目标运行 Clippy，例如 `node scripts/cargo-with-memory.mjs clippy --locked --lib --test queue -- -D warnings`。性能优化还需运行对应基准。
 
 用相同的 1、16、64 MiB 输入分别测量纯直连和混合分组的请求准备耗时。两条路径都校验排队字节数，混合分组保留原生续聊预解析。单独启动测试进程便于用系统工具记录各自峰值内存。批量操作基准比较 32 个账户、66 次版本读取的耗时，排除配置写入和进程启动。
 
@@ -92,9 +82,11 @@ node scripts/cargo-with-memory.mjs run --locked --profile debugging -- serve
 | API Key 直连 | `--test api_key_upstreams`，场景包括 `accounts`、`history`、`http`、`model_mapping`、`search`、`service_tier`、`streaming`、`websocket` |
 | 管理入口与访问控制 | `--test admin_access`，场景包括 `network_access`、`sessions`、`user_agent` |
 | 账户与分组配置 | `--lib operations::settings::`，按需加跑 `--test account_groups --test account_management --test operations` |
+| 密钥主备分组 | `--test api_keys --test account_groups --test key_transfer_retention`，直连续聊绑定见 `--test api_key_upstreams ordered_key_uses_fallback`。管理台用 `pnpm test:web group-management.spec.ts key-models.spec.ts key-transfer-retention.spec.ts` |
+| 模型降智检测 | `--lib model_trace`、`--test api_key_upstreams --test model_trace_worker model_trace` 和 `pnpm test:web model-trace.spec.ts` |
 | Responses 事件与工具 | `--lib -- responses::events:: responses::tool_catalog::`，按传输选择 `--test responses_api --test responses_tools --test responses_websocket` |
 
-以下命令按需选用。
+验证 [ModelTrace 在线更新](ACCOUNT-MANAGEMENT.md#modeltrace-更新)时，`node scripts/cargo-with-memory.mjs test --locked --lib live_model_trace_check -- --ignored --nocapture` 会实际访问 GitHub。其余示例按需选用。
 
 ```sh
 node scripts/cargo-with-memory.mjs test --locked --test api_key_upstreams websocket::
@@ -162,6 +154,9 @@ node scripts/cargo-with-memory.mjs test --locked --lib profiles::resources::
 node scripts/cargo-with-memory.mjs test --locked --lib rpc::reclamation::
 pnpm test:web native-affinity.spec.ts statistics-usage.spec.ts usage-diagnostics.spec.ts
 python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --affinity-only
+# 合成 ChatGPT 登录和本机配置，需 Node 和项目依赖。两个 Key 分别通过 HTTP 和 WebSocket 请求。
+# 检查共享进程及重启后安装标识稳定、会话独立、客户端设备标识未进入上游请求头和请求体。
+python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --device-metadata-only
 python scripts/test_native_cache_audit.py --binary target/debug/codex-relay.exe
 python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --compaction-only
 python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --compaction-only --compaction-position after
@@ -202,6 +197,12 @@ node scripts/cargo-with-memory.mjs build --locked --bin codex-relay
 python scripts/test_responses_sdk.py --model-host 127.0.0.1 --relay-binary target/debug/codex-relay --codex-path "$(command -v codex)" --instructions-only
 ```
 
+原生追加输入回归使用同一份 app-server 和本地模拟上游，核对显式 `response.steer` 后的输入顺序、请求次数、线程与缓存键，并检查桌面端 SSE 和 WebSocket 取消再提交时的历史隔离与占额释放。设置 `BRIDGE_NATIVE_CACHE_REUSE=0` 可对照关闭优化的行为。
+
+```sh
+python scripts/test_responses_sdk.py --model-host 127.0.0.1 --relay-binary target/debug/codex-relay --codex-path "$(command -v codex)" --steering-only
+```
+
 `legacy/` 的历史 TypeScript 回归使用 `pnpm legacy:check`，不属于当前服务的默认检查。只有修改历史实现时才需要运行。
 
 ## 请求原文调试
@@ -218,19 +219,33 @@ python scripts/test_responses_sdk.py --model-host 127.0.0.1 --relay-binary targe
 
 ## 安装识别与诊断界面
 
+官方 Codex 更新后，运行 `pnpm check:native`。需要源码开发环境、项目依赖和 Python 3.11 及以上版本。默认在 Windows/macOS 检测已安装的桌面应用，无需启动桌面或准备项目缓存。Linux 请指定独立程序。默认使用 Windows 的 `python` 或 macOS/Linux 的 `python3`，可用 `PYTHON` 指定解释器路径。
+
+```sh
+pnpm check:native
+pnpm check:native --codex-path /opt/codex/codex
+pnpm check:native --upgrade
+```
+
+命令通过内存检查入口构建调试版，在临时目录准备所选安装、导出协议、校验合成 OAuth 和工具调用，再用管理台生成的 HTTP 与 WebSocket 配置验证启动、原生多轮续聊及命名空间回调。桌面模式额外验证安装缓存更新。输出分别报告 `getAuthStatus` 是否出现在协议中，以及合成凭据能否实际调用该方法。任何阶段失败均返回非零退出码。临时目录在结束时删除，现有服务配置及账户保持不变。测试使用本地模拟模型，不验证真实登录、云端推理或桌面 GUI。
+
+macOS/Linux 可加 `--upgrade` 验证运行中替换和丢失程序后的恢复，包含约一分钟的后台重试等待。可与 `--codex-path` 合用。此检查独立于常规 `pnpm check`。
+
 安装解析改动运行对应后端快速检查及 `node scripts/cargo-with-memory.mjs test --locked --lib installation::`；覆盖入口目录和脚本改名、分块布局、重复声明及扫描边界。真实安装包的只读识别是单独的 ignored 用例，设置 `BRIDGE_NATIVE_ARCHIVE` 后按 [Windows 安装识别说明](WINDOWS-DEVELOPMENT.md#解压构建和运行) 执行，不会改写安装配置或启动桌面。
 
 Windows/macOS 已安装官方应用时，可运行 `node scripts/cargo-with-memory.mjs test --locked --lib installation::discovery::tests::installed_desktop_without_process_discovery -- --ignored --nocapture`，跳过进程查询并只读校验实际安装。运行 `node scripts/cargo-with-memory.mjs test --locked --test installation -- --ignored` 可在临时目录验证首次检测、缓存复用、路径失效和版本变化后的刷新，不改写当前服务配置。
 
 已保存安装记录时，可运行 `node scripts/cargo-with-memory.mjs test --locked --test admin native_accounts_start_and_stop_independently -- --ignored --exact --test-threads=1`。该测试在临时目录重新校验所选安装，检查两个未登录账户能否独立启停，不覆盖服务缓存。
 
-在 macOS 或 Linux 上准备好安装记录后，运行 `python3 scripts/test_account_concurrency.py --binary target/debug/codex-relay --upgrade-only`。测试在隔离目录模拟同路径、同版本号的程序替换，通过管理台的独立路径校验触发刷新，检查新旧实例并存、在途请求、工具回调、模型目录更新和未声明推理等级的拒绝。随后暂时移走启动器，通过本机连接检测触发故障，恢复文件后等待后台自动重试。测试只访问本地模拟模型。定时检查与回收间隔由 `node scripts/cargo-with-memory.mjs test --locked --lib admin::native_runtime::watch::` 使用模拟时钟验证。
+在 macOS 或 Linux 上准备好安装记录后，可单独运行 `python3 scripts/test_account_concurrency.py --binary target/debug/codex-relay --upgrade-only`。测试在隔离目录模拟同路径、同版本号的程序替换，要求一次本机连接检测就能刷新独立安装，检查新旧实例并存、在途请求、工具回调、模型目录更新和未声明推理等级的拒绝。随后暂时移走启动器，通过本机连接检测触发故障，恢复文件后等待后台自动重试。测试只访问本地模拟模型。定时检查与回收间隔由 `node scripts/cargo-with-memory.mjs test --locked --lib admin::native_runtime::watch::` 使用模拟时钟验证。
 
 macOS 进程识别改动同时运行 `node scripts/cargo-with-memory.mjs test --locked --lib platform::macos::`，覆盖应用包辅助进程保留及连接归属校验。
 
 如需单独验证 macOS 的进程识别回退路径，请先启动官方桌面，再运行 `node scripts/cargo-with-memory.mjs test --locked --lib installation::tests::running_desktop_installation_is_recognized -- --ignored --nocapture`。该用例要读取真实进程树，还会校验签名、归档和后端版本。它不会保存安装配置、登录或发送模型请求。日常自动检测安装无需启动桌面。
 
-诊断界面改动选择前端快速检查和 `pnpm test:web diagnostics-layout.spec.ts installation-settings.spec.ts request-debug.spec.ts`，核对宽窄屏、深浅主题、保存结果、失败及运行状态、键盘操作与焦点。模拟 API 不替代真实安装包识别；纯文档不执行这些业务检查。
+托管安装改动在目标平台运行 `node scripts/cargo-with-memory.mjs test --locked --lib installation::managed::tests::official_download_install_activate_and_reload -- --ignored --nocapture`。需要能访问官方发布源。该用例在临时目录下载、校验、隔离启动并启用当前平台的官方稳定版，随后模拟可执行文件丢失，重新下载同版本程序并验证修复和重新载入，不读取账户凭据或调用模型。跨平台格式样本不代替各端实机启动检查。运行 `node scripts/cargo-with-memory.mjs test --locked --lib -- installation::managed:: admin::native_runtime:: operations::activation:: operations::admission:: profiles::workers:: profiles::pool:: profiles::continuations::` 检查 GitHub 优先查询、npm 回退、持续直连流量下的自动切换、强制升级和回退、自动升级等待和取消、旧进程退出顺序、停止失败与超时、工具回调中断、直连隔离、队列恢复和旧版本清理。管理台用 `pnpm test:web managed-codex.spec.ts` 验证取消等待后手动启用已下载的版本。
+
+诊断界面改动选择前端快速检查和 `pnpm test:web diagnostics-layout.spec.ts installation-settings.spec.ts managed-codex.spec.ts request-debug.spec.ts`，核对宽窄屏、深浅主题、保存结果、失败及运行状态、键盘操作与焦点。模拟 API 不替代真实安装包识别；纯文档不执行这些业务检查。
 
 ## 协议探测与实验
 

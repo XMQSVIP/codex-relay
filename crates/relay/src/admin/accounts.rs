@@ -173,7 +173,9 @@ pub(super) async fn start_account(
 ) -> Result<Json<Value>> {
     let _setup = state.account_setup.edit(id).await;
     let lease = state.account_lease_now(id, "management", "start")?;
-    lease.complete(state.profiles.start(id).await)?;
+    if lease.complete(state.profiles.start_if_needed(id).await)? {
+        state.operations.trace_account_ready(id, true);
+    }
     Ok(Json(json!({"ok":true})))
 }
 pub(super) async fn stop_account(
@@ -185,6 +187,9 @@ pub(super) async fn stop_account(
     // Cleanup remains available even when a group is paused or its quota is full.
     let lease = maintenance_lease(&state, id, "stop")?;
     let result = state.profiles.stop(id).await;
+    if result.is_ok() {
+        state.operations.trace_account_stopped(id);
+    }
     maintenance_result(lease, result)
 }
 pub(super) async fn restart_account(
@@ -199,10 +204,13 @@ pub(super) async fn restart_account(
     let lease = maintenance_lease(&state, id, "restart")?;
     let result = async {
         state.profiles.stop(id).await?;
+        state.operations.trace_account_stopped(id);
         state.profiles.start(id).await
     }
     .await;
-    maintenance_result(lease, result)
+    let response = maintenance_result(lease, result)?;
+    state.operations.trace_account_ready(id, false);
+    Ok(response)
 }
 fn maintenance_lease(state: &AdminState, id: uuid::Uuid, action: &str) -> Result<Option<Lease>> {
     match state

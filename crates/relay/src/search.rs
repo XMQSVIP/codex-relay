@@ -196,6 +196,10 @@ pub(crate) async fn create(
         Ok(account) => account,
         Err(error) => return reject(&state, &access, &context, Some(&request.model), error),
     };
+    let access = match pinned {
+        Some((group, _)) => access.narrow(group),
+        None => access,
+    };
     let lease = match state
         .operations
         .acquire_sized(
@@ -212,7 +216,7 @@ pub(crate) async fn create(
                 features: vec![Feature::WebSearch],
                 ..Default::default()
             },
-            pinned,
+            pinned.map(|(_, account)| account),
             request.body.len(),
         )
         .await
@@ -223,7 +227,7 @@ pub(crate) async fn create(
     let job = RequestJob {
         request_id: lease.request_id(),
         account: lease.account_id.expect("inference selects an account"),
-        access,
+        access: lease.dispatched_access(access),
         provider: lease
             .provider
             .clone()

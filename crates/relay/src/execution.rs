@@ -200,6 +200,8 @@ pub fn failure_stage(code: &str) -> &'static str {
 
 /// Classify structured native facts only; arbitrary message text is not a policy input.
 pub fn native_failure(value: &serde_json::Value) -> Error {
+    const AUTH_FAILED: &str = "中转站使用的账户未通过登录验证。请联系管理员检查登录状态。";
+    const RATE_LIMITED: &str = "请求过于频繁，模型服务暂时限制了访问。请稍后再试。";
     // Native errors can carry the observed status inside a tagged enum variant.
     // Never infer a rate limit from arbitrary message text or unrelated fields.
     if let Some(status) = [
@@ -212,19 +214,171 @@ pub fn native_failure(value: &serde_json::Value) -> Error {
     .filter_map(|variant| value["codexErrorInfo"][variant]["httpStatusCode"].as_u64())
     .find(|code| matches!(code, 401 | 403 | 408 | 429 | 502..=504))
     {
-        return crate::upstream::status_error(
-            axum::http::StatusCode::from_u16(status as u16).unwrap(),
-        );
+        let mut error =
+            crate::upstream::status_error(axum::http::StatusCode::from_u16(status as u16).unwrap());
+        let reason = match status {
+            401 => AUTH_FAILED,
+            403 => "模型服务拒绝了访问。请联系管理员检查账户权限。",
+            408 | 504 => "等待模型回复超时。请稍后再试。",
+            429 => RATE_LIMITED,
+            _ => "模型服务暂时不可用。请稍后再试。",
+        };
+        error.message = format!("{reason}（HTTP {status}）");
+        return error;
     }
-    let code = match value["codexErrorInfo"].as_str() {
-        Some("rateLimitExceeded") => "UPSTREAM_RATE_LIMITED",
-        Some("usageLimitExceeded" | "sessionBudgetExceeded") => "UPSTREAM_QUOTA_EXHAUSTED",
-        Some("accountDeactivated" | "accountDisabled") => "UPSTREAM_ACCOUNT_DISABLED",
-        Some("modelNotFound" | "modelAccessDenied") => "UPSTREAM_MODEL_DENIED",
-        Some("unauthorized") => "UPSTREAM_AUTH_FAILED",
-        Some("serverOverloaded" | "flexUnavailable") => "UPSTREAM_CAPACITY",
-        Some("badRequest" | "contextWindowExceeded") => "UPSTREAM_REQUEST_REJECTED",
-        _ => "UPSTREAM_REQUEST_FAILED",
+    let info = &value["codexErrorInfo"];
+    let (code, message) = match info.as_str() {
+        Some("rateLimitExceeded") => ("UPSTREAM_RATE_LIMITED", RATE_LIMITED),
+        Some("usageLimitExceeded") => (
+            "UPSTREAM_QUOTA_EXHAUSTED",
+            "中转站当前使用的账户额度已用尽。请稍后再试，或联系管理员检查额度。",
+        ),
+        Some("sessionBudgetExceeded") => (
+            "UPSTREAM_SESSION_BUDGET_EXHAUSTED",
+            "当前会话的使用预算已用尽。请新建对话或调整会话预算。",
+        ),
+        Some("accountDeactivated" | "accountDisabled") => (
+            "UPSTREAM_ACCOUNT_DISABLED",
+            "中转站使用的账户已被停用。请联系管理员更换账户。",
+        ),
+        Some("modelNotFound") => (
+            "UPSTREAM_MODEL_DENIED",
+            "模型服务找不到所选模型。请检查模型名称或换一个模型。",
+        ),
+        Some("modelAccessDenied") => (
+            "UPSTREAM_MODEL_DENIED",
+            "当前账户无权使用所选模型。请切换模型或联系管理员。",
+        ),
+        Some("unauthorized") => ("UPSTREAM_AUTH_FAILED", AUTH_FAILED),
+        Some("serverOverloaded" | "flexUnavailable") => (
+            "UPSTREAM_CAPACITY",
+            "模型服务正忙。请稍后再试，或切换模型。",
+        ),
+        Some("badRequest") => (
+            "UPSTREAM_REQUEST_REJECTED",
+            "模型服务拒绝了这次请求。请检查输入内容、模型参数和工具设置。",
+        ),
+        Some("contextWindowExceeded") => (
+            "UPSTREAM_CONTEXT_LENGTH_EXCEEDED",
+            "对话内容超出了模型能处理的长度。请缩短输入、压缩历史或新建对话。",
+        ),
+        _ if info.get("responseStreamDisconnected").is_some() => (
+            "UPSTREAM_REQUEST_FAILED",
+            "模型服务在回复完成前断开了连接。请检查已收到的内容，再决定是否重试。",
+        ),
+        _ if info.get("httpConnectionFailed").is_some()
+            || info.get("responseStreamConnectionFailed").is_some() =>
+        {
+            (
+                "UPSTREAM_REQUEST_FAILED",
+                "中转站无法连接模型服务。请稍后再试，若持续失败请联系管理员检查网络和代理。",
+            )
+        }
+        _ if info.get("responseTooManyFailedAttempts").is_some() => (
+            "UPSTREAM_REQUEST_FAILED",
+            "多次尝试连接模型服务都未成功。请稍后再试，若持续失败请联系管理员。",
+        ),
+        _ => (
+            "UPSTREAM_REQUEST_FAILED",
+            "模型未能完成回复，具体原因未知。若问题持续，请把这条报错发给中转站管理员。",
+        ),
     };
-    Error::new(code, "原生模型请求未完成；请使用请求 ID 查看诊断。")
+    Error::new(code, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn native_failures_explain_the_action_without_leaking_raw_messages() {
+        for (info, code, hint) in [
+            (
+                json!("usageLimitExceeded"),
+                "UPSTREAM_QUOTA_EXHAUSTED",
+                "账户额度已用尽",
+            ),
+            (
+                json!("sessionBudgetExceeded"),
+                "UPSTREAM_SESSION_BUDGET_EXHAUSTED",
+                "新建对话",
+            ),
+            (
+                json!("contextWindowExceeded"),
+                "UPSTREAM_CONTEXT_LENGTH_EXCEEDED",
+                "缩短输入",
+            ),
+            (json!("badRequest"), "UPSTREAM_REQUEST_REJECTED", "模型参数"),
+            (
+                json!("rateLimitExceeded"),
+                "UPSTREAM_RATE_LIMITED",
+                "请求过于频繁",
+            ),
+            (json!("unauthorized"), "UPSTREAM_AUTH_FAILED", "登录状态"),
+            (
+                json!("accountDisabled"),
+                "UPSTREAM_ACCOUNT_DISABLED",
+                "更换账户",
+            ),
+            (
+                json!("modelAccessDenied"),
+                "UPSTREAM_MODEL_DENIED",
+                "切换模型",
+            ),
+            (
+                json!("modelNotFound"),
+                "UPSTREAM_MODEL_DENIED",
+                "检查模型名称",
+            ),
+            (
+                json!("serverOverloaded"),
+                "UPSTREAM_CAPACITY",
+                "模型服务正忙",
+            ),
+            (
+                json!({"responseStreamDisconnected":{"httpStatusCode":null}}),
+                "UPSTREAM_REQUEST_FAILED",
+                "断开了连接",
+            ),
+            (
+                json!({"responseStreamConnectionFailed":{}}),
+                "UPSTREAM_REQUEST_FAILED",
+                "网络和代理",
+            ),
+            (
+                json!({"other":{"httpStatusCode":429}}),
+                "UPSTREAM_REQUEST_FAILED",
+                "具体原因未知",
+            ),
+            (json!(null), "UPSTREAM_REQUEST_FAILED", "具体原因未知"),
+        ] {
+            let e = native_failure(
+                &json!({"codexErrorInfo":info, "message":"usageLimitExceeded SECRET", "data":{"text":"SECRET"}}),
+            );
+            assert_eq!(e.code, code);
+            assert!(e.message.contains(hint), "{}", e.message);
+            assert!(!e.message.contains("SECRET"));
+        }
+    }
+
+    #[test]
+    fn native_http_failures_keep_status_and_give_a_readable_reason() {
+        for (status, hint) in [
+            (401, "登录"),
+            (403, "权限"),
+            (408, "超时"),
+            (429, "频繁"),
+            (502, "暂时不可用"),
+            (503, "暂时不可用"),
+            (504, "超时"),
+        ] {
+            let error = native_failure(
+                &json!({"codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":status}},"message":"SECRET"}),
+            );
+            assert!(error.message.contains(hint));
+            assert!(error.message.contains(&format!("HTTP {status}")));
+            assert!(!error.message.contains("SECRET"));
+        }
+    }
 }

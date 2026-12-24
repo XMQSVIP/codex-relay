@@ -1,6 +1,7 @@
 """Export and check this installation's native schema. No login or inference."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -22,9 +23,11 @@ def tool_reply_properties(schema):
 
 
 ROOT = Path(__file__).resolve().parent.parent
-installation = json.loads((ROOT / ".cache/launch-config.json").read_text())
+CACHE = Path(os.environ.get("BRIDGE_NATIVE_TEST_CACHE", ROOT / ".cache"))
+installation = json.loads((CACHE / "launch-config.json").read_bytes())
 executable = Path(installation["appServerExecutable"])
-digest = hashlib.file_digest(executable.open("rb"), "sha256").hexdigest()
+with executable.open("rb") as binary:
+    digest = hashlib.file_digest(binary, "sha256").hexdigest()
 assert digest == installation["appServerSha256"], "Run prepare again after a native update."
 checks = {
     "v1/InitializeParams.json": ["clientInfo", "capabilities"],
@@ -40,10 +43,16 @@ checks = {
     "ChatgptAuthTokensRefreshResponse.json": ["accessToken", "chatgptAccountId"],
     "AttestationGenerateResponse.json": ["token"],
 }
-with tempfile.TemporaryDirectory(prefix="native-schema-", dir=ROOT / ".cache") as directory:
+with tempfile.TemporaryDirectory(prefix="native-schema-", dir=CACHE) as directory:
     subprocess.run([str(executable), "app-server", "generate-json-schema", "--experimental", "--out", directory], check=True, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     schemas = Path(directory)
     # Check only this export. A prior version may have left files in the cache.
+    client = json.loads((schemas / "ClientRequest.json").read_bytes())
+    client_methods = {method for variant in client["oneOf"]
+                      for method in variant["properties"]["method"]["enum"]}
+    required = {"initialize", "account/read", "account/login/start", "thread/start", "turn/start", "turn/interrupt"}
+    assert required <= client_methods, f"Missing native methods: {sorted(required - client_methods)}"
+    auth_exported = "getAuthStatus" in client_methods
     requests = json.loads((schemas / "ServerRequest.json").read_text())
     methods = {method for variant in requests["oneOf"]
                for method in variant["properties"]["method"]["enum"]}
@@ -78,7 +87,7 @@ with tempfile.TemporaryDirectory(prefix="native-schema-", dir=ROOT / ".cache") a
     assert {"accessToken", "chatgptAccountId"} <= set(variants["chatgptAuthTokens"]["required"])
     hashes["v2/LoginAccountParams.json"] = hashlib.sha256((schemas / "v2/LoginAccountParams.json").read_bytes()).hexdigest()
     # Replace only individual generated schema files, never installation or account data.
-    export = ROOT / ".cache/native-protocol"
+    export = CACHE / "native-protocol"
     for source in schemas.rglob("*.json"):
         target = export / source.relative_to(schemas)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -88,7 +97,8 @@ report = {
     "appServerSha256": digest,
     "hostTimeCallback": host_time,
     "schemas": hashes,
-    "legacyAuthStatus": "getAuthStatus is not exported in this schema; verified separately by native OAuth tests and desktop binding.",
+    "getAuthStatusExported": auth_exported,
 }
-(ROOT / ".cache/native-protocol-check.json").write_text(json.dumps(report, indent=2) + "\n")
+(CACHE / "native-protocol-check.json").write_text(json.dumps(report, indent=2) + "\n")
 print(f"PASS: {len(hashes)} installed native schemas; ChatGPT login, external tokens, refresh, tools, turns and attestation. currentTime/read: {host_time}.")
+print(f"getAuthStatus exported: {auth_exported}. Runtime support requires the synthetic OAuth test.")

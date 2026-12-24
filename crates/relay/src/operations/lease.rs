@@ -5,6 +5,13 @@ use crate::error::Result;
 use rusqlite::params;
 
 impl Lease {
+    pub(crate) fn dispatched_access(&self, access: super::ClientAccess) -> super::ClientAccess {
+        access.narrow(
+            self.group_id
+                .expect("client leases have an authorized group"),
+        )
+    }
+
     pub(super) fn settle(&mut self, status: &str, error: Option<&str>) -> Result<()> {
         self.settle_result(status, error, status == "succeeded")
     }

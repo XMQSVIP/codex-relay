@@ -2,6 +2,7 @@ import { LoaderCircle } from 'lucide-react';
 import type { Account, AccountPolicy, AccountOverview } from './api';
 import { accountGroupIds } from './accountMembership';
 import { type AccountStatus, hasCredentials, hasProcess } from './accountStatus';
+import { ModelTraceButton } from './ModelTrace';
 import { RecoveryCountdown } from './RecoveryCountdown';
 import { AccountGroupControl } from './AccountGroups';
 import { AccountActivationHelp, AccountActivationSwitch } from './AccountActivationSwitch';
@@ -17,6 +18,7 @@ export function AccountPolicyCells({
   prefix,
   unavailable,
   ownPending,
+  openTrace,
   run,
 }: {
   account: Account;
@@ -26,6 +28,7 @@ export function AccountPolicyCells({
   prefix: string;
   unavailable: boolean;
   ownPending: AccountAction | null;
+  openTrace: () => void;
   run: ReturnType<typeof useAccountActions>['run'];
 }) {
   const desktop = account.source === 'shared-desktop';
@@ -80,6 +83,7 @@ export function AccountPolicyCells({
       <div className="account-control-cell account-runtime-cell">
         <span className="account-column-label">接入状态</span>
         <StatusBadge status={access} />
+        {!desktop && policy ? <ModelTraceButton policy={policy} open={openTrace} /> : null}
         {!desktop ? (
           <AccountActivationSwitch
             name={account.name}

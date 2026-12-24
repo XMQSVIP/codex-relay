@@ -2,7 +2,7 @@ use super::AdminState;
 use crate::{
     error::{Error, Result},
     media,
-    operations::Feature,
+    operations::{Feature, Lease},
     provider::valid_model_id,
 };
 use axum::{
@@ -176,6 +176,60 @@ async fn run(
         _=cancel.cancelled()=>return Ok(()),
         result=state.account_lease(id,"diagnostic","chat_test")=>result?,
     };
+    execute(state, id, input, tx, cancel, started, lease).await
+}
+
+// Drain the same isolated chat stream as the console, without an HTTP round trip.
+pub(super) async fn probe(
+    state: &Arc<AdminState>,
+    run: &crate::operations::model_trace::Run,
+    lease: Lease,
+    prompt: String,
+) -> Result<String> {
+    let input = Input {
+        model: Some(run.model.clone()),
+        reasoning_effort: run.reasoning_effort.clone(),
+        messages: vec![Message {
+            role: "user".into(),
+            content: prompt,
+            attachments: vec![],
+        }],
+    };
+    let cancel = run.cancel.child_token();
+    let (tx, mut rx) = mpsc::channel::<Value>(32);
+    let collect = async {
+        let mut text = String::new();
+        while let Some(event) = rx.recv().await {
+            if let Some(delta) = event["text"].as_str() {
+                if text.len() + delta.len() > 32 * 1024 {
+                    cancel.cancel();
+                    return Err(Error::new("OUTPUT_LIMIT", "选数回答过长。"));
+                }
+                text.push_str(delta);
+            }
+        }
+        Ok(text)
+    };
+    let work = async {
+        let result = execute(state, run.id, input, &tx, &cancel, Instant::now(), lease).await;
+        drop(tx);
+        result
+    };
+    let (result, text) = tokio::join!(work, collect);
+    let text = text?;
+    result?;
+    Ok(text)
+}
+
+async fn execute(
+    state: &Arc<AdminState>,
+    id: Uuid,
+    input: Input,
+    tx: &mpsc::Sender<Value>,
+    cancel: &CancellationToken,
+    started: Instant,
+    lease: Lease,
+) -> Result<()> {
     let request_id = lease.request_id();
     let _registration = match state.profiles.register_inference(id, cancel.clone()) {
         Ok(registration) => registration,
@@ -185,6 +239,9 @@ async fn run(
         if let Err(error) = state.check_route_loop(&provider.base_url).await {
             return lease.complete(Err(error));
         }
+    }
+    if cancel.is_cancelled() {
+        return lease.complete(Err(Error::new("REQUEST_CANCELLED", "测试已停止。")));
     }
     let history = input
         .messages

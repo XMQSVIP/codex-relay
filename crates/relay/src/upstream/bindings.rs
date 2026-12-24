@@ -33,11 +33,52 @@ fn lookup_scoped(
     id: &str,
     scope: &str,
 ) -> Result<Option<Binding>> {
+    Ok(lookup_route(ops, access, id, scope)?.map(|(_, binding)| binding))
+}
+pub(super) fn lookup_route(
+    ops: &Operations,
+    access: &ClientAccess,
+    id: &str,
+    prefix: &str,
+) -> Result<Option<(Uuid, Binding)>> {
     ops.with_response_owner(access, |db| {
-        let text: Option<String> = db.query_row("SELECT binding FROM response_affinities WHERE owner=?1 AND group_id=?2 AND fingerprint=?3 AND expires>?4",params![access.key_id.to_string(),access.group_id.to_string(),format!("{scope}:{id}"),crate::now_ms() as i64],|r|r.get(0)).optional().map_err(storage)?;
-        let binding: Option<Binding> = text.map(|s|serde_json::from_str(&s)).transpose()?;
-        if binding.as_ref().is_some_and(|b| !access.allows(&b.model)) { return Err(Error::new("MODEL_NOT_ALLOWED","此密钥未授权该响应的模型。")); }
-        Ok(binding)
+        let mut statement = db
+            .prepare_cached(
+                "SELECT binding FROM response_affinities WHERE owner=?1 AND group_id=?2
+             AND fingerprint=?3 AND expires>?4",
+            )
+            .map_err(storage)?;
+        let mut found = None;
+        let owner = access.key_id.to_string();
+        let fingerprint = format!("{prefix}:{id}");
+        let now = crate::now_ms() as i64;
+        for scope in access.scopes() {
+            let text: Option<String> = statement
+                .query_row(
+                    params![owner, scope.group_id.to_string(), fingerprint, now],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(storage)?;
+            let Some(text) = text else {
+                continue;
+            };
+            let binding: Binding = serde_json::from_str(&text)?;
+            if !scope.allows_here(&binding.model) {
+                return Err(Error::new(
+                    "MODEL_NOT_ALLOWED",
+                    "此密钥未授权该响应的模型。",
+                ));
+            }
+            if found.is_some() {
+                return Err(Error::new(
+                    "RESPONSE_CHAIN_MISMATCH",
+                    "多个分组使用了相同响应标识，请开始新会话。",
+                ));
+            }
+            found = Some((scope.group_id, binding));
+        }
+        Ok(found)
     })
 }
 pub(super) fn save(
@@ -106,18 +147,23 @@ pub(crate) fn search_account(
     access: &ClientAccess,
     id: &str,
     model: &str,
-) -> Result<Option<Uuid>> {
-    let binding = lookup_scoped(ops, access, id, "search")?;
-    if let Some(binding) = &binding {
+) -> Result<Option<(Uuid, Uuid)>> {
+    let binding = lookup_route(ops, access, id, "search")?;
+    if let Some((group, binding)) = &binding {
         if binding.model != model {
             return Err(Error::new(
                 "RESPONSE_CHAIN_MISMATCH",
                 "更换搜索模型须使用新的搜索会话 ID。",
             ));
         }
-        ops.check_inference_route(binding.account, access, &binding.provider, model)?;
+        ops.check_inference_route(
+            binding.account,
+            &access.clone().narrow(*group),
+            &binding.provider,
+            model,
+        )?;
     }
-    Ok(binding.map(|b| b.account))
+    Ok(binding.map(|(group, b)| (group, b.account)))
 }
 pub(crate) fn bind_search(
     ops: &Operations,

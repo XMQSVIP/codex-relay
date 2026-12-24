@@ -5,7 +5,7 @@ test('affinity settings default to 24 hours and persist whole hours', async ({ p
   const state = await mockConsole(page);
   await page.goto('/?view=settings');
   const input = page.getByLabel('账户亲和时间', { exact: true });
-  const save = page.getByRole('button', { name: '保存亲和时间', exact: true });
+  const save = page.getByRole('button', { name: '保存更改', exact: true });
   await expect(input).toHaveValue('24');
   await expect(save).toBeDisabled();
   await input.fill('36');
@@ -25,7 +25,7 @@ test('affinity waits default to five seconds and accept whole seconds including 
   await page.goto('/?view=settings');
   const wait = page.getByLabel('账户亲和等待时间', { exact: true });
   const hours = page.getByLabel('账户亲和时间', { exact: true });
-  const save = page.getByRole('button', { name: '保存亲和时间' });
+  const save = page.getByRole('button', { name: '保存更改' });
   await expect(wait).toHaveValue('5');
   for (const value of ['', '-1', '0.5', '301']) {
     await wait.fill(value);
@@ -47,7 +47,7 @@ test('invalid values cannot save and conflicts preserve the draft across refresh
   const state = await mockConsole(page);
   await page.goto('/?view=settings');
   const input = page.getByLabel('账户亲和时间', { exact: true });
-  const save = page.getByRole('button', { name: '保存亲和时间', exact: true });
+  const save = page.getByRole('button', { name: '保存更改', exact: true });
   for (const value of ['', '0', '721']) {
     await input.fill(value);
     await expect(input).toHaveAttribute('aria-invalid', 'true');

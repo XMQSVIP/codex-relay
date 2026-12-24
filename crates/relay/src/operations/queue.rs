@@ -26,6 +26,8 @@ impl Operations {
             inner.changed.notify_waiters();
         } else if let Some(next) = Self::next_waiter(inner) {
             next.wake.notify_one();
+        } else {
+            inner.runtime.model_trace.capacity_changed();
         }
     }
 
@@ -168,7 +170,7 @@ impl Waiter {
             true,
             pending.client.as_ref(),
             pending.routing.as_ref(),
-            false,
+            super::admission::Slot::regular(pending.client.as_ref()),
         );
         let error = if !inner.storage_healthy {
             Some(Error::new(
@@ -251,7 +253,7 @@ impl Waiter {
             &mut inner,
             probe,
             self.id,
-            "UPDATE requests SET status='running',wait_ms=?1,account_id=?2,account_name=?3,scheduling=?5 WHERE id=?4 AND status='queued'",
+            "UPDATE requests SET status='running',wait_ms=?1,account_id=?2,account_name=?3,scheduling=?5,group_id=?6,group_name=?7 WHERE id=?4 AND status='queued'",
             params![
                 self.started.elapsed().as_millis().min(i64::MAX as u128) as i64,
                 account_id.map(|id| id.to_string()),
@@ -263,7 +265,9 @@ impl Waiter {
                         .as_ref()
                         .and_then(|r| r.original_model.as_deref()),
                     selected.scheduling.as_ref()
-                )
+                ),
+                group_id.map(|g| g.to_string()),
+                selected.group.as_ref().map(|g| &g.name)
             ],
         );
         if let Err(e) = result {
@@ -287,7 +291,14 @@ impl Waiter {
             account_id,
             &selected.scheduling,
         ) {
-            super::scheduler::admitted(&mut inner, self.id, access, request, account, decision);
+            super::scheduler::admitted(
+                &mut inner,
+                self.id,
+                access.scope(group_id.unwrap()),
+                request,
+                account,
+                decision,
+            );
         }
         inner.active.insert(
             self.id,
@@ -303,6 +314,7 @@ impl Waiter {
         self.finished = true;
         owner.capacity_changed(&inner);
         Ok(Some(Lease {
+            group_id,
             journaled: true,
             model: pending.routing.map(|r| r.model),
             retry_after: None,

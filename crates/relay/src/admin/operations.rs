@@ -15,6 +15,21 @@ use std::sync::Arc;
 pub(super) async fn operations(State(state): State<Arc<AdminState>>) -> Result<Json<Value>> {
     Ok(Json(state.read_operations_snapshot().await?))
 }
+pub(super) async fn set_connection(
+    State(state): State<Arc<AdminState>>,
+    Json(input): Json<crate::operations::ConnectionInput>,
+) -> Result<Json<Value>> {
+    tokio::task::spawn_blocking(move || {
+        state.operations.set_connection(input)?;
+        Ok(Json(state.operations.console_snapshot(
+            crate::operations::ConsoleView::Connection,
+            None,
+        )))
+    })
+    .await
+    .map_err(|_| Error::new("OPERATIONS_STORAGE", "保存连接与调度设置失败。"))?
+}
+
 pub(super) async fn statistics(
     State(state): State<Arc<AdminState>>,
     Query(query): Query<StatsQuery>,

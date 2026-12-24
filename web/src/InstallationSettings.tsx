@@ -12,6 +12,9 @@ const pathFields = [
   ['archive', '应用归档路径（app.asar）'],
 ] as const;
 
+const modeNames = { automatic: '自动模式', standalone: '独立模式', managed: '托管安装' };
+type RuntimeMode = keyof typeof modeNames;
+
 export function InstallationSettings({
   token,
   data,
@@ -23,22 +26,35 @@ export function InstallationSettings({
   disabled: boolean;
   reload: () => void;
 }) {
-  const [codexPath, setCodexPath] = useState(data.installation?.appServerExecutable ?? '');
-  const [mode, setMode] = useState<'automatic' | 'standalone' | 'managed'>(() =>
-    data.managedCodex.supported
-      ? !data.installation || data.managedCodex.activeVersion
-        ? 'managed'
-        : 'standalone'
-      : data.installation?.manuallyConfigured
+  const { managedCodex, installation } = data;
+  const automatic = managedCodex.platform !== 'linux';
+  const savedMode = !installation
+    ? null
+    : managedCodex.activeVersion
+      ? 'managed'
+      : installation.manuallyConfigured
         ? 'standalone'
-        : 'automatic',
-  );
-  const standalone = mode !== 'automatic';
+        : 'automatic';
+  const [mode, setMode] = useState<RuntimeMode>(() => {
+    const operation = managedCodex.operation;
+    if (
+      managedCodex.supported &&
+      ((!automatic && !installation) ||
+        (operation?.finishedAt === null && operation.action !== 'check'))
+    )
+      return 'managed';
+    return savedMode ?? (automatic ? 'automatic' : 'standalone');
+  });
+  const switching = savedMode !== null && mode !== savedMode;
+  const standalone = mode === 'standalone';
+  // Saving the managed executable again would still select the managed version.
+  const [pathDraft, setPathDraft] = useState<string | null>(null);
+  const codexPath =
+    pathDraft ?? (managedCodex.activeVersion ? '' : (installation?.appServerExecutable ?? ''));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [copyStatus, setCopyStatus] = useState('');
   const [acceptedId, setAcceptedId] = useState<string | null>(null);
-  const installation = data.installation;
   const ready = installation && !data.installationError;
   const clients = data.clients;
   const pending = ready
@@ -64,10 +80,16 @@ export function InstallationSettings({
   const accepted = data.jobs.find((job) => job.id === acceptedId);
   const waiting = accepted?.state === 'running' || (!!acceptedId && !accepted && data.busy);
   const busy = disabled || submitting || waiting || data.busy || preparation?.state === 'running';
-  const failure = error || (!submitting && !waiting ? preparation?.error?.message : '');
+  const failure = error || (!submitting && !waiting ? accepted?.error?.message : '');
+
+  function selectMode(next: RuntimeMode) {
+    setMode(next);
+    setError('');
+    setAcceptedId(null);
+  }
 
   const prepare = async () => {
-    if (busy || mode === 'managed') return;
+    if (busy || mode === 'managed' || (standalone && !codexPath.trim())) return;
     setSubmitting(true);
     setError('');
     setAcceptedId(null);
@@ -86,6 +108,29 @@ export function InstallationSettings({
   };
 
   const validating = submitting || waiting || preparation?.state === 'running';
+  const submit = (
+    <button
+      className="button primary"
+      type="submit"
+      form="installation-form"
+      disabled={busy || (standalone && !codexPath.trim())}
+    >
+      {validating ? (
+        <LoaderCircle size={16} className="spin" aria-hidden="true" />
+      ) : standalone ? (
+        <Check size={16} aria-hidden="true" />
+      ) : (
+        <RefreshCw size={16} aria-hidden="true" />
+      )}
+      {standalone
+        ? '校验并保存路径'
+        : switching
+          ? '检测并启用'
+          : installation
+            ? '重新检测安装'
+            : '检测安装'}
+    </button>
+  );
   return (
     <section className="runtime-settings" aria-labelledby="installation-title">
       <header className="environment-section-heading">
@@ -94,7 +139,6 @@ export function InstallationSettings({
         </span>
         <div>
           <h2 id="installation-title">原生运行环境</h2>
-          <p>中转站启动原生进程时使用的 Codex 安装。</p>
         </div>
         <div className="runtime-check-actions">
           {installation && (
@@ -107,23 +151,7 @@ export function InstallationSettings({
               </span>
             </small>
           )}
-          {mode !== 'managed' && (
-            <button
-              className="button primary"
-              type="submit"
-              form="installation-form"
-              disabled={busy || (standalone && !codexPath.trim())}
-            >
-              {validating ? (
-                <LoaderCircle size={16} className="spin" aria-hidden="true" />
-              ) : standalone ? (
-                <Check size={16} aria-hidden="true" />
-              ) : (
-                <RefreshCw size={16} aria-hidden="true" />
-              )}
-              {standalone ? '校验并保存路径' : installation ? '重新检测安装' : '检测安装'}
-            </button>
-          )}
+          {mode === 'automatic' && !switching && submit}
         </div>
       </header>
       <form
@@ -142,48 +170,73 @@ export function InstallationSettings({
               value={mode}
               disabled={busy}
               aria-describedby="installation-mode-help"
-              onChange={(event) => {
-                setMode(event.target.value as typeof mode);
-                setError('');
-              }}
+              onChange={(event) => selectMode(event.target.value as RuntimeMode)}
             >
-              {data.managedCodex.supported ? (
-                <option value="managed">托管安装</option>
-              ) : (
-                <option value="automatic">自动模式</option>
-              )}
+              {automatic && <option value="automatic">自动模式</option>}
+              {managedCodex.supported && <option value="managed">托管安装</option>}
               <option value="standalone">独立模式</option>
             </select>
           </div>
-          <p id="installation-mode-help" className="helper">
-            {mode === 'managed'
-              ? '自动下载官方 Linux 程序，集中管理、切换和删除版本。'
-              : standalone
-                ? '使用指定的 Codex 可执行文件，无需安装桌面应用。'
-                : '优先使用已校验的安装路径。首次使用或升级后会自动查找 Codex，无需启动官方桌面。'}
-          </p>
+          {switching ? (
+            <div className="runtime-mode-change">
+              <span id="installation-mode-help" aria-live="polite">
+                <span className="badge warning">待启用</span>
+                {ready ? '当前仍为' : '上次保存为'}
+                {modeNames[savedMode]}
+              </span>
+              {mode === 'automatic' && submit}
+              <button
+                type="button"
+                className="text-button"
+                disabled={busy}
+                onClick={() => {
+                  setPathDraft(null);
+                  selectMode(savedMode);
+                }}
+              >
+                取消切换
+              </button>
+            </div>
+          ) : (
+            <p id="installation-mode-help" className="helper">
+              {mode === 'managed'
+                ? '仅供中转站使用，不影响桌面应用或系统命令。'
+                : standalone
+                  ? '使用指定的 Codex 可执行文件，无需安装桌面应用。'
+                  : '优先使用已校验的安装路径。首次使用或升级后会自动查找 Codex，无需启动官方桌面。'}
+            </p>
+          )}
         </div>
-        {mode === 'managed' ? (
+        {mode === 'managed' || managedCodex.operation?.finishedAt === null ? (
           <ManagedCodexSettings
             token={token}
-            runtime={data.managedCodex}
+            runtime={managedCodex}
+            progressOnly={mode !== 'managed'}
             disabled={disabled}
             globalBusy={data.busy}
             reload={reload}
           />
-        ) : standalone ? (
+        ) : null}
+        {standalone ? (
           <div className="account-field runtime-path-field">
             <label htmlFor="installation-codex">Codex 路径</label>
-            <input
-              id="installation-codex"
-              value={codexPath}
-              onChange={(event) => setCodexPath(event.target.value)}
-              required
-              disabled={busy}
-              spellCheck={false}
-              autoComplete="off"
-              aria-describedby="installation-path-help"
-            />
+            <div className="runtime-path-controls">
+              <input
+                id="installation-codex"
+                value={codexPath}
+                onChange={(event) => {
+                  setPathDraft(event.target.value);
+                  setAcceptedId(null);
+                  setError('');
+                }}
+                required
+                disabled={busy}
+                spellCheck={false}
+                autoComplete="off"
+                aria-describedby="installation-path-help"
+              />
+              {submit}
+            </div>
             <p id="installation-path-help" className="helper">
               填写中转站所在机器上的绝对路径，无需引号。Windows 为 codex.exe，macOS/Linux 为
               codex。校验仅检查版本与协议连接，不发送模型请求。保存后新进程使用该路径，账户需单独登录。
@@ -197,9 +250,14 @@ export function InstallationSettings({
                 正在校验原生安装…
               </p>
             ) : null}
-            {accepted?.state === 'completed' ? (
+            {accepted?.state === 'completed' && ready && !switching ? (
               <p className="runtime-feedback runtime-saved" role="status">
                 安装路径已校验并保存。
+              </p>
+            ) : null}
+            {accepted?.state === 'completed' && standalone && savedMode === 'managed' ? (
+              <p className="field-error" role="alert">
+                该路径属于托管版本。要启用独立模式，请选择其他 Codex 可执行文件。
               </p>
             ) : null}
             {failure ? (
@@ -209,31 +267,38 @@ export function InstallationSettings({
             ) : null}
           </>
         ) : null}
-        {data.managedCodex.supported && data.managedCodex.downloadUrl ? (
-          <div className="runtime-download-source">
-            <span>官方 Linux 下载链接 · {data.managedCodex.latestVersion}</span>
-            <a href={data.managedCodex.downloadUrl} target="_blank" rel="noreferrer">
-              {data.managedCodex.downloadUrl}
-            </a>
-            <button
-              className="button"
-              type="button"
-              onClick={() =>
-                void copyText(data.managedCodex.downloadUrl!).then(
-                  () => setCopyStatus('下载链接已复制。'),
-                  () => setCopyStatus('复制失败，请手动选择链接复制。'),
+        {managedCodex.supported && managedCodex.downloadUrl && mode !== 'automatic' ? (
+          <details open={mode === 'standalone'}>
+            <summary>手动下载 Codex</summary>
+            <div className="runtime-download-source">
+              <span>
+                {managedCodex.downloadUrl.startsWith(
+                  'https://github.com/openai/codex/releases/download/',
                 )
-              }
-            >
-              <Copy size={16} aria-hidden="true" />
-              复制下载链接
-            </button>
-            {copyStatus ? <span role="status">{copyStatus}</span> : null}
-            <p className="helper">
-              也可手动下载并解压到服务器，再选择独立模式填写 Codex
-              二进制路径。有代理时下载使用代理，无代理时直连。
-            </p>
-          </div>
+                  ? 'GitHub 单文件压缩包'
+                  : '官方 npm 平台包'}{' '}
+                · {managedCodex.latestVersion}
+              </span>
+              <a href={managedCodex.downloadUrl} target="_blank" rel="noreferrer">
+                {managedCodex.downloadUrl}
+              </a>
+              <button
+                className="button"
+                type="button"
+                onClick={() =>
+                  void copyText(managedCodex.downloadUrl!).then(
+                    () => setCopyStatus('下载链接已复制。'),
+                    () => setCopyStatus('复制失败，请手动选择链接复制。'),
+                  )
+                }
+              >
+                <Copy size={16} aria-hidden="true" />
+                复制下载链接
+              </button>
+              {copyStatus ? <span role="status">{copyStatus}</span> : null}
+              <p className="helper">也可手动解压到中转站所在电脑，在独立模式填写可执行文件路径。</p>
+            </div>
+          </details>
         ) : null}
       </form>
       <div className={`runtime-current ${ready ? 'ready' : 'unconfigured'}`}>
@@ -247,8 +312,8 @@ export function InstallationSettings({
             {data.installationError ? '校验失败' : ready ? '已配置' : '待配置'}
           </span>
           <span>
-            {installation
-              ? `${ready ? '当前生效' : '上次保存'} · ${data.managedCodex.activeVersion ? '托管安装' : installation.manuallyConfigured ? '独立模式' : '自动模式'}`
+            {savedMode
+              ? `${ready ? '当前生效' : '上次保存'} · ${modeNames[savedMode]}`
               : '尚未准备原生环境'}
           </span>
         </div>
@@ -285,7 +350,8 @@ export function InstallationSettings({
             </div>
             {pathFields
               .filter(
-                ([key]) => installation[key] && (!standalone || key === 'appServerExecutable'),
+                ([key]) =>
+                  installation[key] && (savedMode === 'automatic' || key === 'appServerExecutable'),
               )
               .map(([key, label]) => (
                 <div key={key}>

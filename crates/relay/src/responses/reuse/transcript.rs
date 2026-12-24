@@ -8,6 +8,7 @@ use std::borrow::Cow;
 pub(super) struct Fingerprint {
     pub exact: [u8; 32],
     pub plain_reply: Option<[u8; 32]>,
+    pub count: usize,
 }
 
 fn remove_empty_array(value: &mut Value, field: &str) {
@@ -87,14 +88,15 @@ fn plain_message(item: &Value) -> bool {
         })
 }
 
-pub(super) fn fingerprint(
-    history: &[Value],
-    output: &[Value],
+pub(super) fn fingerprint<'a>(
+    history: impl IntoIterator<Item = &'a Value>,
+    output: &'a [Value],
     allow_plain: bool,
 ) -> Result<Fingerprint> {
     let enabled = crate::native_cache::enabled();
-    let mut items = Vec::with_capacity(history.len() + output.len());
-    for item in history.iter().chain(output) {
+    let history = history.into_iter();
+    let mut items = Vec::with_capacity(history.size_hint().0 + output.len());
+    for item in history.chain(output) {
         // A normalized user message with these keys is already canonical.
         // Borrow its content, including large data URLs, for exact hashing.
         if item["type"] == "message"
@@ -123,6 +125,7 @@ pub(super) fn fingerprint(
         return Ok(Fingerprint {
             exact: super::digest(&items)?,
             plain_reply: None,
+            count: items.len(),
         });
     }
     // Fork the running hash at the last item. Even for clients sending just
@@ -151,5 +154,6 @@ pub(super) fn fingerprint(
     Ok(Fingerprint {
         exact: sha.finalize().into(),
         plain_reply,
+        count: items.len(),
     })
 }

@@ -92,6 +92,7 @@ pub(super) fn prepare(
     request: &Request,
     options: &mut Value,
     account: HeaderMap,
+    native_hint: Option<uuid::Uuid>,
 ) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -147,7 +148,12 @@ pub(super) fn prepare(
             turn["window_number"] = json!(number);
         }
         if request.session_cache_hint() {
-            options["prompt_cache_key"] = json!(id);
+            // Only prompt routing may follow the exact native transcript. The
+            // independent HTTP call keeps its scoped session and window IDs.
+            options["prompt_cache_key"] = match native_hint {
+                Some(thread) => json!(thread),
+                None => json!(id),
+            };
         }
     }
     let turn = turn.to_string();
@@ -237,6 +243,7 @@ mod tests {
                 key_id: Uuid::new_v4(),
                 group_id: Uuid::new_v4(),
                 models: vec![],
+                alternatives: vec![],
                 group_models: vec![],
                 denied_models: vec![],
                 fast_mode: false,
@@ -268,7 +275,14 @@ mod tests {
         let mut job = job();
         let id = session(&job, &request).unwrap().unwrap();
         let mut body = super::super::payload(&request, &request.input);
-        let headers = prepare(&job, &request, &mut body.options, HeaderMap::new()).unwrap();
+        let headers = prepare(
+            &job,
+            &request,
+            &mut body.options,
+            HeaderMap::new(),
+            Some(Uuid::new_v4()),
+        )
+        .unwrap();
         assert_eq!(headers["thread-id"], id);
         assert_ne!(id, "client-thread");
         assert_eq!(body.options["tools"], json!([]));
@@ -311,7 +325,14 @@ mod tests {
         );
         account.insert("originator", HeaderValue::from_static("app-server"));
         let mut options = json!({});
-        let headers = prepare(&job(), &request, &mut options, account).unwrap();
+        let headers = prepare(
+            &job(),
+            &request,
+            &mut options,
+            account,
+            Some(Uuid::new_v4()),
+        )
+        .unwrap();
         assert_eq!(headers["authorization"], "Bearer synthetic");
         assert_eq!(options["client_metadata"]["originator"], "app-server");
         assert!(!options.to_string().contains("private"));

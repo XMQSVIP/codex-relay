@@ -10,6 +10,15 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+pub(super) struct HttpAuth {
+    pub backend: Arc<Backend>,
+    pub cwd: std::path::PathBuf,
+    pub oauth: bool,
+    pub proxy: crate::app_server_proxy::ProxyConfig,
+    // A borrowed process is needed only while resolving the authenticated route.
+    pub activity: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+}
+
 impl Profiles {
     pub(super) async fn standalone_request<T, F, Fut>(
         &self,
@@ -24,9 +33,13 @@ impl Profiles {
         Fut: std::future::Future<Output = Result<T>>,
     {
         let installation = crate::installation::read_with_refresh().await?;
+        crate::installation::check_worker(&installation, None)?;
+        // A temporary auth process needs an exclusive slot. Prefer an empty
+        // slot or grow within the account limit before displacing an idle host.
         let (_slot, mut worker) = tokio::select! {
+            biased;
             _ = cancel.cancelled() => return Err(cancelled()),
-            slot = self.shared_response_slot(job.account, ops.account_concurrency(job.account)?, &[0xff;32], 0, None, &installation, |_| Ok(false)) => slot?,
+            slot = self.response_slot(job.account, ops.account_concurrency(job.account)?, |_| Ok(false)) => slot?,
         };
         if worker.is_some() {
             crate::installation::check_replacement(&installation).await?;
@@ -53,65 +66,99 @@ impl Profiles {
         *backend.response_worker.lock().unwrap() =
             Some(super::warm::Worker::new([0; 32], directory));
         *worker = Some(backend.clone());
-        let result = {
-            let work = async {
-                let (provider, credential, config) = self
-                    .read_route_with_config(
-                        job.account,
-                        &backend,
-                        &cwd,
-                        if oauth {
-                            Some(&job.provider.model)
-                        } else {
-                            None
-                        },
-                    )
-                    .await?;
-                job.check_route(ops, &provider, &job.model)?;
-                let selected = &config["model_providers"][&provider.id];
-                let openai_auth =
-                    provider.id == "openai" || selected["requires_openai_auth"] == true;
-                let status = if credential.is_none() && openai_auth {
-                    backend
-                        .rpc
-                        .request(
-                            "getAuthStatus",
-                            json!({"includeToken":true,"refreshToken":false}),
-                        )
-                        .await?
-                } else {
-                    Value::Null
-                };
-                let (url, headers) = transport(
-                    &config,
-                    &provider,
-                    &status,
-                    credential.as_ref(),
-                    path,
-                    &backend.client_info.name,
-                    backend.user_agent.as_deref(),
-                )?;
-                let proxy = proxy.resolved().await?;
-                let client = if path == "responses" {
-                    super::compaction::client(&proxy).await?
-                } else {
-                    proxy.client()?
-                };
-                send(client, url, headers).await
-            };
-            tokio::pin!(work);
-            let mut checks = tokio::time::interval(std::time::Duration::from_secs(1));
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break Err(cancelled()),
-                    result = &mut work => break result,
-                    _ = checks.tick() => if let Err(error) = job.revalidate(ops) { break Err(error); }
-                }
-            }
+        let auth = HttpAuth {
+            backend,
+            cwd,
+            oauth,
+            proxy,
+            activity: None,
         };
+        let result = self
+            .authenticated_http(job, ops, path, auth, cancel, send)
+            .await;
         // The HTTP future is dropped before releasing capacity or stopping auth.
         super::warm::stop_owned(&mut worker).await?;
         result
+    }
+
+    pub(super) async fn authenticated_http<T, F, Fut>(
+        &self,
+        job: &RequestJob,
+        ops: &Operations,
+        path: &str,
+        auth: HttpAuth,
+        cancel: CancellationToken,
+        send: F,
+    ) -> Result<T>
+    where
+        F: FnOnce(reqwest::Client, url::Url, reqwest::header::HeaderMap) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let HttpAuth {
+            backend,
+            cwd,
+            oauth,
+            proxy,
+            activity,
+        } = auth;
+        let work = async {
+            let (provider, credential, config) = self
+                .read_route_with_config(
+                    job.account,
+                    &backend,
+                    &cwd,
+                    if oauth {
+                        Some(&job.provider.model)
+                    } else {
+                        None
+                    },
+                )
+                .await?;
+            job.check_route(ops, &provider, &job.model)?;
+            let selected = &config["model_providers"][&provider.id];
+            let openai_auth = provider.id == "openai" || selected["requires_openai_auth"] == true;
+            let status = if credential.is_none() && openai_auth {
+                backend
+                    .rpc
+                    .request(
+                        "getAuthStatus",
+                        json!({"includeToken":true,"refreshToken":false}),
+                    )
+                    .await?
+            } else {
+                Value::Null
+            };
+            let (url, headers) = transport(
+                &config,
+                &provider,
+                &status,
+                credential.as_ref(),
+                path,
+                &backend.client_info.name,
+                backend.user_agent.as_deref(),
+            )?;
+            drop(activity);
+            let proxy = proxy.resolved().await?;
+            let client = if path == "responses" {
+                super::compaction::client(&proxy).await?
+            } else {
+                proxy.client()?
+            };
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            job.revalidate(ops)?;
+            send(client, url, headers).await
+        };
+        tokio::pin!(work);
+        let mut checks = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break Err(cancelled()),
+                result = &mut work => break result,
+                _ = checks.tick() => if let Err(error) = job.revalidate(ops) { break Err(error); }
+            }
+        }
     }
 }
 fn cancelled() -> Error {

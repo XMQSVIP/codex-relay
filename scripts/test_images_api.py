@@ -23,6 +23,8 @@ import time
 import httpx
 from images_native_client import native_image_turn
 
+from relay_fixture import disable_automatic_probes
+
 ROOT = Path(__file__).resolve().parent.parent
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFUlEQVR4nGNgYPhPIhrVMKph2GoAAJLb/wFh5Z4RAAAAAElFTkSuQmCC")
 seen = []
@@ -195,6 +197,7 @@ X-Image-Fixture="native-config-header"
                     response.raise_for_status()
                     return response.json()
 
+                disable_automatic_probes(admin.get("/api/operations").json(), post)
                 account = post("/api/accounts", {"name":"Image fixture", "nativeConfig":True})
                 revision = admin.get("/api/operations").json()["revision"]
                 post(f"/api/accounts/{account['id']}/route", {"revision":revision, "enabled":True})

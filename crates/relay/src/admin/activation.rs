@@ -163,12 +163,16 @@ async fn ensure_started(state: &Arc<AdminState>, id: Uuid) -> Result<()> {
     if state.shutdown.is_cancelled()
         || state.operations.account_scheduling_enabled(id).ok() != Some(true)
         || state.operations.configured_provider(id).is_none()
-        || state.profiles.is_api_key(id).await.unwrap_or(true)
+    {
+        return Ok(());
+    }
+    if state.profiles.is_api_key(id).await?
         || state
             .profiles
             .has_ready_response(id, &state.operations)
             .await
     {
+        state.operations.trace_account_ready(id, false);
         return Ok(());
     }
     let lease = state
@@ -176,7 +180,9 @@ async fn ensure_started(state: &Arc<AdminState>, id: Uuid) -> Result<()> {
         .begin_account_maintenance(id, "management", "auto_start")?;
     // The maintenance lease now protects this account; unrelated accounts need not wait for native I/O.
     drop(setup);
-    lease.complete(state.profiles.prewarm_response(id, &state.operations).await)
+    lease.complete(state.profiles.prewarm_response(id, &state.operations).await)?;
+    state.operations.trace_account_ready(id, false);
+    Ok(())
 }
 
 pub(super) fn maintain_enabled(state: &Arc<AdminState>) {

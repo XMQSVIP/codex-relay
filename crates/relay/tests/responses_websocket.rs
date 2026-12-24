@@ -129,7 +129,7 @@ async fn prewarm_lanes_replay_errors_and_key_isolation_without_native_or_desktop
             denied_models: vec![],
             fast_mode: false,
             name: "ordinary API client".into(),
-            group_id: DEFAULT_GROUP,
+            group_ids: vec![DEFAULT_GROUP],
             models: vec!["m".into(), "alias".into()],
             expires_in_days: None,
             max_concurrency: 2,

@@ -50,6 +50,7 @@ pub(super) async fn apply(state: Arc<AdminState>, id: Uuid, generation: u64) {
     let Some(restart) = state.operations.begin_proxy_switch(id, generation, running) else {
         return;
     };
+    let mut restarted = false;
     let result = async {
         state.profiles.stop(id).await?;
         if state.profiles.is_api_key(id).await? {
@@ -64,11 +65,15 @@ pub(super) async fn apply(state: Arc<AdminState>, id: Uuid, generation: u64) {
         }
         if restart && !state.shutdown.is_cancelled() {
             state.profiles.start(id).await?;
+            restarted = true;
         }
         Ok(())
     }
     .await;
     state.operations.finish_proxy_switch(id, generation, result);
+    if restarted {
+        state.operations.trace_account_ready(id, true);
+    }
 }
 
 #[cfg(test)]

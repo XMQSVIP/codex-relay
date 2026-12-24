@@ -49,7 +49,7 @@ async fn responses_auth_validation_and_storage_are_scoped_before_native_dispatch
             denied_models: vec![],
             fast_mode: false,
             name: "caller".into(),
-            group_id: DEFAULT_GROUP,
+            group_ids: vec![DEFAULT_GROUP],
             models: vec!["allowed".into()],
             expires_in_days: None,
             max_concurrency: 1,
@@ -378,6 +378,7 @@ fn response_streaming_requires_explicit_true() {
 fn response_history_is_isolated_and_does_not_inherit_instructions() {
     let store = Store::default();
     let a = ClientAccess {
+        alternatives: vec![],
         group_models: vec![],
         denied_models: vec![],
         fast_mode: false,

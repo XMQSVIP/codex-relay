@@ -113,6 +113,7 @@ pub async fn start(
             crate::media::json_size(&request)?,
         )
         .await?;
+    let access = lease.dispatched_access(access);
     let account = lease
         .account_id
         .ok_or_else(|| Error::new("INFERENCE_DISABLED", "调度未选择账户。"))?;

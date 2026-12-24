@@ -28,7 +28,7 @@ fn key(ops: &Operations, name: &str, limit: u32) -> ClientAccess {
             denied_models: vec![],
             fast_mode: false,
             name: name.into(),
-            group_id: DEFAULT_GROUP,
+            group_ids: vec![DEFAULT_GROUP],
             models: vec![],
             expires_in_days: None,
             max_concurrency: limit,

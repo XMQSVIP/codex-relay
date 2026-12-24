@@ -164,9 +164,11 @@ pub(super) struct Health {
 }
 #[derive(Default)]
 pub(super) struct Runtime {
+    pub model_trace: super::model_trace::State,
     pub subscriptions: HashMap<Uuid, super::subscription::Snapshot>,
     pub scheduling: super::scheduler::State,
     pub quotas: HashMap<Uuid, super::quota::QuotaSnapshot>,
+    pub quota_refresh: std::sync::Arc<tokio::sync::Notify>,
     pub catalogs: HashMap<Uuid, NativeCapabilities>,
     health: HashMap<Uuid, Health>,
     pub isolation: HashMap<Uuid, super::isolation::State>,
@@ -221,6 +223,9 @@ pub(super) fn finished(inner: &mut Inner, lease: &super::Lease, success: bool, c
         return;
     }
     super::isolation::finished(inner, id, lease, success, code);
+    if code == Some("UPSTREAM_QUOTA_EXHAUSTED") && provider.is_chatgpt_account() {
+        super::quota::exhausted(inner, id, provider);
+    }
     if code == Some("UPSTREAM_RATE_LIMITED") || inner.runtime.rate_limits.contains_key(&id) {
         super::rate_limit::finished(inner, id, provider, lease, success, code);
     }
@@ -576,6 +581,7 @@ impl Operations {
 pub(super) fn load(db: &Connection) -> Result<Runtime> {
     let mut result = Runtime {
         subscriptions: super::subscription::load(db)?,
+        model_trace: super::model_trace::State::load(db)?,
         quotas: super::quota::load(db)?,
         ..Default::default()
     };

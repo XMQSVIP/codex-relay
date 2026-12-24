@@ -41,6 +41,25 @@ fn reclaim_batch(tx: &rusqlite::Transaction<'_>, settings: &super::Settings) -> 
     Ok(deleted)
 }
 
+pub(super) fn validate_days(days: u32) -> Result<()> {
+    if !(1..=365).contains(&days) {
+        return Err(Error::new(
+            "INVALID_INPUT",
+            "请求记录保存时长应为 1–365 天的整数。",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn stage_retention(tx: &Connection, next: &mut super::Settings) -> Result<usize> {
+    // A longer retention period must never resurrect rows still on disk
+    // after an interrupted cleanup. Small deletions stay one transaction.
+    let before = cutoff(next.retention_days).max(next.pending_history_cutoff.unwrap_or_default());
+    let deleted = delete_batch(tx, before)?;
+    next.pending_history_cutoff = (deleted == BATCH_SIZE).then_some(before);
+    Ok(deleted)
+}
+
 impl Operations {
     pub(crate) async fn maintain_request_history(
         self: std::sync::Arc<Self>,
@@ -142,12 +161,7 @@ impl Operations {
     }
 
     fn commit_retention(&self, revision: u64, days: u32) -> Result<usize> {
-        if !(1..=365).contains(&days) {
-            return Err(Error::new(
-                "INVALID_INPUT",
-                "请求记录保存时长应为 1–365 天的整数。",
-            ));
-        }
+        validate_days(days)?;
         let mut inner = self.inner.lock().unwrap();
         if inner.draining {
             return Err(Error::new("SERVICE_DRAINING", "服务正在退出，请稍后重试。"));
@@ -162,11 +176,7 @@ impl Operations {
         next.retention_days = days;
         next.revision += 1;
         let tx = inner.db.transaction().map_err(storage)?;
-        // A longer retention period must never resurrect rows still on disk
-        // after an interrupted cleanup. Small deletions stay one transaction.
-        let before = cutoff(days).max(next.pending_history_cutoff.unwrap_or_default());
-        let deleted = delete_batch(&tx, before)?;
-        next.pending_history_cutoff = (deleted == BATCH_SIZE).then_some(before);
+        let deleted = stage_retention(&tx, &mut next)?;
         tx.execute(
             "UPDATE settings SET document=?1 WHERE id=1",
             [serde_json::to_string(&next)?],

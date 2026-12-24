@@ -151,7 +151,6 @@ def main():
     finally:
         pending_path.unlink(missing_ok=True)
     digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-    archive_path.with_suffix(".zip.sha256").write_text(f"{digest}  {archive_path.name}\n", encoding="utf-8")
     print(json.dumps({"archive": str(archive_path), "files": len(entries), "bytes": archive_path.stat().st_size,
                       "sha256": digest, "collectionMethod": method}, ensure_ascii=False, indent=2))
 

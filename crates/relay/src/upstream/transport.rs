@@ -992,6 +992,7 @@ mod tests {
             .build()
             .unwrap();
         let access = ClientAccess {
+            alternatives: vec![],
             group_models: vec![],
             denied_models: vec![],
             fast_mode: false,

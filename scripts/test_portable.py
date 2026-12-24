@@ -1,5 +1,4 @@
 """Smoke-test an actual portable archive in an isolated directory, without inference."""
-import hashlib
 import json
 import os
 import subprocess
@@ -44,8 +43,6 @@ with tempfile.TemporaryDirectory(prefix='portable smoke 空格 ', dir=ROOT/'.cac
     assert not (package/'LICENSES.txt').exists()
     assert not (package/'third-party').exists()
     assert not (package/'dependencies.json').exists()
-    with archive.open('rb') as stream:
-        assert hashlib.file_digest(stream, 'sha256').hexdigest() == archive.with_suffix('.zip.sha256').read_text().split()[0]
     (package/'relay.config.json').write_text(json.dumps({'port': port}), encoding='utf-8')
     command = ['powershell.exe', '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(package/'scripts/Open-Relay.ps1'), '-NoBrowser']
     def launch(timeout):

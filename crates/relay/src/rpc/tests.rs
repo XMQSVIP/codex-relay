@@ -165,6 +165,7 @@ async fn reply_batch() -> ReplyBatch {
         json!({"type":"function_call","id":format!("fc_{id}"),"call_id":id,"name":"echo","arguments":"{}","status":"completed"})
     }).collect();
     let access = crate::operations::ClientAccess {
+        alternatives: vec![],
         group_models: vec![],
         denied_models: vec![],
         fast_mode: false,
@@ -271,7 +272,7 @@ async fn later_tool_replies_recheck_lifetime_after_waiting_for_capacity() {
             cancel.clone(),
             None,
             Some(crate::responses::reuse::Reuse {
-                default_summary: None,
+                defaults: Default::default(),
                 access: &access,
                 session: &mut session,
                 continuation: Some(&mut continuation),
@@ -377,7 +378,7 @@ async fn reply_batch_observer_preserves_echoes_output_usage_and_new_callbacks_fo
             CancellationToken::new(),
             None,
             Some(crate::responses::reuse::Reuse {
-                default_summary: None,
+                defaults: Default::default(),
                 access: &access,
                 session: &mut session,
                 continuation: Some(&mut continuation),

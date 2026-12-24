@@ -30,7 +30,7 @@ fn access(ops: &Operations, group: Uuid) -> ClientAccess {
             denied_models: vec![],
             fast_mode: false,
             name: "isolated policy fixture".into(),
-            group_id: group,
+            group_ids: vec![group],
             models: vec![],
             expires_in_days: None,
             max_concurrency: 0,

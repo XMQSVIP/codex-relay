@@ -13,23 +13,24 @@ export const keyStateLabels = {
 const time = (value: number | null) =>
   value === null ? '尚未验证' : new Date(value).toLocaleString();
 
-function KeyValue({ value }: { value: string }) {
-  const suffixLength = Math.min(8, Math.floor(value.length / 2));
+function KeyPreview({ value }: { value: string }) {
+  const [head, tail] = value.split('…');
   return (
     <code title={value}>
-      <span className="key-value-start">{value.slice(0, value.length - suffixLength)}</span>
-      <span className="key-value-end">{value.slice(value.length - suffixLength)}</span>
+      <span className="key-value-start">{head}…</span>
+      <span className="key-value-end">{tail}</span>
     </code>
   );
 }
 
 export function ApiKeyRow({
   value: key,
-  group,
+  groups,
   busy,
   switching,
   confirmedRevision,
   onUse,
+  scoped,
   onEdit,
   onConfirm,
   change,
@@ -37,25 +38,28 @@ export function ApiKeyRow({
   copy,
 }: {
   value: ClientKey;
-  group?: KeyOperations['groups'][number];
+  groups: (KeyOperations['groups'][number] | undefined)[];
   busy: boolean;
   switching: boolean;
   confirmedRevision?: number;
+  scoped: boolean;
   onUse: (button: HTMLButtonElement) => void;
   onEdit: (button: HTMLButtonElement) => void;
   onConfirm: (open: boolean) => void;
   change: (key: ClientKey, state: 'active' | 'paused') => Promise<void>;
   remove: (key: ClientKey) => Promise<void>;
-  copy: (text: string, label: string) => Promise<void>;
+  copy: (key: ClientKey) => Promise<void>;
 }) {
-  const scope = modelSummary(key, group);
+  const scope = modelSummary(
+    key,
+    groups.find((g) => g && (g.models.length || g.deniedModels.length)),
+  );
+  const order = groups
+    .map((g) => (g ? g.name + (g.enabled ? '' : '（已暂停）') : '分组已删除'))
+    .join(' → ');
   const stale = confirmedRevision !== undefined && confirmedRevision !== key.revision;
-  const now = Date.now();
-  const block = keyUsageBlock(key, now);
-  const state =
-    key.state !== 'revoked' && key.expiresAt !== null && key.expiresAt <= now
-      ? 'expired'
-      : key.state;
+  const block = keyUsageBlock(key, Date.now(), scoped);
+  const state = key.state;
   const editable = state === 'active' || state === 'paused';
   const usageUnavailable = block?.message;
   return (
@@ -76,22 +80,23 @@ export function ApiKeyRow({
             ) : null}
           </strong>
           <small title={scope}>{scope || '不限制模型 ID'}</small>
+          {scoped && groups.length > 1 && <small className="key-group-order">{order}</small>}
           {key.expiresAt !== null ? <small>到期：{time(key.expiresAt)}</small> : null}
         </td>
         <td data-label="API Key" className="key-secret-cell">
           <div className="key-table-secret">
-            <KeyValue value={key.secret ?? key.prefix} />
+            <KeyPreview value={key.prefix} />
             <button
               className="icon-action"
               aria-label={`复制${key.name}完整密钥`}
-              title={key.secret ? '复制完整密钥' : '密钥内容不可用'}
-              disabled={!key.secret}
-              onClick={() => key.secret && void copy(key.secret, '密钥')}
+              title={scoped || key.secret ? '复制完整密钥' : '密钥内容不可用'}
+              disabled={busy || (!scoped && !key.secret)}
+              onClick={() => void copy(key)}
             >
               <Copy size={16} aria-hidden="true" />
             </button>
           </div>
-          {!key.secret ? <small>密钥内容不可用</small> : null}
+          {!scoped && !key.secret ? <small>密钥内容不可用</small> : null}
         </td>
         <td data-label="状态" className="key-state-cell">
           {editable ? (
@@ -102,15 +107,18 @@ export function ApiKeyRow({
               disabled={busy}
               pending={switching}
               onChange={(enabled) => void change(key, enabled ? 'active' : 'paused')}
-            />
+            >
+              {scoped && <span className="group-key-label">{keyStateLabels[state]}</span>}
+            </ActivationSwitch>
           ) : (
             <span className={`key-state ${state}`}>{keyStateLabels[state]}</span>
           )}
         </td>
-        <td data-label="分组">
-          <span className="key-group-badge">{group?.name ?? '分组已删除'}</span>
-          {group && !group.enabled ? <small>分组已暂停</small> : null}
-        </td>
+        {!scoped && (
+          <td data-label="分组">
+            <span className="key-group-badge key-group-order">{order}</span>
+          </td>
+        )}
         <td data-label="调用方并发">
           <span className="key-limit-value">{key.maxConcurrency || '∞'}</span>
           <small>{key.maxConcurrency ? '个执行请求' : '不单独限制'}</small>
@@ -172,11 +180,12 @@ export function ApiKeyRow({
       </tr>
       {confirmedRevision !== undefined ? (
         <tr className="key-expanded-row">
-          <td colSpan={8}>
+          <td colSpan={scoped ? 7 : 8}>
             <div className="key-delete-confirm" role="alert">
               <p>
                 删除“{key.name}
-                ”后无法恢复，使用它的客户端需要换用新密钥。历史请求统计保留。
+                ”后无法恢复，{groups.length > 1 && '所有关联分组都会失去此密钥，'}
+                使用它的客户端需要换用新密钥。历史请求统计保留。
               </p>
               {stale && <p className="field-error">密钥设置已变化，请重新确认删除。</p>}
               <div className="key-actions">

@@ -32,6 +32,13 @@ def respond(handler, body, wire, lock):
         handler.end_headers()
         return
     serialized = json.dumps(body)
+    if "TEST_OVER_CONTEXT" in serialized:
+        handler.send_response(400)
+        handler.send_header("Content-Type", "application/json")
+        handler.end_headers()
+        handler.wfile.write(json.dumps({"error": {
+            "code": "context_length_exceeded", "message": CANARY}}).encode())
+        return
     if "TEST_HOLD" in serialized:
         time.sleep(3)
     if "TEST_HTTP_FAILURE" in serialized:
@@ -42,13 +49,18 @@ def respond(handler, body, wire, lock):
         handler.end_headers()
         return
     item = ({"type": "compaction", "id": "cmp_direct", "encrypted_content": CIPHER}
-            if compact else {"type":"message","id":"msg_direct","role":"assistant",
+            if compact else {"type":"message","id":f"msg_direct_{index}","role":"assistant",
                              "content":[{"type":"output_text","text":"continued","annotations":[]}]})
     events = [{"type":"response.output_item.done","output_index":0,"item":item}]
-    if "TEST_TRUNCATED" not in serialized:
+    if "TEST_TRUNCATED" in serialized:
+        events.insert(0, {"type": "response.created", "response": {
+            "id": f"resp_direct_{index}", "status": "in_progress", "output": []}})
+    else:
         events.append({"type":"response.completed","response":{"id":f"resp_direct_{index}",
             "object":"response", "created_at":1234567890,"status":"completed", "output":[item],
             "usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}})
+    if "TEST_TERMINAL_ONLY" in serialized:
+        events = events[-1:]
     if "TEST_FAILED_USAGE" in serialized:
         events[-1]["type"] = "response.failed"
         events[-1]["response"]["status"] = "failed"
@@ -56,6 +68,8 @@ def respond(handler, body, wire, lock):
     handler.send_response(200)
     handler.send_header("Content-Type", "text/event-stream")
     data = "".join("data: "+json.dumps(event)+"\n\n" for event in events).encode()
+    if "TEST_TRUNCATED" in serialized:
+        data += b"data: [DONE]\n\n"
     if compact and "gzip" in headers.get("accept-encoding", ""):
         handler.send_header("Content-Encoding", "gzip")
         data = gzip.compress(data)
@@ -64,6 +78,55 @@ def respond(handler, body, wire, lock):
         handler.wfile.write(data)
     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
         pass
+
+
+def check_continuity(post, admin, wire, account, key, other_key):
+    """One process slot, two keys, same client identity. Observe actual model requests."""
+    policy = {"enabled": True, "groupIds": ["00000000-0000-0000-0000-000000000000"]}
+    def set_limit(limit):
+        admin(f"/api/accounts/{account}/policy", {**policy, "maxConcurrency": limit,
+                                                 "revision": admin("/api/operations")["revision"]})
+
+    def send(token, history, path="/v1/responses"):
+        before = len(wire)
+        result = post(path, {"model": "gpt-6.1-sol", "input": history,
+                            "client_metadata": {"thread_id": "shared-client-id"},
+                            "prompt_cache_key": "shared-client-id"}, token)
+        assert len(wire) == before + 1, "One model submission per request"
+        prompt = wire[-1]["body"]["prompt_cache_key"]
+        assert prompt and prompt != "shared-client-id"
+        return result["output"], prompt
+
+    def user(text):
+        return {"role": "user", "content": text}
+
+    set_limit(1)
+    first = [user("first user before replacement")]
+    second = [user("independent second user")]
+    a, a_key = send(key, first)
+    b, b_key = send(other_key, second)
+    assert a_key != b_key
+    trigger = [{"type": "compaction_trigger"}]
+    compacted, hint = send(key, first + a + trigger)
+    assert hint == a_key and wire[-1]["headers"]["session-id"] != a_key
+    assert sum(item["type"] == "compaction_trigger" for item in wire[-1]["body"]["input"]) == 1
+    _, endpoint_hint = send(key, first + a, "/v1/responses/compact")
+    assert endpoint_hint == a_key
+    _, edited_hint = send(key, [user("edited")] + a + trigger)
+    _, foreign_hint = send(other_key, first + a + trigger)
+    assert len({edited_hint, foreign_hint, a_key, b_key}) == 4
+    _, continued = send(other_key, second + b + [user("still here")])
+    assert continued == b_key, "Compaction displaced another user's cached thread"
+    replacement = compacted + [user("new question")]
+    answer, new_key = send(key, replacement)
+    assert new_key not in (a_key, b_key)
+    sent = wire[-1]["body"]["input"]
+    assert sum(item["type"] == "compaction" for item in sent) == 1
+    assert "first user before replacement" not in json.dumps(sent)
+    _, next_key = send(key, replacement + answer + [user("continue")])
+    assert next_key == new_key, "Subsequent turns must reuse the rebuilt thread"
+    assert admin("/api/operations")["active"] == 0
+    set_limit(2)
 
 
 def check(work, base, key, other_key, admin, wire, account):
@@ -163,14 +226,15 @@ def check(work, base, key, other_key, admin, wire, account):
         try:
             assert "result" in native.call("initialize",{"clientInfo":installation["nativeClientInfo"],"capabilities":{"experimentalApi":True}})
             native.send({"method":"initialized"})
-            start = native.call("thread/start",{"model":"gpt-6.1-sol","modelProvider":"synthetic",
+            settings = {"model":"gpt-6.1-sol","modelProvider":"synthetic",
                 "cwd":str(native.cwd),"ephemeral":True,"approvalPolicy":"untrusted","sandbox":"read-only",
                 "dynamicTools":[],"environments":[],"runtimeWorkspaceRoots":[],"selectedCapabilityRoots":[],
                 "baseInstructions":"","developerInstructions":"", "config":{
                     "model_providers.synthetic.base_url":base+"/v1",
                     "model_providers.synthetic.experimental_bearer_token":key,
                     "model_providers.synthetic.supports_websockets":True,
-                    "model_providers.synthetic.capabilities.remote_compaction":"v2"}})
+                    "model_providers.synthetic.capabilities.remote_compaction":"v2"}}
+            start = native.call("thread/start", settings)
             thread = start["result"]["thread"]["id"]
             native.call("thread/inject_items",{"threadId":thread,"items":[{"type":"message","role":"user","content":[{"type":"input_text","text":CANARY}]}]})
             before = len(wire)
@@ -183,28 +247,57 @@ def check(work, base, key, other_key, admin, wire, account):
             finish_turn(native,thread)
             assert len(wire)==before+2
             assert any(i.get("encrypted_content")==CIPHER for i in wire[-1]["body"]["input"])
-            # An upstream rejection must reach the installed client immediately,
-            # rather than being ignored until the WebSocket idle timeout.
-            native.call("thread/inject_items",{"threadId":thread,"items":[{"type":"message","role":"user","content":[{"type":"input_text","text":"TEST_HTTP_FAILURE"}]}]})
+            def failed_compact(thread_id, marker):
+                native.call("thread/inject_items", {"threadId": thread_id, "items": [{"type": "message",
+                    "role": "user", "content": [{"type": "input_text", "text": marker}]}]})
+                before = len(wire)
+                assert "result" in native.call("thread/compact/start", {"threadId": thread_id})
+                deadline = time.monotonic() + 10
+                while True:
+                    event = native.receive(timeout=max(.1, deadline - time.monotonic()))
+                    assert time.monotonic() < deadline, "Compaction rejection stalled"
+                    if event.get("method") == "turn/completed" and event["params"]["threadId"] == thread_id:
+                        turn = event["params"]["turn"]
+                        assert turn["status"] == "failed", turn
+                        assert len(wire) == before + 1, "Rejected compaction was replayed"
+                        error = turn["error"]
+                        assert "stream closed before response.completed" not in error["message"], error
+                        assert CANARY not in str(error) and CIPHER not in str(error)
+                        return error
+
+            # Preserve the WebSocket HTTP status. On SSE, check the client sees
+            # the diagnostic after an item and a typed rejection before any item.
+            error = failed_compact(thread, "TEST_HTTP_FAILURE")
+            assert error["codexErrorInfo"]["responseTooManyFailedAttempts"]["httpStatusCode"] == 429, error
+            settings["config"]["model_providers.synthetic.supports_websockets"] = False
+            thread = native.call("thread/start", settings)["result"]["thread"]["id"]
+            error = failed_compact(thread, "TEST_TRUNCATED")
+            assert "远程压缩" in error["message"] and "请求 ID" in error["message"], error
+            settings["config"]["model_providers.synthetic.stream_max_retries"] = 1
+            thread = native.call("thread/start", settings)["result"]["thread"]["id"]
+            error = failed_compact(thread, "TEST_OVER_CONTEXT")
+            assert error["codexErrorInfo"] == "contextWindowExceeded", error
+
+            thread = native.call("thread/start", settings)["result"]["thread"]["id"]
+            native.call("thread/inject_items", {"threadId": thread, "items": [{"type": "message",
+                "role": "user", "content": [{"type": "input_text", "text": "TEST_TERMINAL_ONLY"}]}]})
             before = len(wire)
-            assert "result" in native.call("thread/compact/start",{"threadId":thread})
-            deadline = time.monotonic() + 10
-            while True:
-                event = native.receive(timeout=max(.1, deadline-time.monotonic()))
-                assert time.monotonic() < deadline, "Compaction rejection stalled"
-                if event.get("method")=="turn/completed" and event["params"]["threadId"]==thread:
-                    assert event["params"]["turn"]["status"]=="failed", event
-                    error = event["params"]["turn"]["error"]
-                    assert error["codexErrorInfo"]["responseTooManyFailedAttempts"]["httpStatusCode"]==429, event
-                    break
-            assert len(wire)==before+1, "Rejected compaction was replayed"
+            assert "result" in native.call("thread/compact/start", {"threadId": thread})
+            finish_turn(native, thread)
+            assert len(wire) == before + 1
         finally:
             native.close()
     assert admin("/api/operations")["active"] == 0
     records = admin("/api/statistics")["records"]
+    assert any(row.get("errorCode") == "UPSTREAM_CONTEXT_LENGTH_EXCEEDED" for row in records)
     compact_records = [row for row in records if row.get("inputTokens") is not None and not row.get("nativeThreadId")]
-    assert len(compact_records)==10
+    assert len(compact_records)==11
+    assert all(row["action"] == "responses.compact" for row in compact_records)
+    assert all(row["action"] == "responses" for row in records if row.get("nativeThreadId"))
     assert all(row["inputTokens"]==10 and row["outputTokens"]==2 and row.get("cachedInputTokens") is None for row in compact_records)
+    cache_enabled = os.environ.get("BRIDGE_NATIVE_CACHE_REUSE") != "0"
+    if cache_enabled:
+        check_continuity(post, admin, wire, account, key, other_key)
     # Scan service-owned data/logs while alive. The harness writes its synthetic
     # capture only after this check; production must never write either marker.
     found = []
@@ -253,6 +346,8 @@ def check(work, base, key, other_key, admin, wire, account):
     assert len(wire) == before + 1, "Cancelled compaction was replayed"
     assert not set(work.rglob("*.jsonl")) - sessions, "Cancelled compaction left a persistent thread"
     return {"http_json_sse_websocket":"passed","official_remote_compaction_and_continue":"passed",
+            "shared_host_and_scoped_cache_hint": "passed" if cache_enabled else "disabled",
+            "official_sse_compaction_failure_and_context_limit":"passed",
             "location_and_cancelled_thread_cleanup":"passed",
             "translated_item_ids_and_existing_history":"passed",
             "no_replay_failure_and_account_stop":"passed","body_disk_scan":"passed"}

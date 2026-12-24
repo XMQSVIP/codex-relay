@@ -8,7 +8,7 @@ test('navigation, diagnostics links and shared session', async ({ page }) => {
   await page.goto('/');
   await expect(page.getByRole('region', { name: '账户列表', exact: true })).toBeVisible();
   const initialSessions = sessions;
-  for (const name of ['分组管理', '客户端接入', '请求监控', '用量统计', '系统设置']) {
+  for (const name of ['分组与接入', '请求监控', '用量统计', '系统设置']) {
     await page.locator('aside').getByRole('link', { name, exact: true }).click();
     await expect(page.locator('main h1')).toHaveText(name);
   }
@@ -194,7 +194,7 @@ test('native account creation then API key creation', async ({ page }) => {
   await expect(page.getByRole('dialog')).not.toBeVisible();
   await expect(page.locator('.key-table-name')).toHaveText('测试调用方');
   expect(state.writes.some(item => item.path === '/local-connection/connect')).toBeTruthy();
-  expect(state.writes.some(item => item.path === '/api-keys' && item.body.groupId === groupId)).toBeTruthy();
+  expect(state.writes.some(item => item.path === '/api-keys' && item.body.groupIds?.[0] === groupId)).toBeTruthy();
 });
 
 test('OAuth account and credentials remain available', async ({ page }) => {
@@ -458,6 +458,7 @@ for (const width of [375, 768, 1024, 1440, 2560]) for (const theme of ['light', 
     for (const route of routes) {
       await page.goto(`/?view=${route}`);
       await expect(page.locator('main#main')).toBeVisible();
+      await expect(page.locator('main#main')).toHaveCSS('padding-top', width <= 760 ? '12px' : '16px');
       await expect(page.getByText('正在读取账户与运行状态…', { exact: true })).toHaveCount(0);
       await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth), { message: route }).toBeLessThanOrEqual(1);
       await expect(page.locator('html')).toHaveAttribute('data-theme', theme);

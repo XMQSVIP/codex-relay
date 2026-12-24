@@ -224,7 +224,7 @@ export function ApiKeyTransfer({
                 ))}
             </select>
             <p id="key-import-group-help" className="helper">
-              从其他服务迁移、原分组不存在时，可为本次新导入的密钥统一选择目标分组。已有密钥的设置不变。
+              默认保留主备分组及顺序。选择目标分组后，新导入的密钥只授权该组。已有密钥不变。
             </p>
             <div className="key-dialog-actions">
               <button

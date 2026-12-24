@@ -2,13 +2,11 @@ import { useState } from 'react';
 
 // Compare only the editable fields. A polling update can advance the shared
 // revision for unrelated changes, even while this form has a local draft.
-type Fields = Record<string, number | boolean>;
-
-function same(a: Fields, b: Fields) {
-  return Object.keys(a).every((name) => Object.is(a[name], b[name]));
+function sameFields<T extends object>(a: T, b: T) {
+  return (Object.keys(a) as (keyof T)[]).every((name) => Object.is(a[name], b[name]));
 }
 
-export function useSettingDraft<T extends Fields>(current: T) {
+export function useSettingDraft<T extends object>(current: T, same = sameFields<T>) {
   const [draft, setDraft] = useState<{ base: T; value: T } | null>(null);
   const dirty = !!draft && !same(draft.value, current);
   // Once the server matches our edit, later polls must start from a clean form.

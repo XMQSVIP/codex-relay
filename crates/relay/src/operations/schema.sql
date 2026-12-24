@@ -38,8 +38,8 @@ CREATE INDEX response_affinity_expiry ON response_affinities(expires);
 CREATE TRIGGER response_key_delete AFTER DELETE ON api_keys BEGIN
     DELETE FROM response_affinities WHERE owner=OLD.id;
 END;
-CREATE TRIGGER response_key_revoke AFTER UPDATE OF state,group_id ON api_keys
-    WHEN NEW.state='revoked' OR NEW.group_id!=OLD.group_id BEGIN
+CREATE TRIGGER response_key_revoke AFTER UPDATE OF state ON api_keys
+    WHEN NEW.state='revoked' BEGIN
     DELETE FROM response_affinities WHERE owner=OLD.id;
 END;
 CREATE TABLE account_reset_automation (account_id TEXT PRIMARY KEY, document TEXT NOT NULL);

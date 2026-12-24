@@ -372,7 +372,8 @@ pub(super) fn busy_home(
     };
     // Maintenance, route changes, cooldown, quota and a worse capability
     // tier must never delay spillover, even when the account is also full.
-    !inner.proxy_changes.contains_key(&home.id)
+    !inner.native_paused(home.id)
+        && !inner.proxy_changes.contains_key(&home.id)
         && !inner
             .active
             .values()

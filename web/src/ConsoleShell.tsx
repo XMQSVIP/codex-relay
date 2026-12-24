@@ -3,7 +3,6 @@ import type { ReactNode } from 'react';
 import {
   Activity,
   BarChart3,
-  KeyRound,
   Layers3,
   LogOut,
   Menu,
@@ -17,16 +16,14 @@ import './console-shell.css';
 
 export const pageTitles: Record<string, string> = {
   accounts: '账户管理',
-  groups: '分组管理',
-  keys: '客户端接入',
+  keys: '分组与接入',
   requests: '请求监控',
   statistics: '用量统计',
   settings: '系统设置',
 };
 const navigation = [
   { key: 'accounts', icon: Users },
-  { key: 'groups', icon: Layers3 },
-  { key: 'keys', icon: KeyRound },
+  { key: 'keys', icon: Layers3 },
   { key: 'requests', icon: Activity },
   { key: 'statistics', icon: BarChart3 },
 ];
@@ -144,9 +141,9 @@ export function ConsoleShell({
           </a>
           <nav aria-label="工作台导航">
             <span className="nav-section">接入管理</span>
-            {navigation.map((item, index) => (
+            {navigation.map((item) => (
               <div className="nav-item" key={item.key}>
-                {index === 3 ? <span className="nav-section">运行监控</span> : null}
+                {item.key === 'requests' ? <span className="nav-section">运行监控</span> : null}
                 <a href={`?view=${item.key}`} aria-current={view === item.key ? 'page' : undefined}>
                   <item.icon size={18} aria-hidden="true" />
                   {pageTitles[item.key]}

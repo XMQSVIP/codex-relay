@@ -69,7 +69,9 @@ test('group settings control availability while the menu preserves deletion safe
   await page.goto('/?view=groups');
   const details = page.getByRole('article');
   await expect(details.getByRole('button', { name: '调度检查', exact: true })).toBeVisible();
-  await expect(details.getByRole('button', { name: /^删除|^编辑/ })).toHaveCount(0);
+  await expect(details.locator('header').getByRole('button', { name: /^删除|^编辑/ })).toHaveCount(
+    0,
+  );
   await page.getByRole('button', { name: '分组操作：默认分组', exact: true }).click();
   const deletion = page.getByRole('menuitem', { name: /删除分组/ });
   await expect(deletion).toBeDisabled();
@@ -111,8 +113,21 @@ for (const width of [390, 768, 1024, 1440]) {
     const details = page.getByRole('article');
     const members = details.getByRole('button', { name: '组内账户' });
     await expect(details.getByRole('table')).toBeVisible();
+    if (width === 1440) {
+      const title = (await details.locator('.group-title').boundingBox())!;
+      const summary = (await details.locator('.group-summary').boundingBox())!;
+      expect(summary.x).toBeGreaterThan(title.x + title.width);
+      expect(Math.abs(summary.y + summary.height / 2 - (title.y + title.height / 2))).toBeLessThan(
+        1,
+      );
+    }
     const row = details.locator('tbody tr').first();
-    expect(await row.evaluate((el) => el.getBoundingClientRect().height)).toBeLessThan(60);
+    if (width > 760) {
+      expect(await row.evaluate((el) => el.getBoundingClientRect().height)).toBeLessThan(60);
+    } else {
+      await expect(row.getByRole('switch')).toBeVisible();
+      expect(await row.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+    }
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
       true,
     );
@@ -178,6 +193,7 @@ test('key list is scoped, masked and refreshed when switching groups', async ({ 
     id: crypto.randomUUID(),
     name: '测试密钥',
     groupId: second,
+    groupIds: [second],
     models: ['test-model'],
     state: 'paused',
   });
@@ -242,6 +258,52 @@ test('create, select and delete an empty group with no keys', async ({ page }) =
   await expect(page.getByRole('button', { name: '日常使用', exact: true })).toHaveCount(0);
 });
 
+test('group key switch updates only the selected key and respects expiry and revisions', async ({
+  page,
+}) => {
+  const state = await mockConsole(page);
+  const key = state.keys[0];
+  state.keys.push({ ...key, id: crypto.randomUUID(), name: '到期密钥', expiresAt: Date.now() - 1 });
+  await page.goto('/?view=groups');
+  const table = page.getByRole('table', { name: '关联密钥' });
+  await expect(table.getByRole('switch')).toHaveCount(1);
+  await expect(table).toContainText('已过期');
+  const toggle = table.getByRole('switch', { name: '启用密钥：开发客户端' });
+  await expect(toggle).toBeChecked();
+  await toggle.click();
+  await expect(toggle).not.toBeChecked();
+  expect(state.writes.at(-1)?.body).toEqual({ state: 'paused', revision: 1 });
+  await toggle.press('Space');
+  await expect(toggle).toBeChecked();
+  expect(state.writes.at(-1)?.body).toEqual({ state: 'active', revision: 2 });
+  expect(key.state).toBe('active');
+  await expect(table).not.toContainText(key.secret!);
+});
+
+test('group key switch blocks repeat clicks and recovers from a conflict', async ({ page }) => {
+  const state = await mockConsole(page);
+  const key = state.keys[0];
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route('**/api/api-keys/' + key.id, async (route) => {
+    await wait;
+    await route.fallback();
+  });
+  await page.goto('/?view=groups');
+  const toggle = page.getByRole('switch', { name: '启用密钥：开发客户端' });
+  await expect(toggle).toBeChecked();
+  key.revision++;
+  await toggle.click();
+  await expect(toggle).toBeDisabled();
+  await expect(toggle).toHaveAttribute('aria-busy', 'true');
+  release();
+  await expect(page.getByRole('alert')).toContainText('密钥设置已变化');
+  await expect(toggle).toBeEnabled();
+  await expect(toggle).toBeChecked();
+});
+
 test('copy one secret, edit the selected key and move it without rotating it', async ({ page }) => {
   const state = await mockConsole(page);
   const key = state.keys[0];
@@ -261,19 +323,22 @@ test('copy one secret, edit the selected key and move it without rotating it', a
   await page.getByRole('button', { name: '复制开发客户端完整密钥' }).click();
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(original);
   await expect(page.getByRole('article')).not.toContainText(original);
-  await page.getByRole('link', { name: '编辑开发客户端' }).click();
-  await expect(page).toHaveURL(/view=keys/);
+  await page.getByRole('button', { name: '编辑开发客户端' }).click();
+  await expect(page).toHaveURL(/view=groups/);
   const dialog = page.getByRole('dialog');
   await expect(dialog.getByLabel('密钥名称')).toHaveValue(key.name);
   await dialog.getByLabel('密钥名称').fill('新名称');
   await dialog.getByRole('button', { name: '保存修改' }).click();
   await expect(dialog).toHaveCount(0);
-  await page.goBack();
-  await page.getByRole('button', { name: '将新名称移出分组' }).click();
-  const confirm = dialog.getByRole('button', { name: '确认移出' });
-  await expect(confirm).toBeDisabled();
-  await dialog.getByLabel('目标分组').selectOption(second);
-  await confirm.click();
+  await expect(page.getByRole('article')).not.toContainText(original);
+  await expect(page.getByRole('button', { name: /移出分组/ })).toHaveCount(0);
+  await page.getByRole('button', { name: '编辑新名称' }).click();
+  const primary = dialog.getByLabel('授权分组', { exact: true });
+  await expect(primary).toHaveValue(groupId);
+  await expect(dialog.getByRole('button', { name: '移除默认分组' })).toHaveCount(0);
+  await primary.selectOption(second);
+  await dialog.getByRole('button', { name: '保存修改' }).click();
+  await expect(dialog).toBeHidden();
   await expect(page.getByRole('article')).toContainText('此分组暂无关联密钥');
   await page.getByRole('button', { name: '开发测试', exact: true }).click();
   await expect(page.getByRole('table')).toContainText('新名称');
@@ -281,12 +346,204 @@ test('copy one secret, edit the selected key and move it without rotating it', a
   expect(key.groupId).toBe(second);
 });
 
-test('no eligible destination blocks removing a key', async ({ page }) => {
+test('the only authorized group stays selected when no alternative is enabled', async ({
+  page,
+}) => {
   const state = await mockConsole(page);
   state.data.operations.groups[1].enabled = false;
   await page.goto('/?view=groups');
-  await page.getByRole('button', { name: '将开发客户端移出分组' }).click();
-  await expect(page.getByRole('dialog')).toContainText('请先新建或启用其他分组');
-  await expect(page.getByRole('button', { name: '确认移出' })).toBeDisabled();
+  await page.getByRole('button', { name: '编辑开发客户端' }).click();
+  const dialog = page.getByRole('dialog');
+  const primary = dialog.getByLabel('授权分组', { exact: true });
+  await expect(primary).toHaveValue(groupId);
+  await expect(primary).toBeDisabled();
+  await expect(dialog.getByLabel('添加备用分组')).toHaveCount(0);
+  await expect(dialog.getByRole('button', { name: '移除默认分组' })).toHaveCount(0);
+  await dialog.getByRole('button', { name: '取消' }).click();
   expect(state.writes).toEqual([]);
 });
+
+test('one access menu opens all keys and keeps key filters independent of group search', async ({
+  page,
+}) => {
+  const state = await mockConsole(page);
+  const key = state.keys[0];
+  state.keys.push({
+    ...key,
+    id: crypto.randomUUID(),
+    name: '测试密钥',
+    groupId: second,
+    groupIds: [second],
+    state: 'paused',
+    models: ['example-model'],
+  });
+  await page.goto('/');
+  const menu = page.getByRole('navigation', { name: '工作台导航' });
+  await expect(menu.getByRole('link', { name: /分组管理|客户端接入/ })).toHaveCount(0);
+  const entry = menu.getByRole('link', { name: '分组与接入' });
+  await entry.click();
+  const all = page.getByRole('button', { name: '全部密钥', exact: true });
+  await expect(all).toHaveAttribute('aria-current', 'true');
+  const filters = page.getByRole('group', { name: '筛选分组状态' });
+  await filters.getByRole('button', { name: '已暂停' }).focus();
+  await page.keyboard.press('Tab');
+  await expect(all).toBeFocused();
+  const table = page.getByRole('table');
+  await expect(table.locator('tbody tr')).toHaveCount(2);
+  await page.getByLabel('搜索分组或组内账户').fill('无匹配分组');
+  await expect(page.getByText('没有匹配的分组')).toBeVisible();
+  await expect(all).toBeVisible();
+  await expect(table.locator('tbody tr')).toHaveCount(2);
+  await page.getByLabel('搜索分组或组内账户').fill('开发测试');
+  await expect(table.locator('tbody tr')).toHaveCount(2);
+  await page.getByLabel('密钥状态').selectOption('active');
+  await expect(table).not.toContainText('测试密钥');
+  await page.getByRole('button', { name: '开发测试', exact: true }).click();
+  await expect(entry).toHaveAttribute('aria-current', 'page');
+  await expect(table).toContainText('测试密钥');
+  await expect(table).not.toContainText(key.name);
+  await expect(page.getByRole('button', { name: '全部导出' })).toHaveCount(0);
+  await page.getByLabel('搜索关联密钥').fill('example-model');
+  await page.getByRole('link', { name: '接入指南' }).click();
+  await expect(page.getByLabel('HTTP Base URL', { exact: true })).toBeEnabled();
+  await page.getByRole('link', { name: '返回密钥列表' }).click();
+  await expect(page.getByLabel('搜索关联密钥')).toHaveValue('example-model');
+  await expect(table).toContainText('测试密钥');
+  await all.click();
+  await expect(table.locator('tbody tr')).toHaveCount(2);
+  await expect(page.getByRole('button', { name: '全部导出' })).toBeEnabled();
+});
+
+test('keys paginate independently of the scrolling group list', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 620 });
+  const state = await mockConsole(page);
+  const key = state.keys[0];
+  for (let i = 1; i <= 24; i++) {
+    state.data.operations.groups.push({
+      ...state.data.operations.groups[1],
+      id: crypto.randomUUID(),
+      name: '分组 ' + i,
+    });
+    state.keys.push({
+      ...key,
+      id: crypto.randomUUID(),
+      name: '批量客户端 ' + i,
+      createdAt: key.createdAt - i,
+    });
+  }
+  await page.goto('/?view=keys');
+  const rows = page.locator('.key-table tbody tr');
+  const size = page.getByLabel('每页条数');
+  const next = page.getByRole('button', { name: '下一页' });
+  await expect(rows).toHaveCount(10);
+  await expect(page.locator('.group-menu')).toBeInViewport({ ratio: 1 });
+  const options = page.locator('.group-options');
+  expect(await options.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
+  await next.click();
+  await expect(rows.first()).toContainText('客户端 10');
+  await expect(rows.first()).toBeInViewport();
+  await size.selectOption('20');
+  await expect(rows).toHaveCount(20);
+  await next.click();
+  await expect(rows).toHaveCount(5);
+  await page.getByRole('button', { name: '默认分组', exact: true }).click();
+  await expect(size).toHaveValue('20');
+  await expect(rows).toHaveCount(20);
+  await expect(rows.first()).toContainText(key.name);
+  await next.click();
+  await expect(rows).toHaveCount(5);
+  await expect(next).toBeDisabled();
+  await page.getByLabel('搜索关联密钥').fill('批量客户端');
+  await expect(rows).toHaveCount(20);
+  await expect(page.getByLabel('第 1 页')).toHaveAttribute('aria-current', 'page');
+  await size.selectOption('50');
+  await expect(rows).toHaveCount(24);
+  await expect(next).toHaveCount(0);
+});
+
+test('group creation defaults to the selected group and never loads all secrets', async ({
+  page,
+}) => {
+  const state = await mockConsole(page);
+  const globalReads: string[] = [];
+  page.on('request', (request) => {
+    const url = new URL(request.url());
+    if (
+      request.method() === 'GET' &&
+      url.pathname === '/api/api-keys' &&
+      !url.searchParams.has('connectionOnly')
+    )
+      globalReads.push(url.pathname);
+  });
+  await page.goto('/?view=keys&group=' + second);
+  const create = page.getByRole('button', { name: '创建 API Key', exact: true });
+  await create.click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByLabel('授权分组')).toHaveValue(second);
+  await dialog.getByLabel('密钥名称').fill('组内创建');
+  await dialog.getByRole('button', { name: '创建密钥' }).click();
+  const table = page.getByRole('table');
+  await expect(table).toContainText('组内创建');
+  const key = state.keys[0];
+  expect(key.groupId).toBe(second);
+  await expect(table).not.toContainText(key.secret!);
+  await table.getByRole('button', { name: '使用密钥：组内创建' }).click();
+  await expect(dialog.getByLabel('Codex 配置内容')).toHaveValue(/cr_test_secret_only_for_fixture/);
+  await page.keyboard.press('Escape');
+  await expect(table).not.toContainText(key.secret!);
+  expect(globalReads).toEqual([]);
+  state.data.operations.groups[1].enabled = false;
+  await page.reload();
+  await expect(page.getByText('分组已暂停，密钥仍可通过其他已授权的分组调用模型。')).toBeVisible();
+  await expect(create).toBeDisabled();
+});
+
+for (const width of [390, 1440]) {
+  test(
+    'ordered fallback groups can be added, promoted and unlinked at ' + width,
+    async ({ page }, info) => {
+      await page.setViewportSize({ width, height: 900 });
+      const state = await mockConsole(page);
+      await page.goto('/?view=keys');
+      const dialog = page.getByRole('dialog');
+      await page.getByRole('button', { name: '创建 API Key', exact: true }).click();
+      await dialog.getByLabel('密钥名称').fill('主备调用');
+      await dialog.getByLabel('添加备用分组').selectOption(second);
+      await expect(dialog.getByLabel('备用 1')).toHaveValue(second);
+      expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+      await dialog.screenshot({ path: info.outputPath('priority.png') });
+      await dialog.getByRole('button', { name: '创建密钥' }).click();
+      const table = page.getByRole('table');
+      await expect(table).toContainText('默认分组 → 开发测试');
+      const key = state.keys[0];
+      expect(key.groupIds).toEqual([groupId, second]);
+      await page.getByLabel('搜索密钥名称、前缀或分组').fill('开发测试');
+      await expect(table.locator('tbody tr')).toHaveCount(1);
+      await page.getByRole('button', { name: '开发测试', exact: true }).click();
+      await expect(table).toContainText(key.name);
+      await expect(table).not.toContainText(key.secret!);
+      await table.getByRole('button', { name: '编辑主备调用' }).click();
+      await dialog.getByLabel('上移开发测试').click();
+      await dialog.getByRole('button', { name: '保存修改' }).click();
+      await expect(table).toContainText('开发测试 → 默认分组');
+      expect(key.groupIds).toEqual([second, groupId]);
+      await expect(table.getByRole('button', { name: /移出分组/ })).toHaveCount(0);
+      const edit = table.getByRole('button', { name: '编辑主备调用' });
+      const unlink = dialog.getByRole('button', { name: '移除开发测试' });
+      await edit.click();
+      await unlink.click();
+      await expect(dialog.getByLabel('授权分组', { exact: true })).toHaveValue(groupId);
+      await expect(dialog.getByRole('button', { name: '移除默认分组' })).toHaveCount(0);
+      await dialog.getByRole('button', { name: '取消' }).click();
+      expect(key.groupIds).toEqual([second, groupId]);
+      await edit.click();
+      await unlink.click();
+      await dialog.getByRole('button', { name: '保存修改' }).click();
+      await expect(dialog).toBeHidden();
+      await expect(table).not.toContainText(key.name);
+      expect(key.groupIds).toEqual([groupId]);
+      await page.getByRole('button', { name: '默认分组', exact: true }).click();
+      await expect(table).toContainText(key.name);
+    },
+  );
+}

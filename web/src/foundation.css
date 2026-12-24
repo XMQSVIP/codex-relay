@@ -394,7 +394,7 @@ main:focus:not(:focus-visible) {
 }
 main#main {
   min-width: 0;
-  padding: 28px;
+  padding: 16px 28px 28px;
 }
 .page-tabs {
   display: flex;

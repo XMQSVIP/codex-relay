@@ -20,6 +20,9 @@ pub(crate) mod images;
 pub mod inference;
 pub mod installation;
 pub mod media;
+mod model_trace;
+#[doc(hidden)]
+pub use model_trace::run_worker as run_model_trace_worker;
 mod native_cache;
 mod native_catalog;
 #[cfg(feature = "guard-diagnostics")]

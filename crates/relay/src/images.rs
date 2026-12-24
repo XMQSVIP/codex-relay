@@ -367,6 +367,7 @@ async fn handle(
             return crate::client_api::client_error(error);
         }
     };
+    let access = lease.dispatched_access(access);
     let account = lease.account_id.expect("inference selects an account");
     let provider = lease
         .provider

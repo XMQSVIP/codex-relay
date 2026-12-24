@@ -46,6 +46,7 @@ class PackageLayoutTests(unittest.TestCase):
                  contextlib.redirect_stdout(io.StringIO()):
                 package_source.main()
             archive, = (root / 'dist').glob('*.zip')
+            self.assertEqual(list((root / 'dist').iterdir()), [archive])
             with zipfile.ZipFile(archive) as bundle:
                 manifest = json.loads(bundle.read('codex-relay/SOURCE-MANIFEST.json'))
                 self.assertEqual(manifest['collectionMethod'], 'filesystem-source-snapshot')
@@ -201,7 +202,7 @@ class PackageLayoutTests(unittest.TestCase):
             self.make_root(root)
             self.run_package(root)
             archive, = (root / 'dist').glob('*.zip')
-            self.assertEqual(len(list((root / 'dist').iterdir())), 2)
+            self.assertEqual(list((root / 'dist').iterdir()), [archive])
             with zipfile.ZipFile(archive) as bundle:
                 names = {'/'.join(Path(name).parts[1:]) for name in bundle.namelist()}
                 self.assertTrue(set(SHARED_FILES) <= names)
@@ -235,7 +236,7 @@ class PackageLayoutTests(unittest.TestCase):
             self.assertEqual(list(destination.iterdir()), [previous])
             self.assertEqual(previous.read_bytes(), b'previous release')
 
-    def test_success_removes_old_outputs_only_for_same_platform(self):
+    def test_cleanup_removes_only_archives_and_sidecars_for_same_platform(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.make_root(root)
@@ -244,7 +245,11 @@ class PackageLayoutTests(unittest.TestCase):
             stem = 'CodexRelay-0.1.0-windows-x64-20260101T000000Z'
             old = destination / stem
             old.mkdir()
-            (old / 'codex-relay.exe').write_bytes(b'old')
+            database = old / 'data/accounts/operations/operations.sqlite3'
+            database.parent.mkdir(parents=True)
+            database.write_bytes(b'active database')
+            unpacked = destination / 'CodexRelay-0.1.0-windows-x64-20260101T000000123456Z'
+            unpacked.mkdir()
             for suffix in ('.zip', '.zip.sha256', '.zip.validation.json'):
                 (destination / (stem + suffix)).write_bytes(b'old')
             preserved = ('CodexRelay-0.1.0-macos-arm64-20260101T000000Z.zip',
@@ -252,13 +257,16 @@ class PackageLayoutTests(unittest.TestCase):
             for name in preserved:
                 (destination / name).write_bytes(b'keep')
             self.run_package(root)
-            self.assertFalse(any(p.name.startswith(stem) for p in destination.iterdir()))
-            self.assertEqual(len(list(destination.iterdir())), len(preserved) + 2)
+            self.assertEqual(database.read_bytes(), b'active database')
+            self.assertTrue(unpacked.is_dir())
+            for suffix in ('.zip', '.zip.sha256', '.zip.validation.json'):
+                self.assertFalse((destination / (stem + suffix)).exists())
+            self.assertEqual(len(list(destination.iterdir())), len(preserved) + 3)
             for name in preserved:
                 self.assertEqual((destination / name).read_bytes(), b'keep')
 
     @unittest.skipUnless(os.name == 'nt', 'Windows extended-length paths')
-    def test_success_removes_old_package_with_long_cache_paths(self):
+    def test_cleanup_preserves_extracted_package_with_long_cache_paths(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.make_root(root)
@@ -273,7 +281,7 @@ class PackageLayoutTests(unittest.TestCase):
             extended.write_text('cached skill', encoding='utf-8')
             try:
                 self.run_package(root)
-                self.assertFalse(old.exists())
+                self.assertEqual(extended.read_text(encoding='utf-8'), 'cached skill')
                 self.assertEqual(len(list((root / 'dist').iterdir())), 2)
             finally:
                 # Keep a failing regression from leaving an undeletable fixture.

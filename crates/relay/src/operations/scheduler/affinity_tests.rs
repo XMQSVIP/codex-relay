@@ -639,6 +639,39 @@ async fn spillover_timer_is_armed_even_when_all_accounts_are_initially_full() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn native_switch_skips_affinity_wait_for_queued_and_new_direct_spillover() {
+    use crate::operations::NativeChange;
+    use std::collections::HashSet;
+
+    if !crate::native_cache::enabled() {
+        return;
+    }
+    let (_temp, ops, access) = setup();
+    let direct = Uuid::from_u128(20);
+    let mut provider = ops.configured_provider(direct).unwrap();
+    provider.execution = crate::provider::Execution::ApiKey;
+    ops.set_inference_route(direct, ops.settings_revision(), Some(provider))
+        .unwrap();
+    let first = ops.acquire_inference(&access, routed(1)).await.unwrap();
+    assert_ne!(first.account_id, Some(direct));
+    let (owner, client) = (ops.clone(), access.clone());
+    let waiting = tokio::spawn(async move { owner.acquire_inference(&client, routed(1)).await });
+    tokio::task::yield_now().await;
+    assert_eq!(ops.snapshot()["queued"], 1);
+
+    let before = tokio::time::Instant::now();
+    let _switch = ops
+        .pause_native(NativeChange::Force, HashSet::from([direct]).into())
+        .unwrap();
+    let spill = waiting.await.unwrap().unwrap();
+    assert_eq!(spill.account_id, Some(direct));
+    drop(spill);
+    let next = ops.acquire_inference(&access, routed(1)).await.unwrap();
+    assert_eq!(next.account_id, Some(direct));
+    assert_eq!(before.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
 async fn pausing_the_busy_home_ends_the_preference_immediately() {
     if !crate::native_cache::enabled() {
         return;

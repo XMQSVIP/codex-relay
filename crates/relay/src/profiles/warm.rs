@@ -18,6 +18,23 @@ pub(crate) fn digest(value: &impl serde::Serialize) -> Result<[u8; 32]> {
     Ok(hasher.finalize().into())
 }
 
+// Process startup identity. Per-request tools, instructions and ownership are
+// checked separately when matching a conversation, never by this key alone.
+pub(super) fn response_key(
+    installation: &crate::installation::Installation,
+    proxy: &crate::app_server_proxy::ProxyConfig,
+    images: bool,
+    model: &str,
+    oauth: bool,
+    location: Option<&crate::account_location::Location>,
+) -> Result<[u8; 32]> {
+    digest(&serde_json::json!({
+        "installation":installation,"proxy":proxy,"images":images,
+        "model":(!crate::native_cache::enabled()).then_some(model),
+        "oauth":oauth,"location":location
+    }))
+}
+
 pub(super) fn inference_config_digest(config: &serde_json::Value) -> Result<[u8; 32]> {
     let mut effective = config.clone();
     // All inference threads/tools choose a model explicitly. Changing the

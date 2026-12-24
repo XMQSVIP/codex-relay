@@ -21,6 +21,7 @@ pub(crate) mod reuse;
 mod routing_tests;
 mod search;
 mod service_tier;
+mod sse;
 pub(crate) use service_tier::{verify_audio, verify_model};
 mod storage;
 mod tool_catalog;
@@ -37,16 +38,13 @@ use crate::{
 use axum::{
     Json,
     extract::{Extension, Path, State},
-    response::{
-        IntoResponse, Response, Sse,
-        sse::{Event, KeepAlive},
-    },
+    response::{IntoResponse, Response},
 };
 pub(crate) use body::{JsonBody, decode_bounded as decode_body, read_body};
 pub use request::Request;
 pub(crate) use request::{standard_effort, valid_effort};
 use serde_json::{Value, json};
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 pub use storage::Store;
 /// Admission and native execution share effort precedence. Direct upstream
 /// payloads are not rewritten; their configuration history remains intact.
@@ -309,17 +307,7 @@ async fn respond(
         Err(e) => return crate::client_api::client_error(e),
     };
     let mut response = if stream {
-        let stream = futures_util::stream::unfold((rx, guard), |(mut rx, guard)| async move {
-            rx.recv().await.map(|v| {
-                let event = Event::default()
-                    .event(v["type"].as_str().unwrap_or("error"))
-                    .data(v.to_string());
-                (Ok::<_, Infallible>(event), (rx, guard))
-            })
-        });
-        Sse::new(stream)
-            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-            .into_response()
+        sse::response(rx, guard)
     } else {
         let mut terminal = None;
         while let Some(mut v) = rx.recv().await {
@@ -398,6 +386,29 @@ async fn start(
     result
 }
 
+fn failure_event(
+    terminal: Option<Value>,
+    error: &Error,
+    request_id: uuid::Uuid,
+    sequence: u64,
+) -> Value {
+    // Some clients display only the message from response.failed, without headers.
+    let message = if error.code.starts_with("UPSTREAM_") {
+        format!("{}（请求 ID {request_id}）", error.message)
+    } else {
+        error.message.clone()
+    };
+    if let Some(mut event) = terminal {
+        event["type"] = json!("response.failed");
+        event["response"]["status"] = json!("failed");
+        event["response"]["error"] =
+            json!({"code":crate::client_api::response_error_code(&error.code),"message":message});
+        event
+    } else {
+        json!({"type":"error","sequence_number":sequence,"code":error.code,"message":message,"param":null,"request_id":request_id})
+    }
+}
+
 async fn start_inner(
     state: Arc<AdminState>,
     access: ClientAccess,
@@ -467,6 +478,7 @@ async fn start_inner(
                 model: request.model.clone(),
                 original_model: context.original_model.clone(),
                 streaming: request.stream,
+                compaction: request.compact,
                 endpoint: context.endpoint.clone(),
                 client_transport: context.endpoint.as_ref().map(|_| {
                     if context.websocket {
@@ -515,6 +527,7 @@ async fn start_inner(
             .continuation_admission(&access, &request, &history, admission)
             .await?
     };
+    let access = lease.dispatched_access(access);
     let account = lease
         .account_id
         .ok_or_else(|| invalid("调度未选择实例。"))?;
@@ -546,6 +559,7 @@ async fn start_inner(
         return lease.complete(Err(e));
     }
     if let Some(control) = &request.control {
+        control.set_authorization(state.operations.clone(), access.clone());
         control.bind_account(account, &request.model);
     }
     if let Err(error) = state.operations.record_upstream_transport(
@@ -582,6 +596,8 @@ async fn start_inner(
         let _registration = registration;
         let execution_cancel = cancel.child_token();
         let (native_tx, mut native_rx) = mpsc::channel::<Value>(16);
+        let compact_sse = request.compact && request.stream && cache.is_none();
+        let mut compact_id = None;
         let pump = async {
             let mut terminal = None;
             let mut sequence = 0;
@@ -595,6 +611,10 @@ async fn start_inner(
                     access_error = Some(error);
                     execution_cancel.cancel();
                     break;
+                }
+                if compact_sse && compact_id.is_none() {
+                    compact_id = event["response"]["id"].as_str()
+                        .filter(|id| !id.is_empty() && id.len() <= 512).map(str::to_owned);
                 }
                 if matches!(
                     event["type"].as_str(),
@@ -711,38 +731,35 @@ async fn start_inner(
                     json!({"event":"native_tool_scope_rejected","requestId":context.id,"code":e.code,"message":e.message})
                 );
             }
-            if let Some(mut event) = terminal {
+            // Codex ignores a bare SSE error during remote compaction. Reuse
+            // the started response ID, or identify a pre-stream failure locally.
+            let terminal = terminal.or_else(|| compact_sse.then(|| json!({
+                "sequence_number":sequence, "request_id":context.id,
+                "response":{
+                    "id":compact_id.unwrap_or_else(|| format!("resp_{}", context.id.simple())),
+                    "object":"response", "created_at":crate::now_ms()/1000,
+                    "model":request.model, "output":[], "usage":null, "store":false
+                }
+            })));
+            let mut event = failure_event(terminal, &e, context.id, sequence);
+            if event["type"] == "response.failed" {
                 if access_denied || request.compact {
                     event["response"]["output"] = json!([]);
                 }
-                event["type"] = json!("response.failed");
-                event["response"]["status"] = json!("failed");
-                event["response"]["error"] = json!({"code":e.code,"message":e.message});
-                event
-            } else {
-                let mut event = json!({"type":"error","sequence_number":sequence,"code":e.code,"message":e.message,"param":null,"request_id":context.id});
+            } else if !request.stream && cache.is_none()
+                && let Some(seconds) = e.retry_after
+            {
                 // Only nonstream HTTP turns this internal field into a header.
-                if !request.stream && cache.is_none()
-                    && let Some(seconds) = e.retry_after
-                {
-                    event["retry_after"] = seconds.into();
-                }
-                event
+                event["retry_after"] = seconds.into();
             }
+            event
         } else {
             terminal.unwrap()
         };
         if output["type"] != "response.completed" {
             let (transport, status, body) = if cache.is_some() {
                 let mut body = output.clone();
-                if body["type"] == "error" && body["error"].is_null() {
-                    let wire_error = websocket::error_event(Error::new(
-                        body["code"].as_str().unwrap_or("UPSTREAM_REQUEST_FAILED"),
-                        body["message"].as_str().unwrap_or("原生请求失败。"),
-                    ));
-                    body["status"] = wire_error["status"].clone();
-                    body["error"] = wire_error["error"].clone();
-                }
+                websocket::normalize_error_event(&mut body);
                 if let Some(lane) = request.original["body"]["stream_id"].as_str() {
                     body["stream_id"] = json!(lane);
                 }

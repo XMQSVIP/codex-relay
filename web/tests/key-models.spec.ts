@@ -15,6 +15,13 @@ for (const width of [390, 1440]) {
     const models = dialog.getByLabel('允许的模型 ID（选填）');
     const save = dialog.getByRole('button', { name: '保存修改' });
     await edit.click();
+    const help = dialog.getByText('0 为不限，最高 256。超限排队，调低不影响已执行请求。');
+    await expect(help).toBeHidden();
+    await dialog.getByRole('button', { name: '调用方并发上限说明' }).click();
+    await expect(help).toBeInViewport({ ratio: 1 });
+    await page.keyboard.press('Escape');
+    await expect(help).toBeHidden();
+    await expect(dialog).toBeVisible();
     await expect(models).toHaveValue('old-a\nold-b');
     await models.fill('old-b，old-a,old-b');
     await expect(save).toBeDisabled();
@@ -40,7 +47,7 @@ for (const width of [390, 1440]) {
     });
     expect(state.writes.at(-1)?.body).not.toHaveProperty('secret');
     await expect(page.getByText(expected.join('、'), { exact: true })).toBeVisible();
-    await expect(page.locator('.key-table-secret code')).toHaveText(secret!);
+    await expect(page.locator('.key-table-secret code')).toHaveText(state.keys[0].prefix);
     await page.getByRole('button', { name: '使用密钥：开发客户端' }).click();
     await expect(page.getByLabel('模型 ID', { exact: true }).locator('option')).toHaveText(
       expected,

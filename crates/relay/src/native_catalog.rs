@@ -15,7 +15,43 @@ pub(crate) use refresh::Refreshes;
 
 pub(crate) struct ResponseCatalog {
     pub path: PathBuf,
-    pub models: std::collections::HashSet<String>,
+    pub models: std::collections::HashMap<String, ResponseDefaults>,
+}
+
+// Keep only the settings needed by the worker using this exact catalog. A
+// later catalog refresh must not change the defaults of a running thread.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResponseDefaults {
+    pub use_responses_lite: bool,
+    pub summary: Option<String>,
+}
+
+impl ResponseDefaults {
+    fn summary(value: &Value) -> Option<String> {
+        match value.as_str()? {
+            s @ ("auto" | "concise" | "detailed" | "none") => Some(s.to_owned()),
+            _ => None,
+        }
+    }
+
+    fn from_model(model: &Value) -> Self {
+        Self {
+            use_responses_lite: model["use_responses_lite"] == true,
+            // The native ReasoningSummary enum defaults to Auto only when the
+            // catalog omits this field. An unknown value cannot be restored.
+            summary: match model.get("default_reasoning_summary") {
+                Some(value) => Self::summary(value),
+                None => Some("auto".into()),
+            },
+        }
+    }
+
+    pub fn with_config(mut self, config: &Value) -> Self {
+        if !config["model_reasoning_summary"].is_null() {
+            self.summary = Self::summary(&config["model_reasoning_summary"]);
+        }
+        self
+    }
 }
 
 /// 为中转进程派生工具策略，不改写原生缓存、账号配置或模型能力参数。
@@ -160,13 +196,18 @@ pub(crate) async fn response_snapshot(
     };
     client_tools_only(&mut catalog)?;
     // 未知模型会触发原生的 fallback metadata；不能让 fallback 恢复宿主工具。
-    let models: std::collections::HashSet<String> = catalog["models"]
+    let models: std::collections::HashMap<_, _> = catalog["models"]
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|m| m["slug"].as_str().map(str::to_owned))
+        .filter_map(|m| {
+            Some((
+                m["slug"].as_str()?.to_owned(),
+                ResponseDefaults::from_model(m),
+            ))
+        })
         .collect();
-    if !models.contains(model) {
+    if !models.contains_key(model) {
         return Err(crate::error::Error::new(
             "NATIVE_TOOL_POLICY",
             "请求模型不在原生模型目录中，无法保证客户端工具隔离。请刷新模型目录。",
@@ -265,6 +306,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn response_defaults_follow_the_worker_catalog_and_explicit_config() {
+        let model = ResponseDefaults::from_model(&json!({
+            "use_responses_lite":true, "default_reasoning_summary":"none"
+        }));
+        assert!(model.use_responses_lite);
+        for (config, expected) in [
+            (json!({}), Some("none")),
+            (json!({"model_reasoning_summary":null}), Some("none")),
+            (
+                json!({"model_reasoning_summary":"concise"}),
+                Some("concise"),
+            ),
+            (json!({"model_reasoning_summary":"auto"}), Some("auto")),
+            (json!({"model_reasoning_summary":"future-unknown"}), None),
+        ] {
+            let effective = model.clone().with_config(&config);
+            assert_eq!(effective.summary.as_deref(), expected);
+            assert!(effective.use_responses_lite);
+        }
+        let legacy = ResponseDefaults::from_model(&json!({}));
+        assert_eq!(legacy.summary.as_deref(), Some("auto"));
+        assert!(!legacy.use_responses_lite);
+        let unknown = ResponseDefaults::from_model(&json!({
+            "use_responses_lite":"true", "default_reasoning_summary":"future-unknown"
+        }));
+        assert!(!unknown.use_responses_lite);
+        assert_eq!(unknown.summary, None);
+    }
+
+    #[test]
     fn client_catalog_removes_host_tool_selectors_without_changing_model_capabilities() {
         let original = json!({"models":[{"slug":"gpt-6.1-sol","tool_mode":"code_mode_only",
             "multi_agent_version":"v2","apply_patch_tool_type":"freeform",
@@ -355,6 +426,7 @@ mod tests {
         cache["fetched_at"] = json!(chrono::Utc::now().to_rfc3339());
         cache["models"].as_array_mut().unwrap().push(json!({
             "slug":"second-model","tool_mode":"code_mode_only",
+            "use_responses_lite":true,"default_reasoning_summary":"none",
             "multi_agent_version":"v2","experimental_supported_tools":["shell"]
         }));
         let bytes = serde_json::to_vec(&cache).unwrap();
@@ -370,9 +442,13 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(snapshot.models.contains("test-model"));
-        assert!(snapshot.models.contains("second-model"));
-        assert!(!snapshot.models.contains("unknown-model"));
+        assert!(!snapshot.models["test-model"].use_responses_lite);
+        assert!(snapshot.models["second-model"].use_responses_lite);
+        assert_eq!(
+            snapshot.models["second-model"].summary.as_deref(),
+            Some("none")
+        );
+        assert!(!snapshot.models.contains_key("unknown-model"));
         let saved: Value =
             serde_json::from_slice(&tokio::fs::read(snapshot.path).await.unwrap()).unwrap();
         for model in saved["models"].as_array().unwrap() {

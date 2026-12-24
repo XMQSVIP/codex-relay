@@ -5,28 +5,116 @@ use crate::{
     error::{Error, Result},
     provider::Provider,
 };
+use std::{collections::HashSet, sync::Arc};
 use uuid::Uuid;
 
-impl Operations {
-    /// Keep admission and the short filesystem publication in one boundary.
-    /// Never start processes or await inside apply; downloads and probes run before it.
-    pub(crate) fn with_idle_native_change<T>(
-        &self,
-        apply: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
-        let inner = self.inner.lock().unwrap();
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeChange {
+    Force,
+    WhenIdle,
+}
+
+impl Inner {
+    pub(super) fn native_paused(&self, id: Uuid) -> bool {
+        self.direct_during_switch
+            .as_ref()
+            .is_some_and(|direct| !direct.contains(&id))
+    }
+
+    fn has_native_leases(&self, direct: &HashSet<Uuid>) -> bool {
+        self.active
+            .values()
+            .any(|a| a.account.is_some_and(|id| !direct.contains(&id)))
+    }
+
+    fn check_native_change(&self, policy: NativeChange, direct: &HashSet<Uuid>) -> Result<()> {
+        if self.draining {
+            return Err(Error::new(
+                "SERVICE_DRAINING",
+                "服务正在退出，不能切换原生版本。",
+            ));
+        }
+        if self.direct_during_switch.is_some()
+            || (policy == NativeChange::WhenIdle && self.has_native_leases(direct))
+        {
+            return Err(Error::new("BUSY", "仍有请求、账户维护或版本切换在进行。"));
+        }
+        Ok(())
+    }
+}
+
+/// Admission is paused across async cleanup, without holding the scheduling mutex.
+pub(crate) struct NativeSwitch<'a> {
+    operations: &'a Operations,
+    direct: Arc<HashSet<Uuid>>,
+}
+
+impl Drop for NativeSwitch<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.operations.inner.lock().unwrap();
+        inner.direct_during_switch = None;
+        inner.changed.notify_waiters();
+    }
+}
+
+impl NativeSwitch<'_> {
+    pub(crate) async fn wait_for_cleanup(&self) {
+        loop {
+            let idle = self.operations.idle.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            if !self
+                .operations
+                .inner
+                .lock()
+                .unwrap()
+                .has_native_leases(&self.direct)
+            {
+                return;
+            }
+            idle.await;
+        }
+    }
+
+    pub(crate) fn publish<T>(&self, apply: impl FnOnce() -> Result<T>) -> Result<T> {
+        let inner = self.operations.inner.lock().unwrap();
         if inner.draining {
             return Err(Error::new(
                 "SERVICE_DRAINING",
                 "服务正在退出，不能切换原生版本。",
             ));
         }
-        if !inner.active.is_empty() {
-            return Err(Error::new(
-                "BUSY",
-                "仍有请求或账户维护在进行，请完成后再启用或删除版本。",
-            ));
+        if inner.has_native_leases(&self.direct) {
+            return Err(Error::new("BUSY", "原生请求尚未清理完成，未切换版本。"));
         }
+        apply()
+    }
+}
+
+impl Operations {
+    pub(crate) fn pause_native(
+        &self,
+        policy: NativeChange,
+        direct: Arc<HashSet<Uuid>>,
+    ) -> Result<NativeSwitch<'_>> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.check_native_change(policy, &direct)?;
+        inner.direct_during_switch = Some(direct.clone());
+        // A soft-affinity waiter may now use an available direct route immediately.
+        inner.changed.notify_waiters();
+        Ok(NativeSwitch {
+            operations: self,
+            direct,
+        })
+    }
+
+    pub(crate) fn with_idle_native_change<T>(
+        &self,
+        direct: &HashSet<Uuid>,
+        apply: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let inner = self.inner.lock().unwrap();
+        inner.check_native_change(NativeChange::WhenIdle, direct)?;
         apply()
     }
 
@@ -176,24 +264,77 @@ impl Operations {
 mod tests {
     use super::*;
 
-    #[test]
-    fn native_changes_do_not_publish_while_an_account_has_a_lease() {
+    #[tokio::test]
+    async fn switch_pauses_native_admission_and_wakes_the_queue_on_release() {
+        use futures_util::FutureExt;
         let directory = tempfile::tempdir().unwrap();
         let ops = Operations::open(directory.path()).unwrap();
         let id = Uuid::new_v4();
-        ops.register_accounts(&[(id, "native change".into())])
+        let api = Uuid::new_v4();
+        ops.register_accounts(&[(id, "native".into()), (api, "direct".into())])
             .unwrap();
+        let direct = Arc::new(HashSet::from([api]));
         let lease = ops
-            .begin(Some(id), None, "management", "test", false)
+            .begin(Some(id), None, "management", "quota_refresh", false)
             .unwrap();
         assert_eq!(
-            ops.with_idle_native_change(|| -> Result<()> { panic!("must not publish while busy") })
-                .unwrap_err()
+            ops.pause_native(NativeChange::WhenIdle, direct.clone())
+                .err()
+                .unwrap()
                 .code,
             "BUSY"
         );
+        assert!(ops.with_idle_native_change(&direct, || Ok(())).is_err());
+        let switch = ops
+            .pause_native(NativeChange::Force, direct.clone())
+            .unwrap();
+        assert!(switch.wait_for_cleanup().now_or_never().is_none());
+        assert_eq!(switch.publish(|| Ok(())).unwrap_err().code, "BUSY");
+        assert_eq!(
+            ops.begin(Some(id), None, "management", "subscription_refresh", false)
+                .err()
+                .unwrap()
+                .code,
+            "BUSY"
+        );
+        assert!(
+            ops.begin_account_maintenance(id, "management", "auto_start")
+                .is_err()
+        );
+        let queued = ops.acquire(Some(id), None, "inference", "test");
+        tokio::pin!(queued);
+        assert!(queued.as_mut().now_or_never().is_none());
+        let api_lease = ops
+            .begin(Some(api), None, "inference", "test", true)
+            .unwrap();
         drop(lease);
-        ops.with_idle_native_change(|| Ok(())).unwrap();
+        assert!(switch.wait_for_cleanup().now_or_never().is_some());
+        assert!(queued.as_mut().now_or_never().is_none());
+        drop(switch);
+        tokio::time::timeout(std::time::Duration::from_secs(1), queued)
+            .await
+            .unwrap()
+            .unwrap()
+            .complete(Ok(()))
+            .unwrap();
+        ops.with_idle_native_change(&direct, || Ok(())).unwrap();
+        let switch = ops
+            .pause_native(NativeChange::WhenIdle, direct.clone())
+            .unwrap();
+        switch.publish(|| Ok(())).unwrap();
+        drop(api_lease);
+        ops.start_shutdown().unwrap();
+        assert_eq!(
+            switch.publish(|| Ok(())).unwrap_err().code,
+            "SERVICE_DRAINING"
+        );
+        drop(switch);
+        for policy in [NativeChange::Force, NativeChange::WhenIdle] {
+            assert_eq!(
+                ops.pause_native(policy, direct.clone()).err().unwrap().code,
+                "SERVICE_DRAINING"
+            );
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@ import {
   accountBackupSchema,
   nativeCapabilitiesSchema,
   installationSchema,
+  managedCodexSchema,
   installationErrorSchema,
   installationCheckedAtSchema,
 } from '../contracts/admin';
@@ -71,6 +72,12 @@ test('console mocks obey the same account, quota and statistics contracts as Rus
   page,
 }) => {
   const state = await mockConsole(page);
+  state.data.managedCodex.versions.push({
+    version: '0.170.0',
+    installedAt: 1,
+    inUse: false,
+    needsRepair: true,
+  });
   const record = state.records[0];
   state.records.push(
     {
@@ -102,6 +109,11 @@ test('console mocks obey the same account, quota and statistics contracts as Rus
   expect(installationSchema.parse(responses[0].installation).nativeClientInfo?.version).toBe(
     '26.1209.22210',
   );
+  expect(managedCodexSchema.parse(responses[0].managedCodex)).toMatchObject({
+    platform: 'windows',
+    autoUpgrade: false,
+    versions: [{ version: '0.170.0', needsRepair: true }],
+  });
   expect(installationErrorSchema.parse(responses[0].installationError)).toBeNull();
   expect(installationCheckedAtSchema.parse(responses[0].installationCheckedAt)).toBeGreaterThan(0);
   expect(nativeAffinitySettingsSchema.parse(responses[0].operations)).toEqual({

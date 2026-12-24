@@ -60,7 +60,7 @@ pub(super) async fn prepare_turn(
         .or_else(|| {
             reuse
                 .as_ref()
-                .and_then(|reuse| reuse.default_summary.clone())
+                .and_then(|reuse| reuse.defaults.summary.clone())
         });
     let mut default_service_tier = previous
         .as_ref()
@@ -121,7 +121,10 @@ pub(super) async fn prepare_turn(
         }
         thread
     } else {
-        request.apply_thread(&mut params);
+        let lite = reuse
+            .as_ref()
+            .is_some_and(|r| r.defaults.use_responses_lite);
+        request.apply_thread_for_model(&mut params, lite);
         if tracker.is_some() {
             params["config"]["thread_unload_delay_secs"] = json!(0);
         }
