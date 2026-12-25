@@ -1,0 +1,37 @@
+diff --git a/crates/relay/src/admin/server.rs b/crates/relay/src/admin/server.rs
+--- a/crates/relay/src/admin/server.rs
++++ b/crates/relay/src/admin/server.rs
+@@ -46,6 +46,7 @@ pub async fn serve_with_network(
+     super::quota::start(&state);
+     super::model_trace::maintain(&state);
+     super::native_runtime::maintain(&state);
++    state.start_official_ua(".cache/official-transport-ua.json".into()).await;
+     state.tasks.spawn(
+         state
+             .operations
+diff --git a/crates/relay/src/profiles/oauth.rs b/crates/relay/src/profiles/oauth.rs
+--- a/crates/relay/src/profiles/oauth.rs
++++ b/crates/relay/src/profiles/oauth.rs
+@@ -1,3 +1,4 @@
+ //! Durable credential binding, desktop reuse and authenticated provider lookup.
++pub(super) mod official;
+ use super::Profiles;
+ use crate::oauth::{self, Identity};
+diff --git a/crates/relay/src/profiles/direct.rs b/crates/relay/src/profiles/direct.rs
+--- a/crates/relay/src/profiles/direct.rs
++++ b/crates/relay/src/profiles/direct.rs
+@@ -3,3 +3,4 @@
+ use super::{Profiles, warm};
++use super::oauth::official;
+ use crate::{backend::Backend, error::Error, installation};
+ use serde_json::{Value, json};
+@@ -37,6 +38,9 @@ impl Profiles {
+             ));
+         }
+         if !request.compact {
++            if official::selected(self, job, request, history).await {
++                return official::execute(self, job, ops, request, history, outgoing, cancel).await;
++            }
+             return self
+                 .shared_response(job, ops, request, history, outgoing, cancel, context)
+                 .await;

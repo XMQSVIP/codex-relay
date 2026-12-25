@@ -567,7 +567,7 @@ mod tests {
         let (client, _peer) = tokio::io::duplex(1024);
         let (read, write) = tokio::io::split(client);
         let rpc = crate::rpc::Rpc::from_io(read, write);
-        let (_events, receiver) = tokio::sync::broadcast::channel(8);
+        let (_events, receiver) = crate::rpc::notifications::channel(8);
         *entry.waiting.lock().unwrap() = Some(Waiting::new(
             crate::responses::continuation::TurnGuard::new(
                 rpc.clone(),
@@ -618,7 +618,7 @@ mod tests {
         let (client, _peer) = tokio::io::duplex(1024);
         let (read, write) = tokio::io::split(client);
         let rpc = crate::rpc::Rpc::from_io(read, write);
-        let (_events, receiver) = tokio::sync::broadcast::channel(8);
+        let (_events, receiver) = crate::rpc::notifications::channel(8);
         *entry.waiting.lock().unwrap() = Some(Waiting::new(
             crate::responses::continuation::TurnGuard::new(
                 rpc.clone(),
@@ -761,7 +761,7 @@ mod tests {
         let (client, _peer) = tokio::io::duplex(1024);
         let (read, write) = tokio::io::split(client);
         let rpc = crate::rpc::Rpc::from_io(read, write);
-        let (events, receiver) = tokio::sync::broadcast::channel(16);
+        let (events, receiver) = crate::rpc::notifications::channel(16);
         *entry.waiting.lock().unwrap() = Some(Waiting::new(
             crate::responses::continuation::TurnGuard::new(
                 rpc.clone(),
@@ -801,7 +801,7 @@ mod tests {
             let (client, _peer) = tokio::io::duplex(1024);
             let (read, write) = tokio::io::split(client);
             let rpc = crate::rpc::Rpc::from_io(read, write);
-            let (events, receiver) = tokio::sync::broadcast::channel(2);
+            let (events, receiver) = crate::rpc::notifications::channel(2);
             *entry.waiting.lock().unwrap() = Some(Waiting::new(
                 crate::responses::continuation::TurnGuard::new(
                     rpc.clone(),

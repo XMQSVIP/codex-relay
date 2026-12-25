@@ -78,7 +78,7 @@ async fn queued_terminal_cleanup_requires_the_exact_thread_and_turn() {
         let (client, peer) = tokio::io::duplex(4096);
         let (read, write) = tokio::io::split(client);
         let rpc = Rpc::from_io(read, write);
-        let (tx, mut events) = broadcast::channel(8);
+        let (tx, mut events) = notifications::channel(8);
         for (thread, turn) in [("other", "turn"), ("thread", "old")] {
             tx.send(json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}})).unwrap();
         }
@@ -100,7 +100,7 @@ async fn lagged_notifications_do_not_skip_interrupt_or_terminal_confirmation() {
     let (client, peer) = tokio::io::duplex(4096);
     let (read, write) = tokio::io::split(client);
     let rpc = Rpc::from_io(read, write);
-    let (tx, mut events) = broadcast::channel(2);
+    let (tx, mut events) = notifications::channel(2);
     for _ in 0..4 {
         tx.send(json!({"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"turn","delta":"late"}})).unwrap();
     }
@@ -142,7 +142,7 @@ async fn waiting_cleanup_preserves_consumed_and_queued_completion_evidence() {
         let (client, peer) = tokio::io::duplex(4096);
         let (read, write) = tokio::io::split(client);
         let rpc = Rpc::from_io(read, write);
-        let (tx, events) = broadcast::channel(8);
+        let (tx, events) = notifications::channel(8);
         let terminal = |thread: &str, turn: &str| json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}});
         if case == "invalid_then_terminal" {
             tx.send(json!({"method":"rawResponse/completed","params":{"threadId":"thread","turnId":"turn"}})).unwrap();
@@ -209,7 +209,7 @@ async fn cancelled_cleanup_attempt_keeps_its_original_notification_receiver() {
     let (client, peer) = tokio::io::duplex(4096);
     let (read, write) = tokio::io::split(client);
     let rpc = Rpc::from_io(read, write);
-    let (tx, events) = broadcast::channel(8);
+    let (tx, events) = notifications::channel(8);
     let mut guard = TurnGuard::new(rpc.clone(), "thread".into(), "turn".into(), events, None);
     let (seen, interrupted) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
@@ -252,7 +252,7 @@ async fn model_deltas_while_waiting_invalidate_continuation_without_losing_clean
         let (client, _peer) = tokio::io::duplex(4096);
         let (read, write) = tokio::io::split(client);
         let rpc = Rpc::from_io(read, write);
-        let (tx, events) = broadcast::channel(8);
+        let (tx, events) = notifications::channel(8);
         let mut waiting = Waiting::new(TurnGuard::new(
             rpc.clone(),
             "thread".into(),

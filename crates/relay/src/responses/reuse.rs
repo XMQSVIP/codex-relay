@@ -282,12 +282,10 @@ impl Session {
                         || requested_tier(request).is_some()
                         || self.default_service_tier.is_some()));
         }
+        // A relay fallback does not count as an explicit model-switch override.
+        let explicit_effort = !request.effort_defaulted && request.reasoning["effort"].is_string();
         self.thread_settings == thread_settings
-            // Model defaults may differ. An explicit effort allows a safe turn
-            // override; otherwise a new thread resolves the target's defaults.
-            && (!self.model_changed(request) || request.reasoning["effort"].is_string())
-            // Missing effort means configured defaults, not a previous turn's
-            // override. If native did not report that default, rebuild safely.
+            && (!self.model_changed(request) || explicit_effort)
             && self.can_restore_defaults(request)
     }
 

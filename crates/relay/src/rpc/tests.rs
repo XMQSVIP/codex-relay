@@ -294,7 +294,7 @@ async fn later_tool_replies_recheck_lifetime_after_waiting_for_capacity() {
                 json!({"method":"thread/compacted","params":{"threadId":"thread","turnId":"turn"}}),
             ),
             "lagged" => {
-                for _ in 0..513 {
+                for _ in 0..=notifications::MAX_EVENTS {
                     rpc.receive(
                         &json!({"method":"thread/status/changed","params":{"threadId":"thread"}})
                             .to_string(),
@@ -1119,4 +1119,159 @@ async fn start_capacity_only_bounds_new_threads_and_releases_on_drop_timeout_and
     assert_eq!(disconnected.await.err().unwrap().code, "RPC_CLOSED");
     assert!(frames.try_recv().is_err());
     assert!(rpc.inner.pending.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_response_drains_in_order_and_next_turn_survives_previous_overflow() {
+    let (rpc, mut frames) = test_rpc();
+    let provider = crate::provider::Provider {
+        execution: Default::default(),
+        id: "p".into(),
+        model: "m".into(),
+        base_url: "http://127.0.0.1/v1".into(),
+        auth: "api-key".into(),
+        forward_headers: vec![],
+        required_headers: vec![],
+        mcp_servers: vec![],
+    };
+
+    let mut sibling = rpc.subscribe_thread("sibling");
+    for (turn, count) in [("overloaded", 9000), ("next", 2048)] {
+        let (tx, mut rx) = mpsc::channel(1);
+        let active = rpc.clone();
+        let provider = provider.clone();
+        let work = tokio::spawn(async move {
+            let dir = tempfile::tempdir().unwrap();
+            let request = crate::responses::Request::parse(
+                json!({"model":"m","input":"continue","stream":true}),
+            )
+            .unwrap();
+            crate::responses::run(
+                &active,
+                &provider,
+                dir.path(),
+                &request,
+                &request.input,
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+        });
+        let downstream = async {
+            for (method, result) in [
+                (
+                    "thread/start",
+                    json!({"thread":{"id":"t"},"model":"m","modelProvider":"p","sandbox":{"type":"readOnly"},"approvalPolicy":"untrusted"}),
+                ),
+                ("thread/inject_items", json!({})),
+                ("turn/start", json!({"turn":{"id":turn}})),
+            ] {
+                let frame = frames.recv().await.unwrap();
+                assert_eq!(frame["method"], method);
+                if method == "thread/inject_items" && turn == "next" {
+                    let echo = json!({"method":"rawResponseItem/completed","params":{"threadId":"t","turnId":"auto-compact-0","item":{"type":"message"}}}).to_string();
+                    for _ in 0..9000 {
+                        rpc.receive(&echo).unwrap();
+                    }
+                }
+                rpc.receive(&json!({"id":frame["id"],"result":result}).to_string())
+                    .unwrap();
+            }
+            assert_eq!(rx.recv().await.unwrap()["type"], "response.created");
+            // Leave the one-slot output queue full while the RPC reader runs.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(rx.len(), 1);
+            let mut expected = String::new();
+            for n in 0..count {
+                let delta = format!("{n}界");
+                expected.push_str(&delta);
+                rpc.receive(&json!({"method":"item/agentMessage/delta","params":{"threadId":"t","turnId":turn,"itemId":"msg","delta":delta}}).to_string()).unwrap();
+            }
+            rpc.receive(&json!({"method":"thread/status/changed","params":{"threadId":"sibling","turnId":turn}}).to_string()).unwrap();
+            assert_eq!(sibling.recv().await.unwrap()["params"]["turnId"], turn);
+            for event in [
+                json!({"method":"rawResponseItem/completed","params":{"threadId":"t","turnId":turn,"item":{"type":"message","id":"msg","role":"assistant","content":[{"type":"output_text","text":expected}]}}}),
+                json!({"method":"rawResponse/completed","params":{"threadId":"t","turnId":turn,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12}}}),
+                json!({"method":"turn/completed","params":{"threadId":"t","turn":{"id":turn,"status":"completed"}}}),
+            ] {
+                rpc.receive(&event.to_string()).unwrap();
+            }
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            let mut text = String::new();
+            let mut terminal = None;
+            let mut sequence = 1;
+            while let Some(event) = rx.recv().await {
+                assert!(terminal.is_none());
+                assert_eq!(event["sequence_number"], sequence);
+                sequence += 1;
+                match event["type"].as_str().unwrap() {
+                    "response.output_text.delta" => text.push_str(event["delta"].as_str().unwrap()),
+                    "response.completed" | "response.failed" => terminal = Some(event),
+                    _ => {}
+                }
+            }
+            let terminal = terminal.expect("missing terminal");
+            if turn == "next" {
+                assert_eq!(text, expected);
+                assert_eq!(terminal["type"], "response.completed");
+                assert_eq!(
+                    terminal["response"]["output"][0]["content"][0]["text"],
+                    expected
+                );
+            } else {
+                assert_eq!(terminal["type"], "response.failed");
+                assert_eq!(terminal["response"]["error"]["code"], "STREAM_BACKPRESSURE");
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), downstream)
+            .await
+            .unwrap();
+        let summary = work.await.unwrap().unwrap();
+        assert!(summary.cleanup_confirmed);
+        if turn == "next" {
+            assert_eq!(summary.outcome, "completed");
+            assert_eq!(summary.delta_count, count);
+            assert_eq!(summary.usage.unwrap().total_tokens, 12);
+        } else {
+            assert_eq!(summary.outcome, "failed");
+            assert_eq!(summary.error_code.as_deref(), Some("STREAM_BACKPRESSURE"));
+        }
+        assert!(
+            frames.try_recv().is_err(),
+            "no duplicate submission or interrupt"
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_session_buffers_bursts_and_only_filters_synthetic_input_echoes() {
+    let (rpc, mut frames) = test_rpc();
+    let mut session = rpc.subscribe_session();
+    let echo = json!({"method":"rawResponseItem/completed","params":{"threadId":"t","turnId":"auto-compact-1"}});
+    rpc.receive(&echo.to_string()).unwrap();
+    assert_eq!(
+        session.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    );
+    let mut callback = echo.clone();
+    callback["id"] = json!(5);
+    rpc.receive(&callback.to_string()).unwrap();
+    assert_eq!(frames.recv().await.unwrap()["id"], 5);
+    assert_eq!(
+        session.recv().await.unwrap()["method"],
+        "bridge/callbackRejected"
+    );
+    let mut real = echo;
+    real["params"]["turnId"] = json!("generated");
+    rpc.receive(&real.to_string()).unwrap();
+    for index in 0..1024 {
+        rpc.receive(&json!({"method":"item/agentMessage/delta","params":{"threadId":"t","turnId":"generated","delta":index.to_string()}}).to_string()).unwrap();
+    }
+    assert_eq!(session.recv().await.unwrap(), real);
+    for index in 0..1024 {
+        assert_eq!(
+            session.recv().await.unwrap()["params"]["delta"],
+            index.to_string()
+        );
+    }
 }

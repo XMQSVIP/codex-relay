@@ -16,7 +16,7 @@ pub(super) struct Disk {
 fn sql(_: rusqlite::Error) -> Error {
     Error::new("RESPONSE_STORAGE", "账户绑定数据库读写失败。")
 }
-fn mismatch() -> Error {
+pub(super) fn mismatch() -> Error {
     Error::new(
         "RESPONSE_CHAIN_MISMATCH",
         "历史混合了不同账户或路由的响应；请重新开始会话。",
@@ -85,14 +85,47 @@ impl Disk {
         access: &ClientAccess,
         keys: &[String],
         binding: &Binding,
+        replay: Option<&super::super::replay::Replay>,
     ) -> Result<()> {
         let owner = access.key_id.to_string();
         let group = access.group_id.to_string();
         let account = binding.account.to_string();
         let serialized = serde_json::to_string(binding)?;
         let digests = serde_json::to_string(keys)?;
-        self.ops.with_response_access(access, &binding.model, |tx| {
+        // Validate the original scopes as well as the dispatched scope. Cross-
+        // group fallback must not leave a second, conflicting history behind.
+        let prior = replay
+            .map(|r| -> Result<_> {
+                Ok((
+                    serde_json::to_string(&r.original)?,
+                    serde_json::to_string(&r.keys)?,
+                ))
+            })
+            .transpose()?;
+        let authorized = replay.map_or(access, |r| &r.access);
+        self.ops.with_response_access(authorized, &binding.model, |tx| {
             let now = crate::now_ms() as i64;
+            if let Some((original, inputs)) = prior && original != serialized {
+                for scope in authorized.scopes().filter(|s| s.allows_here(&binding.model)) {
+                    let source = scope.group_id.to_string();
+                    let mut read = tx.prepare_cached(LOOKUP).map_err(sql)?;
+                    let mut rows = read.query(params![owner,source,binding.model,inputs,now]).map_err(sql)?;
+                    while let Some(row) = rows.next().map_err(sql)? {
+                        let found: String = row.get(0).map_err(sql)?;
+                        if found != original && found != serialized { return Err(mismatch()); }
+                    }
+                    // References must still resolve to the old route. Never grant
+                    // ownership of a client-supplied item ID to a new account.
+                    tx.execute("INSERT OR IGNORE INTO response_affinities(owner,group_id,model,fingerprint,account,binding,expires)
+                        SELECT owner,group_id,model,'ref:'||substr(fingerprint,4),account,binding,expires
+                        FROM response_affinities WHERE owner=?1 AND group_id=?2 AND model=?3
+                        AND fingerprint IN (SELECT value FROM json_each(?4)) AND fingerprint GLOB 'id:*'
+                        AND expires>?5 AND binding=?6", params![owner,source,binding.model,inputs,now,original]).map_err(sql)?;
+                    tx.execute("DELETE FROM response_affinities WHERE owner=?1 AND group_id=?2 AND model=?3
+                        AND fingerprint IN (SELECT value FROM json_each(?4)) AND expires>?5 AND binding=?6",
+                        params![owner,source,binding.model,inputs,now,original]).map_err(sql)?;
+                }
+            }
             if !keys.is_empty() {
                 // A skipped upsert means a still-live encrypted digest belongs
                 // to a different route. Roll back the entire batch, including

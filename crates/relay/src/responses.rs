@@ -14,6 +14,8 @@ mod execute;
 mod tool_policy;
 pub use execute::run;
 pub(crate) use execute::run_profiled;
+mod replay;
+pub(crate) use replay::HistoryInput;
 mod request;
 pub(crate) use request::tool_output;
 pub(crate) mod reuse;
@@ -46,8 +48,20 @@ pub(crate) use request::{standard_effort, valid_effort};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 pub use storage::Store;
-/// Admission and native execution share effort precedence. Direct upstream
-/// payloads are not rewritten; their configuration history remains intact.
+
+pub(crate) const DEFAULT_EFFORT: &str = "low";
+
+pub(crate) fn none_effort_update(item: &Value) -> bool {
+    item["type"] == "configuration_update" && item["reasoning"]["effort"] == "none"
+}
+
+pub(crate) fn normalize_effort_updates(input: &mut [Value]) {
+    for item in input.iter_mut().filter(|item| none_effort_update(item)) {
+        item["reasoning"]["effort"] = json!(DEFAULT_EFFORT);
+    }
+}
+
+/// Resolve caller settings before deciding whether a direct payload needs a default.
 pub(crate) fn admission_reasoning_effort(
     store: &Store,
     access: &ClientAccess,
@@ -73,21 +87,42 @@ pub(crate) fn admission_reasoning_effort(
         .as_ref()
         .and_then(|previous| previous.last_configuration())
         .map_or(input, std::slice::from_ref);
-    request::effective_effort(&value["reasoning"], history, all_turns)
-        .as_str()
-        .map(str::to_owned)
+    let effort = request::effective_effort(&value["reasoning"], history, all_turns);
+    if effort.is_null() || effort == "none" {
+        Some(DEFAULT_EFFORT.into())
+    } else {
+        effort.as_str().map(str::to_owned)
+    }
 }
 pub(crate) fn route_account(
     store: &Store,
     ops: &crate::operations::Operations,
     access: &ClientAccess,
     value: &Value,
-    keys: &[String],
-) -> Result<Option<uuid::Uuid>> {
+    keys: Vec<String>,
+) -> Result<(Option<uuid::Uuid>, HistoryInput)> {
     if let Some(id) = value["previous_response_id"].as_str() {
-        return verify_binding(ops, store.binding(access, id)?);
+        let account = verify_binding(ops, store.binding(access, id)?)?;
+        return Ok((account, HistoryInput::new(keys, None)));
     }
-    history_account(store, ops, access, value, keys)
+    let binding = store.binding_for_keys(access, value["model"].as_str().unwrap_or(""), &keys)?;
+    let replay = if value["conversation"].is_null() && value["previous_response_id"].is_null() {
+        replay::paused_replay(
+            ops,
+            access,
+            binding.as_ref(),
+            value["input"].as_array().map_or(&[], Vec::as_slice),
+            &keys,
+        )?
+    } else {
+        None
+    };
+    let account = if replay.is_some() {
+        None
+    } else {
+        verify_binding(ops, binding)?
+    };
+    Ok((account, HistoryInput::new(keys, replay)))
 }
 
 pub(crate) fn history_account(
@@ -127,12 +162,12 @@ pub(crate) fn remember_upstream_output(
     account: uuid::Uuid,
     model: &str,
     provider: &Provider,
-    encrypted_keys: Vec<String>,
+    input: HistoryInput,
     response: &Value,
 ) -> Result<()> {
     store.remember_output(
         access,
-        encrypted_keys,
+        input,
         response,
         &storage::Binding {
             account,
@@ -442,10 +477,10 @@ async fn start_inner(
     let mut history = previous.map(|p| p.history).unwrap_or_default();
     // The combined history is passed explicitly throughout native execution.
     history.append(&mut request.input);
-    if let Some(inferred) =
-        state
-            .responses
-            .binding_for_history(&access, &request.model, &history)?
+    let keys = Store::routing_keys(&history);
+    if let Some(inferred) = state
+        .responses
+        .binding_for_keys(&access, &request.model, &keys)?
     {
         if binding.as_ref().is_some_and(|b| b != &inferred) {
             return Err(Error::new(
@@ -457,7 +492,24 @@ async fn start_inner(
     }
     request::resolve_local_ids(&mut history)?;
     request::validate_history(&history)?;
-    request.resolve_history(&history)?;
+    if request.compact_endpoint {
+        request.resolve_history(&history)?;
+    } else {
+        request.resolve_client_history(&mut history)?;
+    }
+    // Connection-local previous IDs are safe only when we have the complete
+    // transcript and the new turn will also run through native execution.
+    let replay = replay::paused_replay(
+        &state.operations,
+        &access,
+        binding.as_ref(),
+        &history,
+        &keys,
+    )?;
+    if replay.is_some() {
+        binding = None;
+    }
+    drop(keys);
     if request.compact {
         request.parameter_handling = vec![
             json!({"path":"*","action":"adapted","reason":"显式压缩使用原生账户认证发送一次 HTTP 请求。保留模型参数和工具定义，按密钥、分组、账户路由和模型隔离会话标识，不透传本地身份。"}),
@@ -497,7 +549,9 @@ async fn start_inner(
                     .subagent_kind
                     .clone()
                     .or_else(|| context.subagent_kind.clone()),
-                class: if features.iter().any(|f| {
+                class: if request.previous.is_some() && replay.is_some() {
+                    crate::operations::RequestClass::NativeSession
+                } else if features.iter().any(|f| {
                     matches!(
                         f,
                         crate::operations::Feature::ImageInput
@@ -569,9 +623,13 @@ async fn start_inner(
         return lease.complete(Err(error));
     }
     let id = lease.request_id().to_string();
-    if let Err(error) = state
-        .responses
-        .renew(&access, &request.model, &history, &current_binding)
+    // A replay does not renew the old route. Only an accepted response may
+    // republish the matching input fingerprints on the new account.
+    if replay.is_none()
+        && let Err(error) =
+            state
+                .responses
+                .renew(&access, &request.model, &history, &current_binding)
     {
         return lease.complete(Err(error));
     }
@@ -657,10 +715,12 @@ async fn start_inner(
                     history.extend(items);
                     limits
                 });
-                response_error = state
-                    .responses
-                    .remember_exchange(&access, &history, &event["response"], &current_binding)
-                    .err();
+                if replay.is_none() || completed || incomplete {
+                    let input = HistoryInput::new(Store::encrypted_history_keys(&history), replay);
+                    response_error = state.responses
+                        .remember_output(&access, input, &event["response"], &current_binding)
+                        .err();
+                }
                 if request.compact {
                     history = if request.tools.is_empty() {
                         vec![]
@@ -830,7 +890,7 @@ pub async fn delete(
 async fn send(tx: &mpsc::Sender<Value>, v: Value, cancel: &CancellationToken) -> Result<()> {
     tokio::select! {
         _ = cancel.cancelled() => Err(Error::new("REQUEST_CANCELLED", "请求已取消。")),
-        result = tokio::time::timeout(Duration::from_secs(5), tx.send(v)) => {
+        result = tokio::time::timeout(crate::streaming::CLIENT_WRITE_TIMEOUT, tx.send(v)) => {
             result
                 .map_err(|_| Error::new("STREAM_BACKPRESSURE", "客户端读取超时。"))?
                 .map_err(|_| Error::new("STREAM_CONSUMER_CLOSED", "客户端已断开。"))

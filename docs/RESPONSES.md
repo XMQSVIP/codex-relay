@@ -56,7 +56,7 @@ API Key 直连将上游 SSE 转给 WebSocket 客户端时，收到完成、未�
 
 如果上游 ID 不适合本地存储、已被其他模型或路由占用，或写入本地绑定失败，中转仍会交付当前有权访问的结果，保留已有绑定。未成功绑定的结果不能依赖响应 ID 续聊，建议发送完整历史并开始新链。当前密钥失效、路由未授权或加密历史归属冲突时，仍按权限及归属规则拒绝。
 
-完整普通文字历史中的消息 ID 不构成账户硬绑定，可以正常重新选路；原生账户仍使用已有软亲和优化。加密条目在当前 Key、分组及模型下没有有效绑定时，按新请求正常选路；上游接受后记录加密输入及输出的绑定。加密条目、工具条目和仅 ID 引用的已有有效绑定仍固定原账户，账户或路由冲突继续拒绝。完整历史回放不会恢复其他作用域的线程、连接或工具回调，请求发出后也不会自动切换账户重放。
+完整普通文字历史中的消息 ID 不构成账户硬绑定，可以正常重新选路；原生账户仍使用已有软亲和优化。加密条目在当前 Key、分组及模型下没有有效绑定时，按新请求正常选路；上游接受后记录加密输入及输出的绑定。原账户暂停时，完整历史可在提交前重新选路，详见[保存、容量与生命周期](#保存容量与生命周期)。上游响应 ID 和仅 ID 引用仍固定原账户，账户或路由冲突继续拒绝。完整历史回放不会恢复其他作用域的线程、连接或工具回调，请求发出后也不会自动切换账户重放。
 
 下游 WebSocket 支持分流排队和生成事件桥接，但不是完整的上游控制帧代理。API Key 路径的 `response.steer` / `response.interrupt` 尚未转发到上游；不能套用原生账户的在途中断保证。`generate=false` 需要 WS 优先模式和可用的上游 WebSocket，否则明确拒绝，不转成普通生成请求。
 
@@ -67,6 +67,8 @@ API Key 直连将上游 SSE 转给 WebSocket 客户端时，收到完成、未�
 以下参数映射、输入类型及工具适配限制仅适用于原生账户。
 
 支持 `model`、文本 `input`、`instructions`、`stream`、`store`、`previous_response_id`、`metadata`、函数及客户端操作 `tools`、`tool_choice=auto/none/required` 和指定工具、`reasoning.effort/summary`、`text.format=text/json_object/json_schema`、`text.verbosity`、`service_tier`。顶层 `instructions` 映射到 `developerInstructions`，`baseInstructions` 设为空。调用方固定提示在模型输入的初始 `developer` 上下文出现一次，历史 `system` 消息转为 `developer` 并保留其历史位置。原生仍会按策略加入权限、环境和工具上下文，详见兼容说明。
+
+`/v1/responses`（HTTP、SSE、WebSocket）在 `reasoning.effort` 省略或为 `null` 时，先读取可用历史中最后一条 `configuration_update` 的强度。若仍未指定，或指定值为 `none`，原生账户和 API Key 直连均使用 `low`。`reasoning.context: "all_turns"` 仍优先采用历史更新。其他强度、`reasoning.summary` 和 `tool_choice` 不受影响。此规则不适用于 `/v1/responses/compact`。
 
 SDK 调用 `responses.create(...)` 时可省略 `stream`，默认读取完整 JSON；需要流式响应时显式传 `stream=True`，或使用 `responses.stream(...)`。流式开关不改变 `reasoning.effort`；`high` 仍原样传给原生后端。请求记录中的“响应类型”保存实际采用的流式/非流式设置，原生 WebSocket 会话记为流式；没有该字段时显示“未知”。
 
@@ -113,6 +115,10 @@ Responses HTTP 和 WebSocket 共用 custom 适配：裸工具及 namespace 内�
 
 原生 HTTP SSE 收到上游或中转生成的响应 ID 后，连续 15 秒没有新事件时会发送同一 ID 的 `response.in_progress`，让客户端在长时间生成期间保持连接。进度事件和正文共用连续的序号，不重复发送工具定义或正文，不计入用量，也不延长原生请求总时限。响应开始前只发送 SSE 注释。WebSocket 和 API Key 直连的事件保持原样。
 
+原生 Responses 和 `/v1/native` 长会话各自按顺序缓冲事件。每个主接收器按需分配，最多积压 8,192 条，按 RPC 消息大小计算的缓冲预算为 32 MiB。为允许单条超大媒体及其完成通知，最近 8 条可超过字节预算。注入历史时产生的合成输入回显不占用队列。客户端恢复读取后按原顺序交付，单次等待下游队列或 WebSocket 写入的上限为 15 秒。
+
+如果积压超限，当前响应以 `STREAM_BACKPRESSURE` 失败，错误信息显示丢失的事件数。原生事件通道关闭则报告 `STREAM_EVENTS_LOST`。中转站不会自动重发已提交的轮次。新轮次使用独立的接收队列，其他线程的输出不受影响。
+
 本节仅描述原生账户的执行与资源回收；API Key 直连不使用这些原生进程和线程缓存。
 
 ```text
@@ -137,7 +143,7 @@ Responses HTTP 和 WebSocket 共用 custom 适配：裸工具及 namespace 内�
 
 推理条目的 `content` 缺失、`null` 和空数组也按同一种无明文内容的形式计算匹配摘要。官方客户端可能在回传时补上 `content: null`，不应因此重建线程；非空推理内容、摘要和加密内容仍严格比较。此规则只用于优化开启时的线程匹配，不修改响应或注入的历史。
 
-参数摘要按已确认的原生执行语义合并等价表示：`reasoning.effort/summary`、`text.verbosity` 的缺省与 `null` 等价；未提供 instructions 与空字符串等价；未提供 service_tier 与继承账户配置的 `auto` 等价。无显式会话标识时的账户亲和使用线程设置摘要，调整逐轮设置不改变亲和提示。省略之前显式设置的强度时，恢复 `thread/start` 报告的默认值；摘要优先恢复账户配置的 `model_reasoning_summary`。未配置时采用该进程启动目录中当前模型的 `default_reasoning_summary`，模型省略此字段时才按原生默认值 `auto` 处理。默认值无法确认则重建，避免继承旧请求的覆盖值。不递归删除工具或 Schema 内有意义的 `null`。
+参数摘要按已确认的原生执行语义合并等价表示：`reasoning.effort/summary`、`text.verbosity` 的缺省与 `null` 等价；未提供 instructions 与空字符串等价；未提供 service_tier 与继承账户配置的 `auto` 等价。无显式会话标识时的账户亲和使用线程设置摘要，调整逐轮设置不改变亲和提示。上一轮的顶层强度不会自动延续，无有效历史更新时使用 `low`。摘要优先恢复账户配置的 `model_reasoning_summary`。未配置时采用该进程启动目录中当前模型的 `default_reasoning_summary`，模型省略此字段时才按原生默认值 `auto` 处理。默认值无法确认则重建，避免继承旧请求的覆盖值。不递归删除工具或 Schema 内有意义的 `null`。
 
 工具等待期间允许修改推理强度、摘要和服务等级：通过官方 `features.step_model_switching` 启用 `turn/settings/update`，在新请求准入、领取及整批结果校验完成后更新，收到 `status: applied` 才回答任何回调。服务等级恢复到新建线程报告的默认值；未知默认值需要重建。该更新不改写未来轮次的线程默认值。模型、工具、历史、输出格式、verbosity 等仍严格匹配；更新被拒绝、目标消失或连接异常时清理该 turn，不自动重放。
 
@@ -219,7 +225,7 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 | `model`、`input`、`instructions` | 经鉴权、消息校验和转换交给原生后端；输入类型受本文限制 |
 | `reasoning.effort/summary`、`text.verbosity` | 原生配置/轮次参数，已覆盖参数映射测试 |
 | `persistent` 和新增的 `reasoning.effort` | 扩展值限 1–64 个 ASCII 字符，以字母或数字开头，其余可含字母、数字、点、下划线和连字符。原生线路在提交轮次或工具结果前检查当前后端 `model/list` 的 `supportedReasoningEfforts`。模型未声明时返回 `REASONING_EFFORT_UNAVAILABLE`。官方客户端也可发送已展开的持续任务上下文和 `disabled`，中转站保留这种输入，避免重复注入。API Key 直连保留原始参数。模型和账户的实际能力由上游决定 |
-| `reasoning.context: "all_turns"` | 推理强度采用完整历史中最后一条 `configuration_update.reasoning.effort`，没有更新则使用顶层 `effort`；请求记录与原生轮次参数采用相同解析规则。普通请求仍优先使用显式顶层 `effort` |
+| `reasoning.context: "all_turns"` | 推理强度采用完整历史中最后一条 `configuration_update.reasoning.effort`，没有更新则使用顶层 `effort`，二者均未指定时使用 `low`。请求记录与原生轮次参数采用相同解析规则。普通请求仍优先使用显式顶层 `effort` |
 | `text.format.type=text/json_schema` | 普通输出 / 原生 `outputSchema`；Schema 最终由上游校验 |
 | `text.format.type=json_object` | 适配层指令与 JSON 对象校验；不提供逐 token 正文，不伪造原生 JSON mode |
 | `service_tier` | 支持 auto/default/flex/fast/priority/ultrafast；default 使用标准速度、auto 继承原生配置。显式 ultrafast 在发送 turn 或回答工具回调前检查当前原生进程的模型目录；未声明时返回 SERVICE_TIER_UNAVAILABLE，不静默降速。目录声明不代替上游账户授权或实际计费等级 |
@@ -313,9 +319,13 @@ ChatGPT/OAuth 账户的普通 Responses 生成仍通过 app-server 执行；账�
 
 同一 WebSocket 连接内仍支持 previous_response_id 增量续聊。正文仅在该连接的内存缓存及原生执行线程中临时保留，连接缓存关闭后释放；断线重连或服务重启后应省略 previous_response_id 并完整回放。原生线程缓存的独立生命周期见上文。
 
-完整普通文字历史不因消息 ID 而强制绑定账户；原生账户使用软亲和维持选路，原账户不可用时可重新调度。仅 ID 引用、工具条目和加密条目继续使用其已有有效绑定，原生线程和工具回调仍须通过完整归属及上下文校验。
+完整普通文字历史不因消息 ID 而强制绑定账户；原生账户使用软亲和维持选路，原账户不可用时可重新调度。工具和加密条目默认沿用已有绑定，原生线程和工具回调仍须通过完整归属及上下文校验。
 
-SQLite 中的续聊绑定只保存条目指纹及 Key/分组/账户/提供方/模型绑定和有效期，不保存原始加密内容、输入消息或模型回复；请求原文调试另按上文开关控制。绑定采用 30 天滑动保留，只有通过鉴权和路由校验的有效续聊才续期；支持服务重启后为客户端完整回放的历史选择原账户。当前 Key、分组及模型下查不到有效绑定时（例如账户重新导入、绑定过期或历史来自其他调用作用域），完整历史按新请求正常调度，由上游判断是否接受其中的加密内容；成功或有效的不完整响应会为已接受的加密输入及输出建立当前作用域的绑定。持久化绑定不跨 Key、分组或模型使用；存活的原生线程、工具回调及连接内存历史可在同一 Key 改分组后继续使用，但必须通过当前账户及模型授权检查，也不会在请求发出后自动切换账户重放。已有有效绑定仍固定原账户；同一作用域的历史混合了不同账户或路由、或原路由配置已改变时返回 `RESPONSE_CHAIN_MISMATCH`。该回退需要客户端提交完整历史，不改变 `previous_response_id` 及工具回调的归属校验。
+**原账户暂停时自动切换**：如果当前 Key 仍有权使用原路由、路由身份未变，且本次请求包含可独立提交的历史，中转站在模型请求发出前按现有分组优先级、模型授权、能力和容量重新选择账户。原生 WebSocket 可以使用同一连接、同一 Key 缓存的完整历史，仍只选原生账户。新账户收到原样保留的加密推理和压缩内容，能否接受由上游判断。确认接受后才更新对应的加密输入绑定，并解除本次回传的完整工具条目对旧账户的限制。拒绝、取消或断流时不自动重发。
+
+工具调用须同时提供调用参数和对应结果。依赖上游的 `previous_response_id`、`item_reference`、尚未返回结果的工具、托管状态和无法确认完整性的历史不能这样切换。切换不会转移原生线程、工具回调或旧响应 ID 的归属。
+
+SQLite 中的续聊绑定只保存条目指纹及 Key/分组/账户/提供方/模型绑定和有效期，不保存原始加密内容、输入消息或模型回复；请求原文调试另按上文开关控制。绑定采用 30 天滑动保留，只有通过鉴权和路由校验的有效续聊才续期；支持服务重启后为客户端完整回放的历史选择原账户。当前 Key、分组及模型下查不到有效绑定时（例如账户重新导入、绑定过期或历史来自其他调用作用域），完整历史按新请求正常调度，由上游判断是否接受其中的加密内容；成功或有效的不完整响应会为已接受的加密输入及输出建立当前作用域的绑定。持久化绑定不跨 Key、分组或模型使用；存活的原生线程、工具回调及连接内存历史可在同一 Key 改分组后继续使用，但必须通过当前账户及模型授权检查，也不会在请求发出后自动切换账户重放。同一作用域的历史混合了不同账户或路由、或原路由配置已改变时返回 `RESPONSE_CHAIN_MISMATCH`。
 
 绑定元数据的逻辑预算默认 1 GiB，通过 `BRIDGE_RESPONSE_BINDING_BYTES` 设置（至少 1 MiB）。达到上限先清理过期绑定，仍不足时跳过本次响应绑定保存，保留已经完成的模型回复；已有绑定不被部分覆盖。依赖新响应 ID 的查询或续接可能不可用，客户端应保留完整历史。鉴权、账户或路由冲突及真实数据库读写错误仍会报错；搜索在发送前建立引用会话绑定的容量检查不变。该预算仅统计绑定元数据，不含 SQLite 空闲页、索引和 WAL。`/api/operations` 的 responseBindings 显示绑定数量及用量，bodiesStored 为 false。
 

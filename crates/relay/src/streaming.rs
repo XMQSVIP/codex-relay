@@ -3,6 +3,9 @@ use crate::error::{Error, Result};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+/// Maximum time without write progress, independent of native cleanup deadlines.
+pub(crate) const CLIENT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 #[cfg(feature = "guard-diagnostics")]
 mod guarded;
 #[cfg(feature = "guard-diagnostics")]

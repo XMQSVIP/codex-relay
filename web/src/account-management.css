@@ -286,9 +286,10 @@
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 5px;
+  gap: 0 4px;
 }
 .quota-summary-total strong {
+  color: var(--ink);
   font-size: 15px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
@@ -301,8 +302,9 @@
 .quota-summary-meta {
   display: flex;
   flex-wrap: wrap;
+  align-items: baseline;
   justify-content: space-between;
-  gap: 4px 8px;
+  gap: 2px 6px;
   line-height: 1.5;
 }
 .quota-rate {
@@ -967,7 +969,6 @@
 }
 .account-list-page .account-identity-meta,
 .account-list-page .account-action-hint,
-.account-list-page .quota-summary-meta,
 .account-list-page .quota-benefits {
   font-size: 13px;
   line-height: 1.5;
@@ -1000,6 +1001,7 @@
   gap: 4px;
 }
 .account-list-page .quota-summary-trigger {
+  align-content: center;
   gap: 3px;
   padding: 0;
 }

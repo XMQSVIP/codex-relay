@@ -46,7 +46,11 @@ fn model_switch_requires_explicit_effort_and_a_completed_owned_turn() {
         Some(2)
     );
     assert!(session.model_changed(&changed));
-    let defaults = Request::parse(json!({"model":"second","input":history})).unwrap();
+    let mut defaults = Request::parse(json!({"model":"second","input":history})).unwrap();
+    defaults
+        .resolve_client_history(&mut defaults.input.clone())
+        .unwrap();
+    assert_eq!(defaults.reasoning["effort"], "low");
     assert!(
         session
             .continuation(&owner, &defaults, &defaults.input)
@@ -125,6 +129,45 @@ fn model_switch_rechecks_the_source_of_thread_instructions_and_summary_defaults(
     assert!(plain_session.compatible_defaults(&next, lookup));
     next.model = "summarized".into();
     assert!(!plain_session.compatible_defaults(&next, lookup));
+}
+
+#[test]
+fn responses_effort_is_normalized_after_resolving_client_history() {
+    let owner = access();
+    let store = super::super::Store::default();
+    for (reasoning, update, expected) in [
+        (Value::Null, None, "low"),
+        (json!({"effort":null,"summary":"none"}), None, "low"),
+        (json!({"effort":"none","summary":"none"}), None, "low"),
+        (json!({"effort":"disabled"}), None, "disabled"),
+        (json!({"effort":"none"}), Some("high"), "low"),
+        (json!({}), Some("high"), "high"),
+        (
+            json!({"effort":"high","context":"all_turns"}),
+            Some("none"),
+            "low",
+        ),
+    ] {
+        let mut input = vec![json!({"role":"user","content":"none"})];
+        if let Some(effort) = update {
+            input.push(json!({"type":"configuration_update","reasoning":{"effort":effort}}));
+        }
+        let body = json!({"model":"m","input":input,"reasoning":reasoning});
+        assert_eq!(
+            super::super::admission_reasoning_effort(&store, &owner, &body).as_deref(),
+            Some(expected)
+        );
+        let mut request = Request::parse(body).unwrap();
+        let mut history = std::mem::take(&mut request.input);
+        request.resolve_client_history(&mut history).unwrap();
+        let mut params = json!({});
+        request
+            .with_history(&history)
+            .unwrap()
+            .apply_turn(&mut params);
+        assert_eq!(params["effort"], expected);
+        assert_eq!(params["summary"], reasoning["summary"]);
+    }
 }
 
 #[test]
@@ -643,7 +686,7 @@ async fn completed_native_turns_apply_overrides_and_defaults_without_restarting_
                     let expected = [
                         ("low", json!("priority")),
                         ("high", json!("default")),
-                        ("medium", Value::Null),
+                        ("low", Value::Null),
                         ("high", Value::Null),
                     ];
                     assert_eq!(frame["params"]["effort"], expected[turns].0);
@@ -707,8 +750,10 @@ async fn completed_native_turns_apply_overrides_and_defaults_without_restarting_
         if all_turns {
             body["reasoning"]["context"] = json!("all_turns");
         }
-        let parsed = Request::parse(body).unwrap();
-        let request = parsed.with_history(&parsed.input).unwrap();
+        let mut request = Request::parse(body).unwrap();
+        let mut input = std::mem::take(&mut request.input);
+        request.resolve_client_history(&mut input).unwrap();
+        request.input = input;
         let (tx, mut rx) = tokio::sync::mpsc::channel(128);
         let summary = tokio::time::timeout(
             std::time::Duration::from_secs(5),

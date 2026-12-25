@@ -8,6 +8,7 @@ use crate::{
     error::{Error, Result},
     inference::CancelOnDrop,
     operations::ClientAccess,
+    streaming::CLIENT_WRITE_TIMEOUT,
 };
 use axum::{
     extract::{Extension, State, ws::WebSocketUpgrade},
@@ -217,7 +218,7 @@ async fn emit(tx: &mpsc::Sender<Signal>, lane: &LaneId, mut event: Value) -> Res
         }
     });
     tokio::time::timeout(
-        Duration::from_secs(5),
+        CLIENT_WRITE_TIMEOUT,
         tx.send(Signal::Event(lane.clone(), event)),
     )
     .await
@@ -770,11 +771,11 @@ async fn session(
             }
         };
         if let Some(message) = outbound {
-            if !tokio::time::timeout(Duration::from_secs(5), socket.send(message))
-                .await
-                .is_ok_and(|r| r.is_ok())
-            {
-                break;
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                sent = tokio::time::timeout(CLIENT_WRITE_TIMEOUT, socket.send(message)) => {
+                    if !matches!(sent, Ok(Ok(()))) { break; }
+                }
             }
         }
     }

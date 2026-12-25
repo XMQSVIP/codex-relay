@@ -10,7 +10,7 @@ use crate::{
     operations::{ClientAccess, Feature},
     provider::Provider,
     rpc::Rpc,
-    streaming::StreamSummary,
+    streaming::{CLIENT_WRITE_TIMEOUT, StreamSummary},
 };
 use axum::{
     extract::{
@@ -151,7 +151,7 @@ pub async fn endpoint(
         })
 }
 async fn emit(tx: &mpsc::Sender<Value>, v: Value) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), tx.send(v))
+    tokio::time::timeout(CLIENT_WRITE_TIMEOUT, tx.send(v))
         .await
         .map_err(|_| Error::new("STREAM_BACKPRESSURE", "客户端读取超时。"))?
         .map_err(|_| Error::new("STREAM_CONSUMER_CLOSED", "客户端已断开。"))
@@ -259,14 +259,11 @@ async fn socket_session(
             if let Some(capture) = &mut *write_debug.lock().unwrap() {
                 capture.response_frame(&v);
             }
-            if !tokio::time::timeout(
-                Duration::from_secs(5),
-                sink.send(Message::Text(v.to_string().into())),
-            )
-            .await
-            .is_ok_and(|r| r.is_ok())
-            {
-                break;
+            tokio::select! {
+                _ = write_cancel.cancelled() => break,
+                sent = tokio::time::timeout(CLIENT_WRITE_TIMEOUT, sink.send(Message::Text(v.to_string().into()))) => {
+                    if !matches!(sent, Ok(Ok(()))) { break; }
+                }
             }
         }
         let _ = tokio::time::timeout(Duration::from_secs(5), sink.close()).await;
@@ -372,7 +369,7 @@ pub(crate) async fn run_with_turn_check(
     let mut queue = queue::Queue::default();
     let mut history = history::History::default();
     let mut goals = goals::Goals::default();
-    let mut events = rpc.subscribe();
+    let mut events = rpc.subscribe_session();
     rpc.enable_client_tools();
     if request.questions {
         rpc.enable_user_questions();
@@ -409,7 +406,7 @@ pub(crate) async fn run_with_turn_check(
                 _=outgoing.closed()=>return Err(Error::new("STREAM_CONSUMER_CLOSED","客户端已断开。")),
                 _=tokio::time::sleep_until(deadline)=>return Err(Error::new("NATIVE_SESSION_TIMEOUT","原生会话达到 30 分钟上限。")),
                 event=events.recv()=>{
-                    let mut event=event.map_err(|_|Error::new("STREAM_EVENTS_LOST","原生事件中断。"))?;
+                    let mut event=event.map_err(crate::rpc::notifications::stream_error)?;
                     if event["params"]["item"]["type"]=="imageGeneration" && let Some(item)=event["params"]["item"].as_object_mut(){item.remove("savedPath");}
                     let method=event["method"].as_str().unwrap_or("");
                     if method=="bridge/callbackRejected" {return Err(Error::new("NATIVE_CALLBACK_DENIED","原生后端请求了未开放的服务器能力。"));}
@@ -452,6 +449,7 @@ pub(crate) async fn run_with_turn_check(
                     }
                     emit(&outgoing,event).await?;
                 },
+                _=rpc.closed()=>return Err(Error::new("RPC_CLOSED","原生后端已断开。")),
                 message=incoming.recv()=>{
                     let message=message.ok_or_else(||Error::new("STREAM_CONSUMER_CLOSED","客户端已断开。"))?;
                     if message.get("method").is_none() {

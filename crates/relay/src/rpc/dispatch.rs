@@ -22,10 +22,12 @@ struct Params {
 
 impl EchoHeader {
     pub(super) fn is_input_echo(&self) -> bool {
-        !self.id
-            && self.method == "rawResponseItem/completed"
-            && self.params.turn_id.starts_with("auto-compact-")
+        !self.id && input_echo(&self.method, &self.params.turn_id)
     }
+}
+
+fn input_echo(method: &str, turn: &str) -> bool {
+    method == "rawResponseItem/completed" && turn.starts_with("auto-compact-")
 }
 
 impl Rpc {
@@ -49,7 +51,7 @@ impl Rpc {
         if self.handle_host_callback(&message)? {
             return Ok(());
         }
-        if message["method"].is_string() {
+        if let Some(method) = message["method"].as_str() {
             if let Some(id) = message.get("id") {
                 if !id.is_string() && !id.is_number() {
                     return Err(Error::new("RPC_PROTOCOL", "原生消息标识无效。"));
@@ -60,15 +62,14 @@ impl Rpc {
                 if self.handle_tool_callback(id, &message)? {
                     return Ok(());
                 }
-                self.reject_client_callback(
-                    id,
-                    message["method"].as_str().unwrap(),
-                    &message["params"]["threadId"],
-                )?;
-            } else {
-                // Notifications are forwarded as downstream events only when
-                // they do not carry a request id. Callback requests are handled above.
-                self.publish(message);
+                self.reject_client_callback(id, method, &message["params"]["threadId"])?;
+            } else if !input_echo(
+                method,
+                message["params"]["turnId"].as_str().unwrap_or_default(),
+            ) {
+                // A long history can echo thousands of items before turn/start
+                // returns. Only live events belong in the collector's backlog.
+                self.publish_sized(message, text.len());
             }
             return Ok(());
         }

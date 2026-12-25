@@ -225,11 +225,16 @@ impl Store {
         keys
     }
     fn history_keys(item: &Value) -> impl Iterator<Item = String> {
-        // Full text can be replayed independently. References and tool items
-        // still require their original route and callback ownership checks.
+        // An accepted replay retires inline ID hints, not the ownership of
+        // server-side references to the original output.
         let reference = !matches!(item["type"].as_str(), None | Some("message" | "reasoning"));
-        Self::item_keys(item)
-            .into_iter()
+        let mut keys = Self::item_keys(item);
+        if item["type"] == "item_reference"
+            && let Some(id) = keys.first().and_then(|k| k.strip_prefix("id:"))
+        {
+            keys.push(format!("ref:{id}"));
+        }
+        keys.into_iter()
             .filter(move |key| reference || key.starts_with("encrypted:"))
     }
     pub(crate) fn routing_keys(history: &[Value]) -> Vec<String> {
@@ -291,6 +296,7 @@ impl Store {
     ) -> Result<()> {
         self.remember_exchange(access, &[], response, binding)
     }
+    #[cfg(test)]
     pub(super) fn remember_exchange(
         &self,
         access: &ClientAccess,
@@ -300,7 +306,7 @@ impl Store {
     ) -> Result<()> {
         self.remember_output(
             access,
-            Self::encrypted_history_keys(history),
+            super::HistoryInput::encrypted(Self::encrypted_history_keys(history)),
             response,
             binding,
         )
@@ -309,10 +315,11 @@ impl Store {
     pub(super) fn remember_output(
         &self,
         access: &ClientAccess,
-        mut keys: Vec<String>,
+        input: super::HistoryInput,
         response: &Value,
         binding: &Binding,
     ) -> Result<()> {
+        let mut keys = input.encrypted;
         keys.extend(
             response["output"]
                 .as_array()
@@ -321,23 +328,40 @@ impl Store {
                 .flat_map(Self::item_keys),
         );
         if let Some(disk) = &self.disk {
-            return match disk.remember(access, &keys, binding) {
+            return match disk.remember(access, &keys, binding, input.replay.as_deref()) {
                 Err(error) if error.code == "RESPONSE_STORAGE_FULL" => Ok(()),
                 result => result,
             };
         }
         let mut affinities = self.affinities.lock().unwrap();
         affinities.retain(|_, (_, expiry)| *expiry > Instant::now());
-        for key in &keys {
-            if key.starts_with("encrypted:")
-                && affinities
-                    .get(&(access.key_id, binding.model.clone(), key.clone()))
-                    .is_some_and(|(old, _)| old != binding)
+        // Check both the replay inputs and new opaque outputs before changing
+        // anything. A concurrent winner or unrelated collision aborts the batch.
+        let replay = input.replay.as_deref();
+        let inputs = replay.map_or(&[][..], |r| r.keys.as_slice());
+        for key in inputs
+            .iter()
+            .chain(keys.iter().filter(|k| k.starts_with("encrypted:")))
+        {
+            if let Some((old, _)) =
+                affinities.get(&(access.key_id, binding.model.clone(), key.clone()))
+                && old != binding
+                && !replay.is_some_and(|r| old == &r.original && inputs.binary_search(key).is_ok())
             {
-                return Err(Error::new(
-                    "RESPONSE_CHAIN_MISMATCH",
-                    "历史混合了不同账户或路由的响应。",
-                ));
+                return Err(disk::mismatch());
+            }
+        }
+        if let Some(replay) = replay.filter(|r| &r.original != binding) {
+            for key in inputs {
+                let entry = (access.key_id, binding.model.clone(), key.clone());
+                if affinities
+                    .get(&entry)
+                    .is_some_and(|(old, _)| old == &replay.original)
+                    && let Some(previous) = affinities.remove(&entry)
+                    && let Some(id) = key.strip_prefix("id:")
+                {
+                    affinities.insert((entry.0, entry.1, format!("ref:{id}")), previous);
+                }
             }
         }
         for key in keys {

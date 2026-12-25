@@ -397,7 +397,7 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
             tiers = [entry["body"].get("service_tier") for entry in model_wire]
             expected_efforts = {
                 "turn_effort": ["low", "high", "low"], "turn_tier": ["low"] * 3,
-                "settings_reset": ["low", "high", "medium"],
+                "settings_reset": ["low", "high", "low"],
                 "tool_turn_settings": ["low", "low", "high", "low"],
                 "tool_settings_changed": ["low", "high", "low", "low"],
             }[case]

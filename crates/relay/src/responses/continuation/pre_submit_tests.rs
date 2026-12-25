@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 async fn submission_observer_keeps_queued_terminal_cleanup_evidence() {
     for already_queued in [false, true] {
         let (rpc, mut outgoing) = Rpc::new();
-        let (events, receiver) = broadcast::channel(8);
+        let (events, receiver) = notifications::channel(8);
         let mut waiting = Waiting::new(TurnGuard::new(
             rpc,
             "thread".into(),

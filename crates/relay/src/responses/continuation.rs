@@ -2,7 +2,7 @@
 use super::{Request, reuse::Session};
 use crate::{
     error::{Error, Result},
-    rpc::Rpc,
+    rpc::{Rpc, notifications},
 };
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -25,7 +25,7 @@ pub(crate) struct TurnGuard {
     pub thread: String,
     pub turn: String,
     pub owner: Option<crate::profiles::warm::Activity>,
-    pub(super) events: Option<broadcast::Receiver<Value>>,
+    pub(super) events: Option<notifications::Receiver>,
     completed: bool,
 }
 impl TurnGuard {
@@ -33,7 +33,7 @@ impl TurnGuard {
         rpc: Rpc,
         thread: String,
         turn: String,
-        events: broadcast::Receiver<Value>,
+        events: notifications::Receiver,
         owner: Option<crate::profiles::warm::Activity>,
     ) -> Self {
         Self {
@@ -98,7 +98,7 @@ impl Drop for TurnGuard {
 pub(crate) struct Waiting {
     pub guard: TurnGuard,
     invalidated: bool,
-    submission_events: Option<broadcast::Receiver<Value>>,
+    submission_events: Option<notifications::Receiver>,
 }
 
 impl Waiting {
@@ -238,7 +238,7 @@ pub(crate) async fn interrupt(
     rpc: &Rpc,
     thread: &str,
     turn: &str,
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut notifications::Receiver,
 ) -> bool {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let request = rpc.request("turn/interrupt", json!({"threadId":thread,"turnId":turn}));

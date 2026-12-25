@@ -33,6 +33,46 @@ impl Payload {
             }
         }
     }
+    pub(super) async fn apply_client_effort(&mut self, value: &mut Value) -> RelayResult<()> {
+        let input = value["input"].as_array().map_or(&[][..], Vec::as_slice);
+        let reasoning = &value["reasoning"];
+        let set_effort = reasoning["effort"] == "none"
+            || ((reasoning.is_null() || reasoning.is_object())
+                && reasoning["effort"].is_null()
+                && !input
+                    .iter()
+                    .any(|item| item["type"] == "configuration_update"));
+        let update_history = input.iter().any(crate::responses::none_effort_update);
+        if !set_effort && !update_history {
+            return Ok(());
+        }
+        let effort = crate::responses::DEFAULT_EFFORT;
+        if let Self::Wire(bytes, _) = self
+            && !update_history
+            && value.get("reasoning").is_none()
+        {
+            // The validated top-level object contains at least model. Append a new
+            // member without decoding large inline media or reformatting numbers.
+            let end = bytes.iter().rposition(|&b| b == b'}').ok_or_else(invalid)?;
+            let member = format!(r#","reasoning":{{"effort":"{effort}"}}"#);
+            let mut wire = std::mem::take(bytes)
+                .try_into_mut()
+                .unwrap_or_else(|b| b.as_ref().into());
+            wire.truncate(end);
+            wire.extend_from_slice(member.as_bytes());
+            wire.extend_from_slice(b"}");
+            *bytes = wire.freeze();
+        } else {
+            self.materialize(value).await?;
+        }
+        if set_effort {
+            value["reasoning"]["effort"] = effort.into();
+        }
+        if update_history && let Some(input) = value["input"].as_array_mut() {
+            crate::responses::normalize_effort_updates(input);
+        }
+        Ok(())
+    }
     // A late route change, WebSocket conversion or model mapping must never
     // hand the abbreviated routing view to another consumer.
     pub(super) async fn materialize(&mut self, value: &mut Value) -> RelayResult<()> {

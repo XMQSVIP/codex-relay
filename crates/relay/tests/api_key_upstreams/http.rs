@@ -37,6 +37,51 @@ async fn deepseek_responses_http_keeps_root_path_instructions_and_automatic_cach
 }
 
 #[tokio::test]
+async fn direct_effort_defaults_match_request_records_and_preserve_options() {
+    let f = Fixture::new("http-sse").await;
+    for reasoning in [
+        Value::Null,
+        json!({}),
+        json!({"summary":"auto", "effort":null, "extra":42}),
+        json!({"effort":"none", "summary":"none"}),
+    ] {
+        let mut body = json!({"model":"test-model","input":"x".repeat(8192),"reasoning":reasoning});
+        let (status, response) = f.json("/v1/responses", body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        body["reasoning"]["effort"] = json!("low");
+        let sent: Value =
+            serde_json::from_slice(&f.upstream.calls.lock().unwrap().last().unwrap().2).unwrap();
+        assert_eq!(sent, body);
+        let data = f.state.operations.statistics(Default::default()).unwrap();
+        assert_eq!(
+            data["records"][0]["reasoningEffort"],
+            body["reasoning"]["effort"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_responses_normalizes_none_effort_in_client_configuration() {
+    let f = Fixture::new("http-sse").await;
+    for (path, effort, expected) in [
+        ("/v1/responses", "none", "low"),
+        ("/v1/responses", "high", "high"),
+        ("/v1/responses/compact", "none", "none"),
+    ] {
+        let mut body = json!({"model":"test-model","tool_choice":"none", "input":[
+            {"role":"user","content":"none"},
+            {"type":"configuration_update","reasoning":{"effort":effort}}
+        ]});
+        let (status, response) = f.json(path, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        body["input"][1]["reasoning"]["effort"] = json!(expected);
+        let sent: Value =
+            serde_json::from_slice(&f.upstream.calls.lock().unwrap().last().unwrap().2).unwrap();
+        assert_eq!(sent, body);
+    }
+}
+
+#[tokio::test]
 async fn direct_upstream_preserves_subagent_metadata_in_request_records() {
     let f = Fixture::new("http-sse").await;
     for kind in [Some("worker"), None] {
@@ -207,6 +252,8 @@ async fn direct_json_media_types_and_encodings_match_native_ingress_validation()
     let f = Fixture::new("http-sse").await;
     let value = json!({"model":"test-model","input":"fixture"});
     let original = value.to_string();
+    let mut expected = value.clone();
+    expected["reasoning"]["effort"] = json!("low");
     let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gzip.write_all(original.as_bytes()).unwrap();
     let compressed = gzip.finish().unwrap();
@@ -235,7 +282,7 @@ async fn direct_json_media_types_and_encodings_match_native_ingress_validation()
         assert_eq!(
             serde_json::from_slice::<Value>(&f.upstream.calls.lock().unwrap().last().unwrap().2)
                 .unwrap(),
-            value
+            expected
         );
     }
     let calls = f.upstream.calls.lock().unwrap().len();
@@ -481,12 +528,19 @@ async fn direct_json_reuses_original_wire_bytes_and_preserves_large_images_on_co
         format!(" {{ \"model\" : \"test-model\", \"input\": {input}, \"vendor\": 1.2300 }}\n");
     for mode in [
         "original",
+        "implicit",
         "compact",
         "mapped",
         "fast",
         "websocket",
         "fallback",
     ] {
+        let explicit = matches!(mode, "original" | "fallback");
+        let wire = if explicit {
+            wire.replacen('{', r#"{"reasoning":{"effort":"high"},"#, 1)
+        } else {
+            wire.clone()
+        };
         let ws = matches!(mode, "websocket" | "fallback");
         let f = Fixture::new(if ws { "ws-first" } else { "http-sse" }).await;
         if mode == "fallback" {
@@ -527,7 +581,7 @@ async fn direct_json_reuses_original_wire_bytes_and_preserves_large_images_on_co
             .filter(|(path, _, _)| !path.ends_with("/models"));
         let (target, _, bytes) = sent.next().unwrap();
         assert!(sent.next().is_none(), "duplicate submission for {mode}");
-        if matches!(mode, "original" | "compact" | "fallback") {
+        if explicit || mode == "compact" {
             assert_eq!(&bytes[..], wire.as_bytes(), "wire bytes changed for {mode}");
         }
         let v: Value = serde_json::from_slice(bytes).unwrap();
@@ -539,6 +593,15 @@ async fn direct_json_reuses_original_wire_bytes_and_preserves_large_images_on_co
                 "test-model"
             }
         );
+        if mode == "compact" {
+            assert!(v.get("reasoning").is_none());
+        } else {
+            assert_eq!(
+                v["reasoning"]["effort"],
+                if explicit { "high" } else { "low" },
+                "{mode}"
+            );
+        }
         assert_eq!(v["input"], input, "{mode}");
         assert_eq!(v["vendor"], 1.23);
         if mode == "fast" {

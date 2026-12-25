@@ -332,7 +332,7 @@ async fn cancellation_respects_the_native_turn_submission_boundary() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn terminal_delivery_backpressure_keeps_usage_and_releases_tool_waits() {
     for pending_tool in [false, true] {
         let (client, peer) = tokio::io::duplex(65536);
@@ -411,7 +411,7 @@ async fn terminal_delivery_backpressure_keeps_usage_and_releases_tool_waits() {
         // but delivering response.completed must hit the backpressure deadline.
         let (tx, mut rx) = mpsc::channel(if pending_tool { 6 } else { 8 });
         let result = tokio::time::timeout(
-            Duration::from_secs(8),
+            crate::streaming::CLIENT_WRITE_TIMEOUT + Duration::from_secs(3),
             run_profiled(
                 &rpc,
                 &provider,

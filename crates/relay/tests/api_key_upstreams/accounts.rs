@@ -67,9 +67,11 @@ async fn imports_are_disabled_and_http_preserves_parameters_errors_and_identity(
     assert_eq!(response["upstream_extension"]["kept"], true);
     {
         let calls = f.upstream.calls.lock().unwrap();
+        let mut expected = payload;
+        expected["reasoning"]["effort"] = json!("low");
         assert_eq!(
             serde_json::from_slice::<Value>(&calls.last().unwrap().2).unwrap(),
-            payload
+            expected
         );
         assert!(
             calls

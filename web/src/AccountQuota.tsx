@@ -19,12 +19,17 @@ import { QuotaResetControls } from './QuotaResetControls';
 
 export { quotaLabel, creditBalance } from './quotaStatus';
 
+const resetWeekday = new Intl.DateTimeFormat('zh-CN', { weekday: 'short' });
+
 function ResetCountdown({ resetsAt, now }: { resetsAt?: number | null; now: number }) {
   if (resetsAt == null || resetsAt <= now) return null;
   const remaining = resetsAt - now;
   const [unit, label] =
     remaining >= 86_400_000
-      ? ['days', `${Math.floor(remaining / 86_400_000)} 天后重置`]
+      ? [
+          'days',
+          `${Math.floor(remaining / 86_400_000)} 天后\u202f·\u202f${resetWeekday.format(resetsAt)}重置`,
+        ]
       : remaining >= 3_600_000
         ? ['hours', `${Math.floor(remaining / 3_600_000)} 小时后重置`]
         : ['minutes', `${Math.ceil(remaining / 60_000)} 分钟后重置`];
@@ -237,12 +242,9 @@ function QuotaUsageCell({ quota, reset, now }: { quota?: Quota; reset?: QuotaPro
   const partial = usage != null && usage.usageKnownRequests < usage.requestCount;
   const percent = (w?: Quota['windows'][number]) =>
     w?.usedPercent == null ? '未知' : `${w.usedPercent.toFixed(1)}%`;
-  const duration = (w: Quota['windows'][number]) =>
-    w.durationMins == null
-      ? w.window === 'primary'
-        ? '主要窗口'
-        : '次要窗口'
-      : `${quotaDuration(w.durationMins)}额度`;
+  const windowName = (w: QuotaWindow) => (w.window === 'primary' ? '主要窗口' : '次要窗口');
+  const duration = (w: QuotaWindow) =>
+    w.durationMins == null ? windowName(w) : `${quotaDuration(w.durationMins)}额度`;
   const tone = (w?: QuotaWindow) => quotaTone(w, now);
   // Removing a tooltip under a stationary pointer must not open the next row's tooltip.
   return (
@@ -262,13 +264,21 @@ function QuotaUsageCell({ quota, reset, now }: { quota?: Quota; reset?: QuotaPro
         onBlur={() => setOpen(false)}
         onClick={show}
       >
-        <span className="quota-summary-total">
-          <strong>{formatTokens(usage?.totalTokens)}</strong>
-          <span>Token{partial && usage?.totalTokens != null ? '（部分）' : ''}</span>
-        </span>
         <span className="quota-summary-meta">
-          <span>{primary ? duration(primary) : '周期用量未知'}</span>
-          <span className={`quota-rate ${tone(primary)}`}>使用率 {percent(primary)}</span>
+          {primary ? (
+            <>
+              <span className="quota-summary-total">
+                <strong>{formatTokens(usage?.totalTokens)}</strong>
+                <span>Token{partial && usage?.totalTokens != null ? '（部分）' : ''}</span>
+              </span>
+              <span className={`quota-rate ${tone(primary)}`}>
+                {quotaDuration(primary.durationMins) ?? windowName(primary)}使用率{' '}
+                {percent(primary)}
+              </span>
+            </>
+          ) : (
+            '周期用量未知'
+          )}
         </span>
         <span className="quota-summary-bars" aria-hidden="true">
           {windows.map((w) => (

@@ -14,6 +14,8 @@ Codex Relay 将本机 Codex 配置和独立 OAuth 账户接入统一的 API 入�
 
 修改访问端口：编辑根目录 `relay.config.json` 的 `port` 并重启，Windows / macOS / Linux 共用。详见 [端口配置](docs/NETWORK-ACCESS.md#修改服务端口)。
 
+实验后端可参阅[从官方源码构建隔离的 Codex 后端](docs/CORE-WORKER.md)。
+
 ## 主要功能
 
 - **账户管理**：使用本机 Codex 配置、独立 OAuth 登录、凭据导入或 API Key 直连，查看账户状态、订阅到期日期、周期用量与剩余额度。

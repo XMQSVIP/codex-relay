@@ -1,11 +1,10 @@
 use crate::{
     error::{Error, Result},
-    rpc::Rpc,
+    rpc::{Rpc, notifications},
     streaming::Usage,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 fn invalid(message: &str) -> Error {
@@ -215,7 +214,7 @@ pub(super) async fn collect(
     thread: &str,
     turn: &str,
     image: bool,
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut notifications::Receiver,
     cancel: CancellationToken,
     usage: &mut Option<Usage>,
 ) -> Result<Value> {
@@ -274,7 +273,7 @@ mod tests {
         let (client, _peer) = tokio::io::duplex(4096);
         let (read, write) = tokio::io::split(client);
         let rpc = Rpc::from_io(read, write);
-        let (tx, mut rx) = broadcast::channel(16);
+        let (tx, mut rx) = notifications::channel(16);
         for mut event in [
             search_call("missing"),
             json!({"method":"rawResponse/completed","params":{"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12}}}),

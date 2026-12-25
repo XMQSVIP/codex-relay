@@ -28,7 +28,7 @@ pub(crate) struct Raw {
     pub path: String,
     query: Option<String>,
     pending_request: Option<uuid::Uuid>,
-    encrypted_keys: Vec<String>,
+    history_input: crate::responses::HistoryInput,
     pub headers: HeaderMap,
     body: Payload,
     pub value: Value,
@@ -52,7 +52,7 @@ impl Raw {
             path: path.into(),
             query: None,
             pending_request: None,
-            encrypted_keys: Vec::new(),
+            history_input: Default::default(),
             headers,
             body: Payload::Json(0),
             value,
@@ -167,7 +167,7 @@ impl Raw {
             path,
             query: None,
             pending_request: None,
-            encrypted_keys: Vec::new(),
+            history_input: Default::default(),
             headers,
             body,
             value,
@@ -179,8 +179,12 @@ fn bound_account(
     access: &ClientAccess,
     value: &Value,
     model: &str,
-) -> Result<(Option<uuid::Uuid>, Vec<String>, Option<uuid::Uuid>)> {
-    let mut keys = crate::responses::Store::routing_keys(
+) -> Result<(
+    Option<uuid::Uuid>,
+    crate::responses::HistoryInput,
+    Option<uuid::Uuid>,
+)> {
+    let keys = crate::responses::Store::routing_keys(
         value["input"]
             .as_array()
             .map(Vec::as_slice)
@@ -191,7 +195,7 @@ fn bound_account(
         .map(|id| bindings::lookup_route(&state.operations, access, id, "upstream"))
         .transpose()?
         .flatten();
-    let pinned = if let Some((group, previous)) = &previous {
+    let (pinned, input) = if let Some((group, previous)) = &previous {
         let bound = access.clone().narrow(*group);
         if previous.model != model {
             return Err(Error::new(
@@ -219,14 +223,14 @@ fn bound_account(
                 "历史混合了不同账户的响应。",
             ));
         }
-        Some(previous.account)
+        (
+            Some(previous.account),
+            crate::responses::HistoryInput::encrypted(keys),
+        )
     } else {
-        crate::responses::route_account(&state.responses, &state.operations, access, value, &keys)?
+        crate::responses::route_account(&state.responses, &state.operations, access, value, keys)?
     };
-    // Direct delivery only binds accepted encrypted inputs, never IDs supplied
-    // by the client. Reuse the immutable digests computed before admission.
-    keys.retain(|key| key.starts_with("encrypted:"));
-    Ok((pinned, keys, previous.map(|(group, _)| group)))
+    Ok((pinned, input, previous.map(|(group, _)| group)))
 }
 
 /// Local prewarm has no model work and must not occupy a scheduling lease.
@@ -291,7 +295,10 @@ fn native_preview(
     if !ops.has_native_routes(group) {
         return None;
     }
-    crate::responses::Request::parse(value.clone()).ok()
+    let mut request = crate::responses::Request::parse(value.clone()).ok()?;
+    // The continuation matcher hashes the same input before and after admission.
+    crate::responses::normalize_effort_updates(&mut request.input);
+    Some(request)
 }
 
 pub(crate) async fn prepare(
@@ -315,10 +322,10 @@ pub(crate) async fn prepare(
     if !access.allows(model) {
         return Err(Error::new("MODEL_NOT_ALLOWED", "此密钥未授权该模型。"));
     }
-    let (pinned, keys, group) = bound_account(state, access, &raw.value, model)?;
+    let (pinned, input, group) = bound_account(state, access, &raw.value, model)?;
     let bound = group.map(|id| access.clone().narrow(id));
     let access = bound.as_ref().unwrap_or(access);
-    raw.encrypted_keys = keys;
+    raw.history_input = input;
     let mut features = vec![];
     let mut class = if raw.value["tools"].as_array().is_some_and(|v| !v.is_empty()) {
         RequestClass::Tools
@@ -611,7 +618,7 @@ async fn retrieve(
                     path,
                     query: parts.uri.query().map(str::to_owned),
                     pending_request: binding.pending_request,
-                    encrypted_keys: Vec::new(),
+                    history_input: Default::default(),
                     headers: parts.headers,
                     body: Payload::Other(Bytes::new()),
                     value: json!({"model":binding.model}),
@@ -751,7 +758,7 @@ pub(crate) async fn forward(
         Err(e) => return crate::client_api::client_error(e),
     };
     let streaming = raw.value["stream"] == true;
-    let encrypted_keys = std::mem::take(&mut raw.encrypted_keys);
+    let history_input = std::mem::take(&mut raw.history_input);
     let setup = async {
         state.check_route_loop(&provider.base_url).await?;
         state.operations.check_active_inference_route(
@@ -787,6 +794,9 @@ pub(crate) async fn forward(
             .query
             .as_ref()
             .map(|query| format!("{}?{query}", raw.path));
+        if raw.path == "responses" {
+            raw.body.apply_client_effort(&mut raw.value).await?;
+        }
         let body = raw.body.take();
         let transfer = transport::send(
             &config,
@@ -860,7 +870,7 @@ pub(crate) async fn forward(
         path: raw.path,
         method: raw.method,
         aggregate,
-        encrypted_keys,
+        history_input,
         binding,
         transfer,
         lease,
@@ -904,7 +914,7 @@ struct Delivery {
     path: String,
     method: Method,
     aggregate: bool,
-    encrypted_keys: Vec<String>,
+    history_input: crate::responses::HistoryInput,
     binding: Binding,
     transfer: transport::Transfer,
     lease: Lease,
@@ -1141,7 +1151,7 @@ impl Delivery {
         let _slot = if accepted {
             self.state
                 .responses
-                .publication_slot(self.encrypted_keys.len())
+                .publication_slot(self.history_input.len())
                 .await
         } else {
             None
@@ -1173,6 +1183,10 @@ impl Delivery {
                 Err(e) => return Err(e),
             }
         }
+        // Intermediate/failed events cannot publish a replacement history.
+        if !accepted && self.history_input.is_replay() {
+            return Ok(());
+        }
         let outcome = crate::responses::remember_upstream_output(
             &self.state.responses,
             &self.access,
@@ -1180,9 +1194,9 @@ impl Delivery {
             &self.binding.model,
             &self.binding.provider,
             if accepted {
-                std::mem::take(&mut self.encrypted_keys)
+                std::mem::take(&mut self.history_input)
             } else {
-                vec![]
+                Default::default()
             },
             response,
         );
@@ -1284,6 +1298,13 @@ mod tests {
             .unwrap();
         assert!(super::native_preview(&ops, DEFAULT_GROUP, &body).is_some());
         assert!(super::native_preview(&ops, uuid::Uuid::new_v4(), &body).is_none());
+        let body = json!({"model":"model","input":[
+            {"type":"configuration_update","reasoning":{"effort":"none"}},
+            {"role":"user","content":"hi"}
+        ]});
+        let preview = super::native_preview(&ops, DEFAULT_GROUP, &body).unwrap();
+        assert_eq!(preview.input[0]["reasoning"]["effort"], "low");
+        assert_eq!(body["input"][0]["reasoning"]["effort"], "none");
     }
 
     // Run each path in its own test process to compare peak resident memory.

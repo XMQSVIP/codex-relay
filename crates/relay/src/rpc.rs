@@ -47,7 +47,8 @@ pub(super) struct Inner {
     pub(super) outgoing: mpsc::Sender<Frame>,
     pub(super) events: broadcast::Sender<Value>,
     quota_events: broadcast::Sender<Arc<QuotaEvent>>,
-    pub(super) thread_events: Mutex<HashMap<String, broadcast::Sender<Value>>>,
+    thread_events: Mutex<HashMap<String, notifications::Sender>>,
+    session_events: notifications::Sender,
     pub(super) cancel: CancellationToken,
     pub(super) client_tools: AtomicBool,
     user_questions: AtomicBool,
@@ -93,6 +94,7 @@ impl Rpc {
                     events,
                     quota_events: broadcast::channel(32).0,
                     thread_events: Mutex::new(HashMap::new()),
+                    session_events: Default::default(),
                     cancel: CancellationToken::new(),
                     client_tools: AtomicBool::new(false),
                     user_questions: AtomicBool::new(false),
@@ -133,17 +135,26 @@ impl Rpc {
         self.inner.quota_events.subscribe()
     }
 
-    pub(crate) fn subscribe_thread(&self, thread: &str) -> broadcast::Receiver<Value> {
+    pub(crate) fn subscribe_session(&self) -> notifications::Receiver {
+        self.inner.session_events.subscribe()
+    }
+
+    pub(crate) fn subscribe_thread(&self, thread: &str) -> notifications::Receiver {
         self.inner
             .thread_events
             .lock()
             .unwrap()
             .entry(thread.to_owned())
-            .or_insert_with(|| broadcast::channel(512).0)
+            .or_default()
             .subscribe()
     }
 
-    pub(super) fn publish(&self, message: Value) -> bool {
+    fn publish(&self, message: Value) -> bool {
+        let bytes = crate::media::json_size(&message).expect("JSON value");
+        self.publish_sized(message, bytes)
+    }
+
+    fn publish_sized(&self, message: Value, bytes: usize) -> bool {
         let mut received = false;
         if message["method"] == "account/rateLimits/updated" {
             received |= self
@@ -155,17 +166,27 @@ impl Rpc {
                 }))
                 .is_ok();
         }
+        let message = Arc::new(message);
         let channels = self.inner.thread_events.lock().unwrap();
         if let Some(thread) = message["params"]["threadId"].as_str() {
             if let Some(channel) = channels.get(thread) {
-                received = channel.send(message.clone()).is_ok();
+                received |= channel.publish(&message, bytes);
             }
         } else if message["method"] == "bridge/callbackRejected" {
             for channel in channels.values() {
-                received |= channel.send(message.clone()).is_ok();
+                received |= channel.publish(&message, bytes);
             }
         }
-        received | self.inner.events.send(message).is_ok()
+        drop(channels);
+        received |= self.inner.session_events.publish(&message, bytes);
+        if self.inner.events.receiver_count() > 0 {
+            received |= self
+                .inner
+                .events
+                .send(Arc::unwrap_or_clone(message))
+                .is_ok();
+        }
+        received
     }
 
     pub(crate) async fn closed(&self) {
@@ -192,6 +213,7 @@ mod auth_refresh;
 mod dispatch;
 mod host_callbacks;
 mod matching;
+pub(crate) mod notifications;
 mod preparation;
 mod reclamation;
 mod remote_error;

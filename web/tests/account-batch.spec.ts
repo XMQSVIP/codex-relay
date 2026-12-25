@@ -63,8 +63,7 @@ test('quota summary and window details are available without expanding account r
   state.data.operations.accounts[0].quota = { status: 'supported', checkedAt: Date.now(), stale: true, blocked: false, windows: [{ bucket: 'codex', window: 'primary', usedPercent: 13, durationMins: 300, resetsAt: Date.now() + 3600000, reached: false }, { bucket: 'codex', window: 'secondary', usedPercent: 40, durationMins: 10080, resetsAt: Date.now() + 86400000, reached: false }] };
   await page.goto('/?view=accounts');
   const cell = page.locator(`#account-${nativeId} .account-quota-cell`);
-  await expect(cell.locator('.quota-summary-meta > span').first()).toHaveText('周额度');
-  await expect(cell).toContainText('使用率 40.0%');
+  await expect(cell.locator('.quota-summary-meta .quota-rate')).toHaveText('周使用率 40.0%');
   await expect(cell).not.toContainText('数据已过期');
   await cell.getByRole('button', { name: '查看当前周期用量详情' }).hover();
   const tooltip = page.getByRole('tooltip');

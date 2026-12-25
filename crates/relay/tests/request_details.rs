@@ -452,7 +452,10 @@ async fn http_requests_record_reasoning_effort_and_bounded_user_agent_before_rou
             .find(|r| r["id"] == id)
             .unwrap();
         assert_eq!(record["model"], "test-model");
-        assert_eq!(record["reasoningEffort"], effort.unwrap_or("default"));
+        assert_eq!(
+            record["reasoningEffort"],
+            effort.filter(|e| *e != "none").unwrap_or("low")
+        );
         assert_eq!(
             record["streaming"],
             stream.and_then(|s| s.as_bool()).unwrap_or(false)

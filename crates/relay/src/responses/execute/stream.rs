@@ -61,7 +61,7 @@ pub(super) async fn collect(
                 }
             } => return Ok(()),
             event = notifications.recv() => {
-                event.map_err(|_| Error::new("STREAM_EVENTS_LOST", "原生事件中断。"))?
+                event.map_err(crate::rpc::notifications::stream_error)?
             }
         };
         let method = event["method"].as_str().unwrap_or("");

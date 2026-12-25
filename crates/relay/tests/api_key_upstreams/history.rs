@@ -299,6 +299,140 @@ async fn history_effort_is_recorded_without_rewriting_direct_upstream_payload() 
     }
 }
 
+async fn replace_paused_account(f: &Fixture, transport: &str) -> String {
+    let (status, second) = f.admin("/api/accounts", json!({"name":"available","source":"api-key","upstream":{"baseUrl":f.base,"apiKey":"upstream-test-secret","transport":transport}})).await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let (status, value) = f
+        .admin(
+            &format!(
+                "/api/accounts/{}/activation",
+                second["id"].as_str().unwrap()
+            ),
+            json!({"revision":f.revision(),"enabled":true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let (status, value) = f
+        .admin(
+            &format!("/api/accounts/{}/activation", f.account),
+            json!({"revision":f.revision(),"enabled":false}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    second["id"].as_str().unwrap().to_owned()
+}
+
+fn latest_account(f: &Fixture) -> Value {
+    f.state.operations.statistics(Default::default()).unwrap()["records"][0]["accountId"].clone()
+}
+
+#[tokio::test]
+async fn paused_account_releases_inline_compaction_but_not_references() {
+    for transport in ["http-sse", "ws-first"] {
+        let f = Fixture::new(transport).await;
+        let (status, first) = f.json("/v1/responses",json!({
+            "model":"test-model", "input":"start", "context_management":[{"type":"compaction","compact_threshold":200000}]
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let item = &first["output"][0];
+        assert!(item["encrypted_content"].is_string());
+        let replacement = replace_paused_account(&f, transport).await;
+        let history = json!([item, {"role":"user","content":"continue"}]);
+        let input = json!({"model":"test-model","input":history});
+        let before = f.upstream.calls.lock().unwrap().len();
+        let (status, error) = f
+            .json(
+                "/v1/responses",
+                json!({
+                    "model":"test-model", "previous_response_id":first["id"], "input":"next"
+                }),
+            )
+            .await;
+        assert!(!status.is_success(), "{error}");
+        assert_eq!(f.upstream.calls.lock().unwrap().len(), before);
+        let (status, response) = f.json("/v1/responses", input.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        {
+            let calls = f.upstream.calls.lock().unwrap();
+            assert_eq!(calls.len(), before + 1);
+            let wire: Value = serde_json::from_slice(&calls.last().unwrap().2).unwrap();
+            assert_eq!(wire["input"], history);
+        }
+        // The opaque input is now accepted on the replacement. Its old
+        // server-side item ID still cannot be resolved there.
+        let (status, error) = f
+            .json(
+                "/v1/responses",
+                json!({
+                    "model":"test-model", "input":[{"type":"item_reference", "id":item["id"]}]
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
+        assert_eq!(f.upstream.calls.lock().unwrap().len(), before + 1);
+        f.activate().await;
+        let (status, response) = f.json("/v1/responses", input).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(latest_account(&f), replacement);
+        assert_eq!(f.state.operations.snapshot()["active"], 0);
+    }
+}
+
+#[tokio::test]
+async fn only_paired_tools_can_move_and_a_failed_turn_does_not_steal_the_binding() {
+    let f = Fixture::new("http-sse").await;
+    let call = json!({"type":"function_call","id":"fc_first","call_id":"lookup","name":"lookup","arguments":"{}"});
+    let reasoning =
+        json!({"type":"reasoning","id":"rs_first","encrypted_content":"opaque","summary":[]});
+    *f.upstream.response_override.lock().unwrap() = Some(json!({
+        "object":"response","model":"test-model","id":"original","status":"completed","output":[reasoning, call]
+    }).to_string());
+    let (status, first) = f
+        .json(
+            "/v1/responses",
+            json!({"model":"test-model","input":"start"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let replacement = replace_paused_account(&f, "http-sse").await;
+    let before = f.upstream.calls.lock().unwrap().len();
+    for items in [
+        json!([call]),
+        json!([reasoning, {"type":"item_reference","id":"fc_first"}]),
+    ] {
+        let (status, error) = f
+            .json("/v1/responses", json!({"model":"test-model","input":items}))
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
+    }
+    assert_eq!(f.upstream.calls.lock().unwrap().len(), before);
+    let input = json!({"model":"test-model","input":[reasoning,call,{"type":"function_call_output","call_id":"lookup","output":"done"}]});
+    *f.upstream.response_override.lock().unwrap() = Some(json!({
+        "object":"response","model":"test-model","id":"rejected","status":"failed","output":[],"error":{"code":"invalid_request_error","message":"rejected"}
+    }).to_string());
+    let (_, failure) = f.json("/v1/responses", input.clone()).await;
+    assert_eq!(failure["status"], "failed", "{failure}");
+    assert_eq!(f.upstream.calls.lock().unwrap().len(), before + 1);
+    *f.upstream.response_override.lock().unwrap() = None;
+    f.activate().await;
+    let (status, response) = f.json("/v1/responses", input.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(latest_account(&f), f.account);
+    let (status, _) = f
+        .admin(
+            &format!("/api/accounts/{}/activation", f.account),
+            json!({"revision":f.revision(),"enabled":false}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    for _ in 0..2 {
+        let (status, response) = f.json("/v1/responses", input.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(latest_account(&f), replacement);
+    }
+    assert_eq!(f.state.operations.snapshot()["active"], 0);
+}
+
 #[tokio::test]
 async fn complete_text_history_can_use_another_account_when_its_original_is_disabled() {
     for transport in ["http-sse", "ws-first"] {
@@ -310,25 +444,7 @@ async fn complete_text_history_can_use_another_account_when_its_original_is_disa
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{first}");
-        let (status, second) = f.admin("/api/accounts", json!({"name":"available","source":"api-key","upstream":{"baseUrl":f.base,"apiKey":"upstream-test-secret","transport":transport}})).await;
-        assert_eq!(status, StatusCode::CREATED, "{second}");
-        let (status, value) = f
-            .admin(
-                &format!(
-                    "/api/accounts/{}/activation",
-                    second["id"].as_str().unwrap()
-                ),
-                json!({"revision":f.revision(),"enabled":true}),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{value}");
-        let (status, value) = f
-            .admin(
-                &format!("/api/accounts/{}/activation", f.account),
-                json!({"revision":f.revision(),"enabled":false}),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{value}");
+        replace_paused_account(&f, transport).await;
         let mut history = vec![json!({"role":"user","content":"plain-history-fixture"})];
         history.extend(first["output"].as_array().unwrap().clone());
         history.push(json!({"role":"user","content":"continue"}));

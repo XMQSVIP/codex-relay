@@ -2,27 +2,27 @@ import { test, expect } from '@playwright/test';
 import { mockConsole, nativeId } from './fixtures';
 import type { AccountQuota } from '../src/api';
 
-function quota(): AccountQuota {
-  const now = Date.now();
+function quota(now = Date.now()): AccountQuota {
   return { status: 'supported', checkedAt: now, stale: false, blocked: false, windows: [
     { bucket: 'codex', window: 'primary', durationMins: 300, usedPercent: 42, resetsAt: now + 3_600_000, reached: false, usage: { from: now - 14_400_000, to: now, totalTokens: 4_000_000, requestCount: 4, usageKnownRequests: 4 } },
     { bucket: 'codex', window: 'secondary', durationMins: 10080, usedPercent: 48, resetsAt: now + 86_400_000, reached: false, usage: { from: now - 518_400_000, to: now, totalTokens: 13_900_000, requestCount: 10, usageKnownRequests: 10 } },
   ] };
 }
 
-test('quota reset countdown switches units at day and hour boundaries and updates every minute', async ({ page }) => {
-  const now = Date.now();
-  await page.clock.install({ time: now });
+test('quota reset countdown shows the local reset weekday only when at least 24 hours remain', async ({ page }) => {
+  const now = await page.evaluate(() => new Date('2026-12-26T23:58:00').getTime());
+  await page.clock.install({ time: now - 1000 });
   await page.clock.pauseAt(now);
   const state = await mockConsole(page);
-  const data = quota();
+  const data = quota(now);
   state.data.operations.accounts[0].quota = data;
   await page.goto('/?view=accounts');
   const cell = page.locator(`#account-${nativeId} .account-quota-cell`);
   const countdown = cell.locator('.quota-reset-countdown');
   for (const [remaining, label] of [
-    [3 * 86_400_000, '3 天后重置'],
-    [86_400_000, '1 天后重置'],
+    [3 * 86_400_000, '3 天后 · 周二重置'],
+    [25 * 3_600_000, '1 天后 · 周一重置'],
+    [86_400_000, '1 天后 · 周日重置'],
     [86_400_000 - 1, '23 小时后重置'],
     [3_600_000, '1 小时后重置'],
     [3_600_000 - 1, '60 分钟后重置'],
@@ -127,6 +127,30 @@ test('API accounts without usable quota show only unsupported while supported da
   await expect(cell).toContainText('周期用量未知');
 });
 
+test('weekly usage and partial token total share one line when space allows', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  const state = await mockConsole(page);
+  const data = quota();
+  data.windows[1].usage = { ...data.windows[1].usage!, totalTokens: 3_650_000, usageKnownRequests: 8 };
+  data.windows[1].usedPercent = 90;
+  data.windows[1].resetsAt = Date.now() + 90_000_000;
+  data.windows = [data.windows[1]];
+  data.resetCredits = { availableCount: 0, checkedAt: Date.now(), credits: [] };
+  state.data.operations.accounts[0].quota = data;
+  await page.goto('/?view=accounts');
+  const cell = page.locator('#account-' + nativeId + ' .account-quota-cell');
+  const total = cell.locator('.quota-summary-total');
+  const rate = cell.locator('.quota-summary-meta .quota-rate');
+  await expect(total).toHaveText('3.65MToken（部分）');
+  await expect(rate).toHaveText('周使用率 90.0%');
+  const left = (await total.boundingBox())!;
+  const right = (await rate.boundingBox())!;
+  expect(left.x + left.width).toBeLessThanOrEqual(right.x);
+  expect(Math.abs(left.y + left.height / 2 - (right.y + right.height / 2))).toBeLessThan(5);
+  await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+  await cell.screenshot({ path: info.outputPath('weekly-usage.png') });
+});
+
 test('current cycle summary uses the longest window and hover exposes each window without adding them', async ({ page }, testInfo) => {
   const state = await mockConsole(page);
   state.data.operations.accounts[0].quota = quota();
@@ -134,8 +158,7 @@ test('current cycle summary uses the longest window and hover exposes each windo
   const cell = page.locator(`#account-${nativeId} .account-quota-cell`);
   await expect(cell).toContainText('13.9M');
   await expect(cell).not.toContainText('17.9M');
-  await expect(cell.locator('.quota-summary-meta')).toContainText('周额度');
-  await expect(cell.locator('.quota-summary-meta .quota-rate')).toHaveText('使用率 48.0%');
+  await expect(cell.locator('.quota-summary-meta .quota-rate')).toHaveText('周使用率 48.0%');
   await expect(page.getByRole('tooltip')).toHaveCount(0);
   await cell.getByRole('button', { name: '查看当前周期用量详情' }).hover();
   const tooltip = page.getByRole('tooltip');
@@ -167,8 +190,7 @@ test('expired periods are not carried forward and missing usage is not displayed
   state.data.operations.accounts[0].quota = data;
   await page.goto('/?view=accounts');
   const cell = page.locator(`#account-${nativeId} .account-quota-cell`);
-  await expect(cell.locator('.quota-summary-meta')).toContainText('5 小时额度');
-  await expect(cell.locator('.quota-summary-meta .quota-rate')).toHaveText('使用率 42.0%');
+  await expect(cell.locator('.quota-summary-meta .quota-rate')).toHaveText('5 小时使用率 42.0%');
   await expect(cell.locator('.quota-summary-total')).toHaveText('未知Token');
   await expect(cell.locator('.quota-mini-track').nth(1)).toHaveClass('quota-mini-track neutral');
   await cell.getByRole('button', { name: '查看当前周期用量详情' }).click();

@@ -29,6 +29,7 @@ pub struct Request {
     pub parallel_tool_calls: Option<bool>,
     pub reasoning: Value,
     reasoning_context_all_turns: bool,
+    pub(super) effort_defaulted: bool,
     pub text: Value,
     pub metadata: Value,
     pub service_tier: Option<String>,
@@ -342,6 +343,7 @@ impl Request {
             parallel_tool_calls: v["parallel_tool_calls"].as_bool(),
             reasoning,
             reasoning_context_all_turns,
+            effort_defaulted: false,
             text,
             metadata,
             service_tier,
@@ -404,6 +406,22 @@ impl Request {
         let mut request = self.clone();
         request.resolve_history(history)?;
         Ok(request)
+    }
+    // Only /responses applies the client policy. Internal probes and /responses/compact
+    // use the original native defaults. Resolve previous_response_id before defaulting.
+    pub(super) fn resolve_client_history(&mut self, history: &mut [Value]) -> Result<()> {
+        super::normalize_effort_updates(history);
+        self.resolve_history(history)?;
+        self.effort_defaulted = self.reasoning["effort"].is_null();
+        if self.effort_defaulted || self.reasoning["effort"] == "none" {
+            self.reasoning["effort"] = json!(super::DEFAULT_EFFORT);
+        }
+        if let Some(body) = &mut self.compaction_body
+            && (self.effort_defaulted || body["reasoning"]["effort"] == "none")
+        {
+            body["reasoning"]["effort"] = json!(super::DEFAULT_EFFORT);
+        }
+        Ok(())
     }
     pub(super) fn resolve_history(&mut self, history: &[Value]) -> Result<()> {
         self.tools = super::tool_catalog::resolve(&self.top_level_tools, history)?;

@@ -65,6 +65,31 @@ impl Operations {
             .collect()
     }
 
+    /// A paused account can release a stateless transcript, but deletion,
+    /// revocation and a change of route identity must not look like a pause.
+    pub(crate) fn paused_response_provider(
+        &self,
+        id: Uuid,
+        access: &ClientAccess,
+        model: &str,
+    ) -> Option<Provider> {
+        self.inner
+            .lock()
+            .unwrap()
+            .settings
+            .accounts
+            .iter()
+            .find(|a| {
+                a.id == id
+                    && !a.enabled
+                    && !a.deleting
+                    && access
+                        .scopes()
+                        .any(|s| s.allows_here(model) && a.belongs_to(s.group_id))
+            })
+            .and_then(|a| a.route.clone())
+    }
+
     pub fn configured_provider(&self, account: Uuid) -> Option<Provider> {
         self.inner
             .lock()
