@@ -51,6 +51,12 @@
 .toast-error .toast-content > svg {
   color: var(--error);
 }
+.toast-warning {
+  border-color: var(--warning);
+}
+.toast-warning .toast-content > svg {
+  color: var(--warning);
+}
 .toast-info .toast-content > svg {
   color: var(--info);
 }

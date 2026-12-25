@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import type { Page } from '@playwright/test';
 import type {
   AccessConfig,
+  TransportConfig,
   Account,
   AccountPolicy,
   ClientKey,
@@ -552,7 +553,16 @@ export async function mockConsole(
     allowPublicAccess: true,
     userAgentAllowlist: { regex: false, rules: [] },
   };
+  const transport: TransportConfig = {
+    coreVersion: '0.180.0-alpha.5.1', automaticUserAgent: null,
+    accounts: [
+      { id: 'f28c23ea-1415-4e13-981f-d93cab0bab01', name: '测试账户甲' },
+      { id: 'f28c23ea-1415-4e13-981f-d93cab0bab02', name: '测试账户乙' },
+    ],
+    settings: { enabled: false, accountIds: [], revision: 0, mode: 'auto', userAgent: null },
+  };
   const state = {
+    transport,
     access,
     debug: { enabled: false, revision: 0 },
     data,
@@ -1102,6 +1112,14 @@ export async function mockConsole(
       }
       data.operations.revision++;
       return reply(data.operations);
+    }
+    if (path === '/settings/transport') {
+      if (method === 'POST') {
+        if (body.revision !== transport.settings.revision)
+          return reply({ error: { message: '上游传输设置已变化，请重新加载。' } }, 409);
+        transport.settings = { ...body, revision: transport.settings.revision + 1 };
+      }
+      return reply(transport);
     }
     if (path === '/settings/debug') {
       if (method === 'POST') {

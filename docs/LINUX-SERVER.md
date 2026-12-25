@@ -65,6 +65,18 @@ ssh -N -L 4317:127.0.0.1:4317 用户@服务器地址
 
 添加独立账户后优先使用设备码登录，在自己的电脑打开验证网址完成授权；也可导入自己的有效凭据。浏览器 OAuth 回调在服务器的 `127.0.0.1:1455`，远程浏览器登录需另外转发本机 1455 到服务器 1455，或使用管理台已有的回调提交功能。本机配置账户读取服务运行用户的 Codex 配置；systemd 模板的 HOME 为 `/opt/codex-relay`。
 
+## 按账户启用 B 方案
+
+在 **系统设置 → 上游传输** 打开 **启用 B 方案（实验）**，只勾选要试用的独立 OAuth 账户，再点 **保存更改**。例如只勾选乙，甲继续使用 app-server，乙的普通文本和客户端工具请求使用内置官方网络库。两者共用同一个中转站地址。账户仍按现有分组与调度规则选取。桌面凭据复用、API Key 直连、图片、MCP 和原生工具回调等保留原路径。
+
+上游协议和 UA 由所有 B 账户共用。自动 UA 每 24 小时检查一次桌面版本，失败保留缓存，也可直接填写完整 UA。B 从配置的 UA 开头提取客户端名称，用于 HTTP 和 WebSocket 的 `originator` 请求头与正文元数据。管理台会预览识别结果。无法识别时会显示警告，仍可保存。B 会按原值发送 UA，省略该字段。保存只影响后续请求。取消勾选可单独切回，关闭总开关并保存可全部切回并保留选择。
+
+B 方案支持桌面客户端随消息声明的命名空间工具。它不会直接转发下游的设备、窗口和会话标识字段。B 为每个独立账户保存自己的安装标识，升级时保留 `data/` 即可沿用。线程和上下文窗口映射仅保存在内存中，重启后重新建立。
+
+**消息正文不会自动脱敏**，包括客户端加入的工作目录、开发者指令、工具参数和结果。涉及敏感项目时，请先在客户端检查共享的上下文。
+
+B 核心随便携包更新，自动 UA 和原生 Codex 更新都不会更换它。升级前停止服务，备份并保留 `data/`、`.cache/` 和本地配置，同时更新程序与 `web/`。账户选择和 UA 缓存在 `data/accounts/` 中。无需另外编译或下载插件。
+
 ## systemd 后台服务
 
 发行包包含 `codex-relay.service`。以下命令用于首次安装到空的 `/opt/codex-relay`，需管理员权限；先结束前台验证实例。已有部署升级时先备份 `data/`、`.cache/` 和配置文件，停止服务后仅替换程序与前端文件，不覆盖运行数据。
@@ -89,7 +101,7 @@ sudo journalctl -u codex-relay -n 30 --no-pager
 
 ## 源码构建和检查
 
-需要 Node.js 24、项目指定的 pnpm、稳定 Rust 和 C 编译器。Alibaba Cloud Linux 4 可用 `sudo dnf install -y gcc gcc-c++ make` 准备 C 工具链，再安装 Node.js 24、Rust 和 pnpm。普通源码构建使用本机 GNU target，无需 musl：
+需要 Node.js 24、项目指定的 pnpm、稳定 Rust 和 C 编译器。构建 release 还需要 Git、curl、tar、Perl、Make 和 CMake。Alibaba Cloud Linux 4 可用 `sudo dnf install -y gcc gcc-c++ make` 准备 C 工具链，再安装 Node.js 24、Rust 和 pnpm。普通源码构建使用本机 GNU target，无需 musl：
 
 ```sh
 pnpm install --frozen-lockfile

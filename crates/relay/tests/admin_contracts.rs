@@ -63,6 +63,7 @@ async fn management_responses_cover_console_contract_variants() {
         .await
         .unwrap();
     let app = router(state.clone(), temp.path().join("web"));
+    let transport_default = call(&app, "/api/settings/transport", None).await;
     let access_default = call(&app, "/api/settings/access", None).await;
     let access_changed = call(
         &app,
@@ -649,6 +650,7 @@ async fn management_responses_cover_console_contract_variants() {
         },
         "managedCodex": overview["managedCodex"],
         "installations": installations,
+        "transportSettings":[{"name":"default","value":transport_default}],
         "debugSettings":[{"name":"off","value":debug_off},{"name":"on","value":debug_on},{"name":"disabled","value":debug_disabled}],
         "requestContents":[{"name":"raw","value":raw_content},{"name":"cleared","value":debug_content}],
         "operations":state.operations.snapshot(),

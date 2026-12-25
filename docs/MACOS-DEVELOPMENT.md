@@ -24,7 +24,7 @@ pnpm start
 
 自动模式在首次使用本机配置时检测安装。若要提前检测，可在启动服务前运行 `pnpm run prepare:desktop`。托管安装和独立模式在服务启动后通过管理台设置，见 [Codex 安装与更新](../README.md#codex-安装与更新)。
 
-管理界面为 `http://127.0.0.1:4317/`。已有构建可在 Finder 中双击项目根目录的 `启动中转站.command`：服务在后台启动，就绪后自动打开管理页面，重复双击会复用本项目的现有服务。可以关闭启动器的终端窗口和浏览器；停止服务请在管理页面点击“停止中转站”。日志位于 `.cache/launcher-4317.stdout.log` 和 `.cache/launcher-4317.stderr.log`。若端口被其他服务或另一份项目占用，启动器会提示错误。
+管理界面为 `http://127.0.0.1:4317/`。已有构建可在 Finder 中双击项目根目录的 `启动中转站.command`：服务在后台启动，就绪后自动打开管理页面，重复双击会复用本项目的现有服务。可以关闭启动器的终端窗口和浏览器；停止服务请在管理页面点击“停止中转站”。日志位于 `.cache/launcher-4317.stdout.log` 和 `.cache/launcher-4317.stderr.log`。文件大小和保留时间见[服务日志](MACOS-PORTABLE.md#服务日志)。若端口被其他服务或另一份项目占用，启动器会提示错误。
 
 启动器优先使用便携包根目录的 `codex-relay`，源码目录中则优先使用已构建的 `target/release/codex-relay`，不存在时尝试 `target/debug/codex-relay`，不需要 Rust、Node 或 pnpm 在 PATH 中。`pnpm build:release` 构建 release，`pnpm start` 使用 release；开发调试可运行 `pnpm start:debug`。切换构建版本前，先在管理页面停止已有服务，再启动。若存在 `data/network.json`，双击启动器会自动加载；源码项目首次使用启动器前需完成构建。使用模型前须启用账户接入。
 

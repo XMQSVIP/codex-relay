@@ -251,7 +251,7 @@ async fn publish_version(
     // Publication has committed. A cleanup failure must not turn a
     // successful switch into a failed upgrade or roll back the config.
     if let Err(error) = manager.record_activation(run, installation) {
-        eprintln!("codex_history_failed: {}", error.code);
+        crate::service_log::event!("codex_history_failed: {}", error.code);
         return Ok("版本记录未保存，已跳过旧版本清理。");
     }
     Ok(prune_versions(state).await)
@@ -286,7 +286,7 @@ async fn remove_version(
     .await?;
     // Admission is open again. The detached version is no longer selectable.
     if tokio::fs::remove_dir_all(trash).await.is_err() {
-        eprintln!("codex_cleanup_deferred: {version}");
+        crate::service_log::event!("codex_cleanup_deferred: {version}");
         return Ok(Removal::Deferred);
     }
     Ok(Removal::Deleted)
@@ -321,7 +321,7 @@ async fn prune_versions(state: &AdminState) -> &'static str {
                 }
             }
             Err(error) => {
-                eprintln!("codex_cleanup_deferred: {version} {}", error.code);
+                crate::service_log::event!("codex_cleanup_deferred: {version} {}", error.code);
                 notice = "部分旧版本暂未清理。";
             }
         }
@@ -367,9 +367,9 @@ async fn prune_staging(state: &Arc<AdminState>) {
     .await;
     match result {
         Ok(Err(error)) if error.code != "BUSY" => {
-            eprintln!("codex_staging_cleanup_deferred: {}", error.code)
+            crate::service_log::event!("codex_staging_cleanup_deferred: {}", error.code)
         }
-        Err(_) => eprintln!("codex_staging_cleanup_failed"),
+        Err(_) => crate::service_log::event!("codex_staging_cleanup_failed"),
         _ => {}
     }
 }
@@ -408,7 +408,7 @@ pub(super) fn maintain(state: &Arc<AdminState>) {
                 .await
                 {
                     if !matches!(error.code.as_str(), "BUSY" | "SERVICE_DRAINING") {
-                        eprintln!("codex_update_check_failed: {}", error.code);
+                        crate::service_log::event!("codex_update_check_failed: {}", error.code);
                     }
                 }
             }

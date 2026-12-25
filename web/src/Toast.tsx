@@ -9,10 +9,16 @@ import {
 } from 'react';
 import type { ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { CheckCircle2, CircleAlert, Info, X } from 'lucide-react';
+import { CheckCircle2, CircleAlert, Info, TriangleAlert, X } from 'lucide-react';
 import './toast.css';
 
-type Tone = 'success' | 'error' | 'info';
+const toastIcons = {
+  success: CheckCircle2,
+  error: CircleAlert,
+  info: Info,
+  warning: TriangleAlert,
+};
+type Tone = keyof typeof toastIcons;
 type Toast = { id: number; message: string; tone: Tone };
 type Notify = (message: string, tone?: Tone) => void;
 const ToastContext = createContext<Notify | null>(null);
@@ -26,7 +32,8 @@ export function useToast() {
 function ToastItem({ toast, dismiss }: { toast: Toast; dismiss: (id: number) => void }) {
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
-  const remaining = useRef(toast.tone === 'error' ? 8000 : 5000);
+  const alert = toast.tone === 'error' || toast.tone === 'warning';
+  const remaining = useRef(alert ? 8000 : 5000);
   useEffect(() => {
     if (hovered || focused) return;
     const started = Date.now();
@@ -36,7 +43,7 @@ function ToastItem({ toast, dismiss }: { toast: Toast; dismiss: (id: number) => 
       remaining.current = Math.max(0, remaining.current - (Date.now() - started));
     };
   }, [toast.id, dismiss, hovered, focused]);
-  const Icon = toast.tone === 'error' ? CircleAlert : toast.tone === 'info' ? Info : CheckCircle2;
+  const Icon = toastIcons[toast.tone];
   return (
     <div
       className={`toast toast-${toast.tone}`}
@@ -47,11 +54,7 @@ function ToastItem({ toast, dismiss }: { toast: Toast; dismiss: (id: number) => 
         if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false);
       }}
     >
-      <div
-        className="toast-content"
-        role={toast.tone === 'error' ? 'alert' : 'status'}
-        aria-atomic="true"
-      >
+      <div className="toast-content" role={alert ? 'alert' : 'status'} aria-atomic="true">
         <Icon size={20} aria-hidden="true" />
         <span>{toast.message}</span>
       </div>

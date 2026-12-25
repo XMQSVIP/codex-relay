@@ -65,27 +65,30 @@ impl Operations {
             .collect()
     }
 
-    /// A paused account can release a stateless transcript, but deletion,
-    /// revocation and a change of route identity must not look like a pause.
-    pub(crate) fn paused_response_provider(
+    /// A stateless replay can leave a paused or runtime-blocked account.
+    /// Use the scheduler's model-specific recovery and probe rules, without
+    /// treating ordinary capacity pressure as a reason to break a binding.
+    pub(crate) fn response_replay_provider(
         &self,
         id: Uuid,
         access: &ClientAccess,
         model: &str,
+        unavailable_only: bool,
     ) -> Option<Provider> {
-        self.inner
-            .lock()
-            .unwrap()
+        let inner = self.inner.lock().unwrap();
+        inner
             .settings
             .accounts
             .iter()
             .find(|a| {
                 a.id == id
-                    && !a.enabled
                     && !a.deleting
                     && access
                         .scopes()
                         .any(|s| s.allows_here(model) && a.belongs_to(s.group_id))
+                    && (!unavailable_only
+                        || !a.enabled
+                        || !super::runtime::available(&inner, a, Some(model)))
             })
             .and_then(|a| a.route.clone())
     }

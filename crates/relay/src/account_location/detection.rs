@@ -467,7 +467,7 @@ fn persist(state: &State, id: Uuid) {
         )
         .is_err()
     {
-        eprintln!("location_cache_write_failed");
+        crate::service_log::event!("location_cache_write_failed");
     }
 }
 fn failure() -> Error {

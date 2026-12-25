@@ -69,17 +69,19 @@ pub async fn serve_with_network(
         Ok(())
     });
     if let Some(token) = token {
-        println!("管理界面：http://127.0.0.1:{port}/#token={token}");
+        crate::service_log::out!("管理界面：http://127.0.0.1:{port}/#token={token}");
     } else {
-        println!("管理界面：http://127.0.0.1:{port}/");
+        crate::service_log::out!("管理界面：http://127.0.0.1:{port}/");
     }
     for endpoint in &endpoints {
-        println!(
+        crate::service_log::out!(
             "客户端 API：{}（{}，监听 {}）",
-            endpoint.base_url, endpoint.transport, endpoint.listen
+            endpoint.base_url,
+            endpoint.transport,
+            endpoint.listen
         );
     }
-    println!(
+    crate::service_log::out!(
         "后台登录与公网访问可在设置中调整；客户端 API 需调用方 Key。退出时回收本进程管理的实例。"
     );
     let mut failure = None;

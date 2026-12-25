@@ -299,7 +299,7 @@ async fn history_effort_is_recorded_without_rewriting_direct_upstream_payload() 
     }
 }
 
-async fn replace_paused_account(f: &Fixture, transport: &str) -> String {
+async fn add_alternative(f: &Fixture, transport: &str) -> String {
     let (status, second) = f.admin("/api/accounts", json!({"name":"available","source":"api-key","upstream":{"baseUrl":f.base,"apiKey":"upstream-test-secret","transport":transport}})).await;
     assert_eq!(status, StatusCode::CREATED, "{second}");
     let (status, value) = f
@@ -312,6 +312,11 @@ async fn replace_paused_account(f: &Fixture, transport: &str) -> String {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{value}");
+    second["id"].as_str().unwrap().to_owned()
+}
+
+async fn replace_paused_account(f: &Fixture, transport: &str) -> String {
+    let second = add_alternative(f, transport).await;
     let (status, value) = f
         .admin(
             &format!("/api/accounts/{}/activation", f.account),
@@ -319,11 +324,304 @@ async fn replace_paused_account(f: &Fixture, transport: &str) -> String {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{value}");
-    second["id"].as_str().unwrap().to_owned()
+    second
 }
 
 fn latest_account(f: &Fixture) -> Value {
     f.state.operations.statistics(Default::default()).unwrap()["records"][0]["accountId"].clone()
+}
+
+#[tokio::test]
+async fn throttled_account_moves_only_the_next_full_turn_and_preserves_the_reference() {
+    for (path, trigger) in [
+        ("/v1/responses", false),
+        ("/v1/responses", true),
+        ("/v1/responses/compact", false),
+    ] {
+        let f = Fixture::new("http-sse").await;
+        let (status, first) = f
+            .json(
+                "/v1/responses",
+                json!({"model":"test-model","input":"start",
+            "context_management":[{"type":"compaction"}]}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let item = &first["output"][0];
+        let next = add_alternative(&f, "http-sse").await;
+        let before = f.upstream.calls.lock().unwrap().len();
+        let history = json!([item,{"role":"user","content":"next"}]);
+        *f.upstream.response_override.lock().unwrap() = Some(
+            json!({
+                "object":"response","id":"limited","model":"test-model","status":"failed",
+                "error":{"code":"rate_limit_exceeded","message":"limited"},"output":[]
+            })
+            .to_string(),
+        );
+        let (_, failed) = f
+            .json(
+                "/v1/responses",
+                json!({"model":"test-model","input":history}),
+            )
+            .await;
+        assert_eq!(failed["status"], "failed", "{failed}");
+        assert_eq!(latest_account(&f), f.account);
+        assert_eq!(f.upstream.calls.lock().unwrap().len(), before + 1);
+        assert_eq!(
+            f.state.operations.snapshot()["accounts"][0]["health"]["state"],
+            "cooling"
+        );
+        *f.upstream.response_override.lock().unwrap() = None;
+        let mut input = history.clone();
+        if trigger {
+            input
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type":"compaction_trigger"}));
+        }
+        let (status, response) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            f.json(path, json!({"model":"test-model","input":input})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(latest_account(&f), next);
+        {
+            let calls = f.upstream.calls.lock().unwrap();
+            assert_eq!(calls.len(), before + 2);
+            let wire: Value = serde_json::from_slice(&calls.last().unwrap().2).unwrap();
+            assert_eq!(wire["input"], input);
+        }
+        // Once A is available again, the inline ciphertext stays on B but
+        // the upstream response and server-side item reference still need A.
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(31)).await;
+        tokio::time::resume();
+        for (body, owner) in [
+            (json!({"model":"test-model","input":history}), &next),
+            (
+                json!({"model":"test-model","input":[{"type":"item_reference","id":item["id"]}]}),
+                &f.account,
+            ),
+            (
+                json!({"model":"test-model","input":"continue","previous_response_id":first["id"]}),
+                &f.account,
+            ),
+        ] {
+            let (status, result) = f.json("/v1/responses", body).await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            assert_eq!(latest_account(&f), *owner);
+        }
+        assert_eq!(f.state.operations.snapshot()["active"], 0);
+        assert_eq!(f.state.operations.snapshot()["queued"], 0);
+    }
+}
+
+async fn mixed_history(f: &Fixture, transport: &str) -> (String, Value, Value) {
+    let request =
+        json!({"model":"test-model","input":"start","context_management":[{"type":"compaction"}]});
+    let (status, first) = f.json("/v1/responses", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let second = replace_paused_account(f, transport).await;
+    let (status, next) = f.json("/v1/responses", request).await;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    let history =
+        json!([first["output"][0], {"role":"user","content":"continue"}, next["output"][0]]);
+    (second, first["id"].clone(), history)
+}
+
+#[tokio::test]
+async fn mixed_history_compacts_once_and_only_the_new_checkpoint_follows_the_destination() {
+    for (transport, path) in [
+        ("http-sse", "/v1/responses/compact"),
+        ("http-sse", "/v1/responses"),
+        ("ws-first", "/v1/responses"),
+    ] {
+        let f = Fixture::new(transport).await;
+        let (second, _, mut history) = mixed_history(&f, transport).await;
+        let first = history[0].clone();
+        let items = history.as_array_mut().unwrap();
+        items.push(json!({"type":"function_call","call_id":"c","name":"clock","arguments":"{}"}));
+        items.push(json!({"type":"function_call_output","call_id":"c","output":"done"}));
+        if path == "/v1/responses" {
+            items.push(json!({"type":"compaction_trigger"}));
+        }
+        let before = f.upstream.calls.lock().unwrap().len();
+        let (status, response) = f
+            .json(
+                path,
+                json!({"model":"test-model","input":history,
+            "context_management":[{"type":"compaction"}]}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(latest_account(&f), second);
+        let checkpoint = &response["output"][0];
+        assert!(checkpoint["encrypted_content"].is_string());
+        {
+            let calls = f.upstream.calls.lock().unwrap();
+            assert_eq!(calls.len(), before + 1);
+            let wire: Value = serde_json::from_slice(&calls.last().unwrap().2).unwrap();
+            assert_eq!(wire["input"], history);
+        }
+        f.activate().await;
+        for (item, owner) in [
+            (checkpoint.clone(), &second),
+            (first.clone(), &f.account),
+            (
+                json!({"type":"item_reference","id":first["id"]}),
+                &f.account,
+            ),
+            (history[2].clone(), &second),
+        ] {
+            let (status, response) = f
+                .json(
+                    "/v1/responses",
+                    json!({"model":"test-model","input":[item]}),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            assert_eq!(latest_account(&f), *owner);
+        }
+        assert_eq!(f.state.operations.snapshot()["active"], 0);
+    }
+}
+
+#[tokio::test]
+async fn mixed_history_streaming_failure_does_not_publish_or_replay_a_checkpoint() {
+    let f = Fixture::new("http-sse").await;
+    let (_, _, mut history) = mixed_history(&f, "http-sse").await;
+    history
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"compaction_trigger"}));
+    let body = json!({"model":"test-model","input":history,"stream":true,
+        "context_management":[{"type":"compaction"}]});
+    for (status, checkpoint_keys) in [("failed", 0), ("incomplete", 0), ("completed", 2)] {
+        let bindings = f.state.responses.snapshot()["count"].as_u64().unwrap();
+        *f.upstream.sse_status.lock().unwrap() = Some(status.to_owned());
+        let before = f.upstream.calls.lock().unwrap().len();
+        let response = f
+            .request(
+                "POST",
+                "/v1/responses",
+                body.to_string(),
+                "application/json",
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 16384).await.unwrap();
+        assert!(
+            std::str::from_utf8(&bytes)
+                .unwrap()
+                .contains(&format!("response.{status}"))
+        );
+        assert_eq!(f.upstream.calls.lock().unwrap().len(), before + 1);
+        // The upstream response ID is independently owned even on failure.
+        // Only success publishes the checkpoint's item ID and ciphertext.
+        assert_eq!(
+            f.state.responses.snapshot()["count"],
+            bindings + 1 + checkpoint_keys
+        );
+        assert_eq!(f.state.operations.snapshot()["active"], 0);
+    }
+}
+
+#[tokio::test]
+async fn mixed_history_losing_a_source_during_handshake_blocks_submission() {
+    let f = Fixture::new("ws-first").await;
+    let (_, _, mut history) = mixed_history(&f, "ws-first").await;
+    history
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"compaction_trigger"}));
+    let gate = Arc::new(HandshakeGate::default());
+    *f.upstream.ws_handshake.lock().unwrap() = Some(gate.clone());
+    let before = f.upstream.calls.lock().unwrap().len();
+    let pending = f.json(
+        "/v1/responses",
+        json!({"model":"test-model","input":history}),
+    );
+    tokio::pin!(pending);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::select! {
+            _ = gate.entered.notified() => {},
+            _ = &mut pending => panic!("request must wait for the handshake"),
+        }
+        let (status, group) = f
+            .admin(
+                "/api/groups",
+                json!({"revision":f.revision(),"name":"other","enabled":true}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, result) = f.admin(&format!("/api/accounts/{}/policy", f.account), json!({
+            "revision":f.revision(),"groupIds":[group["id"]],"enabled":false,"maxConcurrency":2
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        gate.resume.notify_one();
+        let (status, error) = pending.await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["error"]["code"], "RESPONSE_CHAIN_MISMATCH");
+    })
+    .await
+    .unwrap();
+    assert_eq!(f.upstream.calls.lock().unwrap().len(), before);
+    assert_eq!(f.state.operations.snapshot()["active"], 0);
+}
+
+#[tokio::test]
+async fn mixed_history_keeps_stateful_and_incomplete_requests_off_the_wire() {
+    let f = Fixture::new("http-sse").await;
+    let (_, previous, history) = mixed_history(&f, "http-sse").await;
+    f.activate().await;
+    let before = f.upstream.calls.lock().unwrap().len();
+    let request = json!({"model":"test-model","input":history});
+    let mut cases = vec![("/v1/responses", request.clone())];
+    for option in [
+        json!({"conversation":"server"}),
+        json!({"previous_response_id":previous}),
+        json!({"background":true}),
+    ] {
+        let mut body = request.clone();
+        body.as_object_mut()
+            .unwrap()
+            .extend(option.as_object().unwrap().clone());
+        cases.push(("/v1/responses/compact", body));
+    }
+    for unsafe_item in [
+        json!({"type":"item_reference","id":history[0]["id"]}),
+        json!({"type":"function_call","name":"clock","call_id":"c","arguments":"{}"}),
+        json!({"type":"function_call_output","call_id":"c","output":"orphan"}),
+        json!({"type":"tool_search_call","execution":"server","arguments":{}}),
+        json!({"type":"compaction_trigger"}),
+    ] {
+        let mut body = request.clone();
+        body["input"]
+            .as_array_mut()
+            .unwrap()
+            .extend([unsafe_item, json!({"type":"compaction_trigger"})]);
+        cases.push(("/v1/responses", body));
+    }
+    for (path, body) in cases {
+        let (status, error) = f.json(path, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["error"]["code"], "RESPONSE_CHAIN_MISMATCH");
+    }
+    assert_eq!(f.upstream.calls.lock().unwrap().len(), before);
+    let (status, changed) = f
+        .admin(
+            &format!("/api/accounts/{}/upstream", f.account),
+            json!({"revision":f.revision(),"baseUrl":f.base,"apiKey":"changed-secret"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    let before = f.upstream.calls.lock().unwrap().len();
+    let (status, error) = f.json("/v1/responses/compact", request).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(f.upstream.calls.lock().unwrap().len(), before);
+    assert_eq!(f.state.operations.snapshot()["active"], 0);
 }
 
 #[tokio::test]
@@ -412,7 +710,12 @@ async fn only_paired_tools_can_move_and_a_failed_turn_does_not_steal_the_binding
     }).to_string());
     let (_, failure) = f.json("/v1/responses", input.clone()).await;
     assert_eq!(failure["status"], "failed", "{failure}");
-    assert_eq!(f.upstream.calls.lock().unwrap().len(), before + 1);
+    {
+        let calls = f.upstream.calls.lock().unwrap();
+        assert_eq!(calls.len(), before + 1);
+        let wire: Value = serde_json::from_slice(&calls.last().unwrap().2).unwrap();
+        assert_eq!(wire["input"], json!([call, input["input"][2]]));
+    }
     *f.upstream.response_override.lock().unwrap() = None;
     f.activate().await;
     let (status, response) = f.json("/v1/responses", input.clone()).await;
@@ -756,4 +1059,143 @@ async fn http_rate_limit_on_lookup_is_current_and_cools_the_account() {
     assert_eq!(stats["records"][0]["errorCode"], "UPSTREAM_RATE_LIMITED");
     assert_eq!(stats["summary"]["inferenceRequests"], 0);
     assert_eq!(ops.snapshot()["accounts"][0]["health"]["state"], "cooling");
+}
+
+#[tokio::test]
+async fn only_foreign_unreferenced_reasoning_is_omitted_on_the_wire() {
+    for transport in ["http-sse", "ws-first"] {
+        let f = Fixture::new(transport).await;
+        let old = json!({"type":"reasoning","id":"rs_old","summary":[],"encrypted_content":"old"});
+        let current = json!({"type":"reasoning","summary":[],"encrypted_content":"current"});
+        let unknown = json!({"type":"reasoning","summary":[],"encrypted_content":"unknown"});
+        let plain =
+            json!({"type":"reasoning","summary":[{"type":"summary_text","text":"visible"}]});
+        let seed = |item: &Value| json!({"model":"test-model","input":[item,{"role":"user","content":"start"}]});
+        let (status, result) = f.json("/v1/responses", seed(&old)).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let other = replace_paused_account(&f, transport).await;
+        let (status, result) = f.json("/v1/responses", seed(&current)).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let before = f.upstream.calls.lock().unwrap().len();
+        let message = json!({"role":"user","content":[{"type":"input_text","text":"large payload ".repeat(1600)}]});
+        let retained = json!([plain,current,unknown,
+            {"type":"function_call","name":"lookup","call_id":"c","arguments":"{}"},
+            {"type":"function_call_output","call_id":"c","output":"done"},message]);
+        let mut items = retained.clone();
+        items.as_array_mut().unwrap().insert(0, old.clone());
+        for extra in [
+            json!({"type":"item_reference","id":"rs_old"}),
+            json!({"id":"rs_old"}),
+            json!({"type":"function_call","name":"pending","call_id":"z","arguments":"{}"}),
+        ] {
+            let mut blocked = items.clone();
+            blocked.as_array_mut().unwrap().push(extra);
+            let (status, error) = f
+                .json(
+                    "/v1/responses",
+                    json!({"model":"test-model","input":blocked}),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        }
+        assert_eq!(before, f.upstream.calls.lock().unwrap().len());
+        f.activate().await;
+        for attempt in 1..=2 {
+            let (status, result) = f
+                .json("/v1/responses", json!({"model":"test-model","input":items}))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            assert_eq!(latest_account(&f), other);
+            let calls = f.upstream.calls.lock().unwrap();
+            assert_eq!(calls.len(), before + attempt);
+            let wire: Value = serde_json::from_slice(&calls.last().unwrap().2).unwrap();
+            assert_eq!(wire["input"], retained);
+        }
+        // Omission must never transfer the old ciphertext to the destination.
+        let (status, result) = f.json("/v1/responses", seed(&old)).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(latest_account(&f), f.account);
+        let calls = f.upstream.calls.lock().unwrap();
+        let wire: Value = serde_json::from_slice(&calls.last().unwrap().2).unwrap();
+        assert_eq!(wire["input"][0], old);
+    }
+}
+
+#[tokio::test]
+async fn metadata_only_compaction_uses_both_canonical_carriers_but_never_hosted_state() {
+    let f = Fixture::new("http-sse").await;
+    let (_, _, history) = mixed_history(&f, "http-sse").await;
+    let before = f.upstream.calls.lock().unwrap().len();
+    let marker = json!({"request_kind":"compaction"}).to_string();
+    let body =
+        json!({"model":"test-model","input":history,"context_management":[{"type":"compaction"}]});
+    for (header, metadata, hosted, ok) in [
+        (Some("invalid"), None, false, false),
+        (None, Some("not json"), false, false),
+        (
+            Some(r#"{"request_kind":"turn"}"#),
+            Some(marker.as_str()),
+            false,
+            false,
+        ),
+        (None, Some(marker.as_str()), true, false),
+        (None, Some(marker.as_str()), false, true),
+        (Some(marker.as_str()), None, false, true),
+    ] {
+        let mut value = body.clone();
+        if hosted {
+            value["conversation"] = json!("server");
+        }
+        if let Some(raw) = metadata {
+            value["client_metadata"] = json!({"x-codex-turn-metadata":raw});
+        }
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("host", "127.0.0.1:4317")
+            .header("authorization", format!("Bearer {}", f.key))
+            .header("content-type", "application/json");
+        if let Some(raw) = header {
+            request = request.header("x-codex-turn-metadata", raw);
+        }
+        let response = f
+            .app
+            .clone()
+            .oneshot(request.body(Body::from(value.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let id = response.headers()["x-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        assert_eq!(
+            status,
+            if ok {
+                StatusCode::OK
+            } else {
+                StatusCode::CONFLICT
+            },
+            "{bytes:?}"
+        );
+        if ok {
+            let stats = f.state.operations.statistics(Default::default()).unwrap();
+            let row = stats["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == id)
+                .unwrap();
+            assert_eq!(row["action"], "responses.compact");
+        }
+    }
+    let calls = f.upstream.calls.lock().unwrap();
+    assert_eq!(calls.len(), before + 2);
+    for call in &calls[before..] {
+        let wire: Value = serde_json::from_slice(&call.2).unwrap();
+        let items = wire["input"].as_array().unwrap();
+        assert_eq!(&items[..items.len() - 1], history.as_array().unwrap());
+        assert_eq!(items.last().unwrap()["type"], "compaction_trigger");
+    }
 }

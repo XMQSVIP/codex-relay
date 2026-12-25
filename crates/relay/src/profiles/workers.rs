@@ -196,7 +196,10 @@ impl Profiles {
                     continue;
                 }
                 if let Err(error) = super::warm::stop_owned(&mut worker).await {
-                    eprintln!("outdated_worker_cleanup_failed: {id} {}", error.code);
+                    crate::service_log::event!(
+                        "outdated_worker_cleanup_failed: {id} {}",
+                        error.code
+                    );
                 }
             }
         }

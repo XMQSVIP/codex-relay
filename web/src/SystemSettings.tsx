@@ -5,6 +5,7 @@ import { api } from './api';
 import type { AccessConfig, SettingsOverview } from './api';
 import { AccessSettingsPage } from './AccessSettings';
 import { ConnectionSettings } from './ConnectionSettings';
+import { TransportSettings } from './TransportSettings';
 import { RequestDebug } from './RequestDebug';
 import { Diagnostics, DiagnosticHistory } from './Diagnostics';
 import { DesktopDebug } from './DesktopDebug';
@@ -29,7 +30,7 @@ export function SystemSettings({
 }) {
   const [pending, setPending] = useState(false);
   const notify = useToast();
-  const currentTab = ['security', 'diagnostics'].includes(tab) ? tab : 'connection';
+  const currentTab = ['transport', 'security', 'diagnostics'].includes(tab) ? tab : 'connection';
   const save = async (path: string, body: object, message: string) => {
     if (pending) return false;
     setPending(true);
@@ -64,6 +65,7 @@ export function SystemSettings({
           label="系统设置分类"
           items={[
             ['connection', '连接与调度'],
+            ['transport', '上游传输'],
             ['security', '访问安全'],
             ['diagnostics', '环境与诊断'],
           ].map(([key, label]) => ({
@@ -79,6 +81,7 @@ export function SystemSettings({
           <ConnectionSettings operations={data.operations} token={token} reload={reload} />
         </div>
       ) : null}
+      {currentTab === 'transport' ? <TransportSettings token={token} /> : null}
       {currentTab === 'security' ? (
         <AccessSettingsPage token={token} onSaved={onAccessSaved} />
       ) : null}

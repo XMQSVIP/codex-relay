@@ -58,7 +58,7 @@ try {
         Write-Host 'Codex Relay is already running.'
     } else {
         New-Item -ItemType Directory -Path $cache -Force | Out-Null
-        $bridgeArguments = @('serve', '--port', "$Port")
+        $bridgeArguments = @('serve', '--port', "$Port", '--launcher-logs')
         if (Test-Path -LiteralPath (Join-Path $projectRoot 'data\network.json')) {
             $bridgeArguments += @('--network-config', 'data/network.json')
         }
@@ -69,7 +69,7 @@ try {
             if (@(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue).Count) {
                 throw 'A service started while launching. Double-click the launcher again.'
             }
-            $bridgeProcess = Start-Process -FilePath $entry -ArgumentList $bridgeArguments -WorkingDirectory $projectRoot -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+            $bridgeProcess = Start-Process -FilePath $entry -ArgumentList $bridgeArguments -WorkingDirectory $projectRoot -WindowStyle Hidden -PassThru
             Set-Content -LiteralPath (Join-Path $cache 'rust-admin.pid') -Value $bridgeProcess.Id
             $deadline = (Get-Date).AddSeconds(25)
             while (-not (Get-BridgeHealth)) {

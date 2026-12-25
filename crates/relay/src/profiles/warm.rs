@@ -162,7 +162,7 @@ pub(super) fn recycle_after_activity(slot: &Slot, backend: &Arc<Backend>) {
         if current.as_ref().is_some_and(|b| Arc::ptr_eq(b, &backend)) {
             match backend.stop().await {
                 Ok(()) => *current = None,
-                Err(error) => eprintln!(
+                Err(error) => crate::service_log::event!(
                     "{}",
                     serde_json::json!({"event":"retired_worker_cleanup_failed","code":error.code})
                 ),
@@ -221,7 +221,7 @@ pub(super) fn reap_when_idle(slot: &Slot, backend: &Arc<Backend>) {
                     continue;
                 }
                 if let Err(error) = backend.stop().await {
-                    eprintln!(
+                    crate::service_log::event!(
                         "{}",
                         serde_json::json!({"event":"idle_worker_cleanup_failed","code":error.code})
                     );

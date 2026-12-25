@@ -5,7 +5,7 @@ diff --git a/crates/relay/src/admin/server.rs b/crates/relay/src/admin/server.rs
      super::quota::start(&state);
      super::model_trace::maintain(&state);
      super::native_runtime::maintain(&state);
-+    state.start_official_ua(".cache/official-transport-ua.json".into()).await;
++    state.start_official_transport();
      state.tasks.spawn(
          state
              .operations
@@ -29,9 +29,166 @@ diff --git a/crates/relay/src/profiles/direct.rs b/crates/relay/src/profiles/dir
              ));
          }
          if !request.compact {
-+            if official::selected(self, job, request, history).await {
-+                return official::execute(self, job, ops, request, history, outgoing, cancel).await;
++            if let Some(settings) = official::selected(self, job, request, history).await {
++                return official::execute(self, job, ops, request, history, outgoing, cancel, settings).await;
 +            }
              return self
                  .shared_response(job, ops, request, history, outgoing, cancel, context)
                  .await;
+diff --git a/crates/relay/src/profiles.rs b/crates/relay/src/profiles.rs
+--- a/crates/relay/src/profiles.rs
++++ b/crates/relay/src/profiles.rs
+@@ -99,5 +99,6 @@
+     deletion: Mutex<()>,
+     inference: Arc<std::sync::Mutex<InferenceRegistry>>,
++    official_pool: Arc<oauth::official::Pool>,
+     continuations: Arc<continuations::Store>,
+     catalog_refresh: crate::native_catalog::Refreshes,
+     runtime_clients: std::sync::Mutex<HashMap<uuid::Uuid, Vec<std::sync::Weak<Backend>>>>,
+diff --git a/crates/relay/src/profiles/store.rs b/crates/relay/src/profiles/store.rs
+--- a/crates/relay/src/profiles/store.rs
++++ b/crates/relay/src/profiles/store.rs
+@@ -55,5 +55,6 @@
+             deletion: Mutex::new(()),
+             inference: Default::default(),
++            official_pool: Default::default(),
+             continuations: Default::default(),
+             catalog_refresh: Default::default(),
+             runtime_clients: Default::default(),
+diff --git a/crates/relay/src/profiles/pool.rs b/crates/relay/src/profiles/pool.rs
+--- a/crates/relay/src/profiles/pool.rs
++++ b/crates/relay/src/profiles/pool.rs
+@@ -150,5 +150,6 @@
+                 token.cancel();
+             }
+         }
++        self.official_pool.retire(account);
+         Ok(Stopping {
+             registry: self.inference.clone(),
+diff --git a/crates/relay/src/responses/request.rs b/crates/relay/src/responses/request.rs
+--- a/crates/relay/src/responses/request.rs
++++ b/crates/relay/src/responses/request.rs
+@@ -8,4 +8,6 @@
+     pub(crate) body_bytes: usize,
++    pub(crate) official_identity: Option<super::affinity::identity::Identity>,
++    pub(crate) official_connection: std::sync::Weak<super::Store>,
+     pub(super) original: std::sync::Arc<Value>,
+     pub(super) routing_cache_key: Option<[u8; 32]>,
+     pub(crate) client_session: Option<[u8; 32]>,
+@@ -29,5 +31,5 @@
+     pub parallel_tool_calls: Option<bool>,
+     pub reasoning: Value,
+-    reasoning_context_all_turns: bool,
++    pub(crate) reasoning_context_all_turns: bool,
+     pub(super) effort_defaulted: bool,
+     pub text: Value,
+@@ -324,4 +326,6 @@
+             routing_cache_key,
++            official_identity: None,
++            official_connection: Default::default(),
+             client_session: None,
+             scoped_fork: false,
+             identity,
+diff --git a/crates/relay/src/responses.rs b/crates/relay/src/responses.rs
+--- a/crates/relay/src/responses.rs
++++ b/crates/relay/src/responses.rs
+@@ -451,4 +451,8 @@
+     cache: Option<Arc<Store>>,
+ ) -> Result<(mpsc::Receiver<Value>, CancelOnDrop, String)> {
++    request.official_identity = Some(request.identity.resolve_for_transport(context.identity_headers, cache.is_some()));
++    if let Some(connection) = &cache {
++        request.official_connection = Arc::downgrade(connection);
++    }
+     if crate::native_cache::enabled() {
+         affinity::apply(&mut request, context.identity_headers);
+diff --git a/crates/relay/src/app_server_proxy.rs b/crates/relay/src/app_server_proxy.rs
+--- a/crates/relay/src/app_server_proxy.rs
++++ b/crates/relay/src/app_server_proxy.rs
+@@ -166,4 +166,12 @@
+ impl ResolvedProxy {
++    pub(crate) fn official_proxy(&self) -> Option<&str> {
++        let url = if self.https.is_empty() { &self.all } else { &self.https };
++        // Apply the same bypass matcher as reqwest without reading process-global proxies.
++        let target = axum::http::Uri::from_static("https://chatgpt.com/");
++        let bypass = hyper_util::client::proxy::matcher::Matcher::builder()
++            .https("http://localhost").no(self.bypass.clone()).build();
++        (!url.is_empty() && bypass.intercept(&target).is_some()).then_some(url)
++    }
+     /// Report only connection endpoints; inherited proxy URLs may contain credentials.
+     fn public_view(&self) -> serde_json::Value {
+         if self.bypass.split(',').any(|value| value.trim() == "*") {
+diff --git a/crates/relay/Cargo.toml b/crates/relay/Cargo.toml
+--- a/crates/relay/Cargo.toml
++++ b/crates/relay/Cargo.toml
+@@ -21,5 +21,6 @@
+ axum = { version = "0.8", features = ["ws", "json"] }
+ axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
+-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
++# The full pinned CLI enables this rustls default through its provider crates.
++rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "prefer-post-quantum"] }
+ tokio = { version = "1", features = ["full"] }
+ tokio-util = { version = "0.7", features = ["codec", "io-util", "rt"] }
+diff --git a/crates/relay/src/lib.rs b/crates/relay/src/lib.rs
+--- a/crates/relay/src/lib.rs
++++ b/crates/relay/src/lib.rs
+@@ -1,3 +1,3 @@
+ /// Set only by the portable build that also installs the transport hooks.
+-pub const OFFICIAL_TRANSPORT_VERSION: Option<&str> = None;
++pub const OFFICIAL_TRANSPORT_VERSION: Option<&str> = Some(env!("BRIDGE_OFFICIAL_BUILD_VERSION"));
+ pub mod account_location;
+diff --git a/crates/relay/src/responses/affinity/identity.rs b/crates/relay/src/responses/affinity/identity.rs
+--- a/crates/relay/src/responses/affinity/identity.rs
++++ b/crates/relay/src/responses/affinity/identity.rs
+@@ -34,2 +34,4 @@
+     thread: Field,
++    turn: Field,
++    window: Field,
+     parent: Field,
+@@ -54,2 +56,4 @@
+             (&mut self.thread, &["thread_id"][..]),
++            (&mut self.turn, &["turn_id"][..]),
++            (&mut self.window, &["window_id", "x-codex-window-id"][..]),
+         ] {
+@@ -120,2 +124,7 @@
+         result.plain.declared_identity |= headers.contains_key("x-codex-window-id");
++        for raw in headers.get_all("x-codex-window-id") {
++            if let Ok(window) = raw.to_str() {
++                result.plain.window.add(window);
++            }
++        }
+         for raw in headers.get_all("x-codex-parent-thread-id") {
+@@ -192,2 +201,11 @@
++    pub(crate) fn resolve_for_transport(self, mut headers: Headers, websocket: bool) -> Identity {
++        // A handshake turn cannot be a default for subsequent WebSocket frames.
++        // HTTP headers, in contrast, are specific to a single request.
++        if websocket {
++            headers.metadata.turn = Field::default();
++        }
++        self.resolve(headers)
++    }
++
+     pub(crate) fn resolve(self, headers: Headers) -> Identity {
+         let levels = [
+@@ -234,2 +252,5 @@
+                 own: Some(scope),
++                session: None,
++                turn: None,
++                window: None,
+                 parent: parent.value,
+@@ -288,3 +309,10 @@
++        let hint = |get: fn(Fields) -> Field| {
++            let field = select(get, count);
++            field.value.filter(|_| !field.conflict)
++        };
+         Identity {
+             own: if conflict { None } else { own },
++            session: session.value,
++            turn: hint(|f| f.turn),
++            window: hint(|f| f.window),
+             parent: if conflict || !distinct_child {
+@@ -304,2 +332,5 @@
+     pub own: Option<Digest>,
++    pub session: Option<Digest>,
++    pub turn: Option<Digest>,
++    pub window: Option<Digest>,
+     pub parent: Option<Digest>,

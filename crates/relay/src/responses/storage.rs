@@ -1,10 +1,11 @@
+use super::replay::Replay;
 use crate::{
     error::{Error, Result},
     operations::ClientAccess,
 };
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
@@ -15,7 +16,7 @@ const MAX_ENTRY_BYTES: usize = 96 * 1024 * 1024;
 const MAX_BYTES: usize = 128 * 1024 * 1024;
 type AffinityKey = (Uuid, String, String);
 type Affinities = HashMap<AffinityKey, (Binding, Instant)>;
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(super) struct Binding {
     pub account: Uuid,
     pub model: String,
@@ -85,6 +86,12 @@ pub struct Store {
 fn missing() -> Error {
     Error::new("RESPONSE_NOT_FOUND", "响应不存在、已过期，或不属于此密钥。")
 }
+pub(super) fn mismatch() -> Error {
+    Error::new(
+        "RESPONSE_CHAIN_MISMATCH",
+        "历史混合了不同账户或路由的响应；请重新开始会话。",
+    )
+}
 impl Store {
     // Only one large direct history at a time should queue for the admission
     // lock. Other writers wait asynchronously, leaving room for short requests
@@ -141,7 +148,13 @@ impl Store {
         binding: &Binding,
     ) -> Result<()> {
         if let Some(disk) = &self.disk {
-            disk.binding(access, model, &Self::routing_keys(history), Some(binding))?;
+            disk.bindings(
+                access,
+                model,
+                &Self::routing_keys(history),
+                Some(binding),
+                None,
+            )?;
         }
         Ok(())
     }
@@ -224,7 +237,7 @@ impl Store {
         }
         keys
     }
-    fn history_keys(item: &Value) -> impl Iterator<Item = String> {
+    pub(super) fn history_keys(item: &Value) -> impl Iterator<Item = String> {
         // An accepted replay retires inline ID hints, not the ownership of
         // server-side references to the original output.
         let reference = !matches!(item["type"].as_str(), None | Some("message" | "reasoning"));
@@ -267,22 +280,46 @@ impl Store {
         model: &str,
         keys: &[String],
     ) -> Result<Option<Binding>> {
+        let found = self.bindings_for_keys(access, model, keys)?;
+        if found.len() > 1 {
+            return Err(mismatch());
+        }
+        Ok(found.into_iter().next())
+    }
+
+    pub(super) fn bindings_for_keys(
+        &self,
+        access: &ClientAccess,
+        model: &str,
+        keys: &[String],
+    ) -> Result<HashSet<Binding>> {
+        self.lookup(access, model, keys, None)
+    }
+
+    // Only a projected replay needs exact per-item ownership. Keep the
+    // aggregate query for ordinary histories and all renewal checks.
+    pub(super) fn lookup(
+        &self,
+        access: &ClientAccess,
+        model: &str,
+        keys: &[String],
+        mut index: Option<&mut HashMap<String, Binding>>,
+    ) -> Result<HashSet<Binding>> {
         if let Some(disk) = &self.disk {
-            return disk.binding(access, model, keys, None);
+            return disk.bindings(access, model, keys, None, index);
         }
         let mut affinities = self.affinities.lock().unwrap();
         affinities.retain(|_, (_, expiry)| *expiry > Instant::now());
-        let mut found = None;
+        let mut found = HashSet::new();
         for key in keys {
             if let Some((binding, _)) = affinities.get(&(access.key_id, model.into(), key.clone()))
             {
-                if found.as_ref().is_some_and(|prior| prior != binding) {
-                    return Err(Error::new(
-                        "RESPONSE_CHAIN_MISMATCH",
-                        "历史混合了不同账户或路由的响应。",
-                    ));
+                if let Some(owners) = &mut index {
+                    owners.insert(key.clone(), binding.clone());
                 }
-                found = Some(binding.clone());
+                if !found.contains(binding) {
+                    found.insert(binding.clone());
+                }
             }
         }
         Ok(found)
@@ -319,36 +356,65 @@ impl Store {
         response: &Value,
         binding: &Binding,
     ) -> Result<()> {
+        let mut input = input;
+        if let Some(plan) = &mut input.replay {
+            plan.exclude_unsent(binding.account, &mut input.encrypted);
+        }
+        let replay = input.replay.as_deref();
+        let output = response["output"].as_array().into_iter().flatten();
         let mut keys = input.encrypted;
-        keys.extend(
-            response["output"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .flat_map(Self::item_keys),
-        );
+        if replay.is_some_and(Replay::checkpoint_only) {
+            let inputs = std::mem::take(&mut keys);
+            // Some compact endpoints echo parts of the input. Keep those IDs
+            // and ciphertexts on the original routes, even after success.
+            if !response["error"].is_null()
+                || !matches!(response["status"].as_str(), None | Some("completed"))
+            {
+                return Ok(());
+            }
+            for item in output.filter(|item| {
+                matches!(
+                    item["type"].as_str(),
+                    Some("compaction" | "compaction_summary" | "context_compaction")
+                ) && item["encrypted_content"]
+                    .as_str()
+                    .is_some_and(|v| !v.is_empty())
+            }) {
+                let fresh = Self::item_keys(item);
+                if !fresh
+                    .iter()
+                    .any(|k| k.starts_with("encrypted:") && inputs.binary_search(k).is_ok())
+                {
+                    keys.extend(fresh);
+                }
+            }
+        } else {
+            keys.extend(output.flat_map(Self::item_keys));
+        }
         if let Some(disk) = &self.disk {
-            return match disk.remember(access, &keys, binding, input.replay.as_deref()) {
+            return match disk.remember(access, &keys, binding, replay) {
                 Err(error) if error.code == "RESPONSE_STORAGE_FULL" => Ok(()),
                 result => result,
             };
         }
+        let checks = Self::output_checks(&keys, replay);
         let mut affinities = self.affinities.lock().unwrap();
         affinities.retain(|_, (_, expiry)| *expiry > Instant::now());
         // Check both the replay inputs and new opaque outputs before changing
         // anything. A concurrent winner or unrelated collision aborts the batch.
-        let replay = input.replay.as_deref();
+        let replay = replay.and_then(Replay::rebind);
         let inputs = replay.map_or(&[][..], |r| r.keys.as_slice());
-        for key in inputs
+        for (key, transferable) in inputs
             .iter()
-            .chain(keys.iter().filter(|k| k.starts_with("encrypted:")))
+            .map(|k| (k, true))
+            .chain(checks.iter().map(|k| (k, false)))
         {
             if let Some((old, _)) =
                 affinities.get(&(access.key_id, binding.model.clone(), key.clone()))
                 && old != binding
-                && !replay.is_some_and(|r| old == &r.original && inputs.binary_search(key).is_ok())
+                && !(transferable && replay.is_some_and(|r| old == &r.original))
             {
-                return Err(disk::mismatch());
+                return Err(mismatch());
             }
         }
         if let Some(replay) = replay.filter(|r| &r.original != binding) {
@@ -380,6 +446,26 @@ impl Store {
             );
         }
         Ok(())
+    }
+
+    // Only original ciphertexts actually submitted for rebinding can move.
+    // A new output must not take an omitted item ID or shadow an old reference.
+    fn output_checks(keys: &[String], replay: Option<&Replay>) -> Vec<String> {
+        let prior = replay.and_then(Replay::rebind);
+        let mut checks = Vec::new();
+        for key in keys {
+            if key.starts_with("encrypted:") {
+                if !prior.is_some_and(|r| r.keys.binary_search(key).is_ok()) {
+                    checks.push(key.clone());
+                }
+            } else if replay.is_some()
+                && let Some(id) = key.strip_prefix("id:")
+            {
+                checks.push(key.clone());
+                checks.push(format!("ref:{id}"));
+            }
+        }
+        checks
     }
     pub fn snapshot(&self) -> Value {
         if let Some(disk) = &self.disk {

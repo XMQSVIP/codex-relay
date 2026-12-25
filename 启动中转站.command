@@ -91,13 +91,13 @@ main() {
     else
         [[ -f web/dist/index.html ]] \
             || { fail '缺少管理界面，请先在项目目录执行 pnpm build。'; return 1; }
-        local -a bridge_arguments=(serve --port "$bridge_port")
+        local -a bridge_arguments=(serve --port "$bridge_port" --launcher-logs)
         if [[ -f data/network.json ]]; then
             bridge_arguments+=(--network-config data/network.json)
         fi
         print -r -- '正在启动 Codex Relay…'
         /usr/bin/nohup "$entry" "${bridge_arguments[@]}" \
-            </dev/null >"$stdout" 2>"$stderr" &!
+            </dev/null >/dev/null 2>&1 &!
         bridge_pid=$!
         print -r -- "$bridge_pid" > "$cache/launcher-$bridge_port.pid"
         for attempt in {1..100}; do

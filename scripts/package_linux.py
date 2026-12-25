@@ -121,7 +121,7 @@ def main():
     target = TARGETS[architecture][0]
     if not args.skip_build:
         subprocess.run(["pnpm", "build:web"], cwd=ROOT, check=True)
-        subprocess.run(["node", "scripts/cargo-with-memory.mjs", "build", "--release", "--locked",
+        subprocess.run(["node", "experiments/official-transport/run.mjs", "portable",
                         "--target", target], cwd=ROOT, check=True)
     binary = ROOT / "target" / target / "release/codex-relay"
     version = portable_version(ROOT, binary)

@@ -21,7 +21,10 @@ pub struct RequestContext {
     pub(crate) body_limit: Option<crate::responses::RequestLimit>,
     pub(crate) admission: Option<std::sync::Arc<Admission>>,
 }
-pub(crate) struct Admission(pub std::sync::Mutex<Option<crate::operations::Lease>>);
+pub(crate) struct Admission {
+    lease: std::sync::Mutex<Option<crate::operations::Lease>>,
+    pub(crate) replay_origin: Option<crate::responses::ReplayOrigin>,
+}
 impl std::fmt::Debug for Admission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Admission")
@@ -31,12 +34,17 @@ impl RequestContext {
     pub(crate) fn take_admission(&self) -> Option<crate::operations::Lease> {
         self.admission
             .as_ref()
-            .and_then(|slot| slot.0.lock().unwrap().take())
+            .and_then(|slot| slot.lease.lock().unwrap().take())
     }
-    pub(crate) fn admit(&mut self, lease: crate::operations::Lease) {
-        self.admission = Some(std::sync::Arc::new(Admission(std::sync::Mutex::new(Some(
-            lease,
-        )))));
+    pub(crate) fn admit(
+        &mut self,
+        lease: crate::operations::Lease,
+        replay_origin: Option<crate::responses::ReplayOrigin>,
+    ) {
+        self.admission = Some(std::sync::Arc::new(Admission {
+            lease: std::sync::Mutex::new(Some(lease)),
+            replay_origin,
+        }));
     }
 }
 impl Default for RequestContext {
@@ -124,10 +132,10 @@ impl PreflightTiming {
         if self.scoped_fork {
             event["nativeIdentitySource"] = serde_json::json!("scoped_fork");
         }
-        eprintln!("{event}");
+        crate::service_log::event!("{event}");
     }
     pub fn acknowledged(&self) {
-        eprintln!(
+        crate::service_log::event!(
             "{}",
             serde_json::json!({
                 "event":"native_turn_start_ack","requestId":self.context.id,

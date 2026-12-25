@@ -90,6 +90,7 @@ impl Fields {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Headers {
+    pub(crate) compaction: Option<bool>,
     metadata: Fields,
     plain: Fields,
 }
@@ -97,8 +98,17 @@ impl Headers {
     pub(crate) fn parse(headers: &HeaderMap) -> Self {
         let mut result = Self::default();
         for raw in headers.get_all("x-codex-turn-metadata") {
-            if let Ok(raw) = raw.to_str() {
-                let _ = result.metadata.metadata(raw);
+            let turn = raw
+                .to_str()
+                .ok()
+                .and_then(|raw| result.metadata.metadata(raw));
+            // A connection upgrade is not a turn. Never carry a one-shot
+            // compaction header to every future WebSocket frame.
+            if !headers.contains_key("upgrade") {
+                result.compaction = Some(
+                    result.compaction.is_none()
+                        && turn.is_some_and(|v| v["request_kind"] == "compaction"),
+                );
             }
         }
         for (field, names) in [

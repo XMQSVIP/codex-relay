@@ -73,6 +73,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--no-reveal", action="store_true")
+    parser.add_argument("--keep-previous", action="store_true")
     args = parser.parse_args()
     if sys.platform != "darwin":
         raise RuntimeError("请在 macOS 上运行；Windows 使用 scripts/Package-Portable.ps1。")
@@ -92,7 +93,7 @@ def main():
         run([node, str(compiler), "-b"], cwd=ROOT / "web")
         run([node, str(vite), "build"], cwd=ROOT / "web")
         print("正在构建本机 release 程序，首次可能需要几分钟…", flush=True)
-        run([node, str(ROOT / "scripts/cargo-with-memory.mjs"), "build", "--release", "--locked", "-j2"])
+        run([node, str(ROOT / "experiments/official-transport/run.mjs"), "portable", "-j2"])
     binary = ROOT / "target/release/codex-relay"
     if not binary.is_file() or not (ROOT / "web/dist/index.html").is_file():
         raise RuntimeError("缺少 release 程序或前端构建，请重新运行打包器，不加 --skip-build。")
@@ -139,7 +140,8 @@ def main():
     digest = sha(archive)
     validation.update(archive=archive.name, sha256=digest)
     print(json.dumps(validation, ensure_ascii=False, indent=2))
-    prune_previous_packages(destination, archive, f'macos-{architecture}')
+    if not args.keep_previous:
+        prune_previous_packages(destination, archive, f'macos-{architecture}')
     print(f"\n便携包已生成：{archive}\n大小：{archive.stat().st_size / 1024 / 1024:.1f} MB"
           f"\n架构：{architecture}；二进制最低 macOS：{minimum}"
           f"\n文件验证和启动验证通过。"

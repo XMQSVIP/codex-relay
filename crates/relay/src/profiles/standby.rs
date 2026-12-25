@@ -182,7 +182,7 @@ impl Profiles {
         *worker = Some(backend.clone());
         warm::reap_when_idle(&slot, &backend);
         refresh_catalog(ops, id, &backend, &provider).await?;
-        eprintln!(
+        crate::service_log::event!(
             "{}",
             json!({"event":"native_standby_ready","accountId":id,"nativeProcessId":backend.pid})
         );

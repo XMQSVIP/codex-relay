@@ -35,6 +35,7 @@ mod standby;
 mod store;
 pub(crate) use store::validate_labels;
 mod subscription;
+pub(crate) mod transport;
 mod upstream;
 pub(crate) mod warm;
 mod workers;
@@ -87,6 +88,7 @@ pub struct RuntimeClient {
 }
 type Slot = Arc<Mutex<Option<Arc<Backend>>>>;
 pub struct Profiles {
+    pub(crate) transport: transport::Controls,
     proxy_settings: Option<Arc<crate::operations::Operations>>,
     root: PathBuf,
     records: Arc<Mutex<Vec<Profile>>>,

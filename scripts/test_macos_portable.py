@@ -94,6 +94,9 @@ def verify_archive(archive):
             launch()
             owned_pid = int(pid_file.read_text(encoding="ascii").strip())
             require(request("/healthz")[0] == 200, "便携服务健康检查失败。")
+            transport = json.loads(request("/api/settings/transport")[1])
+            require(transport["coreVersion"] and transport["accounts"] == [] and
+                    not transport["settings"]["enabled"], "便携包必须包含 B 方案并默认关闭。")
             overview = json.loads(request("/api/overview")[1])
             require(overview["accounts"] == [] and overview["installation"] is None, "便携包带入了账户或安装记录。")
             require(overview["operations"]["active"] == 0 and overview["operations"]["queued"] == 0,

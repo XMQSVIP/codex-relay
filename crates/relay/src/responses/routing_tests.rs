@@ -1,5 +1,5 @@
 use super::*;
-use crate::operations::{ApiKeyCreate, DEFAULT_GROUP, Operations};
+use crate::operations::{AccountInput, ApiKeyCreate, DEFAULT_GROUP, Operations, RoutingRequest};
 use uuid::Uuid;
 
 #[test]
@@ -69,7 +69,7 @@ fn default_model_changes_preserve_live_and_persisted_response_bindings() {
         ops.set_inference_route(account, revision(), Some(provider.clone()))
             .unwrap();
         assert_eq!(
-            route_account(&store, &ops, &access, &history, keys.clone())
+            route_account(&store, &ops, &access, &history, keys.clone(), false)
                 .unwrap()
                 .0,
             Some(account)
@@ -78,7 +78,7 @@ fn default_model_changes_preserve_live_and_persisted_response_bindings() {
             json!({"model":"requested-model", "previous_response_id":"first", "input":[]});
         if !persistent {
             assert_eq!(
-                route_account(&store, &ops, &access, &previous, vec![])
+                route_account(&store, &ops, &access, &previous, vec![], false)
                     .unwrap()
                     .0,
                 Some(account)
@@ -99,14 +99,14 @@ fn default_model_changes_preserve_live_and_persisted_response_bindings() {
         ops.set_inference_route(account, revision(), Some(provider))
             .unwrap();
         assert_eq!(
-            route_account(&store, &ops, &access, &history, keys)
+            route_account(&store, &ops, &access, &history, keys, false)
                 .unwrap_err()
                 .code,
             "RESPONSE_CHAIN_MISMATCH"
         );
         if !persistent {
             assert_eq!(
-                route_account(&store, &ops, &access, &previous, vec![])
+                route_account(&store, &ops, &access, &previous, vec![], false)
                     .unwrap_err()
                     .code,
                 "RESPONSE_CHAIN_MISMATCH"
@@ -172,50 +172,334 @@ fn failed_responses_and_early_errors_include_the_safe_reason_and_relay_request_i
     }
 }
 
+fn replay_fixture(
+    persistent: bool,
+) -> (
+    tempfile::TempDir,
+    Arc<Operations>,
+    ClientAccess,
+    Store,
+    [storage::Binding; 3],
+) {
+    let root = tempfile::tempdir().unwrap();
+    let ops = Operations::open(root.path()).unwrap();
+    let revision = || ops.snapshot()["revision"].as_u64().unwrap();
+    let provider: Provider = serde_json::from_value(json!({
+        "id":"fixture", "model":"m", "baseUrl":"http://127.0.0.1:9/v1",
+        "auth":"chatgpt", "forwardHeaders":[], "requiredHeaders":[], "mcpServers":[]
+    }))
+    .unwrap();
+    let original = storage::Binding {
+        account: Uuid::new_v4(),
+        model: "m".into(),
+        provider: reuse::provider_digest(&provider).unwrap(),
+    };
+    let next = storage::Binding {
+        account: Uuid::new_v4(),
+        ..original.clone()
+    };
+    let late = storage::Binding {
+        account: Uuid::new_v4(),
+        ..original.clone()
+    };
+    for route in [&original, &next, &late] {
+        ops.register_accounts(&[(route.account, route.account.to_string())])
+            .unwrap();
+        ops.set_inference_route(route.account, revision(), Some(provider.clone()))
+            .unwrap();
+    }
+    let key = ops
+        .create_api_key(
+            serde_json::from_value(json!({"name":"owner","groupId":DEFAULT_GROUP})).unwrap(),
+        )
+        .unwrap();
+    let access = ops.authenticate_api_key(&key.secret).unwrap();
+    let store = if persistent {
+        Store::with_persistent_bindings(ops.clone()).unwrap()
+    } else {
+        Store::default()
+    };
+    (root, ops, access, store, [original, next, late])
+}
+
+fn turn() -> RoutingRequest {
+    RoutingRequest {
+        id: Uuid::new_v4(),
+        model: "m".into(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn quota_exhaustion_releases_only_complete_history_and_only_after_the_failed_turn() {
+    let (_root, ops, access, store, [original, ..]) = replay_fixture(true);
+    let account = original.account;
+    ops.set_account(
+        account,
+        AccountInput {
+            revision: ops.snapshot()["revision"].as_u64().unwrap(),
+            group_id: DEFAULT_GROUP,
+            max_concurrency: 1,
+            enabled: true,
+        },
+    )
+    .unwrap();
+    let item = json!({"type":"reasoning","summary":[],"encrypted_content":"opaque"});
+    store
+        .remember_binding(&access, &json!({"output":[item]}), &original)
+        .unwrap();
+    let body = json!({"model":"m","input":[item,{"role":"user","content":"continue"}]});
+    let route = |body: &Value| {
+        route_account(
+            &store,
+            &ops,
+            &access,
+            body,
+            Store::routing_keys(body["input"].as_array().unwrap()),
+            false,
+        )
+        .unwrap()
+    };
+    let active = ops
+        .acquire_inference_on(&access, turn(), Some(account))
+        .await
+        .unwrap();
+    assert_eq!(
+        route(&body).0,
+        Some(account),
+        "ordinary concurrency pressure"
+    );
+    active
+        .complete::<()>(Err(Error::new(
+            "UPSTREAM_SESSION_BUDGET_EXHAUSTED",
+            "fixture",
+        )))
+        .unwrap_err();
+    assert_eq!(route(&body).0, Some(account), "only this session ran out");
+    let lease = ops
+        .acquire_inference_on(&access, turn(), Some(account))
+        .await
+        .unwrap();
+    lease
+        .complete::<()>(Err(Error::new("UPSTREAM_QUOTA_EXHAUSTED", "fixture")))
+        .unwrap_err();
+    assert_eq!(ops.quota(account).unwrap()["blocked"], true);
+    for extra in [
+        json!({"type":"item_reference","id":"old"}),
+        json!({"type":"function_call","name":"clock","call_id":"c","arguments":"{}"}),
+    ] {
+        let input = json!({"model":"m","input":[item,extra]});
+        assert_eq!(route(&input).0, Some(account));
+    }
+    for (field, value) in [
+        ("conversation", json!({"id":"remote"})),
+        ("prompt", json!({"id":"remote"})),
+        ("background", json!(true)),
+        ("generate", json!(false)),
+    ] {
+        let mut hosted = body.clone();
+        hosted[field] = value;
+        assert_eq!(route(&hosted).0, Some(account));
+    }
+    let (pinned, input) = route(&body);
+    assert_eq!(pinned, None);
+    assert!(input.is_replay());
+    let lease = ops
+        .acquire_inference_on(&access, turn(), pinned)
+        .await
+        .unwrap();
+    assert_ne!(lease.account_id, Some(account));
+    input.check_sources(&ops).unwrap();
+    ops.set_inference_route(account, ops.snapshot()["revision"].as_u64().unwrap(), None)
+        .unwrap();
+    assert_eq!(
+        input.check_sources(&ops).unwrap_err().code,
+        "RESPONSE_CHAIN_MISMATCH"
+    );
+    drop(lease);
+    assert_eq!(
+        store.binding_for_history(&access, "m", &[item]).unwrap(),
+        Some(original)
+    );
+    assert_eq!(ops.snapshot()["active"], 0);
+    assert_eq!(ops.snapshot()["queued"], 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_does_not_reverse_an_admitted_switch_or_displace_its_own_probe() {
+    let (_root, ops, access, store, [original, ..]) = replay_fixture(true);
+    let item = json!({"type":"compaction","encrypted_content":"opaque"});
+    store
+        .remember_binding(&access, &json!({"output":[item]}), &original)
+        .unwrap();
+    let history = [item];
+    let keys = Store::routing_keys(&history);
+    let plan = |context: &crate::execution::RequestContext| {
+        replay::Routing {
+            store: &store,
+            ops: &ops,
+            access: &access,
+            model: "m",
+            history: &history,
+            keys: &keys,
+        }
+        .resolve(replay::Mode::Turn, None, context.admission.as_deref())
+        .unwrap()
+        .1
+    };
+    let mut lease = ops
+        .acquire_inference_on(&access, turn(), Some(original.account))
+        .await
+        .unwrap();
+    lease.retry_after = Some(10);
+    lease
+        .complete::<()>(Err(Error::new("UPSTREAM_RATE_LIMITED", "fixture")))
+        .unwrap_err();
+    let mut context = crate::execution::RequestContext::default();
+    let replay = plan(&context).unwrap();
+    let replacement = ops.acquire_inference(&access, turn()).await.unwrap();
+    assert_ne!(replacement.account_id, Some(original.account));
+    let input = HistoryInput::new(keys.clone(), Some(replay));
+    context.admit(replacement, input.into_replay_origin());
+    tokio::time::advance(Duration::from_secs(11)).await;
+    assert!(plan(&context).is_some());
+    context.take_admission().unwrap().complete(Ok(())).unwrap();
+    let mut probe = crate::execution::RequestContext::default();
+    assert!(plan(&probe).is_none(), "recovered source can probe");
+    let lease = ops
+        .acquire_inference_on(&access, turn(), Some(original.account))
+        .await
+        .unwrap();
+    probe.admit(lease, None);
+    assert!(plan(&probe).is_none(), "own probe is already admitted");
+    assert!(
+        plan(&Default::default()).is_some(),
+        "no second simultaneous probe"
+    );
+    probe.take_admission().unwrap().complete(Ok(())).unwrap();
+    assert!(plan(&Default::default()).is_none());
+    assert_eq!(ops.snapshot()["active"], 0);
+}
+
+#[tokio::test]
+async fn model_isolation_releases_only_the_affected_model() {
+    let (_root, ops, access, _store, [original, ..]) = replay_fixture(false);
+    let lease = ops
+        .acquire_inference_on(&access, turn(), Some(original.account))
+        .await
+        .unwrap();
+    lease
+        .complete::<()>(Err(Error::new("UPSTREAM_MODEL_DENIED", "fixture")))
+        .unwrap_err();
+    assert!(
+        ops.response_replay_provider(original.account, &access, "m", true)
+            .is_some()
+    );
+    assert!(
+        ops.response_replay_provider(original.account, &access, "other", true)
+            .is_none()
+    );
+}
+
+#[test]
+fn mixed_native_compaction_preserves_sources_and_rejects_output_collisions() {
+    for persistent in [false, true] {
+        let (_root, ops, access, store, [a, b, destination]) = replay_fixture(persistent);
+        let old = json!({"type":"compaction","id":"old","encrypted_content":"a"});
+        let reasoning = json!({"type":"reasoning","summary":[],"encrypted_content":"b"});
+        let tool = json!({"type":"function_call","id":"owned","call_id":"c","name":"read","arguments":"{}"});
+        store
+            .remember_binding(&access, &json!({"output":[old,tool]}), &a)
+            .unwrap();
+        store
+            .remember_binding(&access, &json!({"output":[reasoning]}), &b)
+            .unwrap();
+        let request = Request::parse(json!({"model":"m","input":[old,reasoning,tool,
+            {"type":"function_call_output","call_id":"c","output":"ok"},
+            {"type":"compaction_trigger"}]}))
+        .unwrap();
+        let keys = Store::routing_keys(&request.input);
+        let plan = || {
+            let (pinned, replay) = replay::Routing {
+                store: &store,
+                ops: &ops,
+                access: &access,
+                model: "m",
+                history: &request.input,
+                keys: &keys,
+            }
+            .resolve(replay::Mode::Compact, None, None)
+            .unwrap();
+            assert!(pinned.is_none());
+            assert!(replay.as_ref().unwrap().checkpoint_only());
+            HistoryInput::new(keys.clone(), replay)
+        };
+        let owner = |item: &Value| {
+            store
+                .binding_for_history(&access, "m", std::slice::from_ref(item))
+                .unwrap()
+        };
+        let fresh = json!({"type":"compaction","id":"fresh","encrypted_content":"new"});
+        let collision = json!({"type":"compaction","id":"owned","encrypted_content":"other"});
+        let error = store
+            .remember_output(
+                &access,
+                plan(),
+                &json!({"output":[fresh,collision]}),
+                &destination,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "RESPONSE_CHAIN_MISMATCH");
+        assert_eq!(owner(&fresh), None);
+        store
+            .remember_output(
+                &access,
+                plan(),
+                &json!({"status":"incomplete","output":[fresh]}),
+                &destination,
+            )
+            .unwrap();
+        assert_eq!(owner(&fresh), None);
+        store
+            .remember_output(
+                &access,
+                plan(),
+                &json!({"output":[old,tool,reasoning,fresh]}),
+                &destination,
+            )
+            .unwrap();
+        assert_eq!(owner(&fresh), Some(destination));
+        assert_eq!(owner(&old), Some(a.clone()));
+        assert_eq!(owner(&reasoning), Some(b));
+        assert_eq!(
+            owner(&json!({"type":"item_reference","id":"owned"})),
+            Some(a.clone())
+        );
+        let queued = plan();
+        let mut route = ops.configured_provider(a.account).unwrap();
+        route.auth = "changed".into();
+        ops.set_inference_route(
+            a.account,
+            ops.snapshot()["revision"].as_u64().unwrap(),
+            Some(route),
+        )
+        .unwrap();
+        assert_eq!(
+            queued.check_sources(&ops).unwrap_err().code,
+            "RESPONSE_CHAIN_MISMATCH"
+        );
+    }
+}
+
 #[test]
 fn paused_native_cache_needs_a_complete_transcript_and_one_publication_wins() {
     for persistent in [false, true] {
-        let root = tempfile::tempdir().unwrap();
-        let ops = Operations::open(root.path()).unwrap();
+        let (_root, ops, access, store, [original, next, late]) = replay_fixture(persistent);
         let revision = || ops.snapshot()["revision"].as_u64().unwrap();
-        let provider: Provider = serde_json::from_value(json!({
-            "id":"fixture", "model":"m", "baseUrl":"http://127.0.0.1:9/v1",
-            "auth":"none", "forwardHeaders":[], "requiredHeaders":[], "mcpServers":[]
-        }))
-        .unwrap();
-        let original = storage::Binding {
-            account: Uuid::new_v4(),
-            model: "m".into(),
-            provider: reuse::provider_digest(&provider).unwrap(),
-        };
-        let next = storage::Binding {
-            account: Uuid::new_v4(),
-            ..original.clone()
-        };
-        let late = storage::Binding {
-            account: Uuid::new_v4(),
-            ..original.clone()
-        };
-        for route in [&original, &next, &late] {
-            ops.register_accounts(&[(route.account, route.account.to_string())])
-                .unwrap();
-            ops.set_inference_route(route.account, revision(), Some(provider.clone()))
-                .unwrap();
-        }
-        let key = ops
-            .create_api_key(
-                serde_json::from_value(json!({"name":"owner","groupId":DEFAULT_GROUP})).unwrap(),
-            )
-            .unwrap();
-        let access = ops.authenticate_api_key(&key.secret).unwrap();
-        let store = if persistent {
-            Store::with_persistent_bindings(ops.clone()).unwrap()
-        } else {
-            Store::default()
-        };
         let cache = Store::default();
         let response = json!({"id":"local", "model":"m", "output":[
             {"type":"reasoning", "summary":[], "encrypted_content":"opaque"},
+            {"type":"compaction","encrypted_content":"checkpoint"},
             {"type":"custom_tool_call","id":"tool","name":"exec","call_id":"c","input":"fixture"}
         ]});
         store
@@ -233,14 +517,17 @@ fn paused_native_cache_needs_a_complete_transcript_and_one_publication_wins() {
         let prior = cache.continuation(&access, "local").unwrap();
         let mut history = prior.history;
         let plan = |items: &[Value]| {
-            replay::paused_replay(
-                &ops,
-                &access,
-                prior.binding.as_ref(),
-                items,
-                &Store::routing_keys(items),
-            )
+            replay::Routing {
+                store: &store,
+                ops: &ops,
+                access: &access,
+                model: "m",
+                history: items,
+                keys: &Store::routing_keys(items),
+            }
+            .resolve(replay::Mode::Turn, prior.binding.clone(), None)
             .unwrap()
+            .1
         };
         ops.set_account_activation(original.account, revision(), false, None)
             .unwrap();
@@ -262,8 +549,16 @@ fn paused_native_cache_needs_a_complete_transcript_and_one_publication_wins() {
             "RESPONSE_CHAIN_MISMATCH"
         );
         assert_eq!(
-            store.binding_for_history(&access, "m", &history).unwrap(),
+            store
+                .binding_for_history(&access, "m", &history[2..])
+                .unwrap(),
             Some(next)
+        );
+        assert_eq!(
+            store
+                .binding_for_history(&access, "m", &history[1..2])
+                .unwrap(),
+            Some(original.clone())
         );
         let refs = [json!({"type":"item_reference","id":"tool"})];
         assert_eq!(
@@ -272,4 +567,113 @@ fn paused_native_cache_needs_a_complete_transcript_and_one_publication_wins() {
         );
         assert_eq!(cache.binding(&access, "local").unwrap(), Some(original));
     }
+}
+
+#[test]
+fn native_projection_keeps_the_full_transcript_for_matching_and_respects_hard_bindings() {
+    for persistent in [false, true] {
+        let (_root, ops, access, store, [a, b, c]) = replay_fixture(persistent);
+        let checkpoint = json!({"type":"compaction","id":"checkpoint","encrypted_content":"hard"});
+        let own = json!({"type":"reasoning","summary":[],"encrypted_content":"a"});
+        let foreign = json!({"type":"reasoning","summary":[],"encrypted_content":"b","id":"rs_b"});
+        let user = json!({"role":"user","content":"continue"});
+        store
+            .remember_binding(&access, &json!({"output":[checkpoint,own]}), &a)
+            .unwrap();
+        store
+            .remember_binding(&access, &json!({"output":[foreign]}), &b)
+            .unwrap();
+        let mut request =
+            Request::parse(json!({"model":"m","input":[checkpoint,own,foreign,user]})).unwrap();
+        let history = &request.input;
+        let keys = Store::routing_keys(history);
+        let route = replay::Routing {
+            store: &store,
+            ops: &ops,
+            access: &access,
+            model: "m",
+            history,
+            keys: &keys,
+        };
+        let (pin, plan) = route.resolve(replay::Mode::Turn, None, None).unwrap();
+        assert_eq!(
+            pin,
+            Some(a.clone()),
+            "checkpoint wins over latest reasoning"
+        );
+        assert!(
+            route
+                .resolve(replay::Mode::Turn, Some(b.clone()), None)
+                .is_err()
+        );
+        assert!(route.resolve(replay::Mode::Locked, None, None).is_err());
+        request.omitted = plan.as_ref().unwrap().omissions(a.account);
+        let collision =
+            json!({"output":[{"type":"message","id":"rs_b","role":"assistant","content":"oops"}]});
+        let error = store
+            .remember_output(
+                &access,
+                HistoryInput::new(keys.clone(), plan),
+                &collision,
+                &a,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "RESPONSE_CHAIN_MISMATCH");
+        let projected = request.native_input(history, None);
+        assert_eq!(projected.len(), 3);
+        assert_eq!(projected[0]["encrypted_content"], "hard");
+        assert_eq!(projected[1]["encrypted_content"], "a");
+        assert_eq!(projected[2]["content"], history[3]["content"]);
+        assert_eq!(history.len(), 4);
+        assert_eq!(request.native_input(history, Some(2)).len(), 1);
+        ops.set_account_activation(
+            a.account,
+            ops.snapshot()["revision"].as_u64().unwrap(),
+            false,
+            None,
+        )
+        .unwrap();
+        let (pin, plan) = route.resolve(replay::Mode::Turn, None, None).unwrap();
+        assert!(pin.is_none());
+        let input = HistoryInput::new(keys.clone(), plan);
+        assert!(!input.omissions(c.account).keep(&own));
+        assert!(!input.omissions(c.account).keep(&foreign));
+        store
+            .remember_output(
+                &access,
+                input,
+                &json!({"status":"completed","output":[]}),
+                &c,
+            )
+            .unwrap();
+        for (item, owner) in [(own, a), (foreign, b), (checkpoint, c)] {
+            assert_eq!(
+                store.binding_for_history(&access, "m", &[item]).unwrap(),
+                Some(owner)
+            );
+        }
+    }
+}
+
+#[test]
+fn native_compaction_requires_a_canonical_turn_marker_or_explicit_trigger() {
+    let marker = json!({"request_kind":"compaction"}).to_string();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("x-codex-turn-metadata", marker.parse().unwrap());
+    let parse = |value: Value, headers: &axum::http::HeaderMap| {
+        Request::parse_with_headers(value, affinity::identity::Headers::parse(headers)).unwrap()
+    };
+    let mut body = json!({"model":"m","input":[{"role":"user","content":"continue"}],"context_management":[{"type":"compaction"}]});
+    assert!(!parse(body.clone(), &Default::default()).compact);
+    let request = parse(body.clone(), &headers);
+    assert!(request.compact && !request.compact_endpoint && request.compaction_body.is_some());
+    headers.insert("upgrade", "websocket".parse().unwrap());
+    assert!(!parse(body.clone(), &headers).compact);
+    headers.remove("upgrade");
+    body["client_metadata"] = json!({"x-codex-turn-metadata":marker});
+    assert!(parse(body.clone(), &Default::default()).compact);
+    body["client_metadata"]["x-codex-turn-metadata"] = json!(r#"{"request_kind":"turn"}"#);
+    assert!(!parse(body.clone(), &headers).compact);
+    body["client_metadata"]["x-codex-turn-metadata"] = json!(" ".repeat(16 * 1024) + &marker);
+    assert!(!parse(body, &Default::default()).compact);
 }

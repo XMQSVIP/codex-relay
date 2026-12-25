@@ -66,7 +66,7 @@ impl Monitor {
                     Some((saved.prepared_at.clone(), checked_at));
                 self.observed = Some((saved, stamps));
                 self.retrying = true;
-                eprintln!("native_installation_check_failed: {}", error.code);
+                crate::service_log::event!("native_installation_check_failed: {}", error.code);
                 return RETRY;
             }
         };

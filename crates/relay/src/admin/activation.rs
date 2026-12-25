@@ -102,7 +102,10 @@ pub(super) async fn activate_locked(
                         continue;
                     }
                     if let Err(error) = stop_disabled(&task_state, id).await {
-                        eprintln!("account_disable_stop_failed: {id} {}", error.code);
+                        crate::service_log::event!(
+                            "account_disable_stop_failed: {id} {}",
+                            error.code
+                        );
                     }
                     break;
                 }
@@ -142,7 +145,7 @@ pub(super) fn schedule_start(state: &Arc<AdminState>, id: Uuid) {
                 Ok(()) => return,
                 Err(error) if error.code == "CONCURRENCY_LIMIT" || error.code == "BUSY" => {}
                 Err(error) => {
-                    eprintln!("account_auto_start_failed: {id} {}", error.code);
+                    crate::service_log::event!("account_auto_start_failed: {id} {}", error.code);
                     return;
                 }
             }
@@ -203,7 +206,7 @@ pub(super) fn maintain_enabled(state: &Arc<AdminState>) {
                 }
                 if let Err(error) = ensure_started(&state, id).await {
                     if !matches!(error.code.as_str(), "CONCURRENCY_LIMIT" | "BUSY") {
-                        eprintln!("account_standby_failed: {id} {}", error.code);
+                        crate::service_log::event!("account_standby_failed: {id} {}", error.code);
                     }
                 }
             }

@@ -14,7 +14,7 @@ Codex Relay 将本机 Codex 配置和独立 OAuth 账户接入统一的 API 入�
 
 修改访问端口：编辑根目录 `relay.config.json` 的 `port` 并重启，Windows / macOS / Linux 共用。详见 [端口配置](docs/NETWORK-ACCESS.md#修改服务端口)。
 
-实验后端可参阅[从官方源码构建隔离的 Codex 后端](docs/CORE-WORKER.md)。
+可选实验包括[从官方源码构建隔离的 Codex 后端](docs/CORE-WORKER.md)和 [B 方案 · 在中转站内复用官方 HTTP 与 WebSocket 网络库](experiments/official-transport/README.md)。本版便携包内置 B 方案，默认关闭。进入 **系统设置 → 上游传输**，启用并勾选要试用的独立 OAuth 账户。其他账户继续走原路径，客户端地址、分组和 Key 权限不变。
 
 ## 主要功能
 
@@ -153,7 +153,7 @@ Windows 和 macOS 的自动模式无需启动官方桌面。首次选择“使�
 
 ## 从源码运行
 
-需要 Rust 工具链（Windows 使用 MSVC）、Node.js 24 和 pnpm 10.30.3。原生账户需要支持 `app-server` 的官方 Codex，可使用桌面附带版本或独立可执行文件。在项目根目录逐条执行，确认每条命令成功后再继续：
+需要 Rust 工具链（Windows 使用 MSVC）、Node.js 24 和 pnpm 10.30.3。构建含 B 方案的 release 还需要 Git、curl、tar、CMake 和官方源码及 Git 依赖的下载权限。原生账户需要支持 `app-server` 的官方 Codex，可使用桌面附带版本或独立可执行文件。在项目根目录逐条执行，确认每条命令成功后再继续：
 
 ```sh
 pnpm install --frozen-lockfile
@@ -163,7 +163,7 @@ pnpm build:release
 pnpm start
 ```
 
-`pnpm start` 使用 release 构建；调试运行可使用 `pnpm start:debug`。制作便携包可使用根目录的 `打包便携版.cmd`（Windows）、`打包便携版.command`（macOS）或 `sh ./打包便携版.sh`（Linux，也可运行 `pnpm package:linux`）。环境准备和检查命令见 [Windows 开发说明](docs/WINDOWS-DEVELOPMENT.md)、[macOS 开发说明](docs/MACOS-DEVELOPMENT.md) 与 [Linux 服务器部署](docs/LINUX-SERVER.md)。
+`pnpm start` 使用 release 构建；调试运行可使用 `pnpm start:debug`（普通调试版不含 B 方案）。制作便携包可使用根目录的 `打包便携版.cmd`（Windows）、`打包便携版.command`（macOS）或 `sh ./打包便携版.sh`（Linux，也可运行 `pnpm package:linux`）。环境准备和检查命令见 [Windows 开发说明](docs/WINDOWS-DEVELOPMENT.md)、[macOS 开发说明](docs/MACOS-DEVELOPMENT.md) 与 [Linux 服务器部署](docs/LINUX-SERVER.md)。
 
 构建前自动检查可用内存。手动运行 Cargo 构建或测试时使用 `node scripts/cargo-with-memory.mjs <cargo 参数>`，可用 `pnpm check:memory` 查看当前并发限制。
 

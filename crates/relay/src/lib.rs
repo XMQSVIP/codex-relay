@@ -1,3 +1,5 @@
+/// Set only by the portable build that also installs the transport hooks.
+pub const OFFICIAL_TRANSPORT_VERSION: Option<&str> = None;
 pub mod account_location;
 pub mod admin;
 mod admin_access;
@@ -41,6 +43,8 @@ pub mod provider;
 pub mod responses;
 pub mod rpc;
 mod search;
+#[doc(hidden)]
+pub mod service_log;
 pub mod shared_api;
 mod sse;
 pub mod streaming;

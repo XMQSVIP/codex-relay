@@ -76,7 +76,7 @@ pub(super) async fn update(
 async fn run_update(state: &AdminState, update: Update) {
     tokio::select! {
         _ = state.shutdown.cancelled() => {},
-        result = update.run() => if let Err(error)=result {eprintln!("model_trace_update: {}",error.code);},
+        result = update.run() => if let Err(error)=result {crate::service_log::event!("model_trace_update: {}",error.code);},
     }
 }
 
@@ -143,7 +143,7 @@ async fn detect(state: &Arc<AdminState>, run: &Run, first: Lease) -> Result<Scor
 async fn execute(state: &Arc<AdminState>, run: Run, first: Lease) {
     let result = detect(state, &run, first).await;
     if let Err(error) = run.finish(result) {
-        eprintln!("model_trace_storage: {} {}", run.id, error.code);
+        crate::service_log::event!("model_trace_storage: {} {}", run.id, error.code);
     }
 }
 

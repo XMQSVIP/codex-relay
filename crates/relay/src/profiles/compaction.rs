@@ -121,7 +121,11 @@ fn payload<'a>(request: &Request, history: &'a [Value]) -> Payload<'a> {
         .contains(&key.as_str())
     });
     body["model"] = json!(request.model);
-    let mut input: Vec<_> = history.iter().map(Cow::Borrowed).collect();
+    let mut input: Vec<_> = history
+        .iter()
+        .filter(|v| request.omitted.keep(v))
+        .map(Cow::Borrowed)
+        .collect();
     for item in &mut input {
         if matches!(
             item["type"].as_str(),

@@ -1,4 +1,4 @@
-// Local synthetic provider only. Stop after ClientHello, before any HTTP data.
+// Local synthetic provider only. Stop after ClientHello unless a fixture verifies the HTTP route.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 
-function capabilities(record) {
+export function capabilities(record) {
   assert.equal(record[0], 22);
   assert.equal(record[5], 1);
   let pos = 9;
@@ -37,7 +37,7 @@ function capabilities(record) {
   return { version, ciphers, extensions };
 }
 
-async function capture(executable) {
+export async function capture(executable, { websocket = false, ca, verify } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'relay-hello-'));
   const server = createServer();
   const hello = Promise.withResolvers();
@@ -47,13 +47,23 @@ async function capture(executable) {
     server.on('connection', (socket) => {
       let data = Buffer.alloc(0);
       socket.on('error', hello.reject);
-      socket.on('data', (chunk) => {
+      const read = (chunk) => {
         data = Buffer.concat([data, chunk]);
         if (data.length >= 5 && data.length >= 5 + data.readUInt16BE(3)) {
+          socket.off('data', read);
+          if (verify) {
+            socket.pause();
+            socket.unshift(data);
+            verify(socket).then((accepted) => {
+              if (accepted) hello.resolve(data);
+            }, hello.reject);
+            return;
+          }
           hello.resolve(data);
           socket.destroy();
         }
-      });
+      };
+      socket.on('data', read);
     });
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
@@ -69,7 +79,7 @@ async function capture(executable) {
         'base_url="' + url + '"',
         'wire_api="responses"',
         'requires_openai_auth=false',
-        'supports_websockets=false',
+        'supports_websockets=' + websocket,
         'request_max_retries=0',
         'stream_max_retries=0',
         'experimental_bearer_token="LOCAL_ONLY"',
@@ -77,7 +87,13 @@ async function capture(executable) {
     );
     child = spawn(executable, ['app-server', '--listen', 'stdio://'], {
       cwd: home,
-      env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home, NO_PROXY: '*' },
+      env: {
+        PATH: process.env.PATH,
+        HOME: home,
+        CODEX_HOME: home,
+        NO_PROXY: '*',
+        CODEX_CA_CERTIFICATE: ca,
+      },
       stdio: ['pipe', 'pipe', 'ignore'],
     });
     child.on('error', hello.reject);
@@ -121,12 +137,14 @@ async function capture(executable) {
   }
 }
 
-const baseline = await capture(process.argv[2] || 'codex');
-const candidate = await capture(
-  process.argv[3] ||
-    resolve(
-      'target/core/relay-core-0.180.0-alpha.5.1' + (process.platform === 'win32' ? '.exe' : ''),
-    ),
-);
-assert.deepEqual(candidate, baseline);
-console.log('ClientHello stable fields match', baseline);
+if (import.meta.main) {
+  const baseline = await capture(process.argv[2] || 'codex');
+  const candidate = await capture(
+    process.argv[3] ||
+      resolve(
+        'target/core/relay-core-0.180.0-alpha.5.1' + (process.platform === 'win32' ? '.exe' : ''),
+      ),
+  );
+  assert.deepEqual(candidate, baseline);
+  console.log('ClientHello stable fields match', baseline);
+}

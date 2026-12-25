@@ -155,7 +155,7 @@ mod tests {
         for _ in 1..reads {
             assert_eq!(ops.settings_revision(), revision);
         }
-        eprintln!(
+        crate::service_log::event!(
             "reads={reads} snapshot={snapshots:?} revision={:?}",
             start.elapsed()
         );

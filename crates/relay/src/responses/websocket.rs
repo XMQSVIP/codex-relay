@@ -460,13 +460,13 @@ async fn execute_inner(
                 "预热期间路由已改变，请重新预热。",
             )));
         }
+        raw.admit_native(&mut context, lease);
         frame = raw.value;
         if let Some(stream) = original_stream {
             frame["stream"] = stream;
         } else {
             frame.as_object_mut().unwrap().remove("stream");
         }
-        context.admit(lease);
         admission = context.admission;
     }
     if frame.get("input").is_none() {
@@ -492,7 +492,7 @@ async fn execute_inner(
         }
     }
     access.apply_fast_mode(&mut frame);
-    let mut request = Request::parse(frame)?;
+    let mut request = Request::parse_with_headers(frame, identity_headers)?;
     // Warmup defaults must not turn a later unmarked request into a subagent.
     request.subagent_kind = subagent_kind.clone();
     request.original = original;

@@ -106,7 +106,8 @@ class PackageLayoutTests(unittest.TestCase):
                 path = request.full_url.split('/', 3)[3]
                 responses = {
                     'healthz': (200, b'{}'),
-                    'api/overview': (200, json.dumps({'accounts': [], 'installation': None,
+                    'api/settings/transport': (200, b'{"accounts":[],"coreVersion":"1.0.0","settings":{"enabled":false}}'),
+                    'api/overview':  (200, json.dumps({'accounts': [], 'installation': None,
                         'operations': {'active': 0, 'queued': 0}, 'inferenceEnabled': False}).encode()),
                     'api/api-keys': (200, b'{"keys":[]}'),
                     'v1/models': (401, b'{}'),
@@ -155,15 +156,18 @@ class PackageLayoutTests(unittest.TestCase):
             path.write_text('fixture', encoding='utf-8')
         for path in ('package.json', 'web/package.json'):
             (root / path).write_text('{"private":true}', encoding='utf-8')
+        pin = root / 'experiments/official-transport/upstream.json'
+        pin.parent.mkdir(parents=True)
+        pin.write_text('{"version":"1.0.0"}', encoding='utf-8')
         (root / 'crates/relay').mkdir(parents=True)
         package = 'name = "codex-relay"\nversion = "1.2.3"\n'
         (root / 'crates/relay/Cargo.toml').write_text('[package]\n' + package, encoding='utf-8')
         (root / 'Cargo.lock').write_text('version = 4\n[[package]]\n' + package, encoding='utf-8')
 
-    def run_package(self, root, reported='codex-relay 1.2.3'):
+    def run_package(self, root, reported='codex-relay 1.2.3', core='1.0.0'):
         with patch.object(package_portable, 'ROOT', root), \
              patch.object(package_portable, 'imports', return_value=[]), \
-             patch.object(subprocess, 'check_output', return_value=reported), \
+             patch.object(subprocess, 'check_output', side_effect=[reported, core]), \
              contextlib.redirect_stdout(io.StringIO()):
             package_portable.main()
 
@@ -187,6 +191,14 @@ class PackageLayoutTests(unittest.TestCase):
             with zipfile.ZipFile(archive) as bundle:
                 self.assertIn("CodexRelay-1.2.3-windows-", archive.name)
                 self.assertNotIn(f'{archive.stem}/manifest.json', bundle.namelist())
+
+    def test_same_version_without_transport_cannot_be_packaged(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.make_root(root)
+            with self.assertRaisesRegex(RuntimeError, 'B 方案核心版本不符'):
+                self.run_package(root, core='unavailable')
+            self.assertFalse((root / 'dist').exists())
 
     def test_wrong_binary_version_is_rejected_before_writing_the_zip(self):
         with tempfile.TemporaryDirectory() as temporary:

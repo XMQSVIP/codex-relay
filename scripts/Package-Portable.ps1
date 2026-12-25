@@ -9,7 +9,7 @@ try {
         $previousFlags = $env:RUSTFLAGS
         try {
             $env:RUSTFLAGS = '-C target-feature=+crt-static'
-            & node scripts/cargo-with-memory.mjs build --release --locked
+            & node experiments/official-transport/run.mjs portable
             if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
         } finally { $env:RUSTFLAGS = $previousFlags }
     }

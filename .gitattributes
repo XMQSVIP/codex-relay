@@ -1,3 +1,7 @@
 # Preserve upstream blob IDs for the ModelTrace bundle on every checkout.
 crates/relay/modeltrace/* text eol=lf
 web/public/modeltrace-LICENSE.txt text eol=lf
+# Apply release overlays to LF sources consistently, including on Windows.
+crates/relay/src/**/*.rs text eol=lf
+crates/relay/Cargo.toml text eol=lf
+experiments/official-transport/*.patch text eol=lf

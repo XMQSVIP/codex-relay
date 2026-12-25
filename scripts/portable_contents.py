@@ -30,6 +30,15 @@ def portable_version(root, binary):
                                        encoding="utf-8", timeout=10).strip()
     if reported != f"codex-relay {version}":
         raise RuntimeError(f"程序版本与源码不一致（{reported}，预期 codex-relay {version}），请重新构建。")
+    pin = root / "experiments/official-transport/upstream.json"
+    expected = json.loads(pin.read_text(encoding="utf-8"))["version"]
+    try:
+        core = subprocess.check_output([str(binary), "transport-version"], cwd=root,
+                                       encoding="utf-8", timeout=10).strip()
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError("程序缺少 B 方案，请重新构建便携版。") from error
+    if core != expected:
+        raise RuntimeError(f"B 方案核心版本不符（{core}，预期 {expected}），请重新构建便携版。")
     return version
 
 

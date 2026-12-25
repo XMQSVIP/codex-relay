@@ -43,6 +43,7 @@ impl Profiles {
             }
         }
         Ok(Self {
+            transport: super::transport::Controls::open(&root).await?,
             proxy_settings: None,
             root,
             records: Arc::new(Mutex::new(records)),

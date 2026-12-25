@@ -40,6 +40,7 @@ mod routing;
 mod server;
 mod setup;
 mod subscription;
+mod transport;
 
 pub use access::authorize;
 pub use diagnostics::{Job, ModelCatalog, run_job};
@@ -185,7 +186,9 @@ impl AdminState {
         for id in operations.pending_account_deletions() {
             match profiles.delete(id).await {
                 Ok(()) => operations.finish_account_delete(id)?,
-                Err(error) => eprintln!("account_delete_pending: {id} {}", error.code),
+                Err(error) => {
+                    crate::service_log::event!("account_delete_pending: {id} {}", error.code)
+                }
             }
         }
         operations.register_accounts(&profiles.metadata().await)?;
@@ -231,6 +234,10 @@ impl AdminState {
 }
 pub fn router(state: Arc<AdminState>, web: PathBuf) -> Router {
     let api = Router::new()
+        .route(
+            "/settings/transport",
+            get(transport::read).post(transport::save),
+        )
         .route(
             "/settings/access",
             get(crate::admin_access::settings).post(crate::admin_access::update_settings),

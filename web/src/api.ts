@@ -20,6 +20,7 @@ import type {
   ManagedCodex,
 } from '../contracts/admin';
 export type {
+  TransportConfig,
   TestChatAttachment,
   AccountBackup,
   AccountBatchResult,

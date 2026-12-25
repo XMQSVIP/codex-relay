@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use codex_relay::{
     admin, desktop,
     error::{Error, Result},
-    installation,
+    installation, service_log,
 };
 use std::path::PathBuf;
 mod server_config;
@@ -17,12 +17,17 @@ struct Cli {
 enum Action {
     #[command(hide = true)]
     ModelTraceWorker,
+    #[command(hide = true)]
+    TransportVersion,
     Serve {
         #[arg(long)]
         port: Option<u16>,
         /// Print the resolved port without starting the server (for launchers).
         #[arg(long)]
         print_port: bool,
+        /// Write bounded, rotating service logs under .cache instead of the console.
+        #[arg(long)]
+        launcher_logs: bool,
         #[arg(long, default_value = "web/dist")]
         web_dir: PathBuf,
         /// JSON file enabling separate client HTTP/HTTPS listeners.
@@ -59,19 +64,33 @@ enum Action {
     Status,
 }
 #[tokio::main]
-async fn main() {
-    if let Err(error) = run(Cli::parse()).await {
-        eprintln!("{}", serde_json::json!({"error":error}));
-        std::process::exit(1);
+async fn main() -> std::process::ExitCode {
+    let result = run(Cli::parse()).await;
+    if let Err(error) = &result {
+        service_log::diagnostic(format_args!("{}", serde_json::json!({"error":error})));
+    }
+    service_log::finish();
+    if result.is_ok() {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
     }
 }
 
 async fn run(cli: Cli) -> Result<()> {
     let value = match cli.command {
+        Action::TransportVersion => {
+            println!(
+                "{}",
+                codex_relay::OFFICIAL_TRANSPORT_VERSION.unwrap_or("unavailable")
+            );
+            return Ok(());
+        }
         Action::ModelTraceWorker => return codex_relay::run_model_trace_worker(),
         Action::Serve {
             port,
             print_port,
+            launcher_logs,
             web_dir,
             network_config,
             require_admin_token,
@@ -81,6 +100,14 @@ async fn run(cli: Cli) -> Result<()> {
             if print_port {
                 println!("{port}");
                 return Ok(());
+            }
+            if launcher_logs {
+                service_log::start(port).map_err(|_| {
+                    Error::new(
+                        "LAUNCHER_LOGS",
+                        "无法打开服务日志，请检查 .cache 目录和端口占用。",
+                    )
+                })?;
             }
             if !web_dir.join("index.html").is_file() {
                 return Err(Error::new(

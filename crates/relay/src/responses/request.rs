@@ -39,6 +39,8 @@ pub struct Request {
     pub subagent_kind: Option<String>,
     pub compact: bool,
     pub(crate) compact_endpoint: bool,
+    pub(super) replayable: bool,
+    pub(crate) omitted: super::replay::Omitted,
     // Transient wire options for explicit compaction; never sent to app-server or storage.
     pub(crate) compaction_body: Option<Value>,
     pub(super) control: Option<std::sync::Arc<super::control::Control>>,
@@ -175,6 +177,12 @@ impl Request {
     }
 
     pub fn parse(v: Value) -> Result<Self> {
+        Self::parse_with_headers(v, Default::default())
+    }
+    pub(crate) fn parse_with_headers(
+        v: Value,
+        headers: super::affinity::identity::Headers,
+    ) -> Result<Self> {
         if !v["prompt_cache_options"].is_null() {
             return Err(invalid(
                 "当前原生 app-server 线路不支持 prompt_cache_options。请使用支持该字段的 Responses API Key 直连线路。",
@@ -183,14 +191,15 @@ impl Request {
         // Desktop can keep the initial effort at the top level and append
         // configuration_update items when the user changes it mid-conversation.
         let reasoning_context_all_turns = v["reasoning"]["context"] == "all_turns";
-        let compaction_body = v["input"]
-            .as_array()
-            .is_some_and(|items| {
+        let replayable = super::replay::local_options(&v);
+        let metadata_compact = super::metadata_compaction(&v, headers);
+        let compaction_body = (metadata_compact
+            || v["input"].as_array().is_some_and(|items| {
                 items
                     .iter()
                     .any(|item| item["type"] == "compaction_trigger")
-            })
-            .then(|| compaction_options(&v));
+            }))
+        .then(|| compaction_options(&v));
         let identity = super::affinity::identity::Body::parse(&v);
         let routing_cache_key = v["prompt_cache_key"]
             .as_str()
@@ -351,7 +360,9 @@ impl Request {
             cyber_access_program,
             client_metadata,
             subagent_kind,
-            compact,
+            compact: compact || metadata_compact,
+            replayable,
+            omitted: Default::default(),
             compact_endpoint: false,
             compaction_body,
             control: None,
@@ -447,6 +458,17 @@ impl Request {
         self.full_catalog.as_deref().unwrap_or(&self.tools)
     }
     pub(super) fn native_input<'a>(
+        &self,
+        history: &'a [Value],
+        offset: Option<usize>,
+    ) -> Vec<std::borrow::Cow<'a, Value>> {
+        let mut items = self.project_tools(history, offset);
+        if !self.omitted.is_empty() {
+            items.retain(|item| self.omitted.keep(item));
+        }
+        items
+    }
+    fn project_tools<'a>(
         &self,
         history: &'a [Value],
         offset: Option<usize>,

@@ -39,6 +39,12 @@ pub(crate) fn has_routes(state: &AdminState, access: &ClientAccess) -> bool {
         .any(|s| state.operations.has_api_key_routes(s.group_id))
 }
 impl Raw {
+    pub(crate) fn admit_native(&mut self, context: &mut RequestContext, lease: Lease) {
+        // Native routing rebuilds the fingerprints from its parsed history.
+        let origin = std::mem::take(&mut self.history_input).into_replay_origin();
+        context.admit(lease, origin);
+    }
+
     pub(crate) fn json(path: &str, mut value: Value) -> Result<Self> {
         if let Some(o) = value.as_object_mut() {
             o.remove("type");
@@ -179,6 +185,7 @@ fn bound_account(
     access: &ClientAccess,
     value: &Value,
     model: &str,
+    compaction: bool,
 ) -> Result<(
     Option<uuid::Uuid>,
     crate::responses::HistoryInput,
@@ -228,7 +235,14 @@ fn bound_account(
             crate::responses::HistoryInput::encrypted(keys),
         )
     } else {
-        crate::responses::route_account(&state.responses, &state.operations, access, value, keys)?
+        crate::responses::route_account(
+            &state.responses,
+            &state.operations,
+            access,
+            value,
+            keys,
+            compaction,
+        )?
     };
     Ok((pinned, input, previous.map(|(group, _)| group)))
 }
@@ -249,7 +263,7 @@ pub(crate) fn native_prewarm_route(
     if super::requirements::requires_direct(value) {
         return Ok(None);
     }
-    let selected = if let Some(account) = bound_account(state, access, value, model)?.0 {
+    let selected = if let Some(account) = bound_account(state, access, value, model, false)?.0 {
         let provider = state
             .operations
             .configured_provider(account)
@@ -322,7 +336,14 @@ pub(crate) async fn prepare(
     if !access.allows(model) {
         return Err(Error::new("MODEL_NOT_ALLOWED", "此密钥未授权该模型。"));
     }
-    let (pinned, input, group) = bound_account(state, access, &raw.value, model)?;
+    let compaction = raw.path == "responses/compact"
+        || (raw.path == "responses"
+            && (crate::responses::metadata_compaction(&raw.value, context.identity_headers)
+                || raw.value["input"]
+                    .as_array()
+                    .and_then(|items| items.last())
+                    .is_some_and(|item| item["type"] == "compaction_trigger")));
+    let (pinned, input, group) = bound_account(state, access, &raw.value, model, compaction)?;
     let bound = group.map(|id| access.clone().narrow(id));
     let access = bound.as_ref().unwrap_or(access);
     raw.history_input = input;
@@ -359,6 +380,7 @@ pub(crate) async fn prepare(
             .scopes()
             .find_map(|s| native_preview(&state.operations, s.group_id, &raw.value))
             .map(|mut request| {
+                request.compact = compaction;
                 if let Some(effort) = &reasoning_effort {
                     request.reasoning["effort"] = json!(effort);
                 }
@@ -384,12 +406,7 @@ pub(crate) async fn prepare(
             model: model.into(),
             original_model: context.original_model.clone(),
             streaming: raw.value["stream"] == true,
-            compaction: raw.path == "responses/compact"
-                || (raw.path == "responses"
-                    && raw.value["input"]
-                        .as_array()
-                        .and_then(|items| items.last())
-                        .is_some_and(|item| item["type"] == "compaction_trigger")),
+            compaction,
             endpoint: context.endpoint.clone(),
             client_transport: context.endpoint.as_ref().map(|_| {
                 if context.websocket {
@@ -551,6 +568,7 @@ pub(crate) async fn middleware(
             Err(error) => return crate::client_api::client_error(error),
         }
     };
+    raw.admit_native(&mut context, lease);
     let mut forwarded = Request::new(Body::from(body));
     *forwarded.method_mut() = raw.method;
     *forwarded.uri_mut() = uri;
@@ -558,7 +576,6 @@ pub(crate) async fn middleware(
     *forwarded.headers_mut() = raw.headers;
     drop(raw.value);
     *forwarded.extensions_mut() = extensions;
-    context.admit(lease);
     forwarded.extensions_mut().insert(context.clone());
     let response = next.run(forwarded).await;
     if let Some(lease) = context.take_admission() {
@@ -794,6 +811,27 @@ pub(crate) async fn forward(
             .query
             .as_ref()
             .map(|query| format!("{}?{query}", raw.path));
+        let omit = history_input.omissions(account);
+        // An already-open upstream WebSocket cannot carry a new HTTP turn
+        // header. Never let a metadata-only mixed compaction become a normal
+        // generation if its transport drops or ignores the metadata.
+        let add_trigger = history_input.is_mixed_compaction()
+            && raw.path == "responses"
+            && !raw.value["input"]
+                .as_array()
+                .and_then(|v| v.last())
+                .is_some_and(|v| v["type"] == "compaction_trigger");
+        if !omit.is_empty() || add_trigger {
+            // A direct wire view may abbreviate large text and inline media.
+            // Decode the original before editing the outgoing payload.
+            raw.body.materialize(&mut raw.value).await?;
+            if let Some(items) = raw.value["input"].as_array_mut() {
+                items.retain(|item| omit.keep(item));
+                if add_trigger {
+                    items.push(json!({"type":"compaction_trigger"}));
+                }
+            }
+        }
         if raw.path == "responses" {
             raw.body.apply_client_effort(&mut raw.value).await?;
         }
@@ -815,6 +853,7 @@ pub(crate) async fn forward(
                 if cancel.is_cancelled() {
                     return Err(Error::new("REQUEST_CANCELLED", "请求已取消。"));
                 }
+                history_input.check_sources(&state.operations)?;
                 state.operations.check_active_inference_route(
                     lease.request_id(),
                     account,
@@ -1011,7 +1050,8 @@ impl Delivery {
                         if matches!(kind,"response.failed"|"error") {event_error=Some(transport::response_error(status,&value));}
                         if kind=="response.incomplete" {event_error=Some(Error::new("UPSTREAM_INCOMPLETE","上游响应未完成。"));}
                         if kind=="response.cancelled" {event_error=Some(Error::new("REQUEST_CANCELLED","上游响应已取消。"));}
-                        let accepted = matches!(kind,"response.completed"|"response.incomplete");
+                        let accepted = kind == "response.completed"
+                            || (kind == "response.incomplete" && !self.history_input.is_mixed_compaction());
                         if response_terminal(kind) || (!responses && matches!(kind,"image_generation.completed"|"image_edit.completed")) {
                             // Capture the model result before any fallible local work.
                             terminal=true;

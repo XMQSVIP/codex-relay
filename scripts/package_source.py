@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parent.parent
-SOURCE_DIRS = {"crates", "web", "scripts", "examples", "legacy", "docs", ".github", ".cargo"}
+SOURCE_DIRS = {"experiments", "crates", "web", "scripts", "examples", "legacy", "docs", ".github", ".cargo"}
 ROOT_FILES = {
     "relay.config.json",
     "AGENTS.md", "Cargo.toml", "Cargo.lock", "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml",

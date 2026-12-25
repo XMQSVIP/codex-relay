@@ -15,7 +15,7 @@ mod tool_policy;
 pub use execute::run;
 pub(crate) use execute::run_profiled;
 mod replay;
-pub(crate) use replay::HistoryInput;
+pub(crate) use replay::{HistoryInput, ReplayOrigin};
 mod request;
 pub(crate) use request::tool_output;
 pub(crate) mod reuse;
@@ -94,34 +94,50 @@ pub(crate) fn admission_reasoning_effort(
         effort.as_str().map(str::to_owned)
     }
 }
+// Only canonical, bounded Codex turn metadata can declare a metadata-only
+// compaction. Conflicting markers, warmups and stateful requests stay strict.
+pub(crate) fn metadata_compaction(value: &Value, headers: affinity::identity::Headers) -> bool {
+    let metadata = &value["client_metadata"]["x-codex-turn-metadata"];
+    if headers.compaction == Some(false)
+        || (metadata.is_null() && headers.compaction != Some(true))
+        || !replay::standalone(value)
+        || !value["input"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    {
+        return false;
+    }
+    metadata.is_null()
+        || metadata
+            .as_str()
+            .filter(|raw| raw.len() <= 16 * 1024)
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .is_some_and(|turn| turn["request_kind"] == "compaction")
+}
+
 pub(crate) fn route_account(
     store: &Store,
     ops: &crate::operations::Operations,
     access: &ClientAccess,
     value: &Value,
     keys: Vec<String>,
+    compaction: bool,
 ) -> Result<(Option<uuid::Uuid>, HistoryInput)> {
     if let Some(id) = value["previous_response_id"].as_str() {
         let account = verify_binding(ops, store.binding(access, id)?)?;
         return Ok((account, HistoryInput::new(keys, None)));
     }
-    let binding = store.binding_for_keys(access, value["model"].as_str().unwrap_or(""), &keys)?;
-    let replay = if value["conversation"].is_null() && value["previous_response_id"].is_null() {
-        replay::paused_replay(
-            ops,
-            access,
-            binding.as_ref(),
-            value["input"].as_array().map_or(&[], Vec::as_slice),
-            &keys,
-        )?
-    } else {
-        None
-    };
-    let account = if replay.is_some() {
-        None
-    } else {
-        verify_binding(ops, binding)?
-    };
+    let history = value["input"].as_array().map_or(&[][..], Vec::as_slice);
+    let (binding, replay) = replay::Routing {
+        store,
+        ops,
+        access,
+        model: value["model"].as_str().unwrap_or(""),
+        history,
+        keys: &keys,
+    }
+    .resolve(replay::Mode::from_options(value, compaction), None, None)?;
+    let account = verify_binding(ops, binding)?;
     Ok((account, HistoryInput::new(keys, replay)))
 }
 
@@ -300,7 +316,7 @@ pub async fn create(
     if let Err(error) = apply_http_settings(&state, &access, &mut context, &mut value) {
         return crate::client_api::client_error(error);
     }
-    let request = match Request::parse(value) {
+    let request = match Request::parse_with_headers(value, context.identity_headers) {
         Ok(r) => r,
         Err(e) => return crate::client_api::client_error(e),
     };
@@ -467,7 +483,7 @@ async fn start_inner(
         ),
         None => None,
     };
-    let mut binding = previous.as_ref().and_then(|p| p.binding.clone());
+    let binding = previous.as_ref().and_then(|p| p.binding.clone());
     if binding.as_ref().is_some_and(|b| b.model != request.model) {
         return Err(Error::new(
             "RESPONSE_CHAIN_MISMATCH",
@@ -478,18 +494,6 @@ async fn start_inner(
     // The combined history is passed explicitly throughout native execution.
     history.append(&mut request.input);
     let keys = Store::routing_keys(&history);
-    if let Some(inferred) = state
-        .responses
-        .binding_for_keys(&access, &request.model, &keys)?
-    {
-        if binding.as_ref().is_some_and(|b| b != &inferred) {
-            return Err(Error::new(
-                "RESPONSE_CHAIN_MISMATCH",
-                "历史与 previous_response_id 的账户绑定不一致。",
-            ));
-        }
-        binding = Some(inferred);
-    }
     request::resolve_local_ids(&mut history)?;
     request::validate_history(&history)?;
     if request.compact_endpoint {
@@ -497,19 +501,33 @@ async fn start_inner(
     } else {
         request.resolve_client_history(&mut history)?;
     }
-    // Connection-local previous IDs are safe only when we have the complete
-    // transcript and the new turn will also run through native execution.
-    let replay = replay::paused_replay(
-        &state.operations,
-        &access,
-        binding.as_ref(),
-        &history,
-        &keys,
-    )?;
-    if replay.is_some() {
-        binding = None;
+    // A connection-local ID supplies an actual transcript and a required
+    // source. It never permits cross-account checkpoint merging.
+    let mode = if request.compact {
+        request
+            .compaction_body
+            .as_ref()
+            .map_or(replay::Mode::Locked, |v| {
+                replay::Mode::from_options(v, true)
+            })
+    } else if request.replayable {
+        replay::Mode::Turn
+    } else {
+        replay::Mode::Locked
+    };
+    let (binding, replay) = replay::Routing {
+        store: &state.responses,
+        ops: &state.operations,
+        access: &access,
+        model: &request.model,
+        history: &history,
+        keys: &keys,
     }
-    drop(keys);
+    .resolve(mode, binding, context.admission.as_deref())?;
+    let compact_inputs = replay
+        .as_ref()
+        .is_some_and(replay::Replay::checkpoint_only)
+        .then_some(keys);
     if request.compact {
         request.parameter_handling = vec![
             json!({"path":"*","action":"adapted","reason":"显式压缩使用原生账户认证发送一次 HTTP 请求。保留模型参数和工具定义，按密钥、分组、账户路由和模型隔离会话标识，不透传本地身份。"}),
@@ -596,6 +614,14 @@ async fn start_inner(
     };
     if let Err(error) = state.check_route_loop(&provider.base_url).await {
         return lease.complete(Err(error));
+    }
+    if let Some(plan) = &replay
+        && let Err(error) = plan.check_sources(&state.operations)
+    {
+        return lease.complete(Err(error));
+    }
+    if let Some(plan) = &replay {
+        request.omitted = plan.omissions(account);
     }
     if binding.as_ref().is_some_and(|b| b != &current_binding) {
         return lease.complete(Err(Error::new(
@@ -716,7 +742,8 @@ async fn start_inner(
                     limits
                 });
                 if replay.is_none() || completed || incomplete {
-                    let input = HistoryInput::new(Store::encrypted_history_keys(&history), replay);
+                    let encrypted = compact_inputs.unwrap_or_else(|| Store::encrypted_history_keys(&history));
+                    let input = HistoryInput::new(encrypted, replay);
                     response_error = state.responses
                         .remember_output(&access, input, &event["response"], &current_binding)
                         .err();
@@ -786,7 +813,7 @@ async fn start_inner(
             .or_else(|| if completed { None } else { settled.err() });
         let output = if let Some(e) = failure {
             if e.code == "NATIVE_TOOL_SCOPE" {
-                eprintln!(
+                crate::service_log::event!(
                     "{}",
                     json!({"event":"native_tool_scope_rejected","requestId":context.id,"code":e.code,"message":e.message})
                 );

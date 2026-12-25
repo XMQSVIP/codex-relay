@@ -1,12 +1,15 @@
 //! Persist routing fingerprints only; response bodies live in connection caches.
-use super::Binding;
+use super::{Binding, Replay, Store, mismatch};
 use crate::{
     error::{Error, Result},
     operations::{ClientAccess, Operations},
 };
 use rusqlite::params;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 const RETENTION_MS: i64 = 30 * 86_400_000;
 pub(super) struct Disk {
@@ -16,35 +19,36 @@ pub(super) struct Disk {
 fn sql(_: rusqlite::Error) -> Error {
     Error::new("RESPONSE_STORAGE", "账户绑定数据库读写失败。")
 }
-pub(super) fn mismatch() -> Error {
-    Error::new(
-        "RESPONSE_CHAIN_MISMATCH",
-        "历史混合了不同账户或路由的响应；请重新开始会话。",
-    )
-}
 // Keep the SQL and the number of bound parameters fixed. Drive indexed
 // lookups from the supplied digests, even when the owner has many other rows.
 const LOOKUP: &str = "SELECT DISTINCT a.binding
     FROM json_each(?4) k CROSS JOIN response_affinities a
     WHERE a.owner=?1 AND a.group_id=?2 AND a.model=?3 AND a.fingerprint=k.value AND a.expires>?5";
 
+const INDEXED: &str = "SELECT a.binding,k.value
+    FROM json_each(?4) k CROSS JOIN response_affinities a
+    WHERE a.owner=?1 AND a.group_id=?2 AND a.model=?3 AND a.fingerprint=k.value AND a.expires>?5";
+
 impl Disk {
-    pub fn binding(
+    pub fn bindings(
         &self,
         access: &ClientAccess,
         model: &str,
         keys: &[String],
         renew: Option<&Binding>,
-    ) -> Result<Option<Binding>> {
+        mut index: Option<&mut HashMap<String, Binding>>,
+    ) -> Result<HashSet<Binding>> {
         // Only immutable request data is processed outside the admission lock.
         // Authorization, expiry, conflict checks and renewal share one transaction.
         let digests = serde_json::to_string(keys)?;
         let owner = access.key_id.to_string();
         self.ops.with_response_access(access, model, |tx| {
             let now = crate::now_ms() as i64;
-            let mut found = None;
+            let mut found = HashSet::new();
             if !keys.is_empty() {
-                let mut read = tx.prepare_cached(LOOKUP).map_err(sql)?;
+                let mut read = tx
+                    .prepare_cached(if index.is_some() { INDEXED } else { LOOKUP })
+                    .map_err(sql)?;
                 for scope in access.scopes().filter(|s| s.allows_here(model)) {
                     let group = scope.group_id.to_string();
                     let mut rows = read
@@ -53,12 +57,21 @@ impl Disk {
                     while let Some(row) = rows.next().map_err(sql)? {
                         let encoded: String = row.get(0).map_err(sql)?;
                         let binding: Binding = serde_json::from_str(&encoded)?;
-                        if found.as_ref().or(renew).is_some_and(|v| v != &binding) {
+                        if renew.is_some_and(|v| v != &binding) {
                             return Err(mismatch());
                         }
-                        found = Some(binding);
+                        if let Some(owners) = &mut index {
+                            let key = row.get(1).map_err(sql)?;
+                            if owners
+                                .insert(key, binding.clone())
+                                .is_some_and(|old| old != binding)
+                            {
+                                return Err(mismatch());
+                            }
+                        }
+                        found.insert(binding);
                     }
-                    if renew.is_some() && found.is_some() {
+                    if renew.is_some() && !found.is_empty() {
                         tx.prepare_cached(
                             "UPDATE response_affinities SET expires=?6
                          WHERE owner=?1 AND group_id=?2 AND model=?3
@@ -85,7 +98,7 @@ impl Disk {
         access: &ClientAccess,
         keys: &[String],
         binding: &Binding,
-        replay: Option<&super::super::replay::Replay>,
+        replay: Option<&Replay>,
     ) -> Result<()> {
         let owner = access.key_id.to_string();
         let group = access.group_id.to_string();
@@ -94,7 +107,15 @@ impl Disk {
         let digests = serde_json::to_string(keys)?;
         // Validate the original scopes as well as the dispatched scope. Cross-
         // group fallback must not leave a second, conflicting history behind.
+        let (authorized, checks) = match replay {
+            Some(plan) => (
+                &plan.access,
+                Some(serde_json::to_string(&Store::output_checks(keys, replay))?),
+            ),
+            None => (access, None),
+        };
         let prior = replay
+            .and_then(Replay::rebind)
             .map(|r| -> Result<_> {
                 Ok((
                     serde_json::to_string(&r.original)?,
@@ -102,9 +123,17 @@ impl Disk {
                 ))
             })
             .transpose()?;
-        let authorized = replay.map_or(access, |r| &r.access);
         self.ops.with_response_access(authorized, &binding.model, |tx| {
             let now = crate::now_ms() as i64;
+            if let Some(checks) = checks {
+                let mut read = tx.prepare_cached(LOOKUP).map_err(sql)?;
+                for scope in authorized.scopes().filter(|s| s.allows_here(&binding.model)) {
+                    let mut rows = read.query(params![owner,scope.group_id.to_string(),binding.model,checks,now]).map_err(sql)?;
+                    while let Some(row) = rows.next().map_err(sql)? {
+                        if row.get::<_, String>(0).map_err(sql)? != serialized { return Err(mismatch()); }
+                    }
+                }
+            }
             if let Some((original, inputs)) = prior && original != serialized {
                 for scope in authorized.scopes().filter(|s| s.allows_here(&binding.model)) {
                     let source = scope.group_id.to_string();

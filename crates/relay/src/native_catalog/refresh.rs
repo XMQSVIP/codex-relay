@@ -129,7 +129,7 @@ impl Refreshes {
                 .lock()
                 .unwrap()
                 .completed(result.is_ok(), Instant::now());
-            eprintln!(
+            crate::service_log::event!(
                 "{}",
                 json!({"event":"native_catalog_refresh","accountId":id,
                 "updated":result.is_ok(),"errorCode":result.err().map(|e|e.code),

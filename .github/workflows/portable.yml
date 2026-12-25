@@ -80,7 +80,7 @@ jobs:
           if [[ "$RUST_TARGET" == *-linux-musl ]]; then
             rustup target add "$RUST_TARGET"
             sudo apt-get update
-            sudo apt-get install -y musl-tools
+            sudo apt-get install -y musl-tools perl make cmake
           else
             rustc -vV | grep -F "host: $RUST_TARGET"
           fi
@@ -111,7 +111,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          node scripts/cargo-with-memory.mjs build --release --locked
+          node experiments/official-transport/run.mjs portable
           if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
           python scripts/package_portable.py
           if ($LASTEXITCODE -ne 0) { throw 'Packaging failed' }
@@ -130,7 +130,7 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          node scripts/cargo-with-memory.mjs build --release --locked
+          node experiments/official-transport/run.mjs portable
           # Local ad-hoc signature; no Developer ID required.
           /usr/bin/codesign --force --sign - target/release/codex-relay
           python scripts/package_macos.py --skip-build --no-reveal
@@ -145,7 +145,7 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: |
           python3 scripts/test_linux_package.py
-          node scripts/cargo-with-memory.mjs build --release --locked --target "$RUST_TARGET"
+          node experiments/official-transport/run.mjs portable --target "$RUST_TARGET"
           python3 scripts/package_linux.py --skip-build
 
       - name: Record ZIP digest in the artifact name

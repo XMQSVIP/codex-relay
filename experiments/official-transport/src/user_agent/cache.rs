@@ -90,7 +90,9 @@ pub(super) async fn run<F: Future<Output = Option<String>>>(
             tokio::task::spawn_blocking(move || snapshot.persist(&dest)).await,
             Ok(Ok(()))
         ) {
-            eprintln!("official_transport: 无法保存 UA 版本缓存，将继续使用内存缓存。");
+            crate::service_log::event!(
+                "official_transport: 无法保存 UA 版本缓存，将继续使用内存缓存。"
+            );
         }
         updates.send_replace(Some(current.ua()));
         tokio::time::sleep_until(next).await;

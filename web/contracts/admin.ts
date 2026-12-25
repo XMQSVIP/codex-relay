@@ -11,6 +11,20 @@ export const accessConfigSchema = z.strictObject({
 });
 export type AccessConfig = z.infer<typeof accessConfigSchema>;
 
+export const transportConfigSchema = z.strictObject({
+  coreVersion: z.string().min(1).nullable(),
+  automaticUserAgent: z.string().nullable(),
+  accounts: z.array(z.strictObject({ id: z.uuid(), name: z.string() })),
+  settings: z.strictObject({
+    revision: z.number().int().nonnegative(),
+    enabled: z.boolean(),
+    accountIds: z.array(z.uuid()),
+    mode: z.enum(['auto', 'ws', 'sse']),
+    userAgent: z.string().min(1).max(1024).nullable(),
+  }),
+});
+export type TransportConfig = z.infer<typeof transportConfigSchema>;
+
 export const debugSettingsSchema = z.object({
   enabled: z.boolean(),
   revision: z.number().int().nonnegative(),

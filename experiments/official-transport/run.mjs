@@ -19,15 +19,22 @@ const root = join(here, '../..');
 const output = join(root, 'target/official-transport');
 const project = join(output, 'project');
 const relay = join(project, 'crates/relay');
-const version = '0.180.0-alpha.5.1';
-const archive = join(output, 'codex.tar.gz');
-const checksum = '6531ad0b62fe402b98ccdee74a2ddc7fa4e012ac72dee0f8d57fc91dd89047b4';
+const { version, checksum } = JSON.parse(readFileSync(join(here, 'upstream.json'), 'utf8'));
+const archive = join(output, 'codex-' + version + '.tar.gz');
+const previous = join(output, 'codex.tar.gz');
+function verified(path) {
+  return createHash('sha256').update(readFileSync(path)).digest('hex') === checksum;
+}
 const [action = 'build', ...args] = process.argv.slice(2);
-if (!['build', 'test', 'check', 'refresh-lock'].includes(action))
-  throw new Error('支持 build、check、test 或 refresh-lock');
+if (!['build', 'test', 'check', 'portable', 'start', 'refresh-lock'].includes(action))
+  throw new Error('支持 build、check、test、portable、start 或 refresh-lock');
+const start = action === 'start';
+const portable = action === 'portable' || start;
 const refresh = action === 'refresh-lock';
 if (refresh && args.length) throw new Error('refresh-lock 不接受其他参数');
 mkdirSync(output, { recursive: true });
+if (!existsSync(archive) && existsSync(previous) && verified(previous))
+  copyFileSync(previous, archive);
 if (!existsSync(archive)) {
   execFileSync(
     'curl',
@@ -41,11 +48,21 @@ if (!existsSync(archive)) {
     ],
     { stdio: 'inherit' },
   );
+  if (!verified(archive + '.part')) throw new Error('官方源码校验失败');
   renameSync(archive + '.part', archive);
+} else if (!verified(archive)) throw new Error('官方源码缓存校验失败：' + archive);
+// Windows tar may lack permission to create this unused Linux-only symlink.
+const exclude = process.platform === 'win32' ? ['--exclude=*/vendor/bubblewrap/LICENSE'] : [];
+execFileSync('tar', ['-xzf', archive, ...exclude, '-C', output]);
+const upstream = join(output, 'codex-rust-v' + version, 'codex-rs');
+function applyOverlay(directory, patch) {
+  execFileSync('git', ['apply', join(here, patch)], {
+    cwd: directory,
+    stdio: 'inherit',
+    env: { ...process.env, GIT_CEILING_DIRECTORIES: output },
+  });
 }
-if (createHash('sha256').update(readFileSync(archive)).digest('hex') !== checksum)
-  throw new Error('官方源码校验失败');
-execFileSync('tar', ['-xzf', archive, '-C', output]);
+applyOverlay(upstream, 'connector.patch');
 // Refresh only the generated inputs, including removed files. Cargo artifacts stay cached.
 mkdirSync(relay, { recursive: true });
 for (const input of ['src', 'modeltrace', 'tests', 'examples', 'Cargo.toml']) {
@@ -55,34 +72,83 @@ for (const input of ['src', 'modeltrace', 'tests', 'examples', 'Cargo.toml']) {
     preserveTimestamps: true,
   });
 }
-copyFileSync(join(root, 'Cargo.toml'), join(project, 'Cargo.toml'));
+// Cargo ignores [patch] in dependency workspaces. Reuse the verified archive's two WS pins.
+const forks = readFileSync(join(upstream, 'Cargo.toml'), 'utf8')
+  .split('[patch.crates-io]')[1]
+  .split('\n[')[0]
+  .split('\n')
+  .filter((line) => /^(tokio-)?tungstenite = .*git = /.test(line));
+if (forks.length !== 2) throw new Error('官方 WebSocket 依赖已变化');
+writeFileSync(
+  join(project, 'Cargo.toml'),
+  readFileSync(join(root, 'Cargo.toml'), 'utf8') +
+    '\n[patch.crates-io]\n' +
+    forks.join('\n') +
+    '\n',
+);
 const lock = join(here, 'Cargo.lock');
-copyFileSync(refresh ? join(root, 'Cargo.lock') : lock, join(project, 'Cargo.lock'));
+// A release-only relay version bump does not change the locked transport graph.
+const mainLock = readFileSync(join(root, 'Cargo.lock'), 'utf8');
+const relayVersion = /name = "codex-relay"\r?\nversion = "[^"]+"/;
+const current = mainLock.match(relayVersion)?.[0];
+if (!current) throw new Error('找不到中转站版本');
+writeFileSync(
+  join(project, 'Cargo.lock'),
+  refresh ? mainLock : readFileSync(lock, 'utf8').replace(relayVersion, current),
+);
 const manifest = join(relay, 'Cargo.toml');
+const libraries = {
+  'codex-api': 'codex-api',
+  'codex-client': 'codex-client',
+  'codex-protocol': 'protocol',
+  'codex-websocket-client': 'websocket-client',
+};
 writeFileSync(
   manifest,
   readFileSync(manifest, 'utf8') +
-    '\n[dependencies.codex-client]\npath = "../../../codex-rust-v' +
-    version +
-    '/codex-rs/codex-client"\n',
+    Object.entries(libraries)
+      .map(
+        ([name, dir]) =>
+          '\n[dependencies.' +
+          name +
+          ']\npath = "../../../codex-rust-v' +
+          version +
+          '/codex-rs/' +
+          dir +
+          '"\n',
+      )
+      .join('') +
+    '\n[dependencies.codex-ws]\npackage = "tokio-tungstenite"\nversion = "=0.28.0"\n' +
+    '\n[target.\'cfg(target_os = "linux")\'.dependencies]\nnative-tls = { version = "0.2", features = ["vendored"] }\n',
 );
-// Prevent Git from discovering the outer repository and skipping paths below target/.
-execFileSync('git', ['apply', join(here, 'hook.patch')], {
-  cwd: project,
-  stdio: 'inherit',
-  env: { ...process.env, GIT_CEILING_DIRECTORIES: output },
-});
+applyOverlay(project, 'hook.patch');
 if (!readFileSync(join(relay, 'src/profiles/direct.rs'), 'utf8').includes('official::execute('))
   throw new Error('实验入口未接入');
 cpSync(join(here, 'src'), join(relay, 'src/profiles/oauth/official'), { recursive: true });
 if (action === 'test' && !args.length) args.push('--lib', 'profiles::oauth::official::');
-const cargo = refresh ? ['check', '--lib'] : [action, '--locked', ...args];
+const cargo = start
+  ? [
+      'run',
+      '--release',
+      '--locked',
+      '--manifest-path',
+      join(project, 'Cargo.toml'),
+      '--',
+      'serve',
+      ...args,
+    ]
+  : refresh
+    ? ['check', '--lib']
+    : portable
+      ? ['build', '--release', '--locked', ...args]
+      : [action, '--locked', ...args];
 execFileSync(process.execPath, [join(root, 'scripts/cargo-with-memory.mjs'), ...cargo], {
-  cwd: project,
+  cwd: start ? root : project,
   stdio: 'inherit',
   env: {
     ...process.env,
-    CARGO_TARGET_DIR: join(output, 'build'),
+    CARGO_NET_GIT_FETCH_WITH_CLI: process.env.CARGO_NET_GIT_FETCH_WITH_CLI ?? 'true',
+    CARGO_TARGET_DIR: portable ? join(root, 'target') : join(output, 'build'),
     BRIDGE_OFFICIAL_BUILD_VERSION: version,
   },
 });
