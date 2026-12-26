@@ -62,10 +62,20 @@ pub(super) async fn read(
 ) -> Result<Json<Value>> {
     Ok(Json(state.operations.quota(id)?))
 }
+pub(super) async fn require_active_query(state: &AdminState, id: Uuid) -> Result<()> {
+    if state.profiles.is_siwc(id).await? {
+        return Err(Error::new(
+            "INVALID_INPUT",
+            "SIWC 不支持主动查询额度、查询订阅或使用重置卡。请在 ChatGPT 设置的用量页面核对。",
+        ));
+    }
+    Ok(())
+}
 pub(super) async fn refresh(
     State(state): State<Arc<AdminState>>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>> {
+    require_active_query(&state, id).await?;
     // A browser disconnect must not drop a running inspection and skip its
     // backend cleanup. Keep the per-account guard until the worker returns.
     let worker = state.clone();
@@ -81,6 +91,7 @@ pub(super) async fn consume_reset(
     Path(id): Path<Uuid>,
     Json(request): Json<crate::operations::quota::ResetRequest>,
 ) -> Result<Json<Value>> {
+    require_active_query(&state, id).await?;
     if state.profiles.is_api_key(id).await? {
         return Err(Error::new(
             "INVALID_INPUT",
@@ -117,6 +128,7 @@ pub(super) async fn read_automation(
     State(state): State<Arc<AdminState>>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>> {
+    require_active_query(&state, id).await?;
     let mut value = serde_json::to_value(state.operations.reset_automation(id)?)?;
     value.as_object_mut().unwrap().remove("identity");
     value.as_object_mut().unwrap().remove("settled");
@@ -133,6 +145,7 @@ pub(super) async fn update_automation(
     Path(id): Path<Uuid>,
     Json(input): Json<AutomationUpdate>,
 ) -> Result<Json<Value>> {
+    require_active_query(&state, id).await?;
     if state.profiles.is_api_key(id).await? {
         return Err(Error::new(
             "INVALID_INPUT",
@@ -151,7 +164,7 @@ fn record_reset(state: &AdminState, id: Uuid, result: &Result<(String, bool)>) -
     }
 }
 async fn auto_reset(state: &Arc<AdminState>, id: Uuid) -> Result<()> {
-    if state.profiles.is_api_key(id).await? {
+    if state.profiles.is_api_key(id).await? || state.profiles.is_siwc(id).await? {
         return Ok(());
     }
     let slot = state
@@ -213,7 +226,7 @@ pub(super) async fn refresh_one(state: &Arc<AdminState>, id: Uuid) -> Result<()>
 }
 
 async fn refresh_account(state: &Arc<AdminState>, id: Uuid, requested_only: bool) -> Result<()> {
-    if state.profiles.is_api_key(id).await? {
+    if state.profiles.is_api_key(id).await? || state.profiles.is_siwc(id).await? {
         return Ok(());
     }
     let slot = state

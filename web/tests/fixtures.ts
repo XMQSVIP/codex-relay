@@ -564,6 +564,7 @@ export async function mockConsole(
   const state = {
     transport,
     access,
+    logs: {level:'INFO',baseLevel:'INFO',debugUntil:null,fileLogging:true,retentionDays:3,fileMiB:5,backups:1,revision:0} as import('../contracts/admin').ServiceLogSettings,
     debug: { enabled: false, revision: 0 },
     data,
     keys,
@@ -909,7 +910,7 @@ export async function mockConsole(
         email: null,
         autoName: body.autoName ?? false,
         metadataRevision: 0,
-        source: body.source === 'api-key' ? 'api-key' : 'isolated',
+        source: body.source === 'siwc' ? 'siwc' : body.source === 'api-key' ? 'api-key' : 'isolated',
         ...(body.source === 'api-key'
           ? {
               credentialSource: 'api-key',
@@ -1030,7 +1031,7 @@ export async function mockConsole(
             startedAt: Date.now(),
             expiresAt: Date.now() + 600000,
             manualCallbackAvailable: body.kind === 'chatgpt',
-            ...(body.kind === 'chatgpt'
+            ...(body.kind === 'chatgpt' || body.kind === 'siwc'
               ? { authUrl: 'https://auth.example.test' }
               : { verificationUrl: 'https://auth.example.test/device', userCode: 'TEST-1234' }),
           });
@@ -1120,6 +1121,14 @@ export async function mockConsole(
         transport.settings = { ...body, revision: transport.settings.revision + 1 };
       }
       return reply(transport);
+    }
+    if(path==='/settings/service-log/clear')return reply({cleared:true});
+    if(path==='/settings/service-log'){
+      if(method==='POST'){
+        const debug=body.settings.level==='DEBUG';
+        Object.assign(state.logs,body.settings,{baseLevel:debug?state.logs.baseLevel:body.settings.level,debugUntil:debug?Date.now()+1800000:null,revision:state.logs.revision+1});
+      }
+      return reply(state.logs);
     }
     if (path === '/settings/debug') {
       if (method === 'POST') {

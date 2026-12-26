@@ -37,6 +37,9 @@ impl Profiles {
         feature: crate::operations::Feature,
         cancel: CancellationToken,
     ) -> Result<()> {
+        if self.is_siwc(id).await? {
+            return Err(super::siwc::unsupported());
+        }
         if self.is_api_key(id).await? {
             return Err(Error::new(
                 "INVALID_INPUT",
@@ -178,6 +181,7 @@ impl Profiles {
         let isolated = self.is_oauth(id).await?;
         let slot = self.slot(id).await?;
         let mut worker = slot.lock().await;
+        let siwc = self.is_siwc(id).await?;
         if let Some(backend) = worker.as_ref() {
             require_idle(backend)?;
             crate::installation::check_worker(&backend.installation, None)?;
@@ -189,7 +193,15 @@ impl Profiles {
             .tempdir_in(self.root.join(id.to_string()).join("workspace"))?;
         let cwd = directory.path().to_path_buf();
         let home = self.home(id);
-        let backend = Arc::new(
+        let backend = Arc::new(if siwc {
+            let access = self.siwc_access(id).await?;
+            let proxy = self.account_proxy(id);
+            let selected = match &check {
+                RouteCheck::Connection { model } => model.as_deref(),
+                _ => None,
+            };
+            Backend::start_siwc(&installation, &cwd, &proxy, &access, selected).await?
+        } else {
             Backend::start_direct_with_proxy(
                 &installation,
                 directory.path(),
@@ -197,8 +209,8 @@ impl Profiles {
                 false,
                 &self.account_proxy(id),
             )
-            .await?,
-        );
+            .await?
+        });
         self.track_client(id, &backend);
         *backend.response_worker.lock().unwrap() =
             Some(super::warm::Worker::new([0; 32], directory));
@@ -209,12 +221,15 @@ impl Profiles {
                 RouteCheck::Connection { model } => model.as_deref(),
             };
             let provider = self.read_route_provider(id, &backend, &cwd, model).await?;
-            let caps = crate::operations::runtime::discover(
+            let mut caps = crate::operations::runtime::discover(
                 &backend.rpc,
                 &provider,
                 &installation.app_server_sha256,
             )
             .await;
+            if siwc {
+                super::siwc::filter_models(&mut caps, &backend)?;
+            }
             if cancel.is_cancelled() {
                 return Err(Error::new("REQUEST_CANCELLED", "接入检查已取消。"));
             }

@@ -12,7 +12,7 @@ Codex Relay（Codex 中转站）的 Rust 源码位于 `crates/relay/`，crate �
 
 ## 原生安装与身份检测
 
-公共入口仍在 [installation.rs](../crates/relay/src/installation.rs)。它组织安装准备、独立程序校验、桌面签名与后端版本核对。运行模式、更新周期和故障处理见 [Codex 安装与更新](../README.md#codex-安装与更新)。
+公共入口仍在 [installation.rs](../crates/relay/src/installation.rs)。它组织安装准备、独立程序校验、桌面签名与后端版本核对。运行模式、更新周期和故障处理见 [Codex 安装与更新](CODEX-INSTALLATION.md)。
 
 | 修改内容 | 主要入口 | 维护约束 |
 | --- | --- | --- |

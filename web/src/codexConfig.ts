@@ -26,6 +26,8 @@ export function buildCodexConfig({
   const login = relayOnly
     ? '\n# 仅用于中转专用客户端。此设置影响整个 Codex 进程，不加载已保存的 ChatGPT 登录。\ncli_auth_credentials_store = "ephemeral"'
     : '';
+  // This flag is client-wide too. A socket close alone is not a confirmed stop.
+  const interrupt = relayOnly && websocketEnabled ? '\ninterrupt_on_cancel = true' : '';
   return `model_provider = "OpenAI"
 model = ${tomlString(model)}
 review_model = ${tomlString(model)}
@@ -51,7 +53,7 @@ X-OpenAI-Actor-Authorization = "proxy-managed"
 
 [features]
 image_generation = true
-goals = true
+goals = true${interrupt}
 `;
 }
 

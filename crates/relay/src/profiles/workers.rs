@@ -247,6 +247,9 @@ impl Profiles {
                 "API Key 账户无需原生进程，请使用账户启用开关。",
             ));
         }
+        if self.is_siwc(id).await? {
+            return Err(Error::new("INVALID_INPUT", "SIWC 进程由账户启用开关管理。"));
+        }
         let slot = self.slot(id).await?;
         let mut worker = slot.lock().await;
         let installation = installation::read_with_refresh().await?;
@@ -322,6 +325,9 @@ impl Profiles {
         failure.map_or(Ok(()), Err)
     }
     pub async fn check_native_account(&self, id: uuid::Uuid) -> Result<Value> {
+        if self.is_siwc(id).await? {
+            return self.check_siwc(id).await;
+        }
         self.start(id).await?;
         let slot = self.slot(id).await?;
         let worker = slot.lock().await;

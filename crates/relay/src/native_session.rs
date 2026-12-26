@@ -451,9 +451,10 @@ pub(crate) async fn run_with_turn_check(
                 },
                 _=rpc.closed()=>return Err(Error::new("RPC_CLOSED","原生后端已断开。")),
                 message=incoming.recv()=>{
-                    let message=message.ok_or_else(||Error::new("STREAM_CONSUMER_CLOSED","客户端已断开。"))?;
+                    let mut message=message.ok_or_else(||Error::new("STREAM_CONSUMER_CLOSED","客户端已断开。"))?;
                     if message.get("method").is_none() {
                         let callback=pending.remove(&message["id"].to_string()).ok_or_else(||Error::new("NATIVE_TOOL_ID","工具回复标识不属于当前待处理回调。"))?;
+                        crate::media::codex_audio_parts(message.pointer_mut("/result/contentItems"))?;
                         let result=&message["result"];
                         callback.validate(result,&request.features)?;
                         rpc.answer_tool(message["id"].clone(),result.clone()).await?;

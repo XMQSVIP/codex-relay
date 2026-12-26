@@ -51,6 +51,9 @@ impl Profiles {
         usage: &mut Option<crate::streaming::Usage>,
         cleanup_confirmed: &mut bool,
     ) -> Result<Value> {
+        if job.provider.is_siwc() {
+            return Err(super::siwc::unsupported());
+        }
         let model = if request.image {
             &job.provider.model
         } else {

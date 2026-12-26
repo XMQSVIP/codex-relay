@@ -1,4 +1,6 @@
 //! Inline media only; callers cannot name host files or fetch URLs.
+pub(crate) mod verified;
+
 use crate::error::{Error, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
@@ -26,20 +28,78 @@ pub(crate) fn response_image(url: &str) -> Result<usize> {
     validate_inline(url, false)
 }
 
-/// Validate the whole Base64 stream without keeping a second copy of a recording.
-/// The model decodes the audio. We only check the container signature here.
+/// The desktop audio picker and codex-utils-audio accept the same five
+/// containers. An unsupported recording can become a text placeholder in
+/// app-server. Reject it before a turn instead. Leave provider passthrough
+/// and the unscoped upload cache alone; they may also serve other backends.
+pub(crate) fn codex_audio_parts(parts: Option<&mut Value>) -> Result<()> {
+    for part in parts.and_then(Value::as_array_mut).into_iter().flatten() {
+        let field = match part["type"].as_str() {
+            Some("input_audio") => "audio_url",
+            Some("audio") => "url",
+            Some("inputAudio") => "audioUrl",
+            _ => continue,
+        };
+        let Some(Value::String(url)) = part.get_mut(field) else {
+            continue;
+        };
+        // inline_audio still checks the OggS header and the entire payload.
+        if url.starts_with("data:audio/opus;base64,") {
+            url.replace_range(.."data:audio/opus".len(), "data:audio/ogg");
+        } else if matches!(
+            url.split_once(';').map(|(mime, _)| mime),
+            Some("data:audio/flac" | "data:audio/x-flac" | "data:audio/aac")
+        ) {
+            return Err(Error::new(
+                "INVALID_INPUT",
+                "Codex 音频仅支持 WAV、MP3、M4A、Ogg 和 WebM，请先转换 FLAC 或裸 AAC。",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn invalid_audio() -> Error {
+    Error::new(
+        "INVALID_INPUT",
+        "音频须为有效的 data:audio/...;base64,...，且文件头与音频格式一致。",
+    )
+}
+
+/// Check every Base64 character, but decode only the signature and the last
+/// quartet (including canonical padding bits). Audio decoding belongs to Codex.
 pub(crate) fn inline_audio(url: &str) -> Result<usize> {
-    use std::io::Read;
-    let invalid = || {
-        Error::new(
-            "INVALID_INPUT",
-            "音频须为有效的 data:audio/...;base64,...，且文件头与音频格式一致。",
-        )
-    };
-    let (mime, data) = url.split_once(";base64,").ok_or_else(invalid)?;
-    let mut decoded = base64::read::DecoderReader::new(data.as_bytes(), &STANDARD);
+    let (mime, data) = url.split_once(";base64,").ok_or_else(invalid_audio)?;
+    let hash = verified::key(url);
+    if let Some(bytes) = verified::AUDIO.get(&hash) {
+        return Ok(bytes);
+    }
+    let data = data.as_bytes();
+    if data.len() < 20 || data.len() % 4 != 0 {
+        return Err(invalid_audio());
+    }
+    let (body, tail) = data.split_at(data.len() - 4);
     let mut head = [0; 12];
-    decoded.read_exact(&mut head).map_err(|_| invalid())?;
+    if STANDARD.decode_slice(&body[..16], &mut head).ok() != Some(head.len()) {
+        return Err(invalid_audio());
+    }
+    check_audio_header(mime, &head)?;
+    if !body[16..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+    {
+        return Err(invalid_audio());
+    }
+    let rest = STANDARD
+        .decode_slice(tail, &mut [0; 3])
+        .map_err(|_| invalid_audio())?;
+    let bytes = body.len() / 4 * 3 + rest;
+    verified::AUDIO.insert(hash, bytes);
+    Ok(bytes)
+}
+
+fn check_audio_header(mime: &str, head: &[u8]) -> Result<()> {
+    let head = head.get(..12).ok_or_else(invalid_audio)?;
     let valid = match mime {
         "data:audio/wav" | "data:audio/wave" | "data:audio/x-wav" | "data:audio/vnd.wave" => {
             matches!(&head[..4], b"RIFF" | b"RF64") && &head[8..] == b"WAVE"
@@ -55,58 +115,53 @@ pub(crate) fn inline_audio(url: &str) -> Result<usize> {
         _ => false,
     };
     if !valid {
-        return Err(invalid());
+        return Err(invalid_audio());
     }
-    let rest = std::io::copy(&mut decoded, &mut std::io::sink()).map_err(|_| invalid())?;
-    if rest == 0 {
-        return Err(invalid());
+    Ok(())
+}
+
+fn invalid_image() -> Error {
+    Error::new(
+        "INVALID_INPUT",
+        "图片须为 PNG/JPEG/WebP 的 base64 data URL。不接受文件路径或远程 URL。",
+    )
+}
+
+fn image_format(mime: &str) -> Result<image::ImageFormat> {
+    match mime {
+        "data:image/png" => Ok(image::ImageFormat::Png),
+        "data:image/jpeg" => Ok(image::ImageFormat::Jpeg),
+        "data:image/webp" => Ok(image::ImageFormat::WebP),
+        _ => Err(invalid_image()),
     }
-    Ok(head.len() + rest as usize)
 }
 
 fn validate_inline(url: &str, bounded: bool) -> Result<usize> {
-    let invalid = || {
-        Error::new(
-            "INVALID_INPUT",
-            "图片须为 PNG/JPEG/WebP 的 base64 data URL。不接受文件路径或远程 URL。",
-        )
+    let (mime, data) = url.split_once(";base64,").ok_or_else(invalid_image)?;
+    let format = image_format(mime)?;
+    let hash = verified::key(url);
+    let checks = if bounded {
+        &verified::STRICT_IMAGES
+    } else {
+        &verified::IMAGES
     };
-    let (mime, data) = url.split_once(";base64,").ok_or_else(invalid)?;
-    if !["data:image/png", "data:image/jpeg", "data:image/webp"].contains(&mime) {
-        return Err(invalid());
+    if let Some((bytes, _, _)) = checks.get(&hash) {
+        return Ok(bytes);
     }
-    // The same inline image is checked at admission, normalization, history
-    // accounting and prefix verification. Cache successful validations only,
-    // keyed by the entire data URL including MIME. Never retain image data.
-    use sha2::{Digest, Sha256};
-    use std::sync::Mutex;
-    static VALID: Mutex<std::collections::VecDeque<([u8; 32], usize)>> =
-        Mutex::new(std::collections::VecDeque::new());
-    let hash: [u8; 32] = Sha256::new()
-        .chain_update([bounded as u8])
-        .chain_update(url.as_bytes())
-        .finalize()
-        .into();
-    if let Ok(entries) = VALID.lock()
-        && let Some((_, bytes)) = entries.iter().find(|(key, _)| *key == hash)
-    {
-        return Ok(*bytes);
+    let bytes = STANDARD.decode(data).map_err(|_| invalid_image())?;
+    check_image(&bytes, format, bounded, hash)
+}
+
+fn check_image(
+    bytes: &[u8],
+    format: image::ImageFormat,
+    bounded: bool,
+    hash: verified::Key,
+) -> Result<usize> {
+    if image::guess_format(bytes).ok() != Some(format) {
+        return Err(invalid_image());
     }
-    let bytes = STANDARD.decode(data).map_err(|_| invalid())?;
-    let valid = match mime {
-        "data:image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-        "data:image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
-        _ => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
-    };
-    if !valid {
-        return Err(invalid());
-    }
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes));
-    reader.set_format(match mime {
-        "data:image/png" => image::ImageFormat::Png,
-        "data:image/jpeg" => image::ImageFormat::Jpeg,
-        _ => image::ImageFormat::WebP,
-    });
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     // Responses uses the decoder's own allocation safeguards. Other APIs
     // retain the existing stricter limits, including on validation cache hits.
     if bounded {
@@ -116,15 +171,45 @@ fn validate_inline(url: &str, bounded: bool) -> Result<usize> {
         limits.max_image_height = Some(8192);
         reader.limits(limits);
     }
-    reader.decode().map_err(|_| invalid())?;
-    if let Ok(mut entries) = VALID.lock() {
-        if entries.len() == 64 {
-            entries.pop_front();
-        }
-        entries.push_back((hash, bytes.len()));
+    let decoded = reader.decode().map_err(|_| invalid_image())?;
+    let info = (bytes.len(), format, (decoded.width(), decoded.height()));
+    drop(decoded);
+    if bounded {
+        verified::STRICT_IMAGES.insert(hash, info);
     }
+    verified::IMAGES.insert(hash, info);
     Ok(bytes.len())
 }
+
+/// Multipart already supplies the original bytes. Encode once and cache the
+/// validation under exactly the URL we generated, never a caller's key.
+pub(crate) fn upload_url(mime: &str, bytes: &[u8]) -> Result<String> {
+    let mut url = format!("data:{mime}");
+    let image = if mime.starts_with("image/") {
+        if bytes.len() > IMAGE_LIMIT {
+            return Err(Error::new("INVALID_INPUT", "单张图片超过 4 MiB。"));
+        }
+        Some(image_format(&url)?)
+    } else {
+        if bytes.len() <= 12 {
+            return Err(invalid_audio());
+        }
+        check_audio_header(&url, bytes)?;
+        None
+    };
+    url.push_str(";base64,");
+    STANDARD.encode_string(bytes, &mut url);
+    let hash = verified::key(&url);
+    if let Some(format) = image {
+        if verified::STRICT_IMAGES.get(&hash).is_none() {
+            check_image(bytes, format, true, hash)?;
+        }
+    } else {
+        verified::AUDIO.insert(hash, bytes.len());
+    }
+    Ok(url)
+}
+
 /// Count encoded bytes without allocating another full request buffer.
 pub(crate) fn json_size(value: &(impl serde::Serialize + ?Sized)) -> Result<usize> {
     struct Size(usize);
@@ -143,6 +228,10 @@ pub(crate) fn json_size(value: &(impl serde::Serialize + ?Sized)) -> Result<usiz
 }
 pub fn budget(value: &Value, text_limit: usize) -> Result<bool> {
     Ok(measure(value, std::iter::once(value), text_limit, MEDIA_LIMIT)?.0)
+}
+pub(crate) fn input_budget(items: &[Value], text_limit: usize) -> Result<()> {
+    measure(items, items, text_limit, MEDIA_LIMIT)?;
+    Ok(())
 }
 /// A client video reference contains no media. Apply policy to the actual
 /// returned frames and audio, including when rechecking a prior result.

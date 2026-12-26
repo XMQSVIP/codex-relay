@@ -101,6 +101,9 @@ impl Profiles {
                     .await;
             }
         }
+        if job.provider.is_siwc() {
+            return crate::execution::ExecutionOutcome::failed(super::siwc::unsupported());
+        }
         let model = async {
             let installation = installation::read_with_refresh().await?;
             let oauth = self.is_oauth(job.account).await?;

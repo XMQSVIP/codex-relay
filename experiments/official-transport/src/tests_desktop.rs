@@ -163,7 +163,7 @@ fn catalog_updates_respect_selectors_and_do_not_reintroduce_history_tools() {
 
 #[test]
 fn unsupported_or_empty_catalog_requests_are_not_silently_stripped() {
-    for kind in ["web_search", "image_generation", "mcp", "tool_search"] {
+    for kind in ["mcp", "tool_search", "file_search"] {
         let tool = json!({"type":kind});
         assert!(!wire::client_catalog(std::slice::from_ref(&tool)));
         assert!(!wire::supported(

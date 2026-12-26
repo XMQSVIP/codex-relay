@@ -243,6 +243,7 @@ impl Body {
             return Identity {
                 own: Some(scope),
                 parent: parent.value,
+                thread_cache_root: None,
                 reusable: true,
                 scoped_fork: true,
                 issue: None,
@@ -302,6 +303,13 @@ impl Body {
             } else {
                 parent.value
             },
+            // A parent cache key is not a child identity. Require an independently
+            // named thread and never infer the tree from the cache key itself.
+            thread_cache_root: if reusable && thread.value.is_some() {
+                session.value.filter(|id| Some(*id) != own).or(parent.value)
+            } else {
+                None
+            },
             reusable,
             scoped_fork: false,
             issue,
@@ -313,6 +321,7 @@ impl Body {
 pub(crate) struct Identity {
     pub own: Option<Digest>,
     pub parent: Option<Digest>,
+    pub(super) thread_cache_root: Option<Digest>,
     pub reusable: bool,
     pub scoped_fork: bool,
     pub issue: Option<IdentityIssue>,

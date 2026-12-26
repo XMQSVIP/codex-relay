@@ -1,12 +1,13 @@
 //! Wire settings for a single remote compaction. Never copy caller credentials,
 //! raw thread identifiers, installation metadata or internal routing headers.
+use super::WireScope;
 use crate::{error::Result, inference::RequestJob, responses::Request};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
 
 // This is an upstream correlation scope only. It grants no thread reuse or
 // response access. Ambiguous identities and anonymous subagents have no scope.
-fn session(job: &RequestJob, request: &Request) -> Result<Option<String>> {
+pub(in crate::profiles) fn session(job: &RequestJob, request: &Request) -> Result<Option<String>> {
     let Some(identity) = request.client_session.filter(|_| request.reuse_allowed) else {
         return Ok(None);
     };
@@ -36,12 +37,26 @@ fn compaction_metadata(request: &Request) -> Option<Value> {
     (value["request_kind"] == "compaction").then_some(value)
 }
 
+pub(super) fn native_scope(request: &Request, hint: Option<uuid::Uuid>) -> Option<WireScope> {
+    // A matched thread has no internal checkpoint, so its native window starts
+    // at zero even when the client's local window number is already higher.
+    let thread = hint
+        .filter(|_| request.native_compaction_candidate())?
+        .to_string();
+    Some(WireScope {
+        session: thread.clone(),
+        thread,
+        number: 0,
+        context_window: None,
+    })
+}
+
 pub(super) fn prepare(
     job: &RequestJob,
     request: &Request,
     options: &mut Value,
     account: HeaderMap,
-    native_hint: Option<uuid::Uuid>,
+    scope: Option<WireScope>,
 ) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -80,29 +95,41 @@ pub(super) fn prepare(
         }
     }
     turn["compaction"] = details;
-    let scoped = session(job, request)?;
-    if let Some(id) = &scoped {
-        for key in ["session_id", "thread_id"] {
+    let (ids, number, cache_hint) = if let Some(scope) = scope {
+        if let Some(window) = scope.context_window {
+            turn["context_window_id"] = json!(window);
+        }
+        (
+            Some((scope.session, scope.thread)),
+            Some(scope.number),
+            true,
+        )
+    } else {
+        let number = source["window_number"]
+            .as_u64()
+            .filter(|n| *n <= u32::MAX as u64);
+        (
+            session(job, request)?.map(|id| (id.clone(), id)),
+            number,
+            request.session_cache_hint(),
+        )
+    };
+    if let Some((session, thread)) = ids {
+        for (key, id) in [("session_id", &session), ("thread_id", &thread)] {
             turn[key] = json!(id);
             metadata[key] = json!(id);
         }
-        if let Some(number) = source["window_number"]
-            .as_u64()
-            .filter(|n| *n <= u32::MAX as u64)
-        {
-            let window = format!("{id}:{number}");
+        headers.insert("session-id", session.parse().unwrap());
+        headers.insert("thread-id", thread.parse().unwrap());
+        if let Some(number) = number {
+            let window = format!("{thread}:{number}");
             headers.insert("x-codex-window-id", window.parse().unwrap());
             metadata["x-codex-window-id"] = json!(window);
             turn["window_id"] = json!(window);
             turn["window_number"] = json!(number);
         }
-        if request.session_cache_hint() {
-            // Only prompt routing may follow the exact native transcript. The
-            // independent HTTP call keeps its scoped session and window IDs.
-            options["prompt_cache_key"] = match native_hint {
-                Some(thread) => json!(thread),
-                None => json!(id),
-            };
+        if cache_hint {
+            options["prompt_cache_key"] = json!(session);
         }
     }
     let turn = turn.to_string();
@@ -113,10 +140,6 @@ pub(super) fn prepare(
         "x-client-request-id",
         job.request_id.to_string().parse().unwrap(),
     );
-    if let Some(id) = scoped {
-        headers.insert("session-id", id.parse().unwrap());
-        headers.insert("thread-id", id.parse().unwrap());
-    }
     headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     headers.extend(account);
@@ -174,7 +197,7 @@ mod tests {
             &request,
             &mut body.options,
             HeaderMap::new(),
-            Some(Uuid::new_v4()),
+            native_scope(&request, Some(Uuid::new_v4())),
         )
         .unwrap();
         assert_eq!(headers["thread-id"], id);
@@ -197,6 +220,35 @@ mod tests {
         }
         request.reuse_allowed = false;
         assert!(session(&job, &request).unwrap().is_none());
+    }
+
+    #[test]
+    fn native_window_comes_from_the_matched_worker_not_the_client() {
+        let mut request = Request::parse(json!({"model":"m", "input":[{"type":"compaction_trigger"}],
+            "prompt_cache_key":"client", "client_metadata":{"thread_id":"client",
+                "x-codex-turn-metadata":json!({"request_kind":"compaction", "window_number":42}).to_string()}})).unwrap();
+        affinity::apply(&mut request, Default::default());
+        let id = Uuid::new_v4();
+        let mut options = json!({});
+        let headers = prepare(
+            &job(),
+            &request,
+            &mut options,
+            HeaderMap::new(),
+            native_scope(&request, Some(id)),
+        )
+        .unwrap();
+        assert_eq!(headers["session-id"], id.to_string());
+        assert_eq!(headers["thread-id"], id.to_string());
+        assert_eq!(headers["x-codex-window-id"], format!("{id}:0"));
+        assert_eq!(options["prompt_cache_key"], json!(id));
+        let turn: Value =
+            serde_json::from_str(headers["x-codex-turn-metadata"].to_str().unwrap()).unwrap();
+        assert_eq!(turn["window_number"], 0);
+        assert_eq!(turn["thread_id"], json!(id));
+        assert_eq!(options["client_metadata"]["session_id"], json!(id));
+        request.scoped_fork = true;
+        assert!(native_scope(&request, Some(id)).is_none());
     }
 
     #[test]
@@ -224,7 +276,7 @@ mod tests {
             &request,
             &mut options,
             account,
-            Some(Uuid::new_v4()),
+            native_scope(&request, Some(Uuid::new_v4())),
         )
         .unwrap();
         assert_eq!(headers["authorization"], "Bearer synthetic");

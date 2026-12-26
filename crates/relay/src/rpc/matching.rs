@@ -1,4 +1,4 @@
-use super::{PendingRequest, Rpc};
+use super::{PendingRequest, Rpc, TurnInput};
 use crate::{
     error::{Error, Result},
     installation::NativeClientInfo,
@@ -67,7 +67,7 @@ impl Rpc {
         params: Value,
         timeout: Duration,
     ) -> Result<Value> {
-        self.request_timeout_checked(method, params, timeout, &|| Ok(()))
+        self.request_timeout_checked(method, params, None, timeout, &|| Ok(()))
             .await
     }
 
@@ -90,14 +90,31 @@ impl Rpc {
         params: Value,
         before_send: impl Fn() -> Result<()> + Send + Sync,
     ) -> Result<Value> {
-        self.request_timeout_checked(method, params, Duration::from_secs(15), &before_send)
+        self.request_timeout_checked(method, params, None, Duration::from_secs(15), &before_send)
             .await
+    }
+
+    pub(crate) async fn start_responses_turn(
+        &self,
+        params: Value,
+        media: Option<Vec<TurnInput<'_>>>,
+        before_send: impl Fn() -> Result<()> + Send + Sync,
+    ) -> Result<Value> {
+        self.request_timeout_checked(
+            "turn/start",
+            params,
+            media,
+            Duration::from_secs(15),
+            &before_send,
+        )
+        .await
     }
 
     async fn request_timeout_checked(
         &self,
         method: &str,
         params: Value,
+        mut media: Option<Vec<TurnInput<'_>>>,
         timeout: Duration,
         before_send: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<Value> {
@@ -110,7 +127,13 @@ impl Rpc {
                 "thread/start" => location.apply_thread(&mut params, now),
                 "thread/inject_items" => location.align_items(&mut params["items"], now),
                 "turn/start" | "thread/compact/start" => {
-                    if let Some(input) = params["input"].as_array_mut() {
+                    if let Some(parts) = &mut media {
+                        for item in parts {
+                            if let TurnInput::Text { text, .. } = item {
+                                *text = location.align_text(text, "user", now).into();
+                            }
+                        }
+                    } else if let Some(input) = params["input"].as_array_mut() {
                         for item in input {
                             if item["type"] == "text"
                                 && let Some(text) = item["text"].as_str()
@@ -129,6 +152,21 @@ impl Rpc {
                 }
                 _ => {}
             }
+        }
+        if let Some(input) = media {
+            #[derive(serde::Serialize)]
+            struct Turn<'a> {
+                #[serde(flatten)]
+                params: Value,
+                input: Vec<TurnInput<'a>>,
+            }
+            params
+                .as_object_mut()
+                .expect("turn parameters")
+                .remove("input");
+            return self
+                .raw_request(method, Turn { params, input }, timeout, before_send)
+                .await;
         }
         self.raw_request(method, params, timeout, before_send).await
     }

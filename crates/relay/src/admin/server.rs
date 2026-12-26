@@ -52,6 +52,11 @@ pub async fn serve_with_network(
             .clone()
             .maintain_request_history(state.shutdown.clone()),
     );
+    // Bootstrap credentials must remain accessible even at OFF, without entering logs.
+    let _link = token
+        .as_deref()
+        .map(|secret| admin_link(port, secret))
+        .transpose()?;
     let mut servers = tokio::task::JoinSet::<Result<()>>::new();
     for client in clients {
         let state = state.clone();
@@ -68,11 +73,7 @@ pub async fn serve_with_network(
         .await?;
         Ok(())
     });
-    if let Some(token) = token {
-        crate::service_log::out!("管理界面：http://127.0.0.1:{port}/#token={token}");
-    } else {
-        crate::service_log::out!("管理界面：http://127.0.0.1:{port}/");
-    }
+    crate::service_log::out!("管理界面：http://127.0.0.1:{port}/");
     for endpoint in &endpoints {
         crate::service_log::out!(
             "客户端 API：{}（{}，监听 {}）",
@@ -114,6 +115,7 @@ pub async fn serve_with_network(
     state.tasks.wait().await;
     state.desktop_control.stop().await;
     state.profiles.shutdown().await;
+    crate::service_log::out!("中转站已停止，管理端口 {port}。");
     failure.map_or(Ok(()), Err)
 }
 
@@ -129,4 +131,19 @@ async fn shutdown_signal() -> std::io::Result<()> {
     }
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await
+}
+
+fn admin_link(port: u16, token: &str) -> std::io::Result<Option<tempfile::NamedTempFile>> {
+    use std::io::{IsTerminal, Write};
+    let link = format!("http://127.0.0.1:{port}/#token={token}");
+    if std::io::stdout().is_terminal() {
+        println!("管理登录链接：{link}");
+        return Ok(None);
+    }
+    let mut file = tempfile::Builder::new()
+        .prefix(&format!("admin-{port}-"))
+        .tempfile_in("data")?;
+    writeln!(file, "{link}")?;
+    println!("管理登录链接文件：{}", file.path().display());
+    Ok(Some(file))
 }

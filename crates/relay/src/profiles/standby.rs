@@ -86,6 +86,11 @@ impl Profiles {
         let installation = installation::read_with_refresh().await?;
         let oauth = self.is_oauth(id).await?;
         let proxy = self.account_proxy(id);
+        let siwc = if self.is_siwc(id).await? {
+            Some(self.siwc_access(id).await?)
+        } else {
+            None
+        };
         let location = if let Some(settings) = &self.proxy_settings {
             settings.resolve_location(id, false).await
         } else {
@@ -100,6 +105,7 @@ impl Profiles {
             oauth,
             location.as_ref(),
         )?;
+        let key = super::siwc::Access::key(siwc.as_ref(), key)?;
         let (slot, mut worker) = self
             .shared_response_slot(
                 id,
@@ -131,7 +137,16 @@ impl Profiles {
             .prefix("worker-")
             .tempdir_in(&workspace)?;
         let home = self.home(id);
-        let backend = Arc::new(
+        let backend = Arc::new(if let Some(access) = &siwc {
+            Backend::start_siwc(
+                &installation,
+                directory.path(),
+                &proxy,
+                access,
+                Some(&provider.model),
+            )
+            .await?
+        } else {
             Backend::start_response_with_proxy(
                 &installation,
                 directory.path(),
@@ -140,8 +155,8 @@ impl Profiles {
                 &proxy,
                 &provider.model,
             )
-            .await?,
-        );
+            .await?
+        });
         // Let Backend own its workspace even if authentication or cleanup fails.
         let mut state = warm::Worker::new(key, directory);
         state.shared = true;
@@ -200,7 +215,10 @@ async fn refresh_catalog(
     if ops.needs_native_catalog(id, sha) {
         // This authenticated standby has the same model catalog as inference.
         // Discovery reads metadata only; do not probe features with a real turn.
-        let caps = crate::operations::runtime::discover(&backend.rpc, provider, sha).await;
+        let mut caps = crate::operations::runtime::discover(&backend.rpc, provider, sha).await;
+        if provider.is_siwc() {
+            super::siwc::filter_models(&mut caps, backend)?;
+        }
         if installation::read()
             .await
             .is_ok_and(|i| i.same_runtime(&backend.installation))

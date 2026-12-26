@@ -32,6 +32,7 @@ pub(super) async fn refresh(
     State(state): State<Arc<AdminState>>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>> {
+    super::quota::require_active_query(&state, id).await?;
     state.operations.subscription(id)?;
     // Disconnecting the browser must not cancel cleanup or allow duplicate requests.
     let task_state = state.clone();
@@ -43,6 +44,13 @@ pub(super) async fn refresh(
     read(State(state), Path(id)).await
 }
 pub(super) fn schedule(state: &Arc<AdminState>, id: Uuid) {
+    if state
+        .operations
+        .configured_provider(id)
+        .is_some_and(|p| p.is_siwc())
+    {
+        return;
+    }
     let state = state.clone();
     state.tasks.clone().spawn(async move {
         let _ = refresh_one(&state, id, false).await;

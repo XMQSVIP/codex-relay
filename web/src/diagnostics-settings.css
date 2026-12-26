@@ -899,3 +899,32 @@
   flex-basis: 100%;
   margin: 0;
 }
+
+.service-logs form,
+.service-logs label {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  font-size: 13px;
+}
+.service-logs form {
+  margin-block: 10px;
+  gap: 16px;
+}
+.service-logs select,
+.service-logs input {
+  width: 100%;
+  min-width: 0;
+}
+.log-limits {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.log-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}

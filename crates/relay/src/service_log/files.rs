@@ -5,8 +5,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-pub(super) const MAX_BYTES: u64 = 10 * 1024 * 1024;
-const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+use super::Config;
 
 #[derive(Clone, Copy)]
 pub(super) enum Stream {
@@ -17,31 +16,52 @@ pub(super) enum Stream {
 pub(super) struct Logs {
     dir: PathBuf,
     port: u16,
+    config: Config,
     // A launcher only holds its startup lock until the service is ready. This
     // separate lock protects the files until the writer drains on shutdown.
     _lock: File,
 }
 
 impl Logs {
-    pub(super) fn open(dir: PathBuf, port: u16) -> io::Result<Self> {
+    pub(super) fn open(dir: PathBuf, port: u16, config: Config) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
         check_dir(&dir)?;
-        let logs = Self {
+        let mut logs = Self {
+            config,
             _lock: lock(&dir, port)?,
             dir,
             port,
         };
-        logs.clean(SystemTime::now())?;
+        logs.configure(config)?;
+        Ok(logs)
+    }
+    pub(super) fn clear(&self) -> io::Result<()> {
+        check_dir(&self.dir)?;
+        for path in [Stream::Stdout, Stream::Stderr]
+            .into_iter()
+            .flat_map(|stream| self.paths(stream))
+        {
+            if regular_file(&path)?.is_some() {
+                fs::remove_file(path)?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn configure(&mut self, config: Config) -> io::Result<()> {
+        self.config = config;
+        self.clean(SystemTime::now())?;
         for stream in [Stream::Stdout, Stream::Stderr] {
-            let paths = logs.paths(stream);
-            for path in &paths {
-                if regular_file(path)?.is_some_and(|meta| meta.len() > MAX_BYTES) {
-                    keep_tail(path)?;
+            for (i, path) in self.paths(stream).iter().enumerate() {
+                if let Some(meta) = regular_file(path)? {
+                    if i > usize::from(config.backups) {
+                        fs::remove_file(path)?;
+                    } else if meta.len() > config.bytes() {
+                        keep_tail(path, config.bytes())?;
+                    }
                 }
             }
-            open_file(&paths[0])?;
         }
-        Ok(logs)
+        Ok(())
     }
 
     fn paths(&self, stream: Stream) -> [PathBuf; 3] {
@@ -57,9 +77,10 @@ impl Logs {
 
     pub(super) fn append(&self, stream: Stream, mut line: String) -> io::Result<()> {
         check_dir(&self.dir)?;
-        if line.len() as u64 > MAX_BYTES {
+        let limit = self.config.bytes();
+        if line.len() as u64 > limit {
             let marker = "… [truncated]\n";
-            let mut end = MAX_BYTES as usize - marker.len();
+            let mut end = limit as usize - marker.len();
             while !line.is_char_boundary(end) {
                 end -= 1;
             }
@@ -68,18 +89,23 @@ impl Logs {
         }
         let [current, recent, older] = self.paths(stream);
         // Do not keep an open handle across renames (in particular on Windows).
-        if regular_file(&current)?.is_some_and(|m| m.len() > MAX_BYTES - line.len() as u64) {
-            regular_file(&older)?;
-            if regular_file(&recent)?.is_some() {
-                fs::rename(&recent, older)?;
+        if regular_file(&current)?.is_some_and(|m| m.len() > limit - line.len() as u64) {
+            if self.config.backups == 0 {
+                fs::remove_file(&current)?;
+            } else {
+                if regular_file(&recent)?.is_some() && self.config.backups == 2 {
+                    regular_file(&older)?;
+                    fs::rename(&recent, older)?;
+                }
+                fs::rename(&current, recent)?;
             }
-            fs::rename(&current, recent)?;
         }
         open_file(&current)?.write_all(line.as_bytes())
     }
 
     pub(super) fn clean(&self, now: SystemTime) -> io::Result<()> {
         check_dir(&self.dir)?;
+        let max_age = Duration::from_secs(u64::from(self.config.retention_days) * 86400);
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
             let Some(port) = entry.file_name().to_str().and_then(log_port) else {
@@ -87,16 +113,16 @@ impl Logs {
             };
             let path = entry.path();
             if port == self.port {
-                if expired(&path, now)? {
+                if expired(&path, now, max_age)? {
                     fs::remove_file(path)?;
                 }
-            } else if expired(&path, now).unwrap_or(false) {
+            } else if expired(&path, now, max_age).unwrap_or(false) {
                 // Other ports are best-effort. Lock and recheck in case another
                 // instance has opened or rotated this path since the scan.
                 let Ok(_guard) = lock(&self.dir, port) else {
                     continue;
                 };
-                if expired(&path, now).unwrap_or(false) {
+                if expired(&path, now, max_age).unwrap_or(false) {
                     let _ = fs::remove_file(path);
                 }
             }
@@ -116,13 +142,13 @@ fn log_port(name: &str) -> Option<u16> {
         .then_some(value)
 }
 
-fn expired(path: &Path, now: SystemTime) -> io::Result<bool> {
+fn expired(path: &Path, now: SystemTime, max_age: Duration) -> io::Result<bool> {
     let Some(meta) = regular_file(path)? else {
         return Ok(false);
     };
     Ok(now
         .duration_since(meta.modified()?)
-        .is_ok_and(|age| age >= MAX_AGE))
+        .is_ok_and(|age| age >= max_age))
 }
 
 fn lock(dir: &Path, port: u16) -> io::Result<File> {
@@ -181,11 +207,11 @@ fn open_file(path: &Path) -> io::Result<File> {
 
 // Preserve the most recent bytes of a pre-existing unbounded log. Replace it
 // only after the copy succeeds, without reading the whole file into memory.
-fn keep_tail(path: &Path) -> io::Result<()> {
+fn keep_tail(path: &Path, limit: u64) -> io::Result<()> {
     let mut tail = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
     let mut source = File::open(path)?;
-    source.seek(SeekFrom::End(-(MAX_BYTES as i64)))?;
-    io::copy(&mut source.take(MAX_BYTES), tail.as_file_mut())?;
+    source.seek(SeekFrom::End(-(limit as i64)))?;
+    io::copy(&mut source.take(limit), tail.as_file_mut())?;
     tail.persist(path)?;
     Ok(())
 }

@@ -7,6 +7,146 @@ use std::sync::{
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+#[test]
+fn media_projection_never_splits_metadata_or_promotes_a_previous_message() {
+    use std::borrow::Cow;
+    let message = json!({"type":"message","role":"user","content":[{"type":"input_image","image_url":"url"}]});
+    let mut items = vec![Cow::Borrowed(&message)];
+    assert!(
+        prepare::take_media_turn(&mut items, Some(&json!({"type":"additional_tools"}))).is_none()
+    );
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        serde_json::to_value(prepare::take_media_turn(&mut items, Some(&message)).unwrap())
+            .unwrap(),
+        json!([{"type":"image","url":"url"}])
+    );
+    assert!(items.is_empty());
+    let mut marked = message.clone();
+    marked["id"] = json!("msg_123");
+    let mut annotated = message.clone();
+    annotated["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"input_text","text":"user","annotations":[]}));
+    let mut long = message.clone();
+    long["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"input_text","text":"a".repeat((1<<20) + 1)}));
+    let mut large = message.clone();
+    large["content"][0]["image_url"] = Value::String("a".repeat(crate::rpc::MAX_BYTES));
+    for original in [&marked, &annotated, &long, &large] {
+        let mut items = vec![Cow::Borrowed(original)];
+        assert!(prepare::take_media_turn(&mut items, Some(original)).is_none());
+        assert_eq!(items, [Cow::Borrowed(original)]);
+    }
+    let mut projected = vec![Cow::Owned(message.clone())];
+    assert!(prepare::take_media_turn(&mut projected, Some(&message)).is_none());
+    assert_eq!(projected.len(), 1);
+}
+
+#[tokio::test]
+async fn current_media_reaches_turn_start_once_with_order_and_detail_intact() {
+    let image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFUlEQVR4nGNgYPhPIhrVMKph2GoAAJLb/wFh5Z4RAAAAAElFTkSuQmCC";
+    let audio = "data:audio/ogg;base64,T2dnUzEyMzQ1Njc4OTA=";
+    let request = Request::parse(json!({"model":"m","input":[
+        {"role":"developer","content":"history"},
+        {"role":"user","content":[{"type":"input_text","text":"look"},
+            {"type":"input_image","image_url":image,"detail":"original"},
+            {"type":"input_audio","audio_url":audio},
+            {"type":"input_text","text":"listen"}]}
+    ]}))
+    .unwrap();
+    let (client, peer) = tokio::io::duplex(65536);
+    let (read, write) = tokio::io::split(client);
+    let rpc = Rpc::from_io(read, write);
+    rpc.set_location(Some(crate::account_location::Location {
+        timezone: "UTC".into(),
+        ..Default::default()
+    }));
+    let server = tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(peer);
+        let mut lines = BufReader::new(read).lines();
+        let mut frames = vec![];
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            let mut events = vec![json!({"id":frame["id"],"result":{}})];
+            match frame["method"].as_str().unwrap() {
+                "model/list" => {
+                    events[0]["result"] =
+                        json!({"data":[{"model":"m","inputModalities":["text","image","audio"]}]})
+                }
+                "thread/start" => {
+                    events[0]["result"] = json!({"thread":{"id":"thread"},"model":"m","modelProvider":"p","sandbox":{"type":"readOnly"},"approvalPolicy":"untrusted"})
+                }
+                "thread/inject_items" => {}
+                "turn/start" => {
+                    assert_eq!(line.matches("\"input\":").count(), 1);
+                    events[0]["result"] = json!({"turn":{"id":"turn"}});
+                    events.push(json!({"method":"rawResponseItem/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"message","id":"msg","role":"assistant","content":[{"type":"output_text","text":"OK"}]}}}));
+                    events.push(json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}));
+                }
+                other => panic!("unexpected operation {other}"),
+            }
+            frames.push(frame);
+            for event in events {
+                write
+                    .write_all(format!("{event}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        }
+        frames
+    });
+    let provider = Provider {
+        execution: Default::default(),
+        id: "p".into(),
+        model: "m".into(),
+        base_url: "http://127.0.0.1/v1".into(),
+        auth: "api-key".into(),
+        forward_headers: vec![],
+        required_headers: vec![],
+        mcp_servers: vec![],
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let (tx, _rx) = mpsc::channel(32);
+    let summary = tokio::time::timeout(
+        Duration::from_secs(3),
+        run(
+            &rpc,
+            &provider,
+            directory.path(),
+            &request,
+            &request.input,
+            tx,
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(summary.outcome, "completed");
+    rpc.close();
+    let frames = server.await.unwrap();
+    assert_eq!(frames[0]["method"], "model/list");
+    let (turn, history) = frames.split_last().unwrap();
+    let history = serde_json::to_string(history).unwrap();
+    assert!(history.contains("history") && history.contains("codex_apps_client_time_context"));
+    assert!(!history.contains(image) && !history.contains(audio));
+    assert_eq!(turn["method"], "turn/start");
+    assert_eq!(turn["params"]["threadId"], "thread");
+    assert_eq!(
+        turn["params"]["input"],
+        json!([
+            {"type":"text","text":"look","text_elements":[]},
+            {"type":"image","url":image,"detail":"original"},
+            {"type":"audio","url":audio},
+            {"type":"text","text":"listen","text_elements":[]}
+        ])
+    );
+}
+
 #[tokio::test]
 async fn namespace_supplements_are_injected_once_per_native_thread() {
     if !crate::native_cache::enabled() {
@@ -760,4 +900,202 @@ async fn model_first_response_excludes_preparation_but_includes_turn_ack_wait() 
     assert!(summary.model_first_response_ms().unwrap() >= 35);
     rpc.close();
     server.await.unwrap();
+}
+
+async fn disconnect_peer(
+    peer: tokio::io::DuplexStream,
+    case: &'static str,
+    raw: Value,
+) -> tokio::io::WriteHalf<tokio::io::DuplexStream> {
+    let (read, mut write) = tokio::io::split(peer);
+    let mut lines = BufReader::new(read).lines();
+    let mut starts = 0;
+    let mut interrupts = 0;
+    while let Some(line) = lines.next_line().await.unwrap() {
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        let ack = json!({"id":frame["id"],"result":{}});
+        let mut events = vec![ack.clone()];
+        match frame["method"].as_str().unwrap() {
+            "thread/start" => {
+                events[0]["result"] = json!({"thread":{"id":"thread"},"model":"m","modelProvider":"p","sandbox":{"type":"readOnly"},"approvalPolicy":"untrusted"})
+            }
+            "thread/inject_items" => {}
+            "turn/start" => {
+                starts += 1;
+                events[0]["result"] = json!({"turn":{"id":"turn"}});
+                events.push(json!({"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"turn","itemId":"msg","delta":"partial"}}));
+            }
+            "turn/interrupt" => {
+                interrupts += 1;
+                events.clear();
+                let item = match case {
+                    "sealed" | "completed" => Some(raw.clone()),
+                    "hidden" => Some(json!({"type":"message","role":"developer","content":[]})),
+                    "tool" => Some(json!({"type":"function_call","call_id":"c"})),
+                    _ => None,
+                };
+                if let Some(item) = item {
+                    events.push(json!({"method":"rawResponseItem/completed","params":{"threadId":"thread","turnId":"turn","item":item}}));
+                }
+                if case == "completed" {
+                    events.push(json!({"method":"rawResponse/completed","params":{"threadId":"thread","turnId":"turn","usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12}}}));
+                }
+                if case == "compaction" {
+                    events.push(json!({"method":"thread/compacted","params":{"threadId":"thread","turnId":"turn"}}));
+                }
+                let status = match case {
+                    "completed" => "completed",
+                    "failed" => "failed",
+                    _ => "interrupted",
+                };
+                let id = if case == "timeout" {
+                    "different"
+                } else {
+                    "turn"
+                };
+                events.push(json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":id,"status":status}}}));
+                // The matching terminal may precede the RPC receipt.
+                match case {
+                    "missing_ack" => {}
+                    "rejected" => events
+                        .push(json!({"id":frame["id"],"error":{"code":-1,"message":"denied"}})),
+                    _ => events.push(ack),
+                }
+            }
+            other => panic!("unexpected operation {other}"),
+        }
+        for event in events {
+            write
+                .write_all(format!("{event}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        if interrupts != 0 {
+            assert_eq!((starts, interrupts), (1, 1));
+            return write;
+        }
+    }
+    panic!("missing cancellation");
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnected_turn_reuses_only_proven_history_and_stays_cancelled() {
+    if !crate::native_cache::enabled() {
+        return;
+    }
+    for case in [
+        "stopped",
+        "completed",
+        "sealed",
+        "missing_ack",
+        "rejected",
+        "hidden",
+        "tool",
+        "compaction",
+        "failed",
+        "timeout",
+        "administrative",
+        "anonymous",
+    ] {
+        let (client, peer) = tokio::io::duplex(65536);
+        let (read, write) = tokio::io::split(client);
+        let rpc = Rpc::from_io(read, write);
+        let reply = json!({"type":"message","role":"assistant","id":"msg","content":[{"type":"output_text","text":"partial and final"}]});
+        let server = tokio::spawn(disconnect_peer(peer, case, reply.clone()));
+        let stop = CancellationToken::new();
+        let client = stop.child_token();
+        let cancel = client.child_token();
+        let mut request = Request::parse(json!({"model":"m","input":"first"})).unwrap();
+        request.client_session = (case != "anonymous").then_some([1; 32]);
+        request.connection = Some(super::super::request::Connection {
+            stop: stop.clone(),
+            client: client.clone(),
+        });
+        let provider = Provider {
+            execution: Default::default(),
+            id: "p".into(),
+            model: "m".into(),
+            base_url: "http://127.0.0.1/v1".into(),
+            auth: "api-key".into(),
+            forward_headers: vec![],
+            required_headers: vec![],
+            mcp_servers: vec![],
+        };
+        let owner = crate::operations::ClientAccess {
+            alternatives: vec![],
+            group_models: vec![],
+            denied_models: vec![],
+            fast_mode: false,
+            key_id: uuid::Uuid::new_v4(),
+            group_id: uuid::Uuid::new_v4(),
+            models: vec![],
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = None;
+        let mut continuation = continuation::Continuation::default();
+        let (tx, mut rx) = mpsc::channel::<Value>(16);
+        let drop_client = async move {
+            while let Some(event) = rx.recv().await {
+                if event["type"] == "response.output_text.delta" {
+                    if case == "administrative" {
+                        stop.cancel()
+                    } else {
+                        client.cancel()
+                    }
+                    return;
+                }
+            }
+            panic!("no streamed delta");
+        };
+        let work = run_profiled(
+            &rpc,
+            &provider,
+            directory.path(),
+            &request,
+            &request.input,
+            tx,
+            cancel,
+            None,
+            Some(reuse::Reuse {
+                access: &owner,
+                session: &mut session,
+                continuation: Some(&mut continuation),
+                defaults: Default::default(),
+            }),
+        );
+        let (result, ()) = tokio::join!(work, drop_client);
+        let summary = result.unwrap();
+        assert_eq!(summary.outcome, "cancelled", "{case}");
+        assert!(!summary.interrupt_acknowledged);
+        assert_eq!(summary.cleanup_confirmed, case != "timeout", "{case}");
+        assert!(continuation.waiting.is_none());
+        let eligible = matches!(case, "completed" | "sealed" | "stopped");
+        assert_eq!(session.is_some(), eligible, "{case}");
+        assert_eq!(continuation.can_recover_disconnect, eligible, "{case}");
+        if case == "completed" {
+            assert_eq!(summary.usage.unwrap().total_tokens, 12);
+        }
+        if let Some(s) = session {
+            let next = Request::parse(json!({"model":"m","input":"next"})).unwrap();
+            let mut history = vec![request.input[0].clone(), next.input[0].clone()];
+            let matches = |items: &[Value]| s.continuation(&owner, &request, items).unwrap();
+            if case == "stopped" {
+                assert_eq!(matches(&history), Some(1));
+                history.insert(1, reply);
+                assert_eq!(matches(&history), None);
+            } else {
+                assert_eq!(
+                    matches(&history),
+                    None,
+                    "unseen final item must prevent reuse"
+                );
+                history.insert(1, reply);
+                assert_eq!(matches(&history), Some(2));
+                history[1].as_object_mut().unwrap().remove("id");
+                assert_eq!(matches(&history), None);
+            }
+        }
+        let _write = server.await.unwrap();
+        rpc.close();
+    }
 }

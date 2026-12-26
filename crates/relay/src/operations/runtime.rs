@@ -191,12 +191,17 @@ pub(super) fn wake_affected(inner: &Inner, id: Uuid) {
         return;
     };
     for pending in &inner.pending {
-        if pending.client.is_some()
-            && pending.account.map_or_else(
-                || pending.group.is_some_and(|g| policy.belongs_to(g)),
-                |bound| bound == id,
-            )
-        {
+        let Some(client) = &pending.client else {
+            continue;
+        };
+        // The recorded queue group can differ from the eventual dispatch group.
+        let affected = match pending.account {
+            Some(bound) => bound == id,
+            None => client
+                .scopes()
+                .any(|scope| policy.belongs_to(scope.group_id)),
+        };
+        if affected {
             pending.wake.notify_one();
         }
     }

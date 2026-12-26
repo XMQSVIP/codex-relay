@@ -206,14 +206,14 @@ impl Operations {
     }
     fn has_unwarned_alternative(
         inner: &Inner,
-        account: &AccountPolicy,
-        group: &Group,
+        account: Uuid,
+        group: Uuid,
         routing: Option<&RoutingRequest>,
     ) -> bool {
         inner.settings.accounts.iter().any(|candidate| {
-            candidate.id != account.id
+            candidate.id != account
                 && candidate.id != DESKTOP_ACCOUNT
-                && candidate.belongs_to(group.id)
+                && candidate.belongs_to(group)
                 && candidate.enabled
                 && !candidate.deleting
                 && !inner.runtime.model_trace.has_warning(candidate.id)
@@ -265,7 +265,7 @@ impl Operations {
             {
                 continue;
             }
-            let choice = Self::select_group(
+            let mut choice = Self::select_group(
                 inner,
                 account_id,
                 Some(scope.group_id),
@@ -274,6 +274,23 @@ impl Operations {
                 routing,
                 slot,
             )?;
+            // A bound continuation cannot move to the alternative. Apply this
+            // policy on every selection, even while a key or account is full.
+            if let Some(id) = account_id
+                && inner.settings.model_trace_skip_degraded
+                && inner.runtime.model_trace.has_warning(id)
+                && choice
+                    .rejection
+                    .as_ref()
+                    .is_none_or(|e| e.code == "CONCURRENCY_LIMIT")
+                && Self::has_unwarned_alternative(inner, id, scope.group_id, routing)
+            {
+                choice.rejection = Some(Error::new(
+                    "INFERENCE_DISABLED",
+                    "续聊已绑定疑似降智账户，无法切换账户。请重新开始会话。",
+                ));
+                return Ok(choice);
+            }
             if choice.rejection.is_none() || choice.key_full {
                 return Ok(choice);
             }
@@ -386,7 +403,7 @@ impl Operations {
         }
         if account.is_none() && group_id.is_some() {
             let g = group.as_ref().unwrap();
-            let candidates: Vec<_> = inner
+            let mut candidates: Vec<_> = inner
                 .settings
                 .accounts
                 .iter()
@@ -399,12 +416,12 @@ impl Operations {
                     })
                 })
                 .collect();
-            let skip_degraded = client.is_some() && inner.settings.model_trace_skip_degraded;
-            let all_degraded = skip_degraded
-                && !candidates.is_empty()
-                && candidates
-                    .iter()
-                    .all(|a| inner.runtime.model_trace.has_warning(a.id));
+            // Affinity, dispatch and cooldown must consider the same routes.
+            // Keep busy accounts here because they may free up before the deadline.
+            let had_candidates = !candidates.is_empty();
+            if client.is_some() && inner.settings.model_trace_skip_degraded {
+                candidates.retain(|a| !inner.runtime.model_trace.has_warning(a.id));
+            }
             let start = inner
                 .cursor
                 .get(&g.id)
@@ -416,9 +433,6 @@ impl Operations {
             let available: Vec<_> = (0..candidates.len())
                 .map(|offset| candidates[(start + offset) % candidates.len()])
                 .filter(|a| {
-                    if skip_degraded && inner.runtime.model_trace.has_warning(a.id) {
-                        return false;
-                    }
                     if Self::denial(inner, Some(a), Some(g), slot, global_full).is_some() {
                         return false;
                     }
@@ -444,6 +458,11 @@ impl Operations {
                 }
                 rejection = if !g.enabled {
                     Some(Error::new("ROUTE_DISABLED", "账户或分组已暂停。"))
+                } else if had_candidates && candidates.is_empty() {
+                    Some(Error::new(
+                        "INFERENCE_DISABLED",
+                        "此分组的账户均检测为疑似降智，已按设置跳过。",
+                    ))
                 } else if candidates.is_empty()
                     && routing.is_some_and(|r| r.class == super::RequestClass::HostedTools)
                 {
@@ -490,11 +509,6 @@ impl Operations {
                             Error::new("NO_ELIGIBLE_ACCOUNT", "分组没有启用的账户。")
                         },
                     )
-                } else if all_degraded {
-                    Some(Error::new(
-                        "INFERENCE_DISABLED",
-                        "此分组的账户均检测为疑似降智，已按设置跳过。",
-                    ))
                 } else {
                     Self::denial(inner, None, Some(g), slot, global_full)
                         .or_else(|| Some(Error::new("CONCURRENCY_LIMIT", "组内账户并发已满。")))
@@ -835,24 +849,6 @@ impl Operations {
             selected.rejection = Some(Error::new(
                 "CONCURRENCY_LIMIT",
                 "等待先进入队列的可执行请求。",
-            ));
-        }
-        let bound_degraded = client.is_some()
-            && inner.settings.model_trace_skip_degraded
-            && selected
-                .account
-                .as_ref()
-                .is_some_and(|a| inner.runtime.model_trace.has_warning(a.id));
-        let has_alternative = bound_degraded
-            && selected.account.as_ref().is_some_and(|account| {
-                selected.group.as_ref().is_some_and(|group| {
-                    Self::has_unwarned_alternative(&inner, account, group, routing.as_ref())
-                })
-            });
-        if has_alternative && selected.rejection.is_none() {
-            selected.rejection = Some(Error::new(
-                "INFERENCE_DISABLED",
-                "续聊已绑定疑似降智账户，无法切换账户。请重新开始会话。",
             ));
         }
         // A deferred background probe has not issued a request. Do not create

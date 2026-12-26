@@ -8,7 +8,7 @@ import type { Account, Operations } from './api';
 import { LocalConnection } from './LocalConnection';
 
 import { UpstreamFields, emptyUpstream, upstreamErrors } from './ApiKeyAccount';
-type Mode = 'local' | 'login' | 'import' | 'api-key';
+type Mode = 'siwc' | 'local' | 'login' | 'import' | 'api-key';
 export function CreateAccount({
   token,
   disabled,
@@ -26,7 +26,7 @@ export function CreateAccount({
   const trigger = useRef<HTMLButtonElement>(null);
   const prefix = useId();
   const [open, setOpen] = useState(false);
-  const [mode, setMode] = useState<Mode>('local');
+  const [mode, setMode] = useState<Mode>('login');
   const [note, setNote] = useState('');
   const autoName = mode === 'login' && !note.trim();
   const [upstream, setUpstream] = useState(emptyUpstream);
@@ -49,7 +49,7 @@ export function CreateAccount({
       document.body.style.overflow = previous;
     };
   }, [open]);
-  const create = async (kind: 'chatgpt' | 'chatgptDeviceCode' = 'chatgpt') => {
+  const create = async (kind: 'chatgpt' | 'chatgptDeviceCode' | 'later' = 'chatgpt') => {
     if (pending || disabled || (!autoName && !note.trim())) return;
     if (mode === 'api-key' && !created) {
       const errors = upstreamErrors(upstream);
@@ -63,14 +63,21 @@ export function CreateAccount({
           name: note.trim(),
           note: note.trim(),
           autoName,
+          ...(mode === 'siwc' ? { source: 'siwc' } : {}),
           ...(mode === 'api-key'
             ? { source: 'api-key', upstream: { ...upstream, baseUrl: upstream.baseUrl.trim() } }
             : {}),
         });
-        if (mode === 'login') {
+        if (mode === 'login' && kind === 'later') {
+          notify(
+            '账户已创建，尚未登录。要使用 B 方案，请先在系统设置 → 上游传输中勾选此账户并保存。',
+          );
+        } else if (mode === 'login' || mode === 'siwc') {
           // Finish starting the session before a background account refresh can navigate away.
           try {
-            await api(token, `/accounts/${account.id}/login`, { kind });
+            await api(token, `/accounts/${account.id}/login`, {
+              kind: mode === 'siwc' ? 'siwc' : kind,
+            });
           } catch (cause) {
             notify(
               `账户已创建。${cause instanceof Error ? cause.message : '请在账户详情中重试登录。'}`,
@@ -106,7 +113,7 @@ export function CreateAccount({
         className="button primary add-account-toggle"
         disabled={disabled}
         onClick={() => {
-          setMode('local');
+          setMode('login');
           setNote('');
           setUpstream(emptyUpstream());
           setErrors({});
@@ -149,8 +156,9 @@ export function CreateAccount({
               <legend>连接方式</legend>
               {(
                 [
-                  ['local', '使用本机 Codex'],
                   ['login', '登录其他 ChatGPT 账户'],
+                  ['local', '使用本机 Codex'],
+                  ['siwc', '使用 ChatGPT 套餐（SIWC 实验）'],
                   ['import', '导入凭据'],
                   ['api-key', 'API Key'],
                 ] as const
@@ -189,9 +197,11 @@ export function CreateAccount({
                 <p className="helper">
                   {mode === 'api-key'
                     ? '导入上游 API Key，保存后在接入与调度中启用账户。'
-                    : mode === 'login'
-                      ? '创建后直接获取浏览器授权链接。如需在其他设备上授权，可使用设备码登录。'
-                      : '创建独立账户后，继续导入凭据文件、Access Token 或 Refresh Token。'}
+                    : mode === 'siwc'
+                      ? '仅供个人本机使用。先关闭「允许公网用户访问」及额外客户端监听器。授权后，推理会使用你的 ChatGPT 套餐或积分。新账户默认停用，建议单独分组测试。'
+                      : mode === 'login'
+                        ? '可直接通过浏览器或设备码登录。使用 B 方案时，请仅创建账户，在系统设置 → 上游传输中勾选并保存后再登录。'
+                        : '创建独立账户后，继续导入凭据文件、Access Token 或 Refresh Token。'}
                 </p>
 
                 <div className="account-field">
@@ -222,14 +232,24 @@ export function CreateAccount({
                 ) : null}
                 <div className="account-dialog-actions">
                   {mode === 'login' && !created && !pending ? (
-                    <button
-                      type="button"
-                      className="button secondary"
-                      disabled={disabled}
-                      onClick={() => void create('chatgptDeviceCode')}
-                    >
-                      使用设备码登录
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="button secondary"
+                        disabled={disabled}
+                        onClick={() => void create('later')}
+                      >
+                        仅创建，稍后登录
+                      </button>
+                      <button
+                        type="button"
+                        className="button secondary"
+                        disabled={disabled}
+                        onClick={() => void create('chatgptDeviceCode')}
+                      >
+                        使用设备码登录
+                      </button>
+                    </>
                   ) : null}
                   <button
                     type="submit"
@@ -249,9 +269,11 @@ export function CreateAccount({
                         ? '重试刷新账户'
                         : mode === 'api-key'
                           ? '导入 API Key 账户'
-                          : mode === 'login'
-                            ? '创建并继续登录'
-                            : '创建并导入凭据'}
+                          : mode === 'siwc'
+                            ? 'Continue with ChatGPT'
+                            : mode === 'login'
+                              ? '创建并继续登录'
+                              : '创建并导入凭据'}
                   </button>
                 </div>
               </form>

@@ -1,0 +1,564 @@
+diff --git a/crates/relay/src/admin/transport.rs b/crates/relay/src/admin/transport.rs
+--- a/crates/relay/src/admin/transport.rs
++++ b/crates/relay/src/admin/transport.rs
+@@ -19,7 +19,17 @@
+     let owner = state.clone();
+     state
+         .tasks
+-        .spawn(async move { owner.profiles.transport_settings(Some(input)).await })
++        .spawn(async move {
++            let ids = if input.enabled { input.account_ids.clone() } else { Vec::new() };
++            let saved = {
++                let _setup = owner.account_setup.lock().await;
++                owner.profiles.transport_settings(Some(input)).await?
++            };
++            for id in ids {
++                owner.profiles.retire_idle_native_for_b(id).await;
++            }
++            Ok(saved)
++        })
+         .await
+         .map_err(|_| Error::new("IO_ERROR", "传输设置保存失败。"))?
+         .map(Json)
+diff --git a/crates/relay/src/capability_probe.rs b/crates/relay/src/capability_probe.rs
+--- a/crates/relay/src/capability_probe.rs
++++ b/crates/relay/src/capability_probe.rs
+@@ -41,13 +41,7 @@
+     Ok(result)
+ }
+ 
+-pub async fn run(
+-    backend: &Backend,
+-    provider: &Provider,
+-    cwd: &Path,
+-    feature: Feature,
+-    cancel: CancellationToken,
+-) -> Result<()> {
++pub(crate) fn probe_request(provider: &Provider, feature: Feature) -> Result<Request> {
+     let image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFUlEQVR4nGNgYPhPIhrVMKph2GoAAJLb/wFh5Z4RAAAAAElFTkSuQmCC";
+     let mut value = json!({"model":provider.model,"input":"Reply with OK.","store":false});
+     match feature {
+@@ -84,7 +78,50 @@
+             value["tools"] = json!([{"type":"image_generation"}]);
+         }
+     }
+-    let request = Request::parse(value)?;
++    Request::parse(value)
++}
++
++pub(crate) fn probe_followup(provider: &Provider, feature: Feature, request: &Request, items: &[Value]) -> Result<Option<Request>> {
++    let valid = items.iter().any(|v| match feature {
++        Feature::ImageInput | Feature::AudioInput => v["type"] == "message",
++        Feature::NamespacedTools => {
++            v["type"] == "function_call"
++                && v["namespace"] == "client"
++                && v["name"] == "bridge_check"
++        }
++        Feature::WebSearch => v["type"] == "web_search_call" && v["status"] == "completed",
++        Feature::ImageGeneration => {
++            v["type"] == "image_generation_call" && v["status"] == "completed"
++        }
++    });
++    if !valid {
++        return Err(Error::new(
++            "CAPABILITY_PROBE_INCONCLUSIVE",
++            "模型未产生所需的能力条目，保持关闭。",
++        ));
++    }
++    if feature == Feature::NamespacedTools {
++        let mut history = request.input.clone();
++        history.extend_from_slice(items);
++        for item in items.iter().filter(|v| v["type"] == "function_call") {
++            history.push(json!({"type":"function_call_output","call_id":item["call_id"],"output":"BRIDGE_CLIENT_TOOL_OK"}));
++        }
++        let follow = Request::parse(
++            json!({"model":provider.model,"input":history,"tools":request.tools,"tool_choice":"none","store":false}),
++        )?;
++        return Ok(Some(follow));
++    }
++    Ok(None)
++}
++
++pub async fn run(
++    backend: &Backend,
++    provider: &Provider,
++    cwd: &Path,
++    feature: Feature,
++    cancel: CancellationToken,
++) -> Result<()> {
++    let request = probe_request(provider, feature)?;
+     let deadline_cancel = cancel.clone();
+     let deadline_task = tokio::spawn(async move {
+         tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+@@ -139,33 +176,7 @@
+     let items = response["output"]
+         .as_array()
+         .ok_or_else(|| Error::new("CAPABILITY_PROBE_FAILED", "验证没有输出。"))?;
+-    let valid = items.iter().any(|v| match feature {
+-        Feature::ImageInput | Feature::AudioInput => v["type"] == "message",
+-        Feature::NamespacedTools => {
+-            v["type"] == "function_call"
+-                && v["namespace"] == "client"
+-                && v["name"] == "bridge_check"
+-        }
+-        Feature::WebSearch => v["type"] == "web_search_call" && v["status"] == "completed",
+-        Feature::ImageGeneration => {
+-            v["type"] == "image_generation_call" && v["status"] == "completed"
+-        }
+-    });
+-    if !valid {
+-        return Err(Error::new(
+-            "CAPABILITY_PROBE_INCONCLUSIVE",
+-            "模型未产生所需的原生能力条目，保持关闭。",
+-        ));
+-    }
+-    if feature == Feature::NamespacedTools {
+-        let mut history = request.input.clone();
+-        history.extend(items.clone());
+-        for item in items.iter().filter(|v| v["type"] == "function_call") {
+-            history.push(json!({"type":"function_call_output","call_id":item["call_id"],"output":"BRIDGE_CLIENT_TOOL_OK"}));
+-        }
+-        let follow = Request::parse(
+-            json!({"model":provider.model,"input":history,"tools":request.tools,"tool_choice":"none","store":false}),
+-        )?;
++    if let Some(follow) = probe_followup(provider, feature, &request, items)? {
+         let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(16);
+         let work = crate::responses::run(
+             &backend.rpc,
+diff --git a/crates/relay/src/operations/runtime.rs b/crates/relay/src/operations/runtime.rs
+--- a/crates/relay/src/operations/runtime.rs
++++ b/crates/relay/src/operations/runtime.rs
+@@ -562,13 +562,20 @@
+     pub(crate) fn invalidate_native_catalogs(&self, sha: &str) {
+         let mut inner = self.inner.lock().unwrap();
+         for catalog in inner.runtime.catalogs.values_mut() {
+-            if catalog.installation != "api-key" && catalog.installation != sha {
++            if catalog.installation != "api-key" && !catalog.installation.starts_with("official:") && catalog.installation != sha {
+                 catalog.invalidate();
+             }
+         }
+         inner.changed.notify_waiters();
+     }
+ 
++    pub(crate) fn needs_official_catalog(&self, id: Uuid, version: &str) -> bool {
++        let inner = self.inner.lock().unwrap();
++        inner.runtime.catalogs.get(&id).is_none_or(|c| {
++            c.installation != version || crate::now_ms().saturating_sub(c.checked_at)
++                >= if c.stale { 60_000 } else { 45 * 60_000 }
++        })
++    }
+     pub(crate) fn needs_native_catalog(&self, id: Uuid, sha: &str) -> bool {
+         let inner = self.inner.lock().unwrap();
+         inner.runtime.catalogs.get(&id).is_none_or(|catalog| {
+diff --git a/crates/relay/src/profiles/chat_test.rs b/crates/relay/src/profiles/chat_test.rs
+--- a/crates/relay/src/profiles/chat_test.rs
++++ b/crates/relay/src/profiles/chat_test.rs
+@@ -62,6 +62,9 @@
+                 },
+                 cleanup_error: None,
+             });
++        }
++        if let Some(settings) = self.official_settings(id) {
++            return self.official_chat(id, &settings, model, reasoning_effort, history, outgoing, cancel).await;
+         }
+         let directory = self.inspection_directory()?;
+         let isolated = self.is_oauth(id).await?;
+diff --git a/crates/relay/src/profiles/compaction.rs b/crates/relay/src/profiles/compaction.rs
+--- a/crates/relay/src/profiles/compaction.rs
++++ b/crates/relay/src/profiles/compaction.rs
+@@ -37,7 +37,14 @@
+         } else {
+             None
+         };
+-        let official = super::oauth::official::settings_for(self, job).await;
+-        let (auth, hint) = if official.is_some() {
++        let official = if siwc.is_some() { None } else {
++            match super::oauth::official::settings_for(self, job).await {
++                Ok(settings) => settings,
++                Err(error) => return ExecutionOutcome::failed(error),
++            }
++        };
++        let (auth, hint) = if siwc.is_some() && self.official_settings(job.account).is_some() {
++            (None, None)
++        } else if official.is_some() {
+             super::oauth::official::repair_compaction(&mut body.options, history);
+             (None, None)
+diff --git a/crates/relay/src/profiles/direct.rs b/crates/relay/src/profiles/direct.rs
+--- a/crates/relay/src/profiles/direct.rs
++++ b/crates/relay/src/profiles/direct.rs
+@@ -39,8 +39,10 @@
+             ));
+         }
+         if !request.compact {
+-            if let Some(settings) = official::selected(self, job, ops, request, history).await {
+-                return official::execute(self, job, ops, request, history, outgoing, cancel, settings).await;
++            match official::selected(self, job, ops, request, history).await {
++                Ok(Some(settings)) => return official::execute(self, job, ops, request, history, outgoing, cancel, settings).await,
++                Err(error) => return crate::execution::ExecutionOutcome::failed(error),
++                Ok(None) => {}
+             }
+             return self
+                 .shared_response(job, ops, request, history, outgoing, cancel, context)
+@@ -69,6 +71,11 @@
+         outgoing: tokio::sync::mpsc::Sender<Value>,
+         cancel: CancellationToken,
+     ) -> crate::execution::ExecutionOutcome {
++        if self.official_settings(job.account).is_some() {
++            return crate::execution::ExecutionOutcome::failed(Error::new(
++                "ENDPOINT_NOT_SUPPORTED", "B 方案不提供原生 RPC 会话，请使用 /v1/responses。",
++            ));
++        }
+         self.execute_direct(
+             job,
+             ops,
+diff --git a/crates/relay/src/profiles/inspection.rs b/crates/relay/src/profiles/inspection.rs
+--- a/crates/relay/src/profiles/inspection.rs
++++ b/crates/relay/src/profiles/inspection.rs
+@@ -42,6 +42,9 @@
+                 "INVALID_INPUT",
+                 "API Key 账户的能力由上游决定，请使用连接测试。",
+             ));
++        }
++        if let Some(settings) = self.official_settings(id) {
++            return self.official_probe(id, ops, feature, &settings, cancel).await;
+         }
+         let oauth = self.is_oauth(id).await?;
+         let slot = self.slot(id).await?;
+@@ -175,6 +178,9 @@
+         if self.is_api_key(id).await? {
+             return self.inspect_upstream(id, check, cancel).await;
+         }
++        if let Some(settings) = self.official_settings(id) {
++            return self.official_inspect(id, check, &settings, cancel).await;
++        }
+         let isolated = self.is_oauth(id).await?;
+         let slot = self.slot(id).await?;
+         let mut worker = slot.lock().await;
+diff --git a/crates/relay/src/profiles/login.rs b/crates/relay/src/profiles/login.rs
+--- a/crates/relay/src/profiles/login.rs
++++ b/crates/relay/src/profiles/login.rs
+@@ -11,6 +11,7 @@
+ use uuid::Uuid;
+ mod callback;
+ mod session;
++mod official;
+ pub(crate) use session::Logins;
+ use session::{Session, Sessions, TTL_MS};
+ 
+@@ -21,7 +22,7 @@
+             .lock()
+             .unwrap()
+             .values()
+-            .any(Session::active)
++            .any(|session| session.active() && session.rpc.is_some())
+     }
+ 
+     pub(crate) fn require_no_login(&self, id: Uuid) -> Result<()> {
+@@ -76,6 +77,9 @@
+         let _start = self.logins.starts.lock().await;
+         self.check_login_start(id, kind).await?;
+         self.stop(id).await?;
++        if let Some(settings) = self.official_settings(id) {
++            return official::start(self, id, kind, &settings).await;
++        }
+         self.reset_binding_for_login(id).await?;
+         self.start(id).await?;
+         let slot = self.slot(id).await?;
+@@ -205,6 +209,9 @@
+                 .get_mut(&id)
+                 .filter(|s| s.matches(login_id))
+                 .ok_or_else(session::expired)?;
++            if s.view["type"] != "siwc" && s.rpc.is_none() && s.active() && s.view["status"] == "completing" && s.callback.is_none() {
++                return Err(Error::new("BUSY", "登录结果正在保存。"));
++            }
+             let rpc = s.rpc.clone();
+             let backend = s.backend.clone();
+             s.finish("cancelled", None);
+@@ -244,6 +251,10 @@
+                 "令牌或工作区账户 ID 格式无效。",
+             ));
+         }
++        if self.official_settings(id).is_some() {
++            self.import_credentials(id, json!({"access_token":token,"account_id":account_id})).await?;
++            return Ok(());
++        }
+         self.start(id).await?;
+         let slot = self.slot(id).await?;
+         let worker = slot.lock().await;
+@@ -255,6 +266,9 @@
+     }
+ }
+ fn prepare_session(result: &Value, kind: &str, rpc: Rpc) -> Result<Session> {
++    login_session(result, kind, Some(rpc))
++}
++fn login_session(result: &Value, kind: &str, rpc: Option<Rpc>) -> Result<Session> {
+     let invalid = || Error::new("LOGIN_START_FAILED", "原生登录响应不完整，请重新发起。");
+     let login_id = result["loginId"]
+         .as_str()
+@@ -293,7 +307,7 @@
+     Ok(Session {
+         backend: None,
+         view,
+-        rpc: Some(rpc),
++        rpc,
+         callback,
+         cancel: CancellationToken::new(),
+         submitted: false,
+diff --git a/crates/relay/src/profiles/oauth.rs b/crates/relay/src/profiles/oauth.rs
+--- a/crates/relay/src/profiles/oauth.rs
++++ b/crates/relay/src/profiles/oauth.rs
+@@ -164,6 +164,9 @@
+         )
+     }
+     pub async fn link_desktop(&self, id: uuid::Uuid) -> Result<Value> {
++        if self.official_settings(id).is_some() {
++            return Err(Error::new("INVALID_INPUT", "B 方案使用独立 OAuth 登录，不能绑定本机桌面凭据。"));
++        }
+         self.require_source(id, "isolated").await?;
+         self.require_no_login(id)?;
+         self.stop(id).await?;
+diff --git a/crates/relay/src/profiles/quota.rs b/crates/relay/src/profiles/quota.rs
+--- a/crates/relay/src/profiles/quota.rs
++++ b/crates/relay/src/profiles/quota.rs
+@@ -54,6 +54,9 @@
+                     )),
+                 )
+                 .map(|_| None);
++        }
++        if let Some(settings) = self.official_settings(id) {
++            return self.official_quota(id, ops, expected, reset, &settings).await;
+         }
+         let isolated = self.is_oauth(id).await?;
+         let installation = crate::installation::read_with_refresh().await?;
+diff --git a/crates/relay/src/profiles/search.rs b/crates/relay/src/profiles/search.rs
+--- a/crates/relay/src/profiles/search.rs
++++ b/crates/relay/src/profiles/search.rs
+@@ -19,11 +19,10 @@
+     ) -> Result<SearchResponse> {
+         let api_key = self.is_api_key(job.account).await?;
+         let existing = crate::upstream::search_native_mode(ops, &job.access, &request.binding)?;
+-        let official = if api_key || existing == Some(true) {
+-            None
+-        } else {
+-            super::oauth::official::settings_for(self, job).await
+-        };
++        let official = super::oauth::official::settings_for(self, job).await?;
++        if official.is_some() && existing == Some(true) {
++            return Err(Error::new("RESPONSE_CHAIN_MISMATCH", "搜索会话已绑定原生工具，请使用新的搜索 ID。"));
++        }
+         let plan = (official.is_none() && !api_key && existing != Some(false))
+             .then(|| super::native_tools::Request::search(request));
+         if let Some(plan) = plan.filter(|plan| existing.unwrap_or(plan.is_ok())) {
+diff --git a/crates/relay/src/profiles/standby.rs b/crates/relay/src/profiles/standby.rs
+--- a/crates/relay/src/profiles/standby.rs
++++ b/crates/relay/src/profiles/standby.rs
+@@ -26,6 +26,10 @@
+     }
+ 
+     pub(crate) async fn has_ready_response(&self, id: Uuid, ops: &Operations) -> bool {
++        if self.official_settings(id).is_some() {
++            self.retire_idle_native_for_b(id).await;
++            return !ops.needs_official_catalog(id, super::oauth::official::account::GENERATION);
++        }
+         // Standby maintenance must never evict a parked tool callback.
+         if self.inference.lock().unwrap().retained.contains_key(&id) {
+             return true;
+@@ -82,6 +86,9 @@
+         let provider = ops
+             .configured_provider(id)
+             .ok_or_else(|| Error::new("INFERENCE_DISABLED", "账户尚未配置模型路由。"))?;
++        if let Some(settings) = self.official_settings(id) {
++            return self.official_catalog(id, ops, &provider, &settings).await;
++        }
+         let _preparation = self.response_preparation(id).await;
+         let installation = installation::read_with_refresh().await?;
+         let oauth = self.is_oauth(id).await?;
+diff --git a/crates/relay/src/profiles/subscription.rs b/crates/relay/src/profiles/subscription.rs
+--- a/crates/relay/src/profiles/subscription.rs
++++ b/crates/relay/src/profiles/subscription.rs
+@@ -48,6 +48,9 @@
+         if self.is_siwc(id).await? {
+             return Err(super::siwc::unsupported());
+         }
++        if let Some(settings) = self.official_settings(id) {
++            return self.official_subscription(id, ops, expected, manual, &settings).await;
++        }
+         let isolated = self.is_oauth(id).await?;
+         let installation = crate::installation::read_with_refresh().await?;
+         let directory = self.inspection_directory()?;
+@@ -163,7 +166,7 @@
+         .map_err(|_| invalid())
+ }
+ 
+-async fn fetch_subscription(
++pub(super) async fn fetch_subscription(
+     client: &reqwest::Client,
+     base: &str,
+     token: &str,
+diff --git a/crates/relay/src/profiles/transport.rs b/crates/relay/src/profiles/transport.rs
+--- a/crates/relay/src/profiles/transport.rs
++++ b/crates/relay/src/profiles/transport.rs
+@@ -148,8 +148,9 @@
+     pub(crate) async fn transport_settings(&self, update: Option<Settings>) -> Result<Value> {
+         let eligible = stream::iter(self.metadata().await)
+             .map(|(id, name)| async move {
+-                let mode = self.credential_source(id).await.ok().flatten()?;
+-                matches!(mode.as_str(), "managed" | "external").then_some((id, name))
++                // A fresh isolated account can opt in before its first OAuth login.
++                if !matches!(self.source(id).await.ok()?.as_str(), "isolated" | "siwc") { return None; }
++                (self.credential_source(id).await.ok()?.as_deref() != Some("desktop")).then_some((id, name))
+             })
+             .buffered(8)
+             .filter_map(std::future::ready)
+@@ -168,6 +169,12 @@
+                     "INVALID_INPUT",
+                     "账户已变化或不支持 B 方案，请重新加载。",
+                 ));
++            }
++            let previous = self.transport.settings.borrow().clone();
++            for id in previous.account_ids.iter().chain(&input.account_ids) {
++                if (previous.enabled && previous.account_ids.contains(id)) != (input.enabled && input.account_ids.contains(id)) {
++                    self.require_no_login(*id)?;
++                }
+             }
+             self.transport.save(input).await?;
+         }
+diff --git a/crates/relay/src/profiles/workers.rs b/crates/relay/src/profiles/workers.rs
+--- a/crates/relay/src/profiles/workers.rs
++++ b/crates/relay/src/profiles/workers.rs
+@@ -42,17 +42,17 @@
+     }
+ 
+     pub(crate) async fn direct_accounts(&self) -> Arc<HashSet<Uuid>> {
+-        Arc::new(
+-            self.records
+-                .lock()
+-                .await
+-                .iter()
+-                .filter(|p| p.source == "api-key")
+-                .map(|p| p.id)
+-                // The desktop debugger owns no managed account worker either.
+-                .chain(std::iter::once(crate::operations::DESKTOP_ACCOUNT))
+-                .collect(),
+-        )
++        let accounts: Vec<_> = self.records.lock().await.iter()
++            .map(|p| (p.id, p.source == "api-key"))
++            .collect();
++        let mut direct = HashSet::from([crate::operations::DESKTOP_ACCOUNT]);
++        for (id, api_key) in accounts {
++            // A native turn admitted before switching to B may still own its process.
++            if api_key || (self.official_settings(id).is_some() && !self.has_worker(id).await) {
++                direct.insert(id);
++            }
++        }
++        Arc::new(direct)
+     }
+ 
+     /// Close registration before cancelling. An already admitted request must
+@@ -205,7 +205,7 @@
+         }
+     }
+ 
+-    pub(crate) async fn has_worker(&self, id: uuid::Uuid) -> bool {
++    async fn worker_slots(&self, id: Uuid) -> Vec<Slot> {
+         let mut slots = self
+             .response_slots
+             .lock()
+@@ -216,7 +216,29 @@
+         if let Some(slot) = self.slots.lock().await.get(&id).cloned() {
+             slots.push(slot);
+         }
+-        for slot in slots {
++        slots
++    }
++
++    // Do not stop the account: its new B requests and any already leased A
++    // turns must be left alone. Standby maintenance retries busy slots.
++    pub(crate) async fn retire_idle_native_for_b(&self, id: Uuid) {
++        for slot in self.worker_slots(id).await {
++            let Ok(mut worker) = slot.try_lock() else { continue };
++            let Some(backend) = worker.as_ref() else { continue };
++            if self.official_settings(id).is_none()
++                || self.require_no_login(id).is_err()
++                || backend.response_activity.try_write().is_err()
++            {
++                continue;
++            }
++            if let Err(error) = super::warm::stop_owned(&mut worker).await {
++                crate::service_log::event!("transport_worker_cleanup_failed: {id} {}", error.code);
++            }
++        }
++    }
++
++    pub(crate) async fn has_worker(&self, id: uuid::Uuid) -> bool {
++        for slot in self.worker_slots(id).await {
+             match slot.try_lock() {
+                 Ok(worker) if worker.is_none() => {}
+                 _ => return true,
+@@ -241,6 +263,11 @@
+     }
+     // Report whether this call actually started an instance while holding its slot.
+     pub(crate) async fn start_if_needed(&self, id: uuid::Uuid) -> Result<bool> {
++        if self.official_settings(id).is_some() {
++            if self.is_siwc(id).await? { self.siwc_access(id).await?; }
++            else { super::oauth::official::account::credential(self, id, None).await?; }
++            return Ok(false);
++        }
+         if self.is_api_key(id).await? {
+             return Err(Error::new(
+                 "INVALID_INPUT",
+@@ -322,9 +348,13 @@
+         failure.map_or(Ok(()), Err)
+     }
+     pub async fn check_native_account(&self, id: uuid::Uuid) -> Result<Value> {
+         if self.is_siwc(id).await? {
+             return self.check_siwc(id).await;
+         }
++        if self.official_settings(id).is_some() {
++            super::oauth::official::account::credential(self, id, None).await?;
++            return Ok(json!({"accountId":id,"pid":null,"credentialsLoaded":true,"inferenceDispatched":false}));
++        }
+         self.start(id).await?;
+         let slot = self.slot(id).await?;
+         let worker = slot.lock().await;
+@@ -414,6 +444,12 @@
+                     None => self.credential_plan_type(view.profile.id).await.ok().flatten(),
+                 };
+                 if active {view.state="generating".into();return view;}
++                if self.official_settings(view.profile.id).is_some() {
++                    if matches!(view.credential_source.as_deref(), Some("managed" | "external" | "native-login")) {
++                        view.state = "ready".into();
++                    }
++                    return view;
++                }
+                 if let Some(slot)=slot{
+                     let Ok(worker)=slot.try_lock() else{view.state="starting".into();return view;};
+                     if let Some(backend)=worker.as_ref(){view.pid=Some(backend.pid);if !backend.alive().await{view.state="disconnected".into();return view;}
+@@ -511,6 +547,27 @@
+             *self.slot(id).await.unwrap().lock().await = Some(host.clone());
+             host
+         }
++    }
++
++    #[cfg(any(unix, windows))]
++    #[tokio::test]
++    async fn moving_to_b_drains_only_after_the_last_native_lease() {
++        let dir = tempfile::tempdir().unwrap();
++        let profiles = Profiles::open(dir.path().join("accounts")).await.unwrap();
++        let id = profiles.create("switch").await.unwrap().id;
++        let slot = profiles.slot(id).await.unwrap();
++        let backend = Arc::new(Backend::test_backend());
++        *slot.lock().await = Some(backend.clone());
++        let active = backend.response_activity.read().await;
++        let mut settings = (**profiles.transport.settings.borrow()).clone();
++        settings.enabled = true;
++        settings.account_ids = vec![id];
++        profiles.transport_settings(Some(settings)).await.unwrap();
++        profiles.retire_idle_native_for_b(id).await;
++        assert!(backend.alive().await && !profiles.direct_accounts().await.contains(&id));
++        drop(active);
++        profiles.retire_idle_native_for_b(id).await;
++        assert!(!backend.alive().await && profiles.direct_accounts().await.contains(&id));
+     }
+ 
+     #[cfg(any(unix, windows))]

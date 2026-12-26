@@ -7,7 +7,13 @@ export interface ChatEvent {
   message?: string;
   firstResponseMs?: number | null;
   totalMs?: number;
-  usage?: { inputTokens: number; outputTokens: number; totalTokens: number } | null;
+  usage?: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    cachedInputTokens?: number | null;
+    reasoningOutputTokens?: number | null;
+  } | null;
 }
 
 export async function readTestChat(

@@ -7,6 +7,13 @@ test('mixes paths per account, keeps choices on rollback and validates manual UA
   const state = await mockConsole(page);
   await page.goto('/?view=settings');
   await page.getByRole('link', { name: '上游传输' }).click();
+  await expect(
+    page.getByText(/客户端视频读取.*独立生图与编辑.*蒙版与流式输出取决于上游/),
+  ).toBeVisible();
+  await expect(page.getByText(/PDF、DOCX、XLSX/)).toBeVisible();
+  await expect(page.getByText(/可以先勾选并保存，再登录或导入凭据/)).toBeVisible();
+  await expect(page.getByText(/SIWC 账户也可选择 B/)).toBeVisible();
+  await expect(page.getByText(/不支持的请求直接报错，不会转交 A/)).toBeVisible();
   const master = page.getByLabel('启用 B 方案（实验）');
   const first = page.getByLabel('测试账户甲 使用 B 方案');
   const second = page.getByLabel('测试账户乙 使用 B 方案');
@@ -150,4 +157,16 @@ test('warns for an unrecognized manual UA without blocking a valid save', async 
   await save.click();
   await expect(page.locator('.toast-success')).toContainText('上游传输已保存');
   await expect(page.locator('.toast-warning')).toHaveCount(0);
+});
+
+test('creates an isolated account before choosing B without starting a login', async ({ page }) => {
+  const state = await mockConsole(page);
+  await page.goto('/?view=accounts');
+  await page.getByRole('button', { name: '添加账户', exact: true }).click();
+  await page.getByLabel('账户备注', { exact: false }).fill('待选 B');
+  await page.getByRole('button', { name: '仅创建，稍后登录' }).click();
+  await expect(page.locator('.detail-heading h2')).toHaveText('待选 B');
+  expect(state.writes.filter((item) => item.path === '/accounts')).toHaveLength(1);
+  expect(state.writes.some((item) => item.path.endsWith('/login'))).toBe(false);
+  await expect(page.getByRole('button', { name: '使用 ChatGPT 登录', exact: true })).toBeVisible();
 });

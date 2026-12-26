@@ -1,0 +1,26 @@
+diff --git a/utils/image/src/lib.rs b/utils/image/src/lib.rs
+--- a/utils/image/src/lib.rs
++++ b/utils/image/src/lib.rs
+@@ -476,3 +476,3 @@
+-fn prompt_image_dimensions_fit(width: u32, height: u32, limits: PromptImageResizeLimits) -> bool {
++pub fn prompt_image_dimensions_fit(width: u32, height: u32, limits: PromptImageResizeLimits) -> bool {
+     let patches_wide = width.div_ceil(PROMPT_IMAGE_PATCH_SIZE);
+     let patches_high = height.div_ceil(PROMPT_IMAGE_PATCH_SIZE);
+@@ -485,3 +485,3 @@
+-fn can_preserve_source_bytes(format: ImageFormat) -> bool {
++pub fn can_preserve_source_bytes(format: ImageFormat) -> bool {
+     // Public API docs explicitly call out non-animated GIF support only.
+     // Preserve byte-for-byte only for formats we can safely pass through.
+diff --git a/utils/audio/src/lib.rs b/utils/audio/src/lib.rs
+--- a/utils/audio/src/lib.rs
++++ b/utils/audio/src/lib.rs
+@@ -320,3 +320,3 @@
+-fn decoded_sample_count(canonical_mime: &str, bytes: &[u8]) -> Option<u64> {
++pub fn decoded_sample_count(canonical_mime: &str, bytes: &[u8]) -> Option<u64> {
+     let media_source: MediaSourceStream<'_> =
+         MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+@@ -425,3 +425,3 @@
+-fn normalize_validated_header(url: &mut String, mime: &str) {
++pub fn normalize_validated_header(url: &mut String, mime: &str) {
+     let canonical = format!("data:{mime};base64");
+     if let Some((header, _)) = url.split_once(',')

@@ -34,6 +34,7 @@ test('TOML escapes credentials and preserves URL paths while removing trailing s
   expect(result).toContain('remote_compaction = "v2"');
   expect(result).toContain('X-OpenAI-Actor-Authorization = "proxy-managed"');
   expect(result).toContain('[features]\nimage_generation = true\ngoals = true');
+  expect(result).toContain('interrupt_on_cancel = true');
   expect(result).not.toContain('env_key');
   expect(result).toContain('\ncli_auth_credentials_store = "ephemeral"\n');
 });
@@ -48,6 +49,7 @@ test('relay-only startup defaults on, can be disabled and resets independently o
   await expect(fast).toBeChecked();
   await expect(fast).toHaveAccessibleDescription(/整个客户端.*Git.*CODEX_HOME/);
   const enabled = await config(page).inputValue();
+  expect(enabled).not.toContain('interrupt_on_cancel');
   const section = enabled.indexOf('[model_providers.OpenAI]');
   expect(section).toBeGreaterThan(0);
   expect(enabled.slice(0, section)).toContain('\ncli_auth_credentials_store = "ephemeral"\n');
@@ -63,7 +65,7 @@ test('relay-only startup defaults on, can be disabled and resets independently o
   await expect(usage(page).getByRole('button', { name: '已复制配置', exact: true })).toBeEnabled();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(await config(page).inputValue());
   await fast.check();
-  await expect(config(page)).toHaveValue(enabled.replace('supports_websockets = false', 'supports_websockets = true'));
+  await expect(config(page)).toHaveValue(enabled.replace('supports_websockets = false', 'supports_websockets = true') + 'interrupt_on_cancel = true\n');
   await fast.uncheck();
   await page.keyboard.press('Escape');
   await useKey(page).click();
@@ -134,7 +136,7 @@ test('copies the selected key and current settings without writes or browser per
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(await config(page).inputValue());
   await expect(config(page)).toHaveValue(/model = "custom\/model:2"/);
   await expect(config(page)).toHaveValue(/review_model = "custom\/model:2"/);
-  await expect(config(page)).toHaveValue(/\[features\]\nimage_generation = true\ngoals = true\n$/);
+  await expect(config(page)).toHaveValue(/\[features\]\nimage_generation = true\ngoals = true\ninterrupt_on_cancel = true\n$/);
   await expect(config(page)).toHaveValue(/supports_websockets = true/);
   await page.keyboard.press('Escape');
   await expect(useKey(page)).toBeFocused();

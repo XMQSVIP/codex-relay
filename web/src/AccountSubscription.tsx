@@ -75,6 +75,12 @@ export function AccountSubscription({
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  if (account.source === 'siwc')
+    return (
+      <span className="helper" title="SIWC 不支持订阅查询">
+        —
+      </span>
+    );
   const apiKey = isApiAccount(account, policy);
   const subscription = account.subscription;
   const auth = policy?.route?.auth;

@@ -10,7 +10,7 @@
 
 若常规路径未命中，或显式指定 `--desktop-pid`，则根据运行中桌面的真实可执行路径和进程父子关系定位后端。支持桌面通过应用包内辅助进程启动 app-server；同一路径的多个后端合并识别，排除 app-server 自身任务启动的后端。应用包路径可包含空格，应用名称可不同于 `Codex.app`。
 
-macOS 通过文件大小、修改时间和 inode 识别程序或归档被替换的情况。安装更新、重试和实例回收规则见 [Codex 安装与更新](../README.md#codex-安装与更新)。安装校验与推理复用的分工见[原生安装与身份检测](ARCHITECTURE.md#原生安装与身份检测)。
+macOS 通过文件大小、修改时间和 inode 识别程序或归档被替换的情况。安装更新、重试和实例回收规则见 [Codex 安装与更新](CODEX-INSTALLATION.md)。安装校验与推理复用的分工见[原生安装与身份检测](ARCHITECTURE.md#原生安装与身份检测)。
 
 ## 首次启动
 
@@ -22,7 +22,7 @@ pnpm build:release
 pnpm start
 ```
 
-自动模式在首次使用本机配置时检测安装。若要提前检测，可在启动服务前运行 `pnpm run prepare:desktop`。托管安装和独立模式在服务启动后通过管理台设置，见 [Codex 安装与更新](../README.md#codex-安装与更新)。
+自动模式在首次使用本机配置时检测安装。若要提前检测，可在启动服务前运行 `pnpm run prepare:desktop`。托管安装和独立模式在服务启动后通过管理台设置，见 [Codex 安装与更新](CODEX-INSTALLATION.md)。
 
 管理界面为 `http://127.0.0.1:4317/`。已有构建可在 Finder 中双击项目根目录的 `启动中转站.command`：服务在后台启动，就绪后自动打开管理页面，重复双击会复用本项目的现有服务。可以关闭启动器的终端窗口和浏览器；停止服务请在管理页面点击“停止中转站”。日志位于 `.cache/launcher-4317.stdout.log` 和 `.cache/launcher-4317.stderr.log`。文件大小和保留时间见[服务日志](MACOS-PORTABLE.md#服务日志)。若端口被其他服务或另一份项目占用，启动器会提示错误。
 

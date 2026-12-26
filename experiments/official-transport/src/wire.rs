@@ -10,6 +10,17 @@ fn client_tool(tool: &Value) -> bool {
 pub(super) fn client_catalog(tools: &[Value]) -> bool {
     tools.iter().all(|tool| {
         client_tool(tool)
+            || matches!(
+                tool["type"].as_str(),
+                Some("web_search" | "image_generation")
+            )
+            || (tool["type"] == "tool_search" && tool["execution"] == "client")
+            || (matches!(
+                tool["type"].as_str(),
+                Some("computer" | "computer_use_preview" | "local_shell" | "shell" | "apply_patch")
+            ) && tool["execution"] != "server"
+                && (tool["type"] != "shell" || tool["environment"]["type"] == "local"))
+            || (tool["type"] == "video_read" && tool["execution"] == "client")
             || (tool["type"] == "namespace"
                 && tool["execution"] != "server"
                 && tool["tools"]
@@ -29,6 +40,19 @@ pub(super) fn has_input(history: &[Value]) -> bool {
     history.iter().any(|item| !control(item))
 }
 
+// Request::parse has already validated the complete inline media and detail.
+fn media(part: &Value) -> bool {
+    match part["type"].as_str() {
+        Some("input_image") => part["image_url"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("data:image/")),
+        Some("input_audio") => part["audio_url"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("data:audio/")),
+        _ => false,
+    }
+}
+
 pub(super) fn supported(item: &Value) -> bool {
     if item["execution"] == "server" {
         return false;
@@ -36,7 +60,7 @@ pub(super) fn supported(item: &Value) -> bool {
     match item["type"].as_str() {
         Some("configuration_update") => item["reasoning"]["effort"]
             .as_str()
-            .is_some_and(crate::responses::standard_effort),
+            .is_some_and(crate::responses::valid_effort),
         Some("additional_tools") => {
             item["role"] == "developer"
                 && item["tools"].as_array().is_some_and(|v| client_catalog(v))
@@ -45,8 +69,45 @@ pub(super) fn supported(item: &Value) -> bool {
             parts.iter().all(|part| {
                 matches!(part["type"].as_str(), Some("input_text" | "output_text"))
                     && part["text"].is_string()
+                    || (item["role"] == "user"
+                        && (media(part)
+                            || (part["type"] == "input_video_reference"
+                                && part["execution"] == "client")))
             })
         }),
+        Some("video_metadata_call" | "video_read_call" | "video_read_call_output") => {
+            item["execution"] == "client"
+        }
+        Some("video_metadata_call_output") => true,
+        Some("compaction" | "context_compaction") => item["encrypted_content"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        Some("web_search_call") => item["status"] == "completed" && item["action"].is_object(),
+        Some("tool_search_call") => item["execution"] == "client",
+        Some("tool_search_output") => {
+            item["execution"] == "client"
+                && item["tools"].as_array().is_some_and(|a| {
+                    client_catalog(a) && !a.iter().any(|t| t["type"] == "video_read")
+                })
+        }
+        Some(
+            "computer_call"
+            | "computer_call_output"
+            | "apply_patch_call"
+            | "apply_patch_call_output"
+            | "local_shell_call"
+            | "local_shell_call_output"
+            | "shell_call"
+            | "shell_call_output",
+        ) => {
+            item["call_id"].is_string()
+                && (item["environment"].is_null() || item["environment"]["type"] == "local")
+        }
+        Some("image_generation_call") => {
+            item["status"] == "completed"
+                && item["result"].is_string()
+                && (item["revised_prompt"].is_null() || item["revised_prompt"].is_string())
+        }
         Some("reasoning") => item["summary"].as_array().is_some_and(|parts| {
             parts.iter().all(|part| {
                 matches!(part["type"].as_str(), Some("summary_text" | "text"))
@@ -61,7 +122,7 @@ pub(super) fn supported(item: &Value) -> bool {
                         matches!(
                             part["type"].as_str(),
                             Some("input_text" | "encrypted_content")
-                        )
+                        ) || media(part)
                     })
                 })
         }
@@ -71,6 +132,9 @@ pub(super) fn supported(item: &Value) -> bool {
 
 // Only a selector, never arbitrary fields attached to a named choice.
 pub(super) fn choice(choice: &Value) -> Value {
+    if choice["type"] == "video_read" {
+        return serde_json::json!({"type":"function","name":super::video::NAME});
+    }
     if !choice.is_object() {
         return choice.clone();
     }
@@ -87,13 +151,81 @@ pub(super) fn choice(choice: &Value) -> Value {
     )
 }
 
-pub(super) struct Input<'a>(pub(super) &'a [Value]);
+pub(super) fn validate_hosted(item: &Value) -> super::Result<()> {
+    match item["type"].as_str() {
+        Some("image_generation_call" | "web_search_call")
+            if item["status"] == "failed" || !item["error"].is_null() =>
+        {
+            Err(crate::error::Error::new(
+                "UPSTREAM_REQUEST_FAILED",
+                "上游托管工具执行失败。",
+            ))
+        }
+        Some("image_generation_call") if item["status"] == "completed" => {
+            crate::media::generated_image(item["result"].as_str().ok_or_else(super::invalid)?)
+                .map(|_| ())
+                .map_err(|_| super::invalid())
+        }
+        _ => Ok(()),
+    }
+}
+
+// SIWC accepts ungrouped client tools as an additional_tools input item.
+// Serialize it before the projected transcript without copying media/history.
+pub(super) struct PlanInput<'a>(
+    pub(super) &'a [Value],
+    pub(super) &'a crate::responses::Request,
+    pub(super) Option<Value>,
+);
+impl Serialize for PlanInput<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(None)?;
+        if let Some(catalog) = &self.2 {
+            seq.serialize_element(catalog)?;
+        }
+        for item in self
+            .0
+            .iter()
+            .filter(|i| !control(i) && self.1.omitted.keep(i))
+        {
+            seq.serialize_element(&Item(item))?;
+        }
+        seq.end()
+    }
+}
+
+pub(super) struct Input<'a>(
+    pub(super) &'a [Value],
+    pub(super) Option<&'a crate::responses::Request>,
+);
 impl Serialize for Input<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         // with_history resolves the effective tool catalog and reasoning effort.
         // Keep controls in the local transcript, never submit stale values twice.
-        serializer.collect_seq(self.0.iter().filter(|i| !control(i)).map(Item))
+        serializer.collect_seq(
+            self.0
+                .iter()
+                .filter(|i| !control(i) && self.1.is_none_or(|r| r.omitted.keep(i)))
+                .map(Item),
+        )
     }
+}
+
+// Location alignment and cross-account omissions are applied before serialization.
+#[derive(Serialize)]
+pub(in crate::profiles) struct CompactBody<'a> {
+    #[serde(flatten)]
+    pub(in crate::profiles) options: &'a Value,
+    #[serde(serialize_with = "compact_input")]
+    pub(in crate::profiles) input: &'a [std::borrow::Cow<'a, Value>],
+}
+
+fn compact_input<S: Serializer>(
+    items: &[std::borrow::Cow<'_, Value>],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(items.iter().filter(|i| !control(i)).map(|i| Item(i)))
 }
 
 struct Item<'a>(&'a Value);
@@ -104,7 +236,50 @@ impl Serialize for Item<'_> {
         // Keep call_id for tool correlation, not client-generated item IDs, agent
         // provenance, annotations, or opaque chat-message metadata passthrough.
         let fields: &[&str] = match item["type"].as_str() {
+            Some("video_metadata_call" | "video_read_call") => {
+                map.serialize_entry("type", "function_call")?;
+                map.serialize_entry("name", super::video::NAME)?;
+                map.serialize_entry("call_id", &item["call_id"])?;
+                map.serialize_entry(
+                    "arguments",
+                    &crate::responses::video::arguments(item).to_string(),
+                )?;
+                return map.end();
+            }
+            Some("video_metadata_call_output" | "video_read_call_output") => {
+                map.serialize_entry("type", "function_call_output")?;
+                map.serialize_entry("call_id", &item["call_id"])?;
+                map.serialize_entry("output", &crate::responses::video::content(&item["output"]))?;
+                return map.end();
+            }
+            Some("compaction_trigger") => &[],
+            Some("compaction" | "context_compaction") => &["encrypted_content"],
+            Some("web_search_call") => &["status", "action"],
+            Some("tool_search_call") => &["call_id", "status", "execution", "arguments"],
+            Some("tool_search_output") => &["call_id", "status", "execution", "tools"],
+            Some("apply_patch_call" | "computer_call" | "local_shell_call" | "shell_call") => &[
+                "call_id",
+                "status",
+                "action",
+                "actions",
+                "operation",
+                "pending_safety_checks",
+                "environment",
+            ],
+            Some(
+                "computer_call_output"
+                | "apply_patch_call_output"
+                | "local_shell_call_output"
+                | "shell_call_output",
+            ) => &[
+                "call_id",
+                "status",
+                "output",
+                "acknowledged_safety_checks",
+                "max_output_length",
+            ],
             Some("message") => &["role", "content", "phase"],
+            Some("image_generation_call") => &["status", "revised_prompt", "result"],
             Some("function_call") => &["call_id", "namespace", "name", "arguments"],
             Some("custom_tool_call") => &["call_id", "namespace", "name", "input"],
             Some("function_call_output" | "custom_tool_call_output") => {
@@ -119,7 +294,25 @@ impl Serialize for Item<'_> {
             if key == "phase" && !matches!(value.as_str(), Some("commentary" | "final_answer")) {
                 continue;
             }
-            if let Some(text) = value.as_str() {
+            if matches!(
+                key,
+                "action"
+                    | "actions"
+                    | "operation"
+                    | "pending_safety_checks"
+                    | "environment"
+                    | "acknowledged_safety_checks"
+                    | "max_output_length"
+                    | "tools"
+            ) || (key == "output"
+                && !matches!(
+                    item["type"].as_str(),
+                    Some("function_call_output" | "custom_tool_call_output")
+                ))
+                || (key == "arguments" && item["type"] == "tool_search_call")
+            {
+                map.serialize_entry(key, value)?;
+            } else if let Some(text) = value.as_str() {
                 map.serialize_entry(key, text)?;
             } else if matches!(key, "content" | "summary" | "output")
                 && let Some(parts) = value.as_array()
@@ -134,29 +327,33 @@ impl Serialize for Item<'_> {
 struct Parts<'a>(&'a [Value]);
 impl Serialize for Parts<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Part<'a> {
-            r#type: &'a str,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            text: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            encrypted_content: Option<&'a str>,
+        serializer.collect_seq(self.0.iter().map(Part))
+    }
+}
+
+struct Part<'a>(&'a Value);
+impl Serialize for Part<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let part = self.0;
+        let mut map = serializer.serialize_map(None)?;
+        let kind = part["type"].as_str().unwrap_or_default();
+        if kind == "input_video_reference" {
+            map.serialize_entry("type", "input_text")?;
+            map.serialize_entry("text", &part.to_string())?;
+            return map.end();
         }
-        serializer.collect_seq(self.0.iter().map(|part| {
-            let kind = part["type"].as_str().unwrap_or_default();
-            if kind == "encrypted_content" {
-                Part {
-                    r#type: kind,
-                    text: None,
-                    encrypted_content: part["encrypted_content"].as_str(),
-                }
-            } else {
-                Part {
-                    r#type: kind,
-                    text: part["text"].as_str(),
-                    encrypted_content: None,
-                }
+        map.serialize_entry("type", kind)?;
+        let fields: &[&str] = match kind {
+            "input_image" => &["image_url", "detail"],
+            "input_audio" => &["audio_url"],
+            "encrypted_content" => &["encrypted_content"],
+            _ => &["text"],
+        };
+        for &field in fields {
+            if let Some(value) = part[field].as_str() {
+                map.serialize_entry(field, value)?;
             }
-        }))
+        }
+        map.end()
     }
 }

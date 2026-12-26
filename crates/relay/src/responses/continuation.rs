@@ -49,17 +49,25 @@ impl TurnGuard {
     // Keep the original receiver through active execution, parking and Drop.
     // Re-subscribing here would discard a completion already queued for this turn.
     pub(super) async fn cleanup(&mut self) -> bool {
-        // Borrow while awaited: cancelling this attempt must leave the receiver
-        // and any queued terminal available to the guard's eventual Drop.
-        self.completed = self.completed
-            || interrupt(
-                &self.rpc,
-                &self.thread,
-                &self.turn,
-                self.events.as_mut().unwrap(),
-            )
-            .await;
-        self.completed
+        self.cleanup_observed(|_, _, _| false).await.is_some()
+    }
+
+    pub(super) async fn cleanup_observed(
+        &mut self,
+        observe: impl FnMut(&str, &str, &Value) -> bool,
+    ) -> Option<Terminal> {
+        if self.completed {
+            return Some(Terminal::CleanupOnly);
+        }
+        interrupt_observed(
+            &self.rpc,
+            &self.thread,
+            &self.turn,
+            self.events.as_mut().unwrap(),
+            &mut self.completed,
+            observe,
+        )
+        .await
     }
 
     /// Transfer protection only after native completion has been confirmed.
@@ -224,6 +232,9 @@ pub(crate) struct Continuation {
     pub preconnect: Option<crate::profiles::resources::Template>,
     /// Only set before the first thread/start write, never on an unknown RPC outcome.
     pub cancelled_before_start: bool,
+    /// A text-only terminal was verified before releasing the native guard.
+    /// Only client loss may keep this session, under strict prefix matching.
+    pub can_recover_disconnect: bool,
     /// Claimed waiting turn. Preparation must validate the whole result batch
     /// before changing live settings or answering any callback.
     pub incoming: Option<Waiting>,
@@ -234,41 +245,94 @@ pub(crate) struct Continuation {
     pub owner: Option<crate::profiles::warm::Activity>,
 }
 
+// A terminal confirms cleanup even when the transcript or interrupt receipt
+// cannot be verified. None means no terminal and retains the normal Drop guard.
+pub(super) enum Terminal {
+    CleanupOnly,
+    Interrupted,
+    Completed,
+}
+
 pub(crate) async fn interrupt(
     rpc: &Rpc,
     thread: &str,
     turn: &str,
     events: &mut notifications::Receiver,
 ) -> bool {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        let request = rpc.request("turn/interrupt", json!({"threadId":thread,"turnId":turn}));
-        tokio::pin!(request);
-        let mut requested = false;
-        loop {
-            // Completion is authoritative even if interruption races natural
-            // completion, is rejected, or its acknowledgement never arrives.
-            // Drain an already queued terminal event before sending an interrupt.
-            let event = tokio::select! {
-                biased;
-                event = events.recv() => match event {
-                    Ok(event) => event,
-                    // Lost output still invalidates the response, but cleanup
-                    // can continue until a subsequent exact terminal confirms it.
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => return false,
-                },
-                _ = &mut request, if !requested => { requested = true; continue; },
+    let mut completed = false;
+    interrupt_observed(rpc, thread, turn, events, &mut completed, |_, _, _| false).await;
+    completed
+}
+
+async fn interrupt_observed(
+    rpc: &Rpc,
+    thread: &str,
+    turn: &str,
+    events: &mut notifications::Receiver,
+    completed: &mut bool,
+    mut observe: impl FnMut(&str, &str, &Value) -> bool,
+) -> Option<Terminal> {
+    use tokio::time::{Duration, Instant, timeout_at};
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let request = rpc.request("turn/interrupt", json!({"threadId":thread,"turnId":turn}));
+    tokio::pin!(request);
+    let timeout = tokio::time::sleep_until(deadline);
+    tokio::pin!(timeout);
+    let mut sent = false;
+    let mut accepted = None;
+    let mut verified = true;
+    loop {
+        // Drain queued events before sending an interrupt. Never start a new
+        // interrupt just to get a receipt for a terminal already in the queue.
+        let event = tokio::select! {
+            biased;
+            _ = &mut timeout => return None,
+            event = events.recv() => match event {
+                Ok(event) => event,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    verified = false;
+                    continue;
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+            },
+            result = async { sent = true; request.as_mut().await }, if accepted.is_none() => {
+                accepted = Some(result.is_ok());
+                continue;
+            },
+        };
+        verified = verified && observe(thread, turn, &event);
+        let p = &event["params"];
+        if event["method"] != "turn/completed" || p["threadId"] != thread || p["turn"]["id"] != turn
+        {
+            continue;
+        }
+        // Drop may race the receipt wait below. The terminal has already
+        // been consumed and must never be awaited a second time.
+        *completed = true;
+        if !verified || !p["turn"]["error"].is_null() {
+            return Some(Terminal::CleanupOnly);
+        }
+        if p["turn"]["status"] == "completed" {
+            return Some(Terminal::Completed);
+        }
+        if sent && p["turn"]["status"] == "interrupted" {
+            // A native acknowledgement may trail the terminal. Keep the
+            // original cleanup deadline and never infer success from closure.
+            let ack = match accepted {
+                Some(ok) => ok,
+                None => timeout_at(
+                    deadline.min(Instant::now() + Duration::from_millis(250)),
+                    request,
+                )
+                .await
+                .is_ok_and(|result| result.is_ok()),
             };
-            if event["method"] == "turn/completed"
-                && event["params"]["threadId"] == thread
-                && event["params"]["turn"]["id"] == turn
-            {
-                return true;
+            if ack {
+                return Some(Terminal::Interrupted);
             }
         }
-    })
-    .await
-    .unwrap_or(false)
+        return Some(Terminal::CleanupOnly);
+    }
 }
 
 pub(crate) fn callback(request: &Request, event: &Value) -> Result<Call> {

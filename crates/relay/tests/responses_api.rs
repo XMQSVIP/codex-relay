@@ -415,6 +415,35 @@ fn response_history_is_isolated_and_does_not_inherit_instructions() {
     assert!(store.get(&b, "resp_a").is_err());
 }
 #[test]
+fn desktop_audio_uses_the_container_name_and_rejects_unusable_recordings() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let parse = |mime: &str, bytes: &[u8]| {
+        let audio = json!({"type":"input_audio","audio_url":format!("data:{mime};base64,{}",STANDARD.encode(bytes))});
+        responses::Request::parse(json!({"model":"m","input":[
+            {"role":"user","content":[audio]},
+            {"type":"custom_tool_call_output","call_id":"v","output":[audio]}
+        ]}))
+    };
+    let ogg = b"OggS1234567890";
+    let request = parse("audio/opus", ogg).unwrap();
+    for (index, key) in [(0, "content"), (1, "output")] {
+        assert_eq!(
+            request.input[index][key][0]["audio_url"],
+            format!("data:audio/ogg;base64,{}", STANDARD.encode(ogg))
+        );
+    }
+    assert!(parse("audio/opus", b"not an ogg stream").is_err());
+    for (mime, bytes) in [
+        ("audio/flac", b"fLaC1234567890".as_slice()),
+        ("audio/x-flac", b"fLaC1234567890"),
+        ("audio/aac", b"ID31234567890"),
+    ] {
+        let error = parse(mime, bytes).err().unwrap();
+        assert_eq!(error.code, "INVALID_INPUT");
+        assert!(error.message.contains("FLAC"));
+    }
+}
+#[test]
 fn inline_audio_and_video_tool_parts_keep_order_and_require_both_modalities() {
     use codex_relay::operations::Feature;
     let audio = json!({"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAAAA=="});

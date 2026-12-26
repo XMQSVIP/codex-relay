@@ -271,6 +271,84 @@ async fn a_bound_warning_continues_when_no_other_account_exists() {
     lease.complete(Ok(())).unwrap();
 }
 
+fn routing_pair() -> (tempfile::TempDir, Arc<Operations>, Uuid, Uuid) {
+    let (dir, ops, a) = fixture();
+    let b = Uuid::new_v4();
+    ops.register_accounts(&[(b, "other".into())]).unwrap();
+    ops.set_inference_route(b, revision(&ops), ops.configured_provider(a))
+        .unwrap();
+    ops.inner.lock().unwrap().settings.model_trace_skip_degraded = true;
+    (dir, ops, a, b)
+}
+
+fn warn(ops: &Arc<Operations>, account: Uuid) {
+    ops.trace_start(
+        account,
+        Schedule::default().model,
+        false,
+        CancellationToken::new(),
+    )
+    .unwrap()
+    .finish(Ok(verdict(Some("another-model"))))
+    .unwrap();
+}
+
+fn request() -> crate::operations::RoutingRequest {
+    crate::operations::RoutingRequest {
+        id: Uuid::new_v4(),
+        model: Schedule::default().model,
+        ..Default::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bound_warning_is_enforced_before_and_during_a_key_wait() {
+    let (_dir, ops, a, b) = routing_pair();
+    let access = caller(&ops, 1);
+    let held = ops.acquire_client(b, &access).await.unwrap();
+    let mut queued = Box::pin(ops.acquire_inference_on(&access, request(), Some(a)));
+    assert!(futures_util::poll!(&mut queued).is_pending());
+    let started = tokio::time::Instant::now();
+    warn(&ops, a);
+    // Both paths must reject without waiting for the key or changing the binding.
+    let fresh = ops.acquire_inference_on(&access, request(), Some(a));
+    for result in [queued.await, fresh.await] {
+        assert_eq!(result.err().unwrap().code, "INFERENCE_DISABLED");
+    }
+    assert!(
+        started.elapsed().is_zero(),
+        "must wake on the warning change"
+    );
+    assert_eq!(ops.snapshot()["active"], 1);
+    assert_eq!(ops.snapshot()["queued"], 0);
+    held.complete(Ok(())).unwrap();
+    let next = ops.acquire_inference(&access, request()).await.unwrap();
+    assert_eq!(next.account_id, Some(b));
+    next.complete(Ok(())).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn skipped_warning_does_not_mask_cooldown_of_the_only_eligible_account() {
+    let (_dir, ops, a, b) = routing_pair();
+    let access = caller(&ops, 0);
+    ops.set_queue(revision(&ops), 5, 1).unwrap();
+    warn(&ops, a);
+    let lease = ops.acquire_inference(&access, request()).await.unwrap();
+    assert_eq!(lease.account_id, Some(b));
+    lease
+        .complete::<()>(Err(Error::new("UPSTREAM_RATE_LIMITED", "limited")))
+        .unwrap_err();
+    let error = ops
+        .acquire_inference(&access, request())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code, "ACCOUNT_COOLDOWN");
+    assert_eq!(error.retry_after, Some(30));
+    assert_eq!(ops.snapshot()["queued"], 0);
+    assert_eq!(ops.snapshot()["active"], 0);
+}
+
 use crate::model_trace::{
     BUILTIN,
     update::{self, Outcome},

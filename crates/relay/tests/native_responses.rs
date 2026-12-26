@@ -285,8 +285,8 @@ async fn responses_preserve_native_transport_and_stateless_tool_history() {
     let search=responses::Request::parse(json!({"model":"gpt-6.1-sol","input":"Search Rust","tools":[{"type":"web_search"}],"store":false})).unwrap();
     let searched = one(&backend, &provider, &cwd, &search).await;
     assert_eq!(searched["output"][0]["type"], "web_search_call");
-    let image=responses::Request::parse(json!({"model":"gpt-6.1-sol","input":"Generate blue square","tools":[{"type":"image_generation"}],"store":false})).unwrap();
-    let generated = one(&backend, &provider, &cwd, &image).await;
+    let generate=responses::Request::parse(json!({"model":"gpt-6.1-sol","input":"Generate blue square","tools":[{"type":"image_generation"}],"store":false})).unwrap();
+    let generated = one(&backend, &provider, &cwd, &generate).await;
     assert_eq!(generated["output"][0]["type"], "image_generation_call");
     let json_request = responses::Request::parse(json!({
         "model":"gpt-6.1-sol","input":"Return an object","instructions":"KEEP_CALLER_INSTRUCTIONS",
@@ -469,6 +469,24 @@ async fn responses_preserve_native_transport_and_stateless_tool_history() {
             }
         }
     }
+    // Older installations may have no audio-capable model in the local catalog.
+    let audio_model = std::env::var("BRIDGE_NATIVE_AUDIO_MODEL").ok();
+    let audio =
+        "data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAAAA==";
+    if let Some(model) = &audio_model {
+        let mixed = responses::Request::parse(json!({
+            "model":model,"store":false,"input":[{"role":"user","content":[
+                {"type":"input_text","text":"MIXED_MEDIA_BEGIN"},
+                {"type":"input_image","image_url":image,"detail":"original"},
+                {"type":"input_audio","audio_url":audio},
+                {"type":"input_text","text":"MIXED_MEDIA_END"}
+            ]}]
+        }))
+        .unwrap();
+        let mut media_provider = provider.clone();
+        media_provider.model = model.clone();
+        one(&backend, &media_provider, &cwd, &mixed).await;
+    }
     backend.stop().await.unwrap();
     if with_catalog {
         let version = installation
@@ -504,9 +522,51 @@ async fn responses_preserve_native_transport_and_stateless_tool_history() {
         );
     }
     server.abort();
-    assert_eq!(fixture.count.load(Ordering::SeqCst), 22);
-    assert_eq!(fixture.verified.load(Ordering::SeqCst), 22);
+    let expected = 22 + usize::from(audio_model.is_some());
+    assert_eq!(fixture.count.load(Ordering::SeqCst), expected);
+    assert_eq!(fixture.verified.load(Ordering::SeqCst), expected);
     let seen = fixture.results.lock().unwrap();
+    fn user_parts(request: &Value) -> Vec<&Value> {
+        request["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["role"] == "user")
+            .flat_map(|item| item["content"].as_array().unwrap())
+            .collect()
+    }
+    if let Some(model) = audio_model {
+        let mixed = seen.last().unwrap();
+        assert_eq!(mixed["model"], model);
+        let parts = user_parts(mixed);
+        assert_eq!(
+            parts.iter().filter(|p| p["type"] == "input_image").count(),
+            1
+        );
+        assert_eq!(
+            parts.iter().filter(|p| p["type"] == "input_audio").count(),
+            1
+        );
+        let start = parts
+            .iter()
+            .position(|p| p["text"] == "MIXED_MEDIA_BEGIN")
+            .unwrap();
+        assert_eq!(parts[start + 1]["type"], "input_image");
+        // Codex may resize the image, downgrade original to high, or omit
+        // detail entirely for Responses Lite. The RPC test checks our input.
+        assert!(
+            parts[start + 1]["image_url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with("data:image/"))
+        );
+        assert!(matches!(
+            parts[start + 1]["detail"].as_str(),
+            None | Some("original" | "high")
+        ));
+        assert_eq!(parts[start + 2]["type"], "input_audio");
+        assert_eq!(parts[start + 2]["audio_url"], audio);
+        assert_eq!(parts[start + 3]["text"], "MIXED_MEDIA_END");
+    }
     fn tool_names(tools: &[Value]) -> Vec<String> {
         tools
             .iter()
@@ -613,9 +673,13 @@ async fn responses_preserve_native_transport_and_stateless_tool_history() {
         seen[0].to_string().contains("client_echo"),
         "registered dynamic tool must be visible in the native model request"
     );
-    assert!(
-        seen[2]["input"].to_string().contains("input_image"),
-        "valid inline image must reach native model payload"
+    assert_eq!(
+        user_parts(&seen[2])
+            .iter()
+            .filter(|p| p["type"] == "input_image")
+            .count(),
+        1,
+        "valid inline image must reach native model payload exactly once"
     );
     // 命名空间业务工具仍须保留；前面的目录断言另行保证不会泄露原生 exec。
     assert!(seen[2].to_string().contains("client_echo"));

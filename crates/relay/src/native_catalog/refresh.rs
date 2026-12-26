@@ -129,10 +129,18 @@ impl Refreshes {
                 .lock()
                 .unwrap()
                 .completed(result.is_ok(), Instant::now());
+            if result.is_ok() {
+                if crate::service_log::debug_enabled() {
+                    let event =
+                        json!({"event":"native_catalog_refresh","accountId":id,"updated":true});
+                    crate::service_log::debug(format_args!("{event}"));
+                }
+                return;
+            }
             crate::service_log::event!(
                 "{}",
                 json!({"event":"native_catalog_refresh","accountId":id,
-                "updated":result.is_ok(),"errorCode":result.err().map(|e|e.code),
+                "updated":false,"errorCode":result.err().map(|e|e.code),
                 "retryAfterSeconds":retry_delay.map(|delay| delay.as_secs())})
             );
         });

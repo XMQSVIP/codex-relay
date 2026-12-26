@@ -198,8 +198,12 @@ function TransportForm({
           <div className="connection-setting-description">
             <h3>按账户选择</h3>
             <p className="helper">
-              仅列出独立 OAuth 账户。勾选的账户使用 B 方案，其余账户继续走原有路径。API Key
-              直连不受影响。
+              新建独立 OAuth 账户后，可以先勾选并保存，再登录或导入凭据。B 账户无需安装本机
+              Codex，其他账户保持原有设置。
+            </p>
+            <p className="helper">
+              SIWC 账户也可选择 B。仅限个人自托管，固定通过公共 API 使用 HTTP/SSE，不使用下方的桌面
+              UA 或 WebSocket 设置。
             </p>
           </div>
           <label className="checkbox-label">
@@ -254,9 +258,16 @@ function TransportForm({
         </section>
         <section className="connection-setting-card transport-options">
           <div className="connection-setting-description">
-            <h3>B 方案共用设置</h3>
+            <h3>B 方案 · Codex OAuth 设置</h3>
             <p className="helper">
-              适用于文本和客户端工具请求。图片、MCP 等暂不支持的请求仍由 app-server 处理。
+              支持文本、图片、音频、客户端视频读取和工具回传，也支持独立生图与编辑。蒙版与流式输出取决于上游。
+            </p>
+            <p className="helper">
+              B 独立处理登录、托管令牌续期、额度和模型目录。不支持的请求直接报错，不会转交 A。原生
+              RPC 仅限 A 账户。
+            </p>
+            <p className="helper">
+              A 和 B 均可通过 /v1/files 上传 PDF、DOCX、XLSX，提取文字后发送。扫描件请先转成图片。
             </p>
           </div>
           <label>

@@ -63,6 +63,9 @@ function applyOverlay(directory, patch) {
   });
 }
 applyOverlay(upstream, 'connector.patch');
+// Visibility only: use the exact pinned image limits and audio probe without
+// asking the upstream utilities to decode previously verified data twice.
+applyOverlay(upstream, 'media.patch');
 // Refresh only the generated inputs, including removed files. Cargo artifacts stay cached.
 mkdirSync(relay, { recursive: true });
 for (const input of ['src', 'modeltrace', 'tests', 'examples', 'Cargo.toml']) {
@@ -99,6 +102,9 @@ writeFileSync(
 const manifest = join(relay, 'Cargo.toml');
 const libraries = {
   'codex-api': 'codex-api',
+  'codex-attachment-store': 'attachment-store',
+  'codex-utils-audio': 'utils/audio',
+  'codex-utils-image': 'utils/image',
   'codex-client': 'codex-client',
   'codex-protocol': 'protocol',
   'codex-websocket-client': 'websocket-client',
@@ -106,6 +112,9 @@ const libraries = {
 writeFileSync(
   manifest,
   readFileSync(manifest, 'utf8') +
+    '\n[dependencies.zip]\nversion = "9.9"\ndefault-features = false\nfeatures = ["deflate-flate2-zlib-rs"]\n' +
+    '\n[dependencies.pdf-extract]\nversion = "0.12.1"\n' +
+    '\n[dependencies.calamine]\nversion = "0.41"\n' +
     Object.entries(libraries)
       .map(
         ([name, dir]) =>
@@ -122,10 +131,39 @@ writeFileSync(
     '\n[target.\'cfg(target_os = "linux")\'.dependencies]\nnative-tls = { version = "0.2", features = ["vendored"] }\n',
 );
 applyOverlay(project, 'hook.patch');
+applyOverlay(project, 'features.patch');
+applyOverlay(project, 'accounts.patch');
+copyFileSync(join(here, 'login.rs'), join(relay, 'src/profiles/login/official.rs'));
 if (!readFileSync(join(relay, 'src/profiles/direct.rs'), 'utf8').includes('official::execute('))
   throw new Error('实验入口未接入');
+copyFileSync(join(here, 'documents.rs'), join(relay, 'src/documents.rs'));
 cpSync(join(here, 'src'), join(relay, 'src/profiles/oauth/official'), { recursive: true });
-if (action === 'test' && !args.length) args.push('--lib', 'profiles::oauth::official::');
+// Only ship model capability flags. Never embed model prompts or the agent runtime.
+const models = JSON.parse(
+  readFileSync(join(upstream, 'models-manager/models.json'), 'utf8'),
+).models;
+const originals = models.filter((m) => m.use_responses_lite || m.supports_image_detail_original);
+if (
+  !originals.length ||
+  originals.some(
+    (m) => !/^[a-zA-Z0-9._-]+$/.test(m.slug) || typeof m.use_responses_lite !== 'boolean',
+  )
+)
+  throw new Error('官方图片模型目录格式已变化');
+writeFileSync(
+  join(relay, 'src/profiles/oauth/official/original_models.rs'),
+  '&[' + originals.map((m) => `("${m.slug}", ${m.use_responses_lite})`).join(',') + ']',
+);
+if (action === 'test' && !args.length)
+  args.push(
+    '--lib',
+    '--',
+    'profiles::oauth::official::',
+    'profiles::login::official::',
+    'documents::',
+    'attachments::',
+    'media::verified::',
+  );
 const cargo = start
   ? [
       'run',

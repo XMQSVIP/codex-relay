@@ -2,6 +2,20 @@
 
 当前服务与管理台共用根目录的检查入口。环境准备见 [Windows 开发](WINDOWS-DEVELOPMENT.md)、[macOS 开发](MACOS-DEVELOPMENT.md) 和 [Linux 服务器](LINUX-SERVER.md)；维护边界见 [后端架构](ARCHITECTURE.md)。
 
+## 从源码运行
+
+需要 Rust 工具链（Windows 使用 MSVC）、Node.js 24 和 pnpm 10.30.3。构建含[可选上游传输](../experiments/official-transport/README.md)的 release 还需要 Git、curl、tar、CMake 和官方源码及 Git 依赖的下载权限。原生账户需要官方 Codex，可使用桌面附带版本或独立可执行文件。在项目根目录逐条执行，确认每条命令成功后再继续：
+
+```sh
+pnpm install --frozen-lockfile
+pnpm build:release
+# 仅 Windows/macOS 自动模式：可选执行 pnpm run prepare:desktop 提前检测安装，无需启动桌面
+# Linux 可在启动后选择托管安装或独立模式。API Key 直连可跳过
+pnpm start
+```
+
+`pnpm start` 使用 release 构建；调试运行可使用 `pnpm start:debug`（普通调试版不含此传输选项）。制作便携包可使用根目录的 `打包便携版.cmd`（Windows）、`打包便携版.command`（macOS）或 `sh ./打包便携版.sh`（Linux，也可运行 `pnpm package:linux`）。环境准备和检查命令见 [Windows 开发说明](WINDOWS-DEVELOPMENT.md)、[macOS 开发说明](MACOS-DEVELOPMENT.md) 与 [Linux 服务器部署](LINUX-SERVER.md)。
+
 ## 本地入口
 
 需要 Node.js 24、项目指定的 pnpm、Rust 工具链及 `rustfmt`、`clippy` 组件。先运行 `pnpm install --frozen-lockfile`。浏览器测试默认使用本机 Chrome；未安装时可在安装 Chrome 后重试。默认检查不需要官方 Codex、真实登录或模型请求。

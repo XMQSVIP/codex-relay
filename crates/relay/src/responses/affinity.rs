@@ -2,10 +2,17 @@
 use super::Request;
 use serde_json::Value;
 pub(crate) mod identity;
+pub(super) type CompactionBranch = ([u8; 32], Option<[u8; 32]>);
 
 pub(crate) fn apply(request: &mut Request, headers: identity::Headers) {
     let identity = request.identity.resolve(headers);
     request.client_session = identity.own;
+    // Only an exact compaction lookup can use a shared tree hint. The child ID
+    // remains in the settings digest and is still the sole routing identity.
+    request.compaction_branch = identity
+        .thread_cache_root
+        .filter(|root| Some(*root) == request.routing_cache_key && Some(*root) != identity.own)
+        .map(|root| (root, identity.parent));
     request.scoped_fork = identity.scoped_fork;
     request.reuse_allowed = identity.reusable;
     request.identity_issue = identity.issue;

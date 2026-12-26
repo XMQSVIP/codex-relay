@@ -349,10 +349,10 @@ function UsageDialog({
             <>
               加速影响整个客户端，跳过已保存的 ChatGPT 登录及其 Git
               署名偏好。需要本机登录时请取消勾选。 请勿与中转站上游账户共用 <code>CODEX_HOME</code>
-              。
+              。{websocketEnabled && '支持的客户端会在停止时发送中断请求，便于续聊时复用原生线程。'}
             </>
           ) : (
-            '沿用客户端原有登录设置。若已配置过加速，请同时移除或还原 config.toml 中的 cli_auth_credentials_store。'
+            '沿用客户端原有登录设置。若已配置过中转专用模式，请移除或还原 config.toml 中的 cli_auth_credentials_store 和 interrupt_on_cancel。'
           )}
         </p>
         <section className="key-usage-preview" aria-label="Codex 配置">

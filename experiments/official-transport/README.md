@@ -4,13 +4,27 @@
 
 ## 同一中转站混用两种传输
 
-1. 在 **系统设置 → 上游传输** 查看内置核心版本。打开 **启用 B 方案（实验）**，勾选部分独立 OAuth 账户。按需设置上游协议和 UA，这两项在 B 账户之间共用。
+1. 在 **系统设置 → 上游传输** 查看内置核心版本。打开 **启用 B 方案（实验）**，勾选独立 OAuth 或 SIWC 账户。上游协议与 UA 设置仅对独立 Codex OAuth 账户生效。
 2. 保存后无需重启。中转站按原有权限和分组调度账户，再按选中账户决定传输。未勾选的账户继续走原路径。在途请求沿用分发时的选择。取消单个勾选可切回该账户，关闭总开关并保存会全部切回并保留名单。
-3. 用测试 Key 的分组限定账户，向每个账户发送简单文本请求，核对请求记录的 `upstreamTransport`。独立 OAuth 账户的实验路径为 `ws` 或 `sse`，原生路径为 `native`。API Key 直连也可能记录前两种值。
+3. 用测试 Key 的分组限定账户，向每个账户发送简单文本请求，核对请求记录的 `upstreamTransport`。普通 Responses 请求中，独立 OAuth 账户的实验路径为 `ws` 或 `sse`，原生路径为 `native`。API Key 直连也可能记录前两种值。
 
 设置按中转站账户 UUID 保存在 `data/accounts/official-transport.json`。升级便携包时先停服并备份，保留 `data/`、`.cache/` 和本地配置，成套替换程序与管理台。B 核心随便携包更新，托管安装升级和在线 UA 检测均不会更新 B 核心。
 
 首次没有配置文件时可通过环境变量初始化。`BRIDGE_OFFICIAL_TRANSPORT_ACCOUNTS` 为逗号分隔的中转站账户 UUID，空值、通配符或不可解析的 UUID 列表不启用 B。`BRIDGE_OFFICIAL_TRANSPORT_MODE` 可取 `auto`、`ws` 或 `sse`。`BRIDGE_OFFICIAL_UA` 为 `auto` 或完整单行值。管理台保存后文件优先，包括关闭状态。
+
+## SIWC 套餐账户
+
+[使用 ChatGPT 套餐](../../docs/OAUTH-ACCOUNTS.md#使用-chatgpt-套餐siwc-实验)的账户只允许个人自托管。关闭公网访问与额外监听器，完成授权后勾选 B 并保存，不需要重新登录。普通推理、测试对话、模型目录与显式压缩无需安装或运行 app-server。B 使用 SIWC 令牌和独立连接池作用域，请求固定的公共 api.openai.com/v1，普通生成使用 HTTP/SSE 和完整历史，即使共用协议设为 ws 也不变。不会向 Codex 私有服务发送 SIWC 令牌，不切换到 A 或改用其他凭据。支持文本、图片输入和兼容的客户端工具；不提供下文的独立搜索、图像生成、云端媒体、订阅信息或额度重置。显式压缩取决于上游授权。
+
+SIWC 不支持主动查询额度，B 不轮询用量，也不从模型目录读取额度。管理台只展示推理响应附带的窗口用量或点数。上游没有报告时，请通过 [ChatGPT 设置 → 用量](https://chatgpt.com/settings/usage) 核对套餐及应用限制。429 触发该接入的临时限流，不会将整个账户标为额度耗尽。以下独立登录和 Codex 上游行为针对传统 OAuth 账户。
+
+## 独立账户管理
+
+B 账户运行时无需安装 Codex 或启动 app-server。新账户在 **账户管理 → 添加账户 → 登录其他 ChatGPT 账户** 中选择 **仅创建，稍后登录**，然后到 **系统设置 → 上游传输** 勾选该账户、启用 B 并保存。回到账户详情完成浏览器或设备码登录，也可以导入凭据，最后启用接入。已有独立账户可直接切换，无需重新登录。正在登录时请先完成或取消登录再切换。
+
+- B 自行处理浏览器授权（PKCE 和本地回调）、设备码授权、账户绑定校验和令牌续期。托管令牌在请求或后台检查时如剩余不超过 5 分钟会尝试续期。同一账户串行刷新；轮换结果不明时不重试该令牌，请重新登录或导入凭据。仅有 Access Token 的外部凭据仍需手动更新。
+- 预热只更新模型目录，不启动进程、不发送模型请求。额度、重置额度、订阅与模型目录由 B 通过账户代理访问上游。管理台的连接测试、能力探测和测试对话需要推理时使用 B 的 HTTP/SSE，可能产生用量。
+- 从 A 切换到 B 不强停正在执行的请求；旧进程空闲后清理。已有原生工具回调无法搬迁，切换前请结束该轮对话。调度、分组权限、存储和用量统计由两个方案共用。若某个调用方必须只使用 B，请将其 Key 限定到只包含 B 账户的分组。
 
 ## 独立开发与测试
 
@@ -30,7 +44,7 @@
 
 ## 上游传输
 
-三种下游入口使用同一套选择规则，在管理台选择上游协议。
+Responses 的三种下游入口使用同一套选择规则，在管理台选择上游协议。独立图片生成与编辑始终使用 HTTPS POST。
 
 | 值 | 上游行为 |
 | --- | --- |
@@ -38,16 +52,16 @@
 | `ws` | 仅 WebSocket，握手失败直接报错。 |
 | `sse` | 仅 HTTP POST，通过 SSE 接收上游事件。 |
 
-上游固定为 `chatgpt.com/backend-api/codex/responses`，使用 WSS 或 HTTPS。鉴权错误、限流、TLS 错误和超时均不会触发协议切换。提交后断线、取消、反压或终态缺失都不会自动重放。代理按账户解析，不修改中转站进程的环境变量。
+Codex OAuth 的 Responses 上游固定为 `chatgpt.com/backend-api/codex/responses`，使用 WSS 或 HTTPS。鉴权错误、限流、TLS 错误和超时均不会触发协议切换。提交后断线、取消、反压或终态缺失都不会自动重放。代理按账户解析，不修改中转站进程的环境变量。
 
 - 客户端负责组织历史、决定压缩时机、执行客户端工具和回传结果。普通 HTTP 客户端要提交所需的完整历史。WebSocket 下游可在同一连接上用 `previous_response_id` 引用已缓存的上一轮响应。
 - 已完成的上游 WebSocket 仅在下游连接、密钥、账户及绑定、凭据、代理、UA、会话标识、请求参数、响应 ID 和完整输入输出前缀均匹配时复用。重新检查当前分组授权后发送增量输入。若复用条件不满足，使用已验证的完整历史创建新请求。若下游 ID 本身无效，沿用中转站的续聊错误处理。
 - 上游 HTTP 客户端按账户、密钥、凭据、代理和 UA 隔离复用。两类池分别最多保留 32 个空闲条目，60 秒后不可复用，每 5 秒清理一次。账户停止时移除该账户的空闲条目。聊天正文沿用中转站原有连接内缓存。
-- HTTP POST 由官方库使用 Zstd 压缩请求体。WebSocket 只接受上游握手或 `response.metadata` 中首个有效的 `x-codex-turn-state`。该值留在当前连接，只有同一轮、通过续聊校验的工具结果可以沿用。新轮次不会沿用旧值，路由状态不会转发给下游。
+- 普通 Responses HTTP POST 由官方库使用 Zstd 压缩请求体。WebSocket 只接受上游握手或 `response.metadata` 中首个有效的 `x-codex-turn-state`。该值留在当前连接，只有同一轮、通过续聊校验的工具结果可以沿用。新轮次不会沿用旧值，路由状态不会转发给下游。
 
 ## 上游 User-Agent 的自动与手动模式
 
-仅影响走 B 方案的 Responses 请求。桌面端、SDK 和脚本共用管理台配置的上游 UA。B 从 UA 开头的 `名称/版本` 提取名称，写入 HTTP 请求头和 WebSocket 握手头的 `originator`，请求体与每个 WebSocket 请求帧的 `client_metadata.originator` 使用同一个名称。下游传入的 UA、来源字段和本机预热进程都不参与取值。完整 UA 变化后新请求不会复用旧连接。
+适用于走 B 方案的 Responses、独立 Images、搜索、压缩和云端媒体请求。桌面端、SDK 和脚本共用管理台配置的上游 UA。B 从 UA 开头的 `名称/版本` 提取名称，写入 HTTP 请求头和 WebSocket 握手头的 `originator`，Responses 请求体与每个 WebSocket 请求帧的 `client_metadata.originator` 使用同一个名称。下游传入的 UA、来源字段和本机预热进程都不参与取值。完整 UA 变化后新请求不会复用旧连接。
 
 ### 自动（默认）
 
@@ -75,18 +89,54 @@ node experiments/official-transport/run.mjs test --lib profiles::oauth::official
 
 ## 生效范围
 
-- 下游支持 HTTP JSON、SSE 和 WebSocket 的普通 `response.create`。实验路径不启动原生线程，不支持对正在生成的请求实时追加输入。
-- 仅适用于官方默认地址的独立 OAuth 账户（`managed` / `external`）和文本、客户端执行的 function/custom 工具及其历史。复用原有鉴权、账户代理、请求登记、取消与结算。客户端仍负责执行工具，传入工具结果和后续所需上下文。不要把原生进程的缓存和现场视为可跨后端共享。
-- 未选中的账户、桌面凭据复用、本机配置、API Key、MCP、特殊请求头、托管工具、图片/音频、上下文压缩、需要过滤跨账户推理记录的历史、Ultrafast、扩展推理强度和已匹配的原生回调仍走原路径。桌面软件作为**下游客户端**不等于使用桌面凭据。
-- 账户接入、预热和原生路径仍需现有 Codex 安装。实验传输只读取已绑定的有效凭据；重新导入造成的绑定变化会被拒绝。令牌过期、无有效期或剩余不超过 60 秒时返回错误，不自动刷新、切号或重放。需按原账户流程刷新或重新导入。
+- 普通 Responses 支持 HTTP JSON、SSE 和 WebSocket。客户端负责工具执行、结果回传与后续上下文。上下游都走 WebSocket 时，活动响应可使用带正确响应 ID 的 `response.interrupt`（仅 `discard_partial_items`），以匹配的上游确认为准。下游 WebSocket 支持[生成中追加输入](#生成中追加输入)。
+- 仅用于官方默认地址、已选中的独立 OAuth 账户（`managed` / `external`）。支持文本、图片、音频、客户端工具及历史；增加 `web_search`、`image_generation` 声明与结果、独立 `/v1/alpha/search` 和远程压缩 `/v1/responses/compact`。托管工具由上游决定是否执行，不模拟完整 agent 循环。仅历史中有搜索时补充禁止外网访问的声明，没有其他可用工具时设为 `none`。
+- 跨账户重放沿用主项目既有授权与归属判断，只排除明确可省略的旧账户加密推理，不重写密文，不丢弃必须绑定原账户的压缩结果。Ultrafast 和扩展推理强度仅在本账户当前路由的有效模型目录对同一模型明确声明时走 B。
+- **B 不会转交 A。** 选中 B 后，自定义 MCP 服务器、不支持的请求头或历史、A 的原生回调等直接报错。`/v1/native` 是 app-server RPC，B 返回 `ENDPOINT_NOT_SUPPORTED`，请改用 `/v1/responses`。自动传输模式只在 B 内按协议协商，不重放已发送的模型请求。
+- 未勾选的账户仍按原有方式工作。桌面凭据复用、本机配置和 API Key 直连不能勾选 B。桌面软件作为**下游客户端**不等于使用桌面凭据。B 专有的[视频、Sound、Live 接口](MEDIA.md)需显式调用。
 - 复用官方端点、会话头构造、WebSocket 配置、连接器、HTTP 传输和 CA 处理。中转站负责序列化请求和转发 Responses 事件，不运行完整 Codex agent。
+
+### 生成中追加输入
+
+客户端在 `GET /v1/responses` 的同一条 WebSocket 连接上收到 `response.created` 后，可在终态前发送以下消息。将 `response_id` 换成收到的 `response.id`，命名流沿用创建时的 `stream_id`，默认流省略 `stream_id`。
+
+```json
+{"type":"response.steer","stream_id":"coding","response_id":"resp_123","input":"只修改测试，保留现有接口。"}
+```
+
+- 代码和桌面客户端遵循相同规则。需要客户端明确发送 `response.steer`。单独的 HTTP/SSE 请求无法从下游追加。客户端取消再提交、另发 `response.create` 都按各自的操作处理。
+- 支持非空 user 文本、图片和音频。B 按到达顺序排队，复核当前 Key、分组、账户、模型和媒体能力。在同一次上游生成结束前收到的多条有效指令可合并提交。每轮最多追加 16 次，续发时输入历史最多 32 MiB，上游响应累计最多 64 MiB。连接队列、准入和媒体限制仍生效。
+- 上游 WebSocket 且锁定模型目录标记 `use_responses_lite` 时，尝试发送 `response.interrupt`（`discard_partial_items`）。收到明确的中断终态或正常完成后，在原连接上用上一次的 `previous_response_id` 仅提交增量。其余 WebSocket 模型和上游 SSE 等正常完成后继续，SSE 按时间顺序提交完整上下文。此过程会发起新的模型请求，可能增加耗时和用量。
+- 下游保留第一次的响应 ID，只收到一个最终响应。若已流出未完成的条目，`response.steer.discard_partial_items` 的 `from_output_index` 指示需要丢弃的起始位置（含）。后续事件从该位置继续。终态合并已提交的输出和各次用量，任何一次缺少用量时最终 `usage` 为 `null`，内部仍结算已知用量。下一轮可用同连接的 `previous_response_id` 续聊。若手动重建历史，应把追加输入放在前一段已完成输出之后。
+- 输入校验失败返回 `error`。已入队后遇到客户端工具调用、主动停止或不可续发的终态，返回 `response.steer.failed` 并保留原终态。工具执行和结果回传仍由客户端负责。上游断线、超时或结果未知时结束本轮，不自动重放。普通追加无需客户端先发 `response.interrupt`。
+
+### 图片、音频、视频与文件
+
+A、B 都按内容判断是否可复用。共享校验层按完整 data URL 的 SHA-256 记录成功检查的字节数、格式和尺寸，B 另记音频的标准 MIME 与采样数。每张表最多 128 条，不保存媒体正文、原始 URL、账户凭据和授权结果。严格图片校验可以用于普通入口，反向不行。文件归属、模型能力和每次引用的容量仍独立检查。A 的 app-server 内部仍有自己的处理流程。
+
+B 根据官方尺寸、图块预算与格式规则决定是否保留原始图片和视频帧。不需要改写的输入可以直接借用原内容。缩放结果按内容和尺寸策略仅在单次请求内复用，最多缓存 4 MiB。音频直接用已解码的容器探测时长，保留通过验证的 Base64 载荷。只有原连接、账户、Key、参数、响应 ID 和完整历史都匹配的 WebSocket 续聊才能跳过已发送的前缀，音频预算和扩容峰值仍累积。新连接和 SSE 仍准备完整历史，不跨请求保存缩放结果。这里的限制只针对预处理缓存，不改变临时文件和续聊本身的生命周期。
+
+- 图片及视频帧通过锁定版本的 `codex-utils-image` 缩放、编码。构建时从官方模型目录提取图片能力。与 `core/src/image_preparation.rs` 和 `core/src/client_common.rs` 相同，先按统一预算使用 `original` 尺寸限制，再为标记 `use_responses_lite` 的模型移除发送副本中的 `detail`。其他启用统一预算的模型发送 `detail: original`。目录未匹配时仍默认按 `high` 预处理，显式 `original` 保留，`low` 会报错。不改变续聊匹配历史。这里只对齐图片字段，不切换传输协议。
+- 音频通过 `codex-utils-audio` 规范化格式并测量时长。支持 WAV、MP3、M4A、WebM、Ogg，单段最多 20 分钟，无法测量时按 20 分钟计。按 24 kHz 单声道 PCM16 估算，整段历史最多 64 MiB，超限报错，不自行删除录音。账户、路由和模型最近一小时的有效目录未声明 `audio` 时直接报错，请刷新 B 的模型目录或选择支持音频的模型。
+- 图片和工具音频保持内嵌，未命中复用条件时用官方默认的 `InlineAttachmentStore` 处理。当前锁定版本未提供可单独使用的远程附件存储实现。常规 Responses 不创建云端文件 ID，不接管客户端的会话管理。
+- [临时文件](../../docs/RESPONSES.md#临时媒体文件)在选路前展开。带 B 模块的构建还支持通过 `/v1/files` 上传 PDF、DOCX 和 XLSX。中转站在独立子进程中提取文本，按 `input_file` 引用并展开为 `input_text`。这是中转站提供的转换，A 和 B 账户都可使用。文件名与本地文件 ID 不会自动随内容发送。扫描件可通过[客户端示例](../../examples/media_client.py)转成图片。
+- 默认视频保留在客户端。`video_read`（`execution=client`）通过普通函数工具实现。中转站校验视频 ID 和片段参数后返回视频调用，客户端负责回传元数据、画面和音轨。函数名冲突时 B 拒绝请求。此路径不发送原视频文件。如需上传原视频，客户端必须显式使用[独立云端接口](MEDIA.md)。
+
+#### 桌面端附件核对
+
+运行 `python3 scripts/inspect_desktop_attachments.py`，只读检查本机 ChatGPT.app。其他安装位置可在命令后追加 `app.asar` 的路径。脚本输出桌面版本和 `app-server-host*.js` 内的字节偏移，不执行归档内脚本，不读取用户会话。升级后若出现 `REVIEW`，先复核调用处。静态匹配不能证明某次请求执行了对应分支。
+
+- 桌面端在本地文件分支构造文件引用和独立的用户要求，远端执行主机可先暂存文件。中转站不共享调用者的文件系统，因此 [A、B 共用的文档上下文](../../crates/relay/src/attachments/desktop.rs) 只对中转文件 ID 展开带编号的引用文本。这里没有赋予模型任意文件读取权限。
+- 桌面端还有已上传文件的 `sediment://` 引用分支，涉及账户和授权范围。锁定源码的 `thread/attachment/add` 管理线程关联数据，不能当作云端文件上传接口。中转文件 ID 不会转换成该类指针。
+- 桌面端可将 PDF 批注截图作为带页码说明的图片传入。文档搜索进程能读取 PDF 和 Office 文件，不足以说明普通聊天上传时一定会提取全文。未在检查的输入构造路径发现整份扫描件自动 OCR 或原视频直传。[按页渲染](../../docs/RESPONSES.md#pdfword-和-excel)、本地文档提取、视频抽帧均为兼容处理。
+- [独立生图与编辑](../../docs/IMAGES.md)优先使用锁定版本的 `ImageGenerationRequest` / `ImageEditRequest`。蒙版、流式输出等官方类型无法表达的参数经 B 传输保留在 Images 请求体中，实际支持取决于上游。Responses 可回传已完成的 `image_generation_call` 历史。B 也能发送新的生图工具声明，沿用通用入口的参数筛选；需要精确控制质量、尺寸或蒙版时使用独立 Images 接口。
 
 ## 桌面请求兼容与隐私边界
 
-- 接受客户端放在 `input` 中的 `additional_tools` 声明，以及 `namespace` 下的 `function` 和 `custom`。沿用原有解析和权限检查，按历史顺序合并声明、应用 `tool_choice`，只在上游 `tools` 中发送一次生效的工具目录。不会在中转站执行这些工具。托管工具及不支持的内容仍走原路。
+- 接受客户端放在 `input` 中的 `additional_tools` 声明，以及 `namespace` 下的 `function` 和 `custom`。沿用原有解析和权限检查，按历史顺序合并声明、应用 `tool_choice`，只在上游 `tools` 中发送一次生效的工具目录。不会在中转站执行这些工具。托管搜索与生图由上游处理，其他未支持的工具直接报错。
 - 保留显式的 `reasoning.context=all_turns`、文本详细度和 JSON 格式。按原有规则将历史中的 `configuration_update` 解析为当前推理强度，只发送生效值。空指令、默认纯文本格式和 `summary=none` 不会额外写入。
-- 仅在构造 B 的 HTTP 请求和 WebSocket 帧时筛选字段。下游会话、安装、窗口和设备标识、`client_metadata`、`metadata`、`prompt_cache_key`、条目 `id`、来源标记和消息注释不复制给上游。上游使用所选账户的认证和中转站生成的会话头。原始历史仍用于本地续聊校验，不能因为移除了标识就放宽连接复用条件。
-- **不是正文匿名化。** 保留消息、开发者指令、工具说明与参数定义、`call_id`、调用参数、执行结果、推理内容和续聊所需的不透明数据。客户端写在正文中的路径、用户名、工作区说明或密钥仍可能发送。请在客户端检查需要共享的上下文。以上策略不适用于回退到 app-server 或 API Key 直连的请求。
+- 普通 Responses 仅在构造 B 的 HTTP 请求和 WebSocket 帧时筛选字段。下游会话、安装、窗口和设备标识、`client_metadata`、`metadata`、`prompt_cache_key`、条目 `id`、来源标记和消息注释不复制给上游。上游使用所选账户的认证和中转站生成的会话头。原始历史仍用于本地续聊校验，不能因为移除了标识就放宽连接复用条件。
+- **不是正文匿名化。** 保留消息、开发者指令、工具说明与参数定义、`call_id`、调用参数、执行结果、推理内容和续聊所需的不透明数据。客户端写在正文中的路径、用户名、工作区说明或密钥仍可能发送。请在客户端检查需要共享的上下文。以上策略不适用于A 方案或 API Key 直连的请求。
 
 ### B 方案的标识生命周期
 
@@ -94,12 +144,13 @@ B 使用锁定版本的官方协议类型，但不运行完整的会话管理器
 
 - **安装**：官方[按 Codex 主目录保存 UUIDv4](https://github.com/openai/codex/blob/rust-v0.180.0-alpha.5.1/codex-rs/runtime-agent-instance/src/installation_id.rs)。B 把每个独立账户目录视为一个安装，首次使用时原子创建 `data/accounts/<账户 UUID>/official-transport-installation-id`。保留账户目录即可跨重启、升级复用；文件损坏会报错，不会悄悄换号。不会读取用户桌面端的标识，也不额外生成 `device_id`。同一账户的不同下游 Key 共享该安装标识，但不共享线程映射。
 - **会话与线程**：下游显式会话和线程标识只以摘要参与本地查找。根线程的 `thread_id` 与 `session_id` 相同；同一会话里显式指定的其他线程共享会话、各有线程 ID。B 用自己的会话 ID 生成 `prompt_cache_key`。裸缓存键不能指定线程，无法确认身份的独立请求不合并。匿名 WebSocket 续聊只能在连接、权限、响应 ID 和完整历史等校验通过后沿用上轮标识。
-- **窗口与轮次**：`x-codex-window-id` 表示上下文窗口，格式为「线程 ID:本地序号」，不是桌面窗口或设备号。序号从 0 开始，显式窗口提示发生变化时递增，并更新 `context_window_id`。同线程连续请求的明确轮次提示相同时沿用轮次；未提供时通常开启新轮次，已验证的 WebSocket 纯工具回调除外。握手的轮次不会传给后续各帧。参见官方[会话实现](https://github.com/openai/codex/blob/rust-v0.180.0-alpha.5.1/codex-rs/core/src/session/mod.rs)和[请求元数据](https://github.com/openai/codex/blob/rust-v0.180.0-alpha.5.1/codex-rs/core/src/responses_metadata.rs)。
+- **显式压缩**：压缩按当前路由、安装和逻辑线程查找会话及窗口，不提前推进窗口，也不借用 WebSocket 或上一轮响应 ID。映射已过期、身份冲突、窗口提示不一致或省略跨账户推理时不沿用该映射。兼容的压缩输入与生成使用同一套工具、推理设置和历史序列化。成功发送压缩终态后，当前窗口只暂存一份新摘要的指纹，不保存正文。下一次生成采用同一分组、模型和线程刚收到的摘要时，即使客户端没有窗口提示也能换窗。未采用、失败、重复或过期的结果不触发额外换窗。
+- **窗口与轮次**：`x-codex-window-id` 表示上下文窗口，格式为「线程 ID:本地序号」，不是桌面窗口或设备号。序号从 0 开始。按顺序比较前后都有的 `window_id` / `x-codex-window-id`、`context_window_id`、非负 32 位整数 `window_number`。只把提示用于比较，不照搬客户端编号。第一次见到一种提示本身不换窗。确认提示改变或采用刚返回的摘要时，本地序号只增加一次，并生成新的 `context_window_id`。同线程连续请求的明确轮次提示相同时沿用轮次；未提供时通常开启新轮次，已验证的 WebSocket 纯工具回调除外。握手的轮次不会传给后续各帧。参见官方[会话实现](https://github.com/openai/codex/blob/rust-v0.180.0-alpha.5.1/codex-rs/core/src/session/mod.rs)和[请求元数据](https://github.com/openai/codex/blob/rust-v0.180.0-alpha.5.1/codex-rs/core/src/responses_metadata.rs)。
 - **隔离与清理**：线程映射按账户、Key、认证绑定与凭据、代理、UA 和安装标识隔离。只在内存中保留最多 1024 条，空闲 30 分钟过期；账户停止或中转站重启后重新建立。映射不授予权限、不恢复聊天记录，也不会替客户端管理上下文。
 
 ### 兼容性回归
 
-在项目根目录运行 `node experiments/official-transport/run.mjs test`。默认使用合成输入和本地模拟上游，检查工具目录合并、指定或禁用工具、隐私字段、流式事件和续聊。可选环境变量 `BRIDGE_TEST_DESKTOP_FIXTURES` 指向由隔离的桌面内置后端生成的合成 `http.json`、`ws.json` 目录，覆盖同一回环测试的输入。当前样本约定为 `test-input-24688`，3 个命名空间、11 个工具，测试中只替换模型名及流式选项。不要使用真实会话或登录数据。官方工具目录变化时先检查新目录，再调整 `src/tests_desktop.rs` 的断言。
+在项目根目录运行 `node experiments/official-transport/run.mjs test`。默认使用合成输入和本地模拟上游，检查工具目录合并、指定或禁用工具、隐私字段、流式事件、续聊、多媒体内容顺序、视频回调、独立生图编辑、远程压缩、中断确认、生成中追加、用量合并、断线不重放及云端媒体的资源隔离。可选环境变量 `BRIDGE_TEST_DESKTOP_FIXTURES` 指向由隔离的桌面内置后端生成的合成 `http.json`、`ws.json` 目录，覆盖同一回环测试的输入。当前样本约定为 `test-input-24688`，3 个命名空间、11 个工具，测试中只替换模型名及流式选项。不要使用真实会话或登录数据。官方工具目录变化时先检查新目录，再调整 `src/tests_desktop.rs` 的断言。
 
 ## 本机 TLS 对比
 
@@ -113,14 +164,15 @@ node experiments/official-transport/compare-tls.mjs
 
 ## 维护
 
-`run.mjs` 验证固定版本的 [OpenAI Codex 源码](https://github.com/openai/codex/tree/rust-v0.180.0-alpha.5.1/codex-rs) 压缩包 SHA-256，将当前中转站源码复制到 `target/official-transport/project/`，只在副本里接入官方网络库和两个锁定的 WebSocket Git 依赖。构建经项目的内存检查入口，使用本目录的独立锁文件。不要并行运行多个实验构建命令，也不要手改生成副本。
+`run.mjs` 验证固定版本的 [OpenAI Codex 源码](https://github.com/openai/codex/tree/rust-v0.180.0-alpha.5.1/codex-rs) 压缩包 SHA-256，将当前中转站源码复制到 `target/official-transport/project/`，只在副本里接入官方网络与媒体库、两个锁定的 WebSocket Git 依赖及文档解析库。构建经项目的内存检查入口，使用本目录的独立锁文件。不要并行运行多个实验构建命令，也不要手改生成副本。
 
-- `hook.patch` 接入启动、账户停止、下游连接归属、账户代理和请求分发。`connector.patch` 仅在解包副本中公开官方 WebSocket 配置和显式代理路由入口。补丁失配会停止构建。
-- `src/mod.rs` 负责路由、凭据校验和事件处理，`src/identity.rs` 负责账户安装标识和线程映射，`src/protocol.rs` 负责请求编码，`src/wire.rs` 负责出站字段和历史投影，`src/websocket.rs` 负责握手和收发，`src/pool.rs` 负责复用与清理。调整准入时同步检查主项目 `profiles/oauth.rs` 中的 `read_route_with_config` 及其认证标识格式。
-- `src/tests.rs` 使用临时账户、合成凭据与回环模拟上游，无需真实模型请求。默认 `test` 只运行实验测试。可用以下命令回归未启用实验的入口。
+- `hook.patch` 接入启动、账户停止、下游连接归属、账户代理和请求分发。`features.patch` 在它之后接入独立端点、模型目录、令牌巡检、追加与中断通道、连接内历史顺序。`accounts.patch` 最后接入账户管理、按账户严格分发和旧进程清理。`login.rs` 负责交互授权，`src/account.rs` 和 `src/account/` 负责凭据、目录、额度、订阅与管理台测试。`connector.patch` 仅在解包副本中公开官方 WebSocket 配置和显式代理路由入口。`media.patch` 仅在构建副本公开官方图片尺寸、原图保留、音频采样和 MIME 规范化函数。补丁失配会停止构建。
+- `src/mod.rs` 负责路由、凭据校验和事件处理，`src/identity.rs` 负责账户安装标识和线程映射，`src/protocol.rs` 负责请求编码，`src/wire.rs` 负责出站字段和历史投影，`src/websocket.rs` 负责握手和连接复用检查，`src/steer.rs` 负责活动轮次、追加队列、上下游事件及用量合并，`src/pool.rs` 负责复用与清理。调整准入时同步检查主项目 `profiles/oauth.rs` 中的 `read_route_with_config` 及其认证标识格式。
+- `documents.rs` 及其子命令和解析依赖仅加入构建副本。运行 `node experiments/official-transport/run.mjs build --bin codex-relay` 后，可用 `python3 experiments/official-transport/test_documents.py target/official-transport/build/debug/codex-relay` 检查解析子进程。合成文件需要 `reportlab`、`python-docx`、`openpyxl`，部署时不需要 Python。
+- `src/tests.rs`、`src/tests_accounts.rs`、`src/tests_steer.rs` 和 `src/tests_features.rs` 使用临时账户、合成凭据与回环模拟上游，无需真实模型请求。默认 `test` 运行实验模块、文档、附件和媒体校验测试。可用以下命令回归未启用实验的入口。
 
 ```sh
 node experiments/official-transport/run.mjs test --test client_api --test responses_api --test responses_tools --test responses_websocket
 ```
 
-升级官方源码时在 `upstream.json` 中更新版本和经核实的源码包 SHA-256，更新本页链接并核对两个补丁。构建时按版本缓存源码，拒绝校验不符的文件。运行 `node experiments/official-transport/run.mjs refresh-lock` 刷新独立依赖锁，在副本中检查通过后再写回。主项目仅更新自身版本号不需重锁。检查差异并执行实验测试和定向回归，重新打包、验证后再分发。便携版使用者不需要自己执行这些步骤。
+升级官方源码时在 `upstream.json` 中更新版本和经核实的源码包 SHA-256，更新本页链接并核对四个补丁、模型目录的图片能力字段、官方媒体预算和内嵌附件接口。构建时按版本缓存源码，拒绝校验不符的文件。运行 `node experiments/official-transport/run.mjs refresh-lock` 刷新独立依赖锁，在副本中检查通过后再写回。主项目仅更新自身版本号不需重锁。检查差异并执行实验测试和定向回归，重新打包、验证后再分发。便携版使用者不需要自己执行这些步骤。

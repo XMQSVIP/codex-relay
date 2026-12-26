@@ -6,6 +6,7 @@ import type { AccessConfig, SettingsOverview } from './api';
 import { AccessSettingsPage } from './AccessSettings';
 import { ConnectionSettings } from './ConnectionSettings';
 import { TransportSettings } from './TransportSettings';
+import { ServiceLogs } from './ServiceLogs';
 import { RequestDebug } from './RequestDebug';
 import { Diagnostics, DiagnosticHistory } from './Diagnostics';
 import { DesktopDebug } from './DesktopDebug';
@@ -117,6 +118,7 @@ export function SystemSettings({
                 start={() => void save('/desktop/start', {}, '正在启动桌面调试连接。')}
                 stop={() => void save('/desktop/stop', {}, '桌面调试连接已停止。')}
               />
+              <ServiceLogs token={token} />
               <DiagnosticHistory jobs={data.jobs} />
             </aside>
           </div>

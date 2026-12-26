@@ -4,7 +4,9 @@
 
 Codex 桌面与普通 API 客户端共用这个 Base URL 和密钥。SDK/curl 调用方无需安装 Codex；使用原生账户时中转站服务器需要官方原版 app-server，API Key 账户则直接连接所配置的上游。[桌面配置、协议映射、压缩和验证边界](RESPONSES-COMPATIBILITY.md)；[JavaScript 示例](../examples/responses_client.mjs)。
 
-请求有两条执行路径：**原生账户适配**（ChatGPT/OAuth 等账户，通过 app-server）和 **API Key 直连**（中转站直接请求账户配置的上游）。API Key 账户在原生参数校验前分流，不经过原生工具转换和可选参数过滤；两条路径仍执行鉴权、路由绑定、并发和大小限制。调用方密钥是中转站的接入凭据，不等于上游 API Key 账户；使用调用方密钥发请求并不能决定走哪条路径。
+请求有两条执行路径：**原生账户适配**（ChatGPT/OAuth 等账户，默认通过 app-server）和 **API Key 直连**（中转站直接请求账户配置的上游）。API Key 账户在原生参数校验前分流，不经过原生工具转换和可选参数过滤；两条路径仍执行鉴权、路由绑定、并发和大小限制。调用方密钥是中转站的接入凭据，不等于上游 API Key 账户；使用调用方密钥发请求并不能决定走哪条路径。
+
+已选中的独立 OAuth 账户和 [SIWC 账户](../experiments/official-transport/README.md#siwc-套餐账户)可使用 [B 方案](../experiments/official-transport/README.md#生效范围)。B [独立管理登录、续期与模型目录](../experiments/official-transport/README.md#独立账户管理)，不依赖 app-server。B 不支持的请求直接报错，不会改走 A，也不提供 `/v1/native`。下文的原生线程与工具执行细节描述 A 方案。下文 B 的扩展能力仅针对传统 Codex OAuth；SIWC 使用公共 API 的 HTTP/SSE。B 直接发送普通 Responses、托管搜索和生图声明，支持独立搜索与远程压缩，不启动完整 agent。主动中断需要上游 WebSocket 支持并确认。B 支持在下游 WebSocket [生成中追加输入](../experiments/official-transport/README.md#生成中追加输入)，可以在上游使用 SSE 时排队续发。原视频上传、Sound 和 Live 必须[显式调用独立接口](../experiments/official-transport/MEDIA.md)。
 
 ```python
 from openai import OpenAI
@@ -68,7 +70,7 @@ API Key 直连将上游 SSE 转给 WebSocket 客户端时，收到完成、未�
 
 支持 `model`、文本 `input`、`instructions`、`stream`、`store`、`previous_response_id`、`metadata`、函数及客户端操作 `tools`、`tool_choice=auto/none/required` 和指定工具、`reasoning.effort/summary`、`text.format=text/json_object/json_schema`、`text.verbosity`、`service_tier`。顶层 `instructions` 映射到 `developerInstructions`，`baseInstructions` 设为空。调用方固定提示在模型输入的初始 `developer` 上下文出现一次，历史 `system` 消息转为 `developer` 并保留其历史位置。原生仍会按策略加入权限、环境和工具上下文，详见兼容说明。
 
-`/v1/responses`（HTTP、SSE、WebSocket）在 `reasoning.effort` 省略或为 `null` 时，先读取可用历史中最后一条 `configuration_update` 的强度。若仍未指定，或指定值为 `none`，原生账户和 API Key 直连均使用 `low`。`reasoning.context: "all_turns"` 仍优先采用历史更新。其他强度、`reasoning.summary` 和 `tool_choice` 不受影响。此规则不适用于 `/v1/responses/compact`。
+`/v1/responses`（HTTP、SSE、WebSocket）在 `reasoning.effort` 省略或为 `null` 时，先读取可用历史中最后一条 `configuration_update` 的强度。若仍未指定，或指定值为 `none`，原生账户和 API Key 直连均使用 `low`。`reasoning.context: "all_turns"` 仍优先采用历史更新。其他强度、`reasoning.summary` 和 `tool_choice` 不受影响。原生账户的 `/v1/responses/compact` 也使用上述默认强度。例外是 A 方案显式压缩既未指定强度也没有可用的历史更新、且唯一匹配原生线程时，出站请求沿用该线程上一轮的标准推理强度。显式 `none` 仍对应 `low`。API Key 直连的压缩端点不变。
 
 SDK 调用 `responses.create(...)` 时可省略 `stream`，默认读取完整 JSON；需要流式响应时显式传 `stream=True`，或使用 `responses.stream(...)`。流式开关不改变 `reasoning.effort`；`high` 仍原样传给原生后端。请求记录中的“响应类型”保存实际采用的流式/非流式设置，原生 WebSocket 会话记为流式；没有该字段时显示“未知”。
 
@@ -182,7 +184,7 @@ Responses HTTP 和 WebSocket 共用 custom 适配：裸工具及 namespace 内�
 
 `scripts/test_account_concurrency.py` 使用已安装 app-server、隔离账户与本地模拟上游，覆盖同 PID 的并发对话、跨 Key 历史隔离、多线程续聊、单请求取消、并发工具回调、轮换时保留在途请求及账户停止。`--thread-reclamation-only` 使用低容量配置验证同一对话较早历史状态的空闲线程优先回收、热点线程保留、连续创建超过 32 个线程时仍复用进程、增量预算和 256 个待清理目录轮换，并扫描隔离数据目录确认正文不落盘。关闭优化时单独验证原累计限制。以上验证不消耗真实模型额度。
 
-HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重复执行程序哈希、发布者签名和应用归档的完整安装校验。服务启动、账户接入及后台校验的触发条件见 [Codex 安装与更新](../README.md#codex-安装与更新)。切换版本后，已启用原生账户的旧能力记录会标为过期，预热时按新后端重新读取模型、推理等级、服务等级和工具能力。此过程不发起模型推理。
+HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重复执行程序哈希、发布者签名和应用归档的完整安装校验。服务启动、账户接入及后台校验的触发条件见 [Codex 安装与更新](CODEX-INSTALLATION.md)。切换版本后，已启用原生账户的旧能力记录会标为过期，预热时按新后端重新读取模型、推理等级、服务等级和工具能力。此过程不发起模型推理。
 
 托管安装手动切换会中断在途原生请求和待答工具回调。自动升级只等待原生账户空闲，API Key 直连流量不影响切换。两种方式都在旧版账户进程全部退出后才启用所选版本，已发出的请求不会自动重放。
 
@@ -192,7 +194,7 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 
 原生目录下载包含完整响应体的 5 秒超时；下载失败后可能每轮重复等待。使用目录快照的成功请求结束后，若目录已满 1 小时，桥异步启动短时原生进程刷新目录，每账户最多一个、全局最多两个。首次失败后至少等待 5 分钟，连续第二次失败等待 15 分钟，第三次及以后等待 30 分钟；退避从本次尝试结束时开始计时，成功后清零失败次数。到达时间门槛后仍由后续成功请求触发，不会在空闲时定时下载。退避状态保存在服务内存中，停止账户或重启服务后重置。刷新使用临时原生账户目录，只把已经验证的当前 Access Token 注入进程内存，不复制 RT、不发送模型推理。只有原生实际保存了新的有效目录（下载结果仍要求时间戳在最近 4 分钟内）、账户绑定与配置仍一致时才原子替换缓存，并保留原生的真实时间戳、身份标签与 ETag；RPC 返回成功本身不视为刷新成功。外层等待上限仍为 20 秒，原生单次下载的 5 秒超时不变。刷新失败保留原目录，最多使用 24 小时；持续超时超过上限后仍可能恢复原生同步等待。更换凭据、重新绑定和退出登录会清除旧目录；停止账户、删除账户及服务关闭会取消并回收刷新进程。
 
-服务日志中的 `request_preflight` 按 requestId 记录收到请求到提交 `turn/start` 或工具结果前的各段准备耗时，`measurementEnd` 区分这两个终点，并记录 `nativeProcessId`、`reusedNativeProcess`、`reusedNativeThread`；`native_turn_start_ack` 仅记录新 turn 的原生确认时间。它们不以首个回答 token 为终点，也不能当作上游服务实际收到请求的时间；模拟上游的收包计时见 `native_config` 集成测试的 `synthetic_upstream_received` 输出。`wire_capture` 集成测试另验证连续轮次复用同一原生 WebSocket 连接，且每条消息只到达模型一次。
+在“系统设置 → 环境与诊断 → 服务日志”开启 DEBUG 后，`request_preflight` 按 requestId 记录收到请求到提交 `turn/start` 或工具结果前的各段准备耗时，`measurementEnd` 区分这两个终点，并记录 `nativeProcessId`、`reusedNativeProcess`、`reusedNativeThread`；`native_turn_start_ack` 仅记录新 turn 的原生确认时间。它们不以首个回答 token 为终点，也不能当作上游服务实际收到请求的时间；模拟上游的收包计时见 `native_config` 集成测试的 `synthetic_upstream_received` 输出。`wire_capture` 集成测试另验证连续轮次复用同一原生 WebSocket 连接，且每条消息只到达模型一次。
 
 排查首响时，先用请求记录中的“首响”减去“模型首响”估算提交前开销，再按请求 ID 查看 `request_preflight`。检查排队时间、`reusedNativeThread` 和 `history_injection` 中的 `items`、`batches`、`rpcMs`。进程复用并不代表会话线程也复用。模型首响包含提交后等待原生确认、网络传输和上游生成首个有效输出的时间，不能仅凭这个值判断模型计算时长。
 
@@ -240,7 +242,7 @@ HTTP 和原生 WebSocket 推理使用已准备的安装信息，请求前不重�
 | `temperature`、`top_p`、`top_logprobs` | 忽略，不控制原生采样 |
 | `prompt`、`conversation` | 原生适配路径忽略，不加载模板或 Conversations |
 | `context_management` | 原生适配路径忽略；API Key 直连路径保留并交给上游处理，见下文 |
-| `prompt_cache_key` | 普通原生生成将它用于本地账户亲和及辅助区分分支。[显式压缩](RESPONSES-COMPATIBILITY.md#压缩与终态)只在提示与逻辑身份一致时发送隔离的提示，精确匹配唯一空闲线程时沿用原生缓存键。关闭优化时忽略 |
+| `prompt_cache_key` | 普通原生生成将它用于本地账户亲和及辅助区分分支。[显式压缩](RESPONSES-COMPATIBILITY.md#压缩与终态)默认要求缓存提示与逻辑身份一致。精确匹配唯一空闲线程时沿用其原生缓存键、会话和窗口标识。共享父会话缓存键的子线程还需核对独立的线程和分支身份。关闭优化时忽略 |
 | `prompt_cache_retention` | 忽略，不能控制原生或上游保留策略；不代表关闭缓存 |
 | `prompt_cache_options`、`prompt_cache_breakpoint` | 原生 app-server 线路在发出 turn 前返回 HTTP 400／`INVALID_INPUT`（WebSocket 返回同码错误事件）。API Key 直连将字段交给上游，是否支持由上游决定 |
 | `safety_identifier`、`user` | 忽略，不更改原生安全标识 |
@@ -347,7 +349,9 @@ SQLite 中的续聊绑定只保存条目指纹及 Key/分组/账户/提供方/�
 
 数据库不创建正文历史表。显式删除账户或密钥时清理当前绑定与连接缓存；程序不自动重建数据库。
 
-连接缓存最多 128 条 / 128 MiB，单条响应与历史合计最多 96 MiB，TTL 1 小时；优先淘汰旧记录并保护各流最新续接点。新响应超限或没有足够可淘汰记录时跳过缓存，保留已经完成的回复；无法按该响应 ID 续接时，客户端应完整回放历史。撤销 Key 或删除账户会同步失效相关连接缓存及绑定。
+同一 WebSocket 连接内，使用 `previous_response_id` 续聊时，同一 Key、模型和路由绑定下的响应共享未变化的历史前缀。从旧响应分叉不会改写已有记录。缓存额度仍按每条记录的完整历史、响应和默认参数的 JSON 大小计算，不代表实际内存占用。
+
+连接缓存最多 128 条 / 128 MiB，单条最多 96 MiB，TTL 1 小时；优先淘汰旧记录并保护各流最新续接点。新响应超限或没有足够可淘汰记录时跳过缓存，保留已经完成的回复；无法按该响应 ID 续接时，客户端应完整回放历史。撤销 Key 或删除账户会同步失效相关连接缓存及绑定。
 
 [请求体大小上限](CLIENT-ACCESS.md#请求体大小上限)默认为 128 MiB，支持自定义或按内存自动调整。该设置只检查客户端输入，不额外限制合并历史或累计输出。历史条目、输出条目和工具定义也不设额外数量上限。HTTP JSON 请求支持 `application/json` 和 `application/*+json`，媒体类型不区分大小写。支持 identity/gzip/zstd，不接受重复、叠加或无效的 Content-Encoding。大请求和压缩请求边读取边解析。中转站通过本机标准输入输出与原生 Responses 进程通信，按行收发 JSON，不设额外帧大小上限。历史通常按 8 MiB 分批注入，超过批次大小的单条文本、图文或工具结果会独立发送，保留消息边界和图文顺序。工具配置和历史可分块写入同一行。模型上下文窗口、原生自动压缩、上游限制及可用内存仍影响实际容量。单请求最长 30 分钟，断开、撤权和停止实例会回收拥有的进程树及临时数据。
 
@@ -368,11 +372,19 @@ SQLite 中的续聊绑定只保存条目指纹及 Key/分组/账户/提供方/�
 
 能力策略使用 disabledFeatures，明确列出关闭的图片、音频、搜索或生图能力；features 只表示响应中的有效能力列表。普通 Responses API 请求无需这些管理参数。刷新目录、重启和诊断不会重新开启关闭项。Key 的模型授权、分组隔离、账户启停、额度、并发及历史绑定继续生效。
 
-图片使用 user 消息中的 `{"type":"input_image","image_url":"data:image/png;base64,..."}`。支持 PNG、JPEG、WebP。中转站不另设单图字节数、图片总字节数或张数上限。仍校验 Base64、文件格式和完整解码，保留解码器的内存保护。不接收服务器文件路径或远程 URL。在途 `response.steer` 支持 user 文本、图片和音频。追加媒体时复核当前 Key、分组、账户开关和目标模型输入模态。只有原生确认的内容才追加到会话历史。
+### 图片和音频处理
 
-开启原生缓存优化后，WebSocket 客户端可以在首个模型输出前向活动响应发送一次 `response.steer`，追加一条只有一个非空文本段的 user 消息。中转站核对原生轮次、追加标识和实际写入的文本，确认本轮正常完成、没有工具调用及压缩检查点后，按“原始输入、追加消息、助手输出”的顺序匹配下一轮历史。使用同连接的 `previous_response_id` 时只发送新输入，手动回传完整历史时须保留追加消息。多次追加、追加媒体、已经输出或无法确认追加顺序时，下一轮按完整历史重建。
+图片使用 user 消息中的 `{"type":"input_image","image_url":"data:image/png;base64,..."}`。支持 PNG、JPEG、WebP。中转站不另设单图字节数、图片总字节数或张数上限。仍校验 Base64、文件格式和完整解码，保留解码器的内存保护。不接收服务器文件路径或远程 URL。在途 `response.steer` 支持 user 文本、图片和音频。追加媒体时复核当前 Key、分组、账户开关和目标模型输入模态。A 以原生确认结果为准。B 在续发后按时间顺序保存已完成的输出和追加输入。
 
-断开 SSE 或发送 `response.interrupt` 会触发取消。桌面端若先取消再提交新请求，中转站不会把它推断为 `response.steer`，也不会延迟取消或重放模型请求。仅切换为 WebSocket 不能改变这种客户端行为。
+A 通过官方 app-server 处理图片与音频。最后一条新 user 消息含内嵌图片或录音时，只要整条消息能用原生文本、图片和音频字段完整表示，中转就按原顺序把它交给 `turn/start.input`，保留调用方指定的图片 `detail`。官方后端决定图片缩放、最终精度和音频处理，使用 Responses Lite 时会移除 `detail`。中转不额外缩放图片或转码音频。
+
+历史消息、带标识或注解的消息和已展开的视频帧继续通过 `thread/inject_items` 交给官方后端。单条消息的 JSON 超过 8 MiB 减 64 KiB，或其中的文本合计超过 1,048,576 个字符时，也走这条路径。两种路径只选一种，不会把同一条消息重复提交。正在等待的原生工具回调仍通过回调接口回复。
+
+A 开启原生缓存优化后，WebSocket 客户端可以在首个模型输出前向活动响应发送一次 `response.steer`，追加一条只有一个非空文本段的 user 消息。中转站核对原生轮次、追加标识和实际写入的文本，确认本轮正常完成、没有工具调用及压缩检查点后，按“原始输入、追加消息、助手输出”的顺序匹配下一轮历史。使用同连接的 `previous_response_id` 时只发送新输入，手动回传完整历史时须保留追加消息。多次追加、追加媒体、已经输出或无法确认追加顺序时，下一轮按完整历史重建。
+
+下游断开 SSE 或 WebSocket 会立即触发取消。A 方案开启原生缓存优化时，清理期间会继续核对原生事件。如果确认该文字轮次已正常完成，或同时收到中断回执和对应的中断终态，可将线程留在原有预算内等待匹配。断流不会产生显式 `response.interrupt` 的成功回执，也不会触发模型请求重放。
+
+重连时请携带完整历史和新增用户消息。若原生在断线时已写入一条完整回答，而客户端只收到片段或缺少该回答的 ID，中转站会按客户端历史重建。未完成的流式片段不计入可复用历史。仅切换为 WebSocket 不保证客户端发送中断请求，参见[客户端配置](CLIENT-ACCESS.md)和[复用边界](NATIVE-CACHE-CAPABILITIES.md#能力对照)。
 
 namespace 工具格式为 `{"type":"namespace","name":"client","description":"...","tools":[{"type":"function","name":"echo","parameters":{"type":"object"},"strict":false}]}`。返回的 function_call 保留 namespace、name 和 call_id，调用方执行真实函数后回传 function_call_output。
 
@@ -380,7 +392,9 @@ namespace 工具格式为 `{"type":"namespace","name":"client","description":"..
 
 ### 临时媒体文件
 
-需要多次引用同一张图片或录音时，使用同一客户端 Key 上传和请求。文件只保存在当前中转进程的内存中，按 Key 和上传时的分组隔离。中转在选路前将引用展开为内嵌内容，按展开后的大小检查请求上限，并按原有账户权限调度。共享原生账户不会接收外部文件 ID。
+需要多次引用同一张图片、录音或文档时，使用同一客户端 Key 上传和请求。文件只保存在当前中转进程的内存中，按 Key 和上传时的分组隔离。中转在选路前将引用展开为内嵌内容，按展开后的大小检查请求上限，并按原有账户权限调度。共享原生账户不会接收外部文件 ID。
+
+重复引用不会减少图片张数或音频时长的计入次数。上传图片和录音时，中转直接校验文件字节，只做一次 Base64 编码。A 和 B 可复用相同内容的校验结果，B 也可复用同一请求中相同缩放策略的图片及视频帧。B 在匹配的 WebSocket 续聊中只为新增部分准备媒体。中转不会根据客户端 UA 跳过内容检查。
 
 ```sh
 curl "${BRIDGE_BASE_URL:-http://127.0.0.1:4317/v1}/files" -H "Authorization: Bearer $BRIDGE_API_KEY" \
@@ -388,8 +402,39 @@ curl "${BRIDGE_BASE_URL:-http://127.0.0.1:4317/v1}/files" -H "Authorization: Bea
 ```
 
 - 将响应的 `id` 填入 user 消息、工具结果或在途追加消息，例如 `{"type":"input_audio","file_id":"file-relay-..."}` 或 `{"type":"input_image","file_id":"file-relay-..."}`。同一项只能使用一个来源。
+- 文本可上传为 `text/plain`、`text/markdown`、`application/json` 等，使用 `purpose=user_data`。将 `{"type":"input_file","file_id":"file-relay-..."}` 放在 Responses 的 user 消息或客户端函数、custom 工具的结果数组中。单文件最多 16 MiB，展开后仍受请求体及模型上下文限制。原生 RPC 的 `fileId` 仅支持图片和音频。
+- 对 user 消息中的中转文档，按引用顺序将文本放在该消息开头，逐行引用，区分文件内容和用户要求。不自动发送上传文件名、路径或本地 ID。其余部分的相对顺序不变。工具结果中的文档原位转换为 `input_text`，不加用户请求标题。此处理发生在选路前，使用本地 ID 的直连请求也会生效。客户端已经组装好的普通文本、图片和工具历史无需再次上传。
 - `GET /v1/files/{id}` 查询元数据，`DELETE /v1/files/{id}` 删除附件。文件在一小时后过期，进程退出也会清空。删除只影响后续引用，已经提交的会话内容不受影响。
 - `purpose` 支持 `user_data` 和 `vision`。图片限 PNG、JPEG、WebP，单张 4 MiB，音频单文件 16 MiB。编码后每个 Key 最多 64 份、48 MiB，进程总计最多 512 份、128 MiB。无权访问、已过期和已删除的 ID 都返回 404。
+
+### PDF、Word 和 Excel
+
+标准便携版、`pnpm build:release` 和 `pnpm start` 构建支持直接上传 PDF、DOCX、XLSX。转换发生在选择账户前，A 和 B 共用，关闭 B 的传输开关不影响文档上传。普通 Cargo 构建和 `pnpm start:debug` 请使用下方客户端示例。
+
+```sh
+curl "${BRIDGE_BASE_URL:-http://127.0.0.1:4317/v1}/files" -H "Authorization: Bearer $BRIDGE_API_KEY" \
+  -F purpose=user_data -F 'file=@report.pdf;type=application/pdf'
+```
+
+将返回的 `id` 放入 `{"type":"input_file","file_id":"file-relay-..."}`。中转站单独启动受限的解析子进程，提取结果按 `input_text` 发送。原文件不上传到模型提供方。单文件最多 16 MiB、提取文本最多 2 MiB，解析限时 12 秒。加密、无法提取文字或超限时返回错误。
+
+- PDF 只提取文本层，不做 OCR，不保留图片与版式。混合页中的扫描内容可能缺失。
+- DOCX 提取主体段落和表格文本，不含批注、页眉和页脚。XLSX 提取可见工作表的单元格坐标、值及公式文本，不计算公式。可见工作表中隐藏的行列也可能被读取，请先检查敏感内容。
+- Office 压缩包最多 1024 项，单项展开最多 16 MiB、合计最多 32 MiB。XLSX 最多读取 20 万个单元格。旧格式 DOC、XLS 请先另存为新格式。
+
+需要发送扫描件或保留 PDF 页面的视觉内容时，可用[本地文件示例](../examples/media_client.py)在客户端转换。先设置 `BRIDGE_API_KEY`，需要时设置 `BRIDGE_BASE_URL` 和 `BRIDGE_MODEL`。
+
+```sh
+python3 -m pip install pypdfium2 Pillow 'python-docx>=1.1' openpyxl
+python3 examples/media_client.py slides.pdf "按页总结要点"
+python3 examples/media_client.py scan.pdf "只核对所选页的表格" --pages 2,4-6
+python3 examples/media_client.py report.docx "提取表格数据"
+python3 examples/media_client.py prices.xlsx "按工作表汇总"
+```
+
+PDF 每页渲染为一张带页码说明的图片，需要模型支持视觉输入。`--pages` 从 1 开始，指定后只渲染并发送所选页，保留原页码。不指定时发送全部页面。每次最多 32 页、合计 16 MiB，超过限制或页码无效时停止。该选项属于客户端示例，不会让 `/v1/files` 自动执行 OCR。
+
+DOCX 提取正文段落和表格，XLSX 读取可见工作表的单元格，包括公式文本，不执行公式。示例不会还原 Office 版式或嵌入图表，引用后的文本限制为 2 MiB。请先确认内容适合发送。中转站不读取客户端路径。运行 `python3 scripts/test_media_client.py` 可离线检查转换，PDF 测试另外需要 `reportlab`。
 
 ### 音频与视频工具输入
 
@@ -410,8 +455,10 @@ curl "${BRIDGE_BASE_URL:-http://127.0.0.1:4317/v1}/files" -H "Authorization: Bea
 }
 ```
 
-- 原生账户接收内嵌 WAV、MP3、M4A、Ogg、WebM、FLAC、AAC 音频。中转校验 Base64 和容器文件头，音频解码由上游完成。正文包含媒体编码开销，受[请求体大小上限](CLIENT-ACCESS.md#请求体大小上限)约束。
-- 中转在提交原生轮次或工具结果前检查当前进程的 `model/list`，包括续聊历史中的音频。目标模型未声明 `audio` 时返回 `INVALID_INPUT`，防止原生程序以省略提示替代录音。
+- A 和 B 支持 WAV、MP3、M4A、Ogg、WebM。Ogg 封装的 `audio/opus` 按 `audio/ogg` 发送。FLAC 和裸 AAC 在 Codex 请求提交前报错，请先转码。临时上传时通过文件头检查不表示目标模型支持该格式。API Key 直连仍取决于目标上游。正文包含媒体编码开销，受[请求体大小上限](CLIENT-ACCESS.md#请求体大小上限)约束。
+- 内嵌录音会检查容器文件头、完整的 Base64 字符集与末尾填充。中转在这一步只解码开头和末尾，无需解码整段录音。
+- A 在提交原生轮次或工具结果前检查当前进程的 `model/list`，包括续聊历史中的音频。目标模型未声明 `audio` 时返回 `INVALID_INPUT`，防止原生程序以省略提示替代录音。
+- B 使用官方媒体库，单段录音限 20 分钟，无法探测时按 20 分钟计。按 24 kHz 单声道 PCM16 计算，历史音频合计不超过 64 MiB。超限时请分段或精简历史。B 要求同一账户、路由和模型最近一小时的有效能力目录包含 `audio`。目录缺失、过期或不支持时，B 在发送前返回 `CAPABILITY_UNAVAILABLE`，不切换到 A。
 - 视频工具由客户端执行，按时间顺序回传 `input_text`、`input_image` 和 `input_audio`。中转保留 `function_call_output` 和 `custom_tool_call_output` 中的顺序及媒体数据。续接原生回调时分别转换为 `inputText`、`inputImage` 和 `inputAudio`。
 - 原生入口不读取服务器文件路径、不下载远程媒体，也不直接解码整个视频。上游扩展 `input_video`、远程音频 URL 和第三方提供方的 `file_id` 仅可由已授权且支持对应格式的 API Key 直连上游处理。直连原始视频需同时允许图片和音频输入。
 
@@ -425,9 +472,9 @@ python3 examples/media_client.py demo.mp4 "按时间说明演示画面和讲解�
 
 #### 客户端按需读取视频
 
-原生账户支持 [Responses 视频理解协议](https://developers.openai.com/api/docs/guides/tools-video-understanding) 的客户端执行模式。视频保存在客户端，普通生成仍由官方 Codex app-server 连接模型。客户端若已用普通函数工具返回视频片段，可继续使用原来的工具和回调。管理台“测试对话”的抽帧数量和时长限制仅适用于该测试窗口。
+原生账户支持 [Responses 视频理解协议](https://developers.openai.com/api/docs/guides/tools-video-understanding) 的客户端执行模式。视频保存在客户端。A 使用 app-server，B 通过客户端函数和工具结果传递视频请求与片段。客户端若已用普通函数工具返回视频片段，可继续使用原来的工具和回调。管理台“测试对话”的抽帧数量和时长限制仅适用于该测试窗口。
 
-客户端在 `tools` 中声明一次 `video_read`，在用户消息中给每份视频分配 1 至 64 个 UTF-8 字节的 `video_id`。只允许读取对话中已引用的 ID。中转将引用和动态函数交给原生程序，并把模型发出的函数调用转换为下面两种 Responses 条目。
+客户端在 `tools` 中声明一次 `video_read`，在用户消息中给每份视频分配 1 至 64 个 UTF-8 字节的 `video_id`。只允许读取对话中已引用的 ID。中转将引用和动态函数交给模型，并把模型发出的函数调用转换为下面两种 Responses 条目。
 
 ```json
 {
@@ -448,7 +495,7 @@ python3 examples/media_client.py demo.mp4 "按时间说明演示画面和讲解�
 
 每项结果沿用原始 `call_id`，多项结果按调用顺序一起回传。保留相同模型和工具。HTTP 续聊回传完整输入和输出，保留调用 ID、时间、裁剪信息及已有的 `compression`。同一 WebSocket 可用 `previous_response_id` 追加结果。中转按实际收到的媒体检查账户权限，含音轨时校验映射后目标模型的音频能力。原生回调与历史重建都使用时间标记、图片和音频，原生程序没有公开帧间压缩控制。
 
-原生账户无法读取 OpenAI Files API 托管的视频。`execution: "server"` 和托管视频 `file_id` 在原生路径返回 `INVALID_INPUT`，不会因视频协议自动切换直连账户或重发请求。中转站的 `/v1/files` 仍只接收图片与音频。
+原生账户无法读取 OpenAI Files API 托管的视频。`execution: "server"` 和托管视频 `file_id` 在原生路径返回 `INVALID_INPUT`，不会因视频协议自动切换直连账户或重发请求。中转站的 `/v1/files` 不接收原始视频。
 
 ### 桌面独立搜索
 

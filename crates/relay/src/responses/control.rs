@@ -105,6 +105,27 @@ impl Control {
     pub fn interrupt_requested(&self) -> bool {
         self.interrupt_requested.load(Ordering::SeqCst)
     }
+    // Only after finish() and the matching interrupted terminal. The RPC
+    // reply can trail that notification. Never wait on ordinary completions.
+    pub(super) async fn confirmed_unsteered_interrupt(&self) -> bool {
+        if !self.interrupt_accepted.load(Ordering::SeqCst) {
+            let Ok(_operation) =
+                tokio::time::timeout(std::time::Duration::from_millis(250), self.operation.lock())
+                    .await
+            else {
+                return false;
+            };
+            if !self.interrupt_accepted.load(Ordering::SeqCst) {
+                return false;
+            }
+        }
+        // Accepted interrupts bar subsequent steering, even after the lock drops.
+        self.history
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|h| !h.attempted)
+    }
     pub async fn interrupt(&self) -> Result<()> {
         let _operation = self.operation.lock().await;
         if self.interrupt_accepted.load(Ordering::SeqCst) {
@@ -245,6 +266,48 @@ mod tests {
     use super::*;
     use crate::operations::{ApiKeyGroup, DEFAULT_GROUP};
     use tokio::io::{AsyncBufReadExt, BufReader};
+
+    #[tokio::test]
+    async fn terminal_before_interrupt_reply_needs_ack_and_no_steer_attempt() {
+        use tokio::io::AsyncWriteExt;
+        for (accepted, attempted) in [(true, false), (false, false), (true, true)] {
+            let (client, peer) = tokio::io::duplex(1024);
+            let (reader, writer) = tokio::io::split(client);
+            let rpc = Rpc::from_io(reader, writer);
+            let control = Control::default();
+            control.activate(&rpc, "thread", "turn");
+            control.history.lock().unwrap().as_mut().unwrap().attempted = attempted;
+            let terminal = async {
+                let (reader, mut writer) = tokio::io::split(peer);
+                let line = BufReader::new(reader)
+                    .lines()
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(frame["method"], "turn/interrupt");
+                control.finish();
+                let mut reply = if accepted {
+                    json!({"result":{}})
+                } else {
+                    json!({"error":{"code":-32000,"message":"rejected"}})
+                };
+                reply["id"] = frame["id"].clone();
+                let (keep, ()) = tokio::join!(control.confirmed_unsteered_interrupt(), async {
+                    tokio::task::yield_now().await;
+                    writer
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                });
+                assert_eq!(keep, accepted && !attempted);
+            };
+            let (reply, ()) = tokio::join!(control.interrupt(), terminal);
+            assert_eq!(reply.is_ok(), accepted);
+            rpc.close();
+        }
+    }
 
     #[tokio::test]
     async fn steering_waiting_for_control_lock_rechecks_the_admitted_group() {

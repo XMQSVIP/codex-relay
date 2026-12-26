@@ -34,7 +34,19 @@ impl Profiles {
             let installation = crate::installation::read_for_reuse().await?;
             let features = request.required_features(history)?;
             ops.check_capability_generation(job.account, &installation.app_server_sha256, &features)?;
-            let oauth = self.is_oauth(job.account).await?;
+            let source = self.source(job.account).await?;
+            let oauth = source == "isolated";
+            let siwc = if source == "siwc" {
+                use crate::operations::Feature::{AudioInput, ImageGeneration};
+                if features.iter().any(|f| matches!(f, AudioInput | ImageGeneration))
+                    || request.tools.iter().any(|t| t["type"] == "tool_search")
+                {
+                    return Err(super::siwc::unsupported());
+                }
+                Some(self.siwc_access(job.account).await?)
+            } else {
+                None
+            };
             let proxy = self.account_proxy(job.account);
             let location = if let Some(settings) = &self.proxy_settings {
                 tokio::select! {
@@ -50,7 +62,8 @@ impl Profiles {
                     .iter()
                     .any(|t| t["type"] == "image_generation");
             let key_for = |installation: &crate::installation::Installation| {
-                warm::response_key(installation, &proxy, images, &job.model, oauth, location.as_ref())
+                let key = warm::response_key(installation, &proxy, images, &job.model, oauth, location.as_ref())?;
+                super::siwc::Access::key(siwc.as_ref(), key)
             };
             let current_key = key_for(&installation)?;
             let mut plan = responses::ReservationPlan::new(&job.access, request, history);
@@ -184,7 +197,9 @@ impl Profiles {
                     let directory = tempfile::Builder::new()
                         .prefix("worker-")
                         .tempdir_in(&workspace)?;
-                    let backend = Arc::new(
+                    let backend = Arc::new(if let Some(access) = &siwc {
+                        Backend::start_siwc(&installation, directory.path(), &proxy, access, Some(&job.model)).await?
+                    } else {
                         Backend::start_response_with_proxy(
                             &installation,
                             directory.path(),
@@ -193,8 +208,8 @@ impl Profiles {
                             &proxy,
                             &job.model,
                         )
-                        .await?,
-                    );
+                        .await?
+                    });
                     let mut state = warm::Worker::new(key, directory);
                     state.shared = true;
                     state.managed_contexts = true;
@@ -416,7 +431,9 @@ impl Profiles {
                             result = &mut work => break result,
                             event = quota_events.recv(), if quota_open => match event {
                                 Ok(event) if event.claim() => {
-                                    if let Some(identity) = &quota_identity {
+                                    if provider.is_siwc() {
+                                        super::siwc::quota::observe_notification(ops, job.account, &job.provider, &event.message["params"]);
+                                    } else if let Some(identity) = &quota_identity {
                                         let _ = ops.publish_quota_reading(job.account, &job.provider, identity.clone(),
                                             crate::operations::quota::normalize_reading(&event.message["params"], false));
                                     }
@@ -455,12 +472,24 @@ impl Profiles {
                         clean = true;
                     }
                 }
-                if cancel.is_cancelled() {
-                    session = None;
+                // Decide retention once, before returning the resource to the
+                // idle pool. A cancelled delivery never advances its success age.
+                let cancelled_delivery = cancel.is_cancelled();
+                if cancelled_delivery {
+                    if clean && !parked && continuation.can_recover_disconnect
+                        && request.client_disconnected() && job.revalidate(ops).is_ok()
+                        && !backend.rpc.is_closed()
+                    {
+                        if let Some(candidate) = session.as_mut() {
+                            candidate.require_exact_continuation();
+                        }
+                    } else {
+                        session = None;
+                    }
                 }
                 if let Some(reservation) = reservation.as_mut() {
                     let successful =
-                        result.as_ref().is_ok_and(|s| s.outcome == "completed") && !cancel.is_cancelled();
+                        result.as_ref().is_ok_and(|s| s.outcome == "completed") && !cancelled_delivery;
                     let keep = backend
                         .response_worker
                         .lock()
@@ -502,9 +531,7 @@ impl Profiles {
                 let (poisoned, full) = {
                     let mut state = backend.response_worker.lock().unwrap();
                     let state = state.as_mut().unwrap();
-                    if clean
-                        && !cancel.is_cancelled()
-                        && let Some(session) = session
+                    if clean && !state.retired && let Some(session) = session
                     {
                         state.sessions.push(session);
                     }

@@ -10,13 +10,6 @@ pub(super) fn endpoint(
     turn: &identity::Turn,
 ) -> Result<ApiProvider> {
     let mut headers = codex_api::build_session_headers(Some(turn.session()), Some(turn.thread()));
-    if let Some(name) = ua.to_str().ok().and_then(user_agent::originator) {
-        headers.insert(
-            "originator",
-            HeaderValue::from_str(name)
-                .map_err(|_| Error::new("PROVIDER_CONFIG", "上游 UA 中的客户端名称无效。"))?,
-        );
-    }
     for (name, value) in [
         ("x-client-request-id", turn.thread()),
         ("x-codex-window-id", turn.window()),
@@ -26,6 +19,22 @@ pub(super) fn endpoint(
             .map_err(|_| Error::new("PROVIDER_CONFIG", "无法创建 B 方案会话头。"))?;
         value.set_sensitive(true);
         headers.insert(name, value);
+    }
+    authorized(credential, ua, turn, headers)
+}
+
+pub(super) fn authorized(
+    credential: &oauth::Credential,
+    ua: HeaderValue,
+    turn: &identity::Turn,
+    mut headers: HeaderMap,
+) -> Result<ApiProvider> {
+    if let Some(name) = ua.to_str().ok().and_then(user_agent::originator) {
+        headers.insert(
+            "originator",
+            HeaderValue::from_str(name)
+                .map_err(|_| Error::new("PROVIDER_CONFIG", "上游 UA 中的客户端名称无效。"))?,
+        );
     }
     headers.insert(USER_AGENT, ua);
     let invalid = || Error::new("OAUTH_CREDENTIAL_INVALID", "无法构造账户认证信息。");
@@ -98,13 +107,15 @@ struct Text<'a> {
 
 #[derive(serde::Serialize)]
 pub(super) struct Options<'a> {
+    #[serde(skip)]
+    request: &'a Request,
     model: &'a str,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     service_tier: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     instructions: Option<&'a str>,
-    tools: &'a [Value],
+    pub(super) tools: std::borrow::Cow<'a, [Value]>,
     tool_choice: Value,
     parallel_tool_calls: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -128,15 +139,12 @@ impl<'a> Options<'a> {
         let format = request.text.get("format").filter(|f| f["type"] != "text");
         let verbosity = request.text["verbosity"].as_str();
         Self {
+            request,
             model: &request.model,
             stream: true,
             service_tier: request.service_tier.as_deref(),
             instructions: request.instructions.as_deref().filter(|v| !v.is_empty()),
-            tools: if request.tool_choice == "none" {
-                &[]
-            } else {
-                &request.tools
-            },
+            tools: video::tools(request),
             tool_choice: wire::choice(&request.tool_choice),
             parallel_tool_calls: request.parallel_tool_calls.unwrap_or(true),
             reasoning: (effort.is_some() || summary.is_some() || context.is_some()).then_some(
@@ -151,6 +159,19 @@ impl<'a> Options<'a> {
             include: ["reasoning.encrypted_content"],
         }
     }
+    pub(super) fn replay_search(&mut self, history: &[Value]) {
+        if !history.iter().any(|v| v["type"] == "web_search_call")
+            || self.tools.iter().any(|t| t["type"] == "web_search")
+        {
+            return;
+        }
+        if self.tools.is_empty() {
+            self.tool_choice = serde_json::json!("none");
+        }
+        self.tools
+            .to_mut()
+            .push(serde_json::json!({"type":"web_search","external_web_access":false}));
+    }
     pub(super) fn post(
         &self,
         api: &ApiProvider,
@@ -163,7 +184,7 @@ impl<'a> Options<'a> {
             options: self,
             client_metadata: metadata(api, turn),
             prompt_cache_key: turn.session(),
-            input: wire::Input(input),
+            input: wire::Input(input, Some(self.request)),
         })?;
         encoded.omit_from_logs();
         let mut req = api.build_request(Method::POST, RESPONSES_PATH);
@@ -190,7 +211,7 @@ impl<'a> Options<'a> {
             options: self,
             client_metadata: metadata(api, turn),
             prompt_cache_key: turn.session(),
-            input: wire::Input(input),
+            input: wire::Input(input, Some(self.request)),
         })?)
     }
 }

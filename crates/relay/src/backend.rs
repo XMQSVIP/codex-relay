@@ -14,6 +14,7 @@ use tokio::{
 enum LaunchMode<'a> {
     Normal,
     Private,
+    Siwc(&'a crate::profiles::siwc::Access),
     // The caller owns temporary files and may be dropped during an await.
     InstallationProbe { in_use: &'a mut bool },
 }
@@ -35,6 +36,7 @@ pub struct Backend {
     // Shared Responses hold a read lease until their thread has stopped. Process
     // teardown takes the write lease, so retiring a worker never kills a sibling.
     pub(crate) response_activity: std::sync::Arc<tokio::sync::RwLock<()>>,
+    pub(crate) siwc_provider: Option<crate::provider::Provider>,
     external_credential: Mutex<Option<[u8; 32]>>,
     pub(crate) auth_cache: crate::oauth::cache::AuthCache,
     #[cfg(test)]
@@ -260,6 +262,38 @@ impl Backend {
         backend.response_models = catalog.models;
         Ok(backend)
     }
+    pub(crate) async fn start_siwc(
+        installation: &Installation,
+        cwd: &Path,
+        proxy: &crate::app_server_proxy::ProxyConfig,
+        access: &crate::profiles::siwc::Access,
+        requested: Option<&str>,
+    ) -> Result<Self> {
+        let home = cwd.join("siwc-home");
+        tokio::fs::create_dir(&home).await?;
+        crate::platform::protect_directory(&home).await?;
+        let available = access.models(proxy).await?;
+        let mut bundled = crate::native_catalog::bundled(installation).await?;
+        let model = crate::profiles::siwc::select(&available, requested, &mut bundled)?;
+        let catalog = crate::native_catalog::write_snapshot(bundled, cwd, &model).await?;
+        let mut backend = Self::start_inner_with_catalog(
+            installation,
+            cwd,
+            Some(&home),
+            None,
+            true,
+            true,
+            false,
+            false,
+            proxy,
+            Some(&catalog.path),
+            LaunchMode::Siwc(access),
+        )
+        .await?;
+        backend.response_models = catalog.models;
+        backend.siwc_provider = Some(access.provider(&model));
+        Ok(backend)
+    }
     pub(crate) fn supports_response_model(&self, model: &str) -> bool {
         self.response_models.contains_key(model)
     }
@@ -342,7 +376,15 @@ impl Backend {
         catalog: Option<&Path>,
         mut mode: LaunchMode<'_>,
     ) -> Result<Self> {
-        let client_info = installation.runtime_client_info()?;
+        let client_info = if matches!(mode, LaunchMode::Siwc(_)) {
+            crate::installation::NativeClientInfo {
+                name: crate::profiles::siwc::NAME.into(),
+                title: "Codex Relay".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+            }
+        } else {
+            installation.runtime_client_info()?
+        };
         let executable = installation
             .app_server_executable
             .canonicalize()
@@ -353,7 +395,7 @@ impl Backend {
             .current_dir(cwd)
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        if matches!(mode, LaunchMode::Private) {
+        if matches!(mode, LaunchMode::Private | LaunchMode::Siwc(_)) {
             for override_value in [
                 "history.persistence=\"none\"",
                 "otel.log_user_prompt=false",
@@ -433,7 +475,11 @@ impl Backend {
             ]);
         }
         clean_env(&mut command, isolated);
-        configure_desktop_environment(&mut command, &client_info.name);
+        if let LaunchMode::Siwc(access) = &mode {
+            access.configure(&mut command);
+        } else {
+            configure_desktop_environment(&mut command, &client_info.name);
+        }
         proxy.apply(&mut command).await?;
         if let Some(home) = home {
             command.env("CODEX_HOME", home);
@@ -512,6 +558,7 @@ impl Backend {
             response_models: Default::default(),
             response_worker: std::sync::Mutex::new(None),
             response_activity: Default::default(),
+            siwc_provider: None,
             external_credential: Mutex::new(None),
             auth_cache: Default::default(),
             #[cfg(test)]
@@ -534,12 +581,24 @@ impl Backend {
         Ok(credential.identity.clone())
     }
     pub async fn alive(&self) -> bool {
-        self.child
-            .lock()
-            .await
-            .try_wait()
-            .is_ok_and(|status| status.is_none())
-            && !self.rpc.is_closed()
+        let status = self.child.lock().await.try_wait();
+        match status {
+            Ok(None) => !self.rpc.is_closed(),
+            Ok(Some(exit)) => {
+                if !exit.success() {
+                    crate::service_log::event!("native_process_exited: {} {exit}", self.pid);
+                }
+                false
+            }
+            Err(error) => {
+                crate::service_log::event!(
+                    "native_process_check_failed: {} {:?}",
+                    self.pid,
+                    error.kind()
+                );
+                false
+            }
+        }
     }
     pub async fn stop(&self) -> Result<()> {
         #[cfg(test)]
@@ -620,6 +679,7 @@ impl Backend {
             response_models: Default::default(),
             response_worker: Default::default(),
             response_activity: Default::default(),
+            siwc_provider: None,
             external_credential: Mutex::new(None),
             auth_cache: Default::default(),
             stop_failure: Default::default(),

@@ -100,6 +100,13 @@ def check_continuity(post, admin, wire, account, key, other_key):
     def user(text):
         return {"role": "user", "content": text}
 
+    def check_scope(expected, effort="low"):
+        headers, sent = wire[-1]["headers"], wire[-1]["body"]
+        assert headers["session-id"] == headers["thread-id"] == sent["prompt_cache_key"] == expected
+        assert headers["x-codex-window-id"] == expected + ":0"
+        assert sent["reasoning"]["effort"] == effort
+        assert sum(item["type"] == "compaction_trigger" for item in sent["input"]) == 1
+
     set_limit(1)
     first = [user("first user before replacement")]
     second = [user("independent second user")]
@@ -107,11 +114,10 @@ def check_continuity(post, admin, wire, account, key, other_key):
     b, b_key = send(other_key, second)
     assert a_key != b_key
     trigger = [{"type": "compaction_trigger"}]
-    compacted, hint = send(key, first + a + trigger)
-    assert hint == a_key and wire[-1]["headers"]["session-id"] != a_key
-    assert sum(item["type"] == "compaction_trigger" for item in wire[-1]["body"]["input"]) == 1
-    _, endpoint_hint = send(key, first + a, "/v1/responses/compact")
-    assert endpoint_hint == a_key
+    compacted, _ = send(key, first + a + trigger)
+    check_scope(a_key)
+    send(key, first + a, "/v1/responses/compact")
+    check_scope(a_key)
     _, edited_hint = send(key, [user("edited")] + a + trigger)
     _, foreign_hint = send(other_key, first + a + trigger)
     assert len({edited_hint, foreign_hint, a_key, b_key}) == 4
@@ -125,11 +131,64 @@ def check_continuity(post, admin, wire, account, key, other_key):
     assert "first user before replacement" not in json.dumps(sent)
     _, next_key = send(key, replacement + answer + [user("continue")])
     assert next_key == new_key, "Subsequent turns must reuse the rebuilt thread"
+    # A child can share its parent's cache key, but not the parent's transcript.
+    child = {"model": "gpt-6.1-sol", "prompt_cache_key": "root-id",
+             "client_metadata": {"session_id": "root-id", "thread_id": "child-id"},
+             "input": [user("child history")]}
+    answer = post("/v1/responses", {**child, "reasoning": {"effort": "high"}})["output"]
+    child_key = wire[-1]["body"]["prompt_cache_key"]
+    child["input"] += answer
+    post("/v1/responses/compact", child)
+    check_scope(child_key, "high")
+    post("/v1/responses", {**child, "input": child["input"] + trigger})
+    check_scope(child_key, "high")
+    for change in ({"reasoning": {"effort": "none"}},
+                   {"client_metadata": {"session_id": "root-id", "thread_id": "sibling"}}):
+        post("/v1/responses/compact", {**child, **change})
+        assert wire[-1]["headers"].get("session-id") != child_key
+        assert wire[-1]["body"].get("prompt_cache_key") is None
+        assert wire[-1]["body"]["reasoning"]["effort"] == "low"
     assert admin("/api/operations")["active"] == 0
     set_limit(2)
 
 
+def check_desktop_prefix(native, settings, wire):
+    from probe_native_context_management import finish_turn
+    thread = native.call("thread/start", {**settings, "baseInstructions": "Synthetic base",
+        "developerInstructions": "Synthetic developer"})["result"]["thread"]["id"]
+
+    def turn(text):
+        assert "result" in native.call("turn/start", {"threadId": thread,
+            "input": [{"type": "text", "text": text, "text_elements": []}]})
+        finish_turn(native, thread)
+
+    before = len(wire)
+    turn("First turn")
+    turn("Before compaction")
+    assert "result" in native.call("thread/compact/start", {"threadId": thread})
+    finish_turn(native, thread)
+    turn("After replacement")
+    turn("One more turn")
+    first, previous, compact, rebuilt, following = wire[before:]
+    for header in ("session-id", "thread-id", "x-codex-window-id"):
+        assert first["headers"][header] == previous["headers"][header] == compact["headers"][header]
+        assert rebuilt["headers"][header] == following["headers"][header] != compact["headers"][header]
+    old, sent = previous["body"], compact["body"]
+    for name in ("prompt_cache_key", "reasoning", "parallel_tool_calls", "tools", "instructions"):
+        assert old.get(name) == sent.get(name), name
+    # Native item IDs are per worker. WS may additionally carry an opaque
+    # assistant metadata field, which must not be stripped to force a match.
+    def prefix(items):
+        return [{k: v for k, v in item.items() if k not in
+                 ("id", "internal_chat_message_metadata_passthrough")} for item in items]
+    assert old["input"][0]["type"] == "additional_tools"
+    assert prefix(old["input"]) == prefix(sent["input"][:len(old["input"])])
+    assert sent["input"][-1]["type"] == "compaction_trigger"
+    assert sum(i.get("encrypted_content") == CIPHER for i in rebuilt["body"]["input"]) == 1
+
+
 def check(work, base, key, other_key, admin, wire, account):
+    cache_enabled = os.environ.get("BRIDGE_NATIVE_CACHE_REUSE") != "0"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     def post(path, body, bearer=key):
         req = urllib.request.Request(base+path, data=json.dumps(body).encode(),
@@ -247,6 +306,9 @@ def check(work, base, key, other_key, admin, wire, account):
             finish_turn(native,thread)
             assert len(wire)==before+2
             assert any(i.get("encrypted_content")==CIPHER for i in wire[-1]["body"]["input"])
+            if cache_enabled:
+                check_desktop_prefix(native, settings, wire)
+
             def failed_compact(thread_id, marker):
                 native.call("thread/inject_items", {"threadId": thread_id, "items": [{"type": "message",
                     "role": "user", "content": [{"type": "input_text", "text": marker}]}]})
@@ -288,14 +350,14 @@ def check(work, base, key, other_key, admin, wire, account):
         finally:
             native.close()
     assert admin("/api/operations")["active"] == 0
-    records = admin("/api/statistics")["records"]
+    # The installed-client continuity exercise brings this run above 20 requests.
+    records = admin("/api/statistics?pageSize=50")["records"]
     assert any(row.get("errorCode") == "UPSTREAM_CONTEXT_LENGTH_EXCEEDED" for row in records)
     compact_records = [row for row in records if row.get("inputTokens") is not None and not row.get("nativeThreadId")]
-    assert len(compact_records)==11
+    assert len(compact_records) == 11 + int(cache_enabled)
     assert all(row["action"] == "responses.compact" for row in compact_records)
     assert all(row["action"] == "responses" for row in records if row.get("nativeThreadId"))
     assert all(row["inputTokens"]==10 and row["outputTokens"]==2 and row.get("cachedInputTokens") is None for row in compact_records)
-    cache_enabled = os.environ.get("BRIDGE_NATIVE_CACHE_REUSE") != "0"
     if cache_enabled:
         check_continuity(post, admin, wire, account, key, other_key)
     # Scan service-owned data/logs while alive. The harness writes its synthetic

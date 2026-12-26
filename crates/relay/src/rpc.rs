@@ -9,6 +9,25 @@ use tokio_util::sync::CancellationToken;
 
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 
+/// The inline subset of app-server v2 UserInput. Borrow media from the
+/// validated Responses history rather than copying its data URLs into JSON.
+#[derive(serde::Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub(crate) enum TurnInput<'a> {
+    Text {
+        text: std::borrow::Cow<'a, str>,
+        text_elements: [(); 0],
+    },
+    Image {
+        url: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<&'a str>,
+    },
+    Audio {
+        url: &'a str,
+    },
+}
+
 #[derive(Debug)]
 pub(crate) enum Frame {
     Text(String),

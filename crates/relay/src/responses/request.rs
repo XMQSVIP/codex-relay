@@ -1,7 +1,16 @@
+mod compaction;
+
 use super::{invalid, tool_catalog::Layout};
 use crate::error::Result;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone)]
+pub(super) struct Connection {
+    pub stop: CancellationToken,
+    pub client: CancellationToken,
+}
 
 #[derive(Clone)]
 pub struct Request {
@@ -10,6 +19,7 @@ pub struct Request {
     pub(super) routing_cache_key: Option<[u8; 32]>,
     pub(crate) client_session: Option<[u8; 32]>,
     pub(crate) scoped_fork: bool,
+    pub(super) compaction_branch: Option<super::affinity::CompactionBranch>,
     pub(super) identity: super::affinity::identity::Body,
     pub(crate) reuse_allowed: bool,
     pub(crate) identity_issue: Option<super::affinity::identity::IdentityIssue>,
@@ -44,6 +54,7 @@ pub struct Request {
     // Transient wire options for explicit compaction; never sent to app-server or storage.
     pub(crate) compaction_body: Option<Value>,
     pub(super) control: Option<std::sync::Arc<super::control::Control>>,
+    pub(super) connection: Option<Connection>,
 }
 pub(super) fn compaction_options(v: &Value) -> Value {
     Value::Object(
@@ -172,8 +183,24 @@ pub(super) fn validate_reasoning_content(value: &Value) -> Result<()> {
 }
 
 impl Request {
+    pub(crate) fn client_disconnected(&self) -> bool {
+        self.connection.as_ref().is_some_and(|connection| {
+            connection.client.is_cancelled() && !connection.stop.is_cancelled()
+        })
+    }
+
     pub(crate) fn session_cache_hint(&self) -> bool {
         self.client_session.is_some() && self.client_session == self.routing_cache_key
+    }
+    pub(crate) fn native_compaction_candidate(&self) -> bool {
+        self.compact
+            && self.reuse_allowed
+            && !self.scoped_fork
+            && self.omitted.is_empty()
+            && (self.session_cache_hint()
+                || self.compaction_branch.is_some_and(|(root, _)| {
+                    self.client_session.is_some() && self.routing_cache_key == Some(root)
+                }))
     }
 
     pub fn parse(v: Value) -> Result<Self> {
@@ -334,6 +361,7 @@ impl Request {
             client_session: None,
             scoped_fork: false,
             identity,
+            compaction_branch: None,
             reuse_allowed: true,
             identity_issue: None,
             native_observation: Default::default(),
@@ -366,6 +394,7 @@ impl Request {
             compact_endpoint: false,
             compaction_body,
             control: None,
+            connection: None,
         })
     }
     pub fn has_tool(&self, name: &str) -> bool {
@@ -418,8 +447,8 @@ impl Request {
         request.resolve_history(history)?;
         Ok(request)
     }
-    // Only /responses applies the client policy. Internal probes and /responses/compact
-    // use the original native defaults. Resolve previous_response_id before defaulting.
+    // Resolve previous_response_id before applying the same effective effort to
+    // generation and both native compaction entry points. Internal probes opt out.
     pub(super) fn resolve_client_history(&mut self, history: &mut [Value]) -> Result<()> {
         super::normalize_effort_updates(history);
         self.resolve_history(history)?;
@@ -428,9 +457,9 @@ impl Request {
             self.reasoning["effort"] = json!(super::DEFAULT_EFFORT);
         }
         if let Some(body) = &mut self.compaction_body
-            && (self.effort_defaulted || body["reasoning"]["effort"] == "none")
+            && (body["reasoning"]["effort"].is_null() || body["reasoning"]["effort"] == "none")
         {
-            body["reasoning"]["effort"] = json!(super::DEFAULT_EFFORT);
+            body["reasoning"]["effort"] = self.reasoning["effort"].clone();
         }
         Ok(())
     }
@@ -536,14 +565,20 @@ impl Request {
             // Official live-turn settings updates require this feature. Only
             // effort, summary and tier are updated after validating a tool wait.
             params["config"]["features.step_model_switching"] = json!(true);
+            // The outer client owns the transcript. Codex may append its own
+            // <turn_aborted> on the next request; never add a hidden second one.
+            params["config"]["agents.interrupt_message"] = json!(false);
         }
         // The isolated native tool policy can render base instructions twice.
         // Clear the built-in base prompt and put caller text in the initial developer context.
         params["baseInstructions"] = json!("");
-        let mut instructions = self.instructions.clone().unwrap_or_default();
         if !self.text["verbosity"].is_null() {
             params["config"]["model_verbosity"] = self.text["verbosity"].clone();
         }
+        params["developerInstructions"] = json!(self.developer_instructions(use_responses_lite));
+    }
+    fn developer_instructions(&self, use_responses_lite: bool) -> String {
+        let mut instructions = self.instructions.clone().unwrap_or_default();
         if self.json_object() {
             // app-server exposes outputSchema (strict JSON Schema), but no JSON
             // mode. Do not send an unconstrained schema as strict=true: providers
@@ -555,7 +590,7 @@ impl Request {
             );
         }
         super::tool_policy::instructions(self, &mut instructions, use_responses_lite);
-        params["developerInstructions"] = json!(instructions);
+        instructions
     }
     pub fn json_object(&self) -> bool {
         self.text["format"]["type"] == "json_object"
@@ -661,6 +696,11 @@ pub(super) fn normalize_input(input: Value) -> Result<Vec<Value>> {
             }
         }
         let kind=v["type"].as_str().unwrap_or("message").to_owned();
+        match kind.as_str() {
+            "message" => crate::media::codex_audio_parts(v.get_mut("content"))?,
+            "function_call_output" | "custom_tool_call_output" => crate::media::codex_audio_parts(v.get_mut("output"))?,
+            _ => (),
+        }
         match kind.as_str(){
             "compaction"|"compaction_summary"=>{
                 keys(&v,&["type","id","encrypted_content"])?;

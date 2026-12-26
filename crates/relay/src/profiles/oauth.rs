@@ -112,6 +112,9 @@ impl Profiles {
         Ok(self.binding(id).await?.is_some())
     }
     pub(super) async fn credential_source(&self, id: uuid::Uuid) -> Result<Option<String>> {
+        if self.is_siwc(id).await? {
+            return Ok(self.siwc_signed_in(id).await?.then(|| "siwc".into()));
+        }
         if !self.is_oauth(id).await? {
             return Ok(None);
         }
@@ -348,6 +351,18 @@ impl Profiles {
         cwd: &std::path::Path,
         model: Option<&str>,
     ) -> Result<(crate::provider::Provider, Option<oauth::Credential>, Value)> {
+        if let Some(provider) = &backend.siwc_provider {
+            self.require_source(id, "siwc").await?;
+            self.require_private_siwc()?;
+            let mut provider = provider.clone();
+            if let Some(model) = model {
+                provider.model = model.to_owned();
+            }
+            return Ok((provider, None, json!({})));
+        }
+        if self.is_siwc(id).await? {
+            return Err(super::siwc::unsupported());
+        }
         if self.is_oauth(id).await? {
             let credential = self.prepare_auth(id, backend, cwd).await?;
             let (mut provider, config) =

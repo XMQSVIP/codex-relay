@@ -6,6 +6,7 @@ import { api, ApiError } from './api';
 import type { AccountQuota as Quota } from './api';
 
 export type QuotaProps = {
+  siwc?: boolean;
   id: string;
   token: string;
   quota?: Quota;

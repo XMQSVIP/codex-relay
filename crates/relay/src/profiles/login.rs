@@ -1,4 +1,5 @@
 //! Interactive native login with correlated, bounded sessions.
+mod siwc_login;
 use super::Profiles;
 use crate::{
     error::{Error, Result},
@@ -15,6 +16,9 @@ pub(crate) use session::Logins;
 use session::{Session, Sessions, TTL_MS};
 
 impl Profiles {
+    pub(super) fn forget_siwc_login(&self, id: Uuid) {
+        self.logins.sessions.lock().unwrap().remove(&id);
+    }
     pub(super) fn has_active_login(&self) -> bool {
         self.logins
             .sessions
@@ -41,6 +45,11 @@ impl Profiles {
         Ok(())
     }
     pub(crate) async fn check_login_start(&self, id: Uuid, kind: &str) -> Result<()> {
+        if kind == "siwc" {
+            self.require_source(id, "siwc").await?;
+            self.require_private_siwc()?;
+            return self.require_no_login(id);
+        }
         self.require_source(id, "isolated").await?;
         if !["chatgpt", "chatgptDeviceCode"].contains(&kind) {
             return Err(Error::new("INVALID_INPUT", "不支持的登录方式。"));
@@ -73,6 +82,9 @@ impl Profiles {
         Ok(())
     }
     pub async fn login(&self, id: Uuid, kind: &str) -> Result<Value> {
+        if kind == "siwc" {
+            return siwc_login::start(self, id).await;
+        }
         let _start = self.logins.starts.lock().await;
         self.check_login_start(id, kind).await?;
         self.stop(id).await?;
@@ -139,6 +151,16 @@ impl Profiles {
         Ok(view)
     }
     pub async fn login_status(&self, id: Uuid, login_id: Option<&str>) -> Result<Value> {
+        if self.is_siwc(id).await? {
+            let mut status = session::view(&self.logins.sessions, id, login_id)?;
+            // Keep status and cancellation available if access changes mid-login.
+            if self.require_private_siwc().is_err()
+                && let Some(view) = status.as_object_mut()
+            {
+                view.remove("authUrl");
+            }
+            return Ok(status);
+        }
         self.require_source(id, "isolated").await?;
         session::view(&self.logins.sessions, id, login_id)
     }
@@ -198,7 +220,9 @@ impl Profiles {
         Ok(view)
     }
     pub async fn cancel_login(&self, id: Uuid, login_id: &str) -> Result<()> {
-        self.require_source(id, "isolated").await?;
+        if !self.is_siwc(id).await? {
+            self.require_source(id, "isolated").await?;
+        }
         let (rpc, backend) = {
             let mut sessions = self.logins.sessions.lock().unwrap();
             let s = sessions

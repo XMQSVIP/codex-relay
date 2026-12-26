@@ -43,6 +43,7 @@ def main():
     parser.add_argument("--device-metadata-only", action="store_true", help="check installation and session isolation across keys and restarts")
     parser.add_argument("--thread-reclamation-only", action="store_true")
     parser.add_argument("--explicit-compact-only", action="store_true")
+    parser.add_argument("--interrupt-only", action="store_true", help="verify explicit stop vs disconnect and resumed native history")
     parser.add_argument("--compaction-only", action="store_true", help="check native auto-compaction and retained thread/tool ownership")
     parser.add_argument("--compaction-position", choices=("before", "after"), default="before")
     parser.add_argument("--turn-settings-only", action="store_true", help="check native schema, summary, appended instructions and live tool-turn overrides")
@@ -94,6 +95,9 @@ def main():
             assert self.headers.get("Authorization") == "Bearer " + expected_token
             if args.thread_reclamation_only:
                 from test_native_thread_reclamation import respond
+                return respond(self, body, tool_wire, lock)
+            if args.interrupt_only:
+                from test_native_interrupt import respond
                 return respond(self, body, tool_wire, lock)
             if args.explicit_compact_only or (args.turn_settings_only and any(item.get("type")=="compaction_trigger" for item in body.get("input", []))):
                 from test_native_explicit_compaction import respond
@@ -264,6 +268,9 @@ def main():
                 break
             except (OSError, urllib.error.URLError):
                 time.sleep(.1)
+        logs = request("/api/settings/service-log")
+        request("/api/settings/service-log", {"revision": logs["revision"], "settings": {
+            "level": "DEBUG", **{k: logs[k] for k in ("fileMiB", "retentionDays", "backups")}}})
         disable_automatic_probes(request("/api/operations"), request)
         account = request("/api/accounts", {"name": "parallel-native", "nativeConfig": True})
         account_id = account["id"]
@@ -408,6 +415,12 @@ def main():
         if args.thread_reclamation_only:
             from test_native_thread_reclamation import check
             report["thread_reclamation"] = check(work, base, a, b, request, tool_wire, account_id)
+            report["synthetic_upstream_requests"] = len(tool_wire)
+            print(json.dumps(report, ensure_ascii=False))
+            return
+        if args.interrupt_only:
+            from test_native_interrupt import check
+            report["interrupt"] = check(work, base, a, request, tool_wire)
             report["synthetic_upstream_requests"] = len(tool_wire)
             print(json.dumps(report, ensure_ascii=False))
             return

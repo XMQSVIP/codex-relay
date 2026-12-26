@@ -59,7 +59,7 @@ export function AccountRuntimeControls({
       setConfirm(action);
     } else void run(action);
   };
-  if (account.source === 'api-key') return null;
+  if (account.source === 'api-key' || account.source === 'siwc') return null;
   return (
     <section className="account-extra">
       <h3>实例维护</h3>

@@ -18,12 +18,14 @@ const titles: Record<Login['status'], string> = {
 };
 
 export function AccountLogin({
+  siwc = false,
   id,
   token,
   disabled,
   onChange,
   onActiveChange,
 }: {
+  siwc?: boolean;
   id: string;
   token: string;
   disabled: boolean;
@@ -148,19 +150,25 @@ export function AccountLogin({
             <button
               className="button primary"
               disabled={disabled || !!pending}
-              onClick={() => void run('chatgpt', { kind: 'chatgpt' })}
+              onClick={() => void run('chatgpt', { kind: siwc ? 'siwc' : 'chatgpt' })}
             >
               <LogIn size={16} aria-hidden="true" />
-              {pending === 'chatgpt' ? '正在发起登录…' : '使用 ChatGPT 登录'}
+              {pending === 'chatgpt'
+                ? '正在发起登录…'
+                : siwc
+                  ? 'Continue with ChatGPT'
+                  : '使用 ChatGPT 登录'}
             </button>
-            <button
-              className="button secondary"
-              disabled={disabled || !!pending}
-              onClick={() => void run('chatgptDeviceCode', { kind: 'chatgptDeviceCode' })}
-            >
-              <KeyRound size={16} aria-hidden="true" />
-              {pending === 'chatgptDeviceCode' ? '正在获取设备码…' : '使用设备码登录'}
-            </button>
+            {!siwc && (
+              <button
+                className="button secondary"
+                disabled={disabled || !!pending}
+                onClick={() => void run('chatgptDeviceCode', { kind: 'chatgptDeviceCode' })}
+              >
+                <KeyRound size={16} aria-hidden="true" />
+                {pending === 'chatgptDeviceCode' ? '正在获取设备码…' : '使用设备码登录'}
+              </button>
+            )}
           </div>
         </>
       ) : null}
@@ -206,15 +214,16 @@ export function AccountLogin({
               {login.authUrl || login.verificationUrl ? (
                 <a
                   className="button primary"
+                  data-oai-siwc-button={siwc ? '' : undefined}
                   href={login.authUrl ?? login.verificationUrl}
                   target="_blank"
                   rel="noreferrer noopener"
                 >
-                  打开授权页面
+                  {siwc ? 'Continue with ChatGPT' : '打开授权页面'}
                   <ExternalLink size={15} aria-hidden="true" />
                 </a>
               ) : null}
-              {login.authUrl || login.verificationUrl ? (
+              {!siwc && (login.authUrl || login.verificationUrl) ? (
                 <button
                   className="text-button"
                   onClick={() =>
@@ -243,7 +252,7 @@ export function AccountLogin({
                 <details className="account-extra">
                   <summary>已授权但没有反应？</summary>
                   <p className="helper">
-                    浏览器与中转站不在同一台电脑时，本地回调可能无法到达中转站。请复制授权后地址栏中的完整回调地址，在此提交。原生登录进程必须仍在运行。
+                    浏览器与中转站不在同一台电脑时，本地回调可能无法到达中转站。请复制授权后地址栏中的完整回调地址，在此提交。请在本次登录过期前完成回填。
                   </p>
                   {login.manualCallbackAvailable ? (
                     <div className="account-field">

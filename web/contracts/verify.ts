@@ -16,6 +16,7 @@ import {
   managedCodexSchema,
   accessConfigSchema,
   transportConfigSchema,
+  serviceLogSchema,
   debugSettingsSchema,
   nativeCapabilitiesSchema,
   nativeFeatureSchema,
@@ -61,6 +62,7 @@ const corpusSchema = z.object({
   installations: cases(installationSchema),
   accessSettings: cases(accessConfigSchema),
   transportSettings: cases(transportConfigSchema),
+  serviceLogs: cases(serviceLogSchema),
   debugSettings: cases(debugSettingsSchema),
   requestContents: cases(requestContentSchema),
   affinitySettings: cases(nativeAffinitySettingsSchema),
@@ -97,6 +99,9 @@ if (!result.success) {
 }
 const corpus = result.data;
 assert.equal(corpus.installationError, null);
+assert.ok(
+  corpus.accounts.some((account) => account.source === 'siwc' && !account.credentialSource),
+);
 assert.equal(corpus.runtimeClient.appServerVersion, 'codex-cli 0.179.0-alpha.5.1');
 assert.equal(corpus.runtimeClient.appServerSha256, 'runtime-fixture');
 const desktop = corpus.installations.find((row) => row.name === 'automatic')?.value;

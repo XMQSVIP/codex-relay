@@ -263,3 +263,38 @@ for (const status of ['unsupported', 'unknown', 'supported'] as const) {
     await expect(dialog).not.toContainText('上游额度已刷新');
   });
 }
+
+for (const observed of [false, true]) {
+  test(`SIWC shows read-only usage with ${observed ? 'inference data' : 'no configured route'}`, async ({ page }) => {
+    const state = await mockConsole(page);
+    state.data.accounts[0].source = 'siwc';
+    state.data.accounts[0].credentialSource = 'siwc';
+    const policy = state.data.operations.accounts[0];
+    if (!observed) delete policy.route;
+    else policy.route!.auth = 'siwc';
+    policy.quota = observed ? {
+      status: 'supported', checkedAt: Date.now(), lastAttemptAt: Date.now(), stale: true, blocked: false,
+      windows: [{bucket: 'codex', window: 'primary', durationMins: 300, usedPercent: 27.5, resetsAt: null, reached: false}],
+    } : { status: 'unknown', stale: true, blocked: false, windows: [] };
+    const requests: string[] = [];
+    page.on('request', request => {
+      const path = new URL(request.url()).pathname;
+      if (path.startsWith('/api/accounts/' + nativeId + '/') && /quota\/(refresh|reset)|subscription\/refresh/.test(path)) requests.push(path);
+    });
+    await page.goto('/?view=accounts&expanded=' + nativeId);
+    const row = page.locator('#account-' + nativeId);
+    await expect(row.locator('.subscription-trigger')).toHaveCount(0);
+    await expect(row.locator('.account-subscription-cell')).not.toContainText('正在查询');
+    const cell = row.locator('.account-quota-cell');
+    const panel = page.locator('#insights-' + nativeId + ' .account-quota-panel');
+    await expect(panel).toContainText('SIWC 不支持主动查询额度');
+    for (const section of [cell, panel]) {
+      await expect(section.getByRole('link', { name: '查看 ChatGPT 用量' })).toHaveAttribute('href', 'https://chatgpt.com/settings/usage');
+      await expect(section).not.toContainText(/刷新额度|重置卡|最近尝试|刷新间隔|重置：/);
+      if (observed) await expect(section).toContainText('已用 27.5%');
+    }
+    if (observed) await expect(panel).toContainText('数据已过期');
+    else await expect(panel).toContainText('上游未报告套餐额度');
+    expect(requests).toEqual([]);
+  });
+}

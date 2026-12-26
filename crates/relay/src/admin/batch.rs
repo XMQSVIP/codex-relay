@@ -403,6 +403,12 @@ pub(super) async fn export(
     let mut items = vec![];
     let metadata = state.profiles.list().await;
     for id in &input.account_ids {
+        if state.profiles.is_siwc(*id).await? {
+            return Err(Error::new(
+                "INVALID_INPUT",
+                "SIWC 注册与本机绑定，请取消勾选 SIWC 账户后导出。",
+            ));
+        }
         let lease =
             state
                 .operations

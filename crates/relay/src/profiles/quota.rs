@@ -36,6 +36,15 @@ impl Profiles {
         expected: &Provider,
         reset: Option<&quota::ResetRequest>,
     ) -> Result<Option<(String, bool)>> {
+        if expected.is_siwc() {
+            if reset.is_some() {
+                return Err(Error::new("RESET_UNSUPPORTED", "SIWC 不提供额度重置卡。"));
+            }
+            return Err(Error::new(
+                "QUOTA_UNSUPPORTED",
+                "SIWC 不支持主动查询额度，请在 ChatGPT 设置的用量页面核对。",
+            ));
+        }
         if !expected.auth.starts_with(crate::oauth::AUTH) && expected.auth != "chatgpt" {
             if reset.is_some() {
                 return Err(Error::new(

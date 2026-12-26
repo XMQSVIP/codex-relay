@@ -183,7 +183,14 @@ pub async fn start(
         let settled = lease.finish_inference_ref(result.as_ref().map(|report| &report.stream));
         // StreamSummary contains only identifiers, counts, usage and our own
         // codes. Never log prompts, content, credential values or native errors.
-        crate::service_log::event!("{}", json!({"event":"inference_finished","requestId":id,"summary":result.as_ref().ok(),"errorCode":result.as_ref().err().map(|e|&e.code),"settlementError":settled.as_ref().err().map(|e|&e.code)}));
+        if crate::service_log::debug_enabled() {
+            let event = json!({
+                "event":"inference_finished", "requestId":id, "summary":result.as_ref().ok(),
+                "errorCode":result.as_ref().err().map(|e|&e.code),
+                "settlementError":settled.as_ref().err().map(|e|&e.code)
+            });
+            crate::service_log::debug(format_args!("{event}"));
+        }
         let failure = settled.err().or_else(||result.as_ref().err().cloned()).or_else(|| {
             result.as_ref().ok().filter(|s| s.stream.outcome != "completed").map(|s|
                 crate::streaming::classify_failure(s.stream.error_code.as_deref().unwrap_or("STREAM_NATIVE_FAILED"), &s.guard))

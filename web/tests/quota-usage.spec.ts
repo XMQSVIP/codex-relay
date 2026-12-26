@@ -210,8 +210,8 @@ for (const width of [375, 1440]) for (const theme of ['light', 'dark'] as const)
     await page.goto('/?view=accounts');
     await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
     const cell = page.locator(`#account-${nativeId} .account-quota-cell`);
-    const warning = theme === 'light' ? 'rgb(135, 91, 22)' : 'rgb(237, 199, 133)';
-    const error = theme === 'light' ? 'rgb(178, 54, 54)' : 'rgb(255, 175, 169)';
+    const warning = theme === 'light' ? 'rgb(149, 80, 0)' : 'rgb(245, 189, 88)';
+    const error = theme === 'light' ? 'rgb(193, 34, 43)' : 'rgb(255, 133, 133)';
     await expect(cell.locator('.quota-summary-meta .quota-rate')).toHaveClass('quota-rate success');
     await expect(cell).not.toContainText('额度不足');
     await expect(cell.locator('.quota-mini-track > span').first()).toHaveCSS('background-color', warning);

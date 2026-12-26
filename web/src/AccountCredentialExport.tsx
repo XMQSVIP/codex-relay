@@ -23,7 +23,7 @@ export function AccountCredentialExport({
   const [error, setError] = useState('');
   const inFlight = useRef(false);
   const notify = useToast();
-  if (!source || source === 'desktop' || source === 'api-key') return null;
+  if (!source || source === 'siwc' || source === 'desktop' || source === 'api-key') return null;
   const download = async () => {
     if (disabled || inFlight.current) return;
     inFlight.current = true;

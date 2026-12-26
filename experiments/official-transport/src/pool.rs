@@ -19,6 +19,23 @@ pub(super) struct Route {
     identity: [u8; 32],
 }
 impl Route {
+    pub(super) fn plan(
+        job: &RequestJob,
+        proxy: &ResolvedProxy,
+        access: &crate::profiles::siwc::Access,
+    ) -> Result<Self> {
+        let base = digest(&(
+            "siwc",
+            job.access.group_id,
+            job.provider.route_identity(),
+            proxy.fingerprint(),
+        ))?;
+        Ok(Self {
+            account: job.account,
+            key: job.access.key_id,
+            identity: crate::profiles::siwc::Access::key(Some(access), base)?,
+        })
+    }
     pub(super) fn new(
         job: &RequestJob,
         proxy: &ResolvedProxy,
@@ -39,6 +56,7 @@ impl Route {
 }
 
 pub(super) struct Cursor {
+    pub media: media::Usage,
     pub turn: identity::Turn,
     pub id: String,
     input_len: usize,
@@ -55,6 +73,7 @@ impl Cursor {
         Ok(Self {
             turn: turn.clone(),
             id: response["id"].as_str().ok_or_else(invalid)?.into(),
+            media: media::Usage::default(),
             input_len: input.len(),
             end: input.len() + output.len(),
             history: digest(&(input, output))?,
@@ -64,7 +83,9 @@ impl Cursor {
         let Some(prefix) = history.get(..self.end) else {
             return Ok(false);
         };
-        Ok(self.history == digest(&prefix.split_at(self.input_len))?)
+        // The counters cover submitted inputs, not media in a provider reply.
+        Ok(!media::has_media(&prefix[self.input_len..])
+            && self.history == digest(&prefix.split_at(self.input_len))?)
     }
 }
 
@@ -103,6 +124,7 @@ struct IdleSocket {
 #[derive(Default)]
 pub(in crate::profiles) struct Pool {
     pub(super) identities: identity::Registry,
+    pub(super) resources: cloud::Resources,
     sockets: Mutex<VecDeque<IdleSocket>>,
     clients: Mutex<VecDeque<(Route, reqwest::Client, Instant)>>,
 }
@@ -175,6 +197,7 @@ impl Pool {
         });
     }
     pub(in crate::profiles) fn retire(&self, account: Uuid) {
+        self.resources.retire(account);
         self.identities.retire(account);
         self.sockets
             .lock()
@@ -193,6 +216,7 @@ impl Pool {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                        pool.resources.prune();
                         pool.identities.prune();
                         pool.sockets.lock().unwrap().retain(|s|s.since.elapsed()<IDLE && s.session.owner.strong_count()>0);
                         pool.clients.lock().unwrap().retain(|(_,_,since)|since.elapsed()<IDLE);
@@ -322,7 +346,7 @@ mod lifecycle_tests {
         let route = fixture();
         let install = Uuid::new_v4();
         let start = |thread, turn, window| {
-            registry.begin(&route, install, Some(fields(thread, turn, window)))
+            registry.begin(&route, install, Some(fields(thread, turn, window)), None)
         };
         let first = start("canary-root", "canary-1", "canary-root:42");
         let repeat = start("canary-root", "canary-1", "canary-root:42");
@@ -364,12 +388,140 @@ mod lifecycle_tests {
         );
     }
     #[tokio::test(start_paused = true)]
+    async fn alternate_window_hints_are_local_changes_not_caller_counters() {
+        let route = fixture();
+        let install = Uuid::new_v4();
+        for (name, a, b) in [
+            ("window_number", json!(42), json!(903)),
+            ("context_window_id", json!("first"), json!("second")),
+        ] {
+            let registry = identity::Registry::default();
+            let id = |hint: &Value| {
+                Some(parse(json!({"client_metadata":{"thread_id":"child",
+                "x-codex-turn-metadata":json!({(name):hint}).to_string()}})))
+            };
+            let first = registry.begin(&route, install, id(&a), None);
+            assert!(registry.compaction_scope(&route, install, id(&b)).is_none());
+            let next = registry.begin(&route, install, id(&b), None);
+            assert_eq!(first.session(), next.session());
+            assert_eq!(next.window(), format!("{}:1", first.thread()));
+            assert_eq!(
+                next.window(),
+                registry.begin(&route, install, id(&b), None).window()
+            );
+        }
+        for invalid in [json!(-1), json!(4294967296_u64), json!("42"), json!(1.5)] {
+            assert!(
+                parse(json!({"client_metadata":{"window_number":invalid}}))
+                    .window_number
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_adopting_the_issued_summary_advances_an_unmarked_window() {
+        let registry = identity::Registry::default();
+        let route = fixture();
+        let install = Uuid::new_v4();
+        let id = Some(parse(json!({"client_metadata":{"thread_id":"child"}})));
+        let begin = |digest| registry.begin(&route, install, id, digest);
+        let window = || {
+            registry
+                .compaction_scope(&route, install, id)
+                .unwrap()
+                .context_window
+                .unwrap()
+        };
+        let first = begin(None);
+        let original = window();
+        let issued = [8; 32];
+        registry.remember_summary(&original, issued);
+        assert_eq!(begin(None).window(), first.window());
+        assert_eq!(begin(Some([9; 32])).window(), first.window());
+        let other = Route {
+            key: Uuid::new_v4(),
+            ..route.clone()
+        };
+        let foreign = registry.begin(&other, install, id, Some(issued));
+        assert_ne!(first.session(), foreign.session());
+        assert!(foreign.window().ends_with(":0"));
+        let next = begin(Some(issued));
+        assert_eq!(next.thread(), first.thread());
+        assert!(next.window().ends_with(":1"));
+        assert_ne!(original, window());
+        registry.remember_summary(&original, issued);
+        assert_eq!(begin(Some(issued)).window(), next.window());
+        // Learn a new explicit hint, then change it together with the summary.
+        let marked = |w| Some(fields("child", "t", w));
+        let before = registry.begin(&route, install, marked("w0"), None);
+        let scope = registry
+            .compaction_scope(&route, install, marked("w0"))
+            .unwrap();
+        registry.remember_summary(&scope.context_window.unwrap(), issued);
+        let changed = registry.begin(&route, install, marked("w1"), Some(issued));
+        assert_eq!(before.thread(), changed.thread());
+        assert!(changed.window().ends_with(":1"));
+        assert_eq!(
+            registry
+                .begin(&route, install, marked("w1"), Some(issued))
+                .window(),
+            changed.window()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn compaction_reads_only_the_current_route_and_window() {
+        let registry = identity::Registry::default();
+        let route = fixture();
+        let install = Uuid::new_v4();
+        let old = Some(fields("child", "a", "window-1"));
+        let new = Some(fields("child", "b", "window-2"));
+        let lookup = |id| registry.compaction_scope(&route, install, id);
+        assert!(lookup(old).is_none());
+        let first = registry.begin(&route, install, old, None);
+        let scope = lookup(old).unwrap();
+        assert_ne!(scope.session, scope.thread);
+        assert_eq!(scope.session, first.session());
+        assert_eq!(scope.thread, first.thread());
+        assert_eq!(scope.number, 0);
+        assert!(lookup(None).is_none());
+        assert!(lookup(new).is_none());
+        assert!(
+            registry
+                .compaction_scope(&route, Uuid::new_v4(), old)
+                .is_none()
+        );
+        assert!(
+            registry
+                .compaction_scope(
+                    &Route {
+                        key: Uuid::new_v4(),
+                        ..route.clone()
+                    },
+                    install,
+                    old
+                )
+                .is_none()
+        );
+        let resumed = registry.begin(&route, install, new, None);
+        assert_eq!(first.session(), resumed.session());
+        assert_eq!(first.thread(), resumed.thread());
+        assert!(lookup(old).is_none());
+        let updated = lookup(new).unwrap();
+        assert_eq!(updated.number, 1);
+        assert_ne!(scope.context_window, updated.context_window);
+        tokio::time::advance(Duration::from_secs(1801)).await;
+        assert!(lookup(new).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn mapped_thread_is_scoped_and_expires() {
         let registry = identity::Registry::default();
         let route = fixture();
         let install = Uuid::new_v4();
         let input = Some(fields("canary-root", "canary-1", "canary-root:42"));
-        let run = |r: &Route| registry.begin(r, install, input).session();
+        let run = |r: &Route| registry.begin(r, install, input, None).session();
         let first = run(&route);
         for other in [
             Route {
@@ -389,12 +541,14 @@ mod lifecycle_tests {
         }
         assert_ne!(
             first,
-            registry.begin(&route, Uuid::new_v4(), input).session()
+            registry
+                .begin(&route, Uuid::new_v4(), input, None)
+                .session()
         );
         assert_ne!(
             first,
             identity::Registry::default()
-                .begin(&route, install, input)
+                .begin(&route, install, input, None)
                 .session()
         );
         assert_eq!(first, run(&route));
@@ -416,8 +570,8 @@ mod lifecycle_tests {
             json!({"thread_id":"a","parent_thread_id":"a"}),
         ] {
             let input = Some(parse(data));
-            let a = registry.begin(&route, install, input);
-            let b = registry.begin(&route, install, input);
+            let a = registry.begin(&route, install, input, None);
+            let b = registry.begin(&route, install, input, None);
             assert_ne!(a.thread(), b.thread());
         }
     }

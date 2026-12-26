@@ -389,6 +389,7 @@ export function Accounts({
                       >
                         <span className="account-column-label">周期用量</span>
                         <AccountQuotaCell
+                          siwc={account.source === 'siwc'}
                           now={quotaNow}
                           id={account.id}
                           token={token}

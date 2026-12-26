@@ -68,6 +68,18 @@ impl Profiles {
         let home = self.home(id);
         let setup = async {
             let installation = installation::read_with_refresh().await?;
+            if self.is_siwc(id).await? {
+                let access = self.siwc_access(id).await?;
+                let proxy = self.account_proxy(id);
+                return Backend::start_siwc(
+                    &installation,
+                    directory.path(),
+                    &proxy,
+                    &access,
+                    model.as_deref(),
+                )
+                .await;
+            }
             Backend::start_test_chat(
                 &installation,
                 directory.path(),
@@ -100,6 +112,13 @@ impl Profiles {
                 body["reasoning"] = json!({"effort":effort});
             }
             let request = responses::Request::parse(body)?;
+            if backend.siwc_provider.is_some()
+                && request
+                    .required_features(&request.input)?
+                    .contains(&crate::operations::Feature::AudioInput)
+            {
+                return Err(super::siwc::unsupported());
+            }
             // Run the native Responses adapter directly: no response store, affinity,
             // reusable worker, or failure-content middleware receives this transcript.
             responses::run(

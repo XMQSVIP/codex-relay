@@ -51,6 +51,7 @@ impl Profiles {
             response_slots: Mutex::new(HashMap::new()),
             response_preparations: Mutex::new(HashMap::new()),
             native_tool_gates: Default::default(),
+            siwc: Default::default(),
             auth_binding: Mutex::new(()),
             standby_start_limit: tokio::sync::Semaphore::new(2),
             deletion: Mutex::new(()),

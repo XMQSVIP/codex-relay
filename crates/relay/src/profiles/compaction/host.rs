@@ -1,14 +1,16 @@
 //! Resolve credentials without claiming a conversation or displacing a shared host.
-use super::super::{Profiles, standalone::HttpAuth, warm};
+use super::super::{Profiles, siwc::Access, standalone::HttpAuth, warm};
 use crate::{
     account_location::Location,
     error::Result,
     inference::RequestJob,
     installation,
-    responses::{Request, reuse::Session},
+    responses::{
+        Request,
+        reuse::{CompactionHint, Session},
+    },
 };
 use serde_json::Value;
-use uuid::Uuid;
 
 impl Profiles {
     pub(super) async fn compaction_host(
@@ -17,8 +19,20 @@ impl Profiles {
         request: &Request,
         history: &[Value],
         location: Option<&Location>,
-    ) -> Result<(Option<HttpAuth>, Option<Uuid>)> {
+        siwc: Option<&Access>,
+    ) -> Result<(Option<HttpAuth>, Option<CompactionHint>)> {
         if !crate::native_cache::enabled() {
+            return Ok((None, None));
+        }
+        // SIWC only borrows a matching history hint; it never needs worker credentials.
+        let slots = self
+            .response_slots
+            .lock()
+            .await
+            .get(&job.account)
+            .cloned()
+            .unwrap_or_default();
+        if siwc.is_some() && (slots.is_empty() || !request.native_compaction_candidate()) {
             return Ok((None, None));
         }
         let install = installation::read_for_reuse().await?;
@@ -27,16 +41,11 @@ impl Profiles {
         let route = warm::digest(&job.provider.route_identity())?;
         // Image capability affects app-server startup, but both hosts can read
         // credentials. Neither will receive the compaction payload via RPC.
-        let key =
-            |images| warm::response_key(&install, &proxy, images, &job.model, oauth, location);
+        let key = |images| {
+            let base = warm::response_key(&install, &proxy, images, &job.model, oauth, location)?;
+            Access::key(siwc, base)
+        };
         let keys = [key(false)?, key(true)?];
-        let slots = self
-            .response_slots
-            .lock()
-            .await
-            .get(&job.account)
-            .cloned()
-            .unwrap_or_default();
         let mut auth = None;
         let mut sessions = Vec::new();
         for slot in slots {
@@ -62,11 +71,12 @@ impl Profiles {
                 }) else {
                     continue;
                 };
-                let snapshots = if state.route == Some(route) && request.session_cache_hint() {
-                    state.sessions.clone()
-                } else {
-                    Vec::new()
-                };
+                let snapshots =
+                    if state.route == Some(route) && request.native_compaction_candidate() {
+                        state.sessions.clone()
+                    } else {
+                        Vec::new()
+                    };
                 (
                     backend.clone(),
                     activity,
@@ -79,6 +89,9 @@ impl Profiles {
             }
             installation::check_worker(&install, Some(&backend.installation))?;
             sessions.extend(snapshots);
+            if siwc.is_some() {
+                continue;
+            }
             auth.get_or_insert_with(|| HttpAuth {
                 backend,
                 cwd,

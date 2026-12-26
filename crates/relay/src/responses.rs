@@ -496,11 +496,7 @@ async fn start_inner(
     let keys = Store::routing_keys(&history);
     request::resolve_local_ids(&mut history)?;
     request::validate_history(&history)?;
-    if request.compact_endpoint {
-        request.resolve_history(&history)?;
-    } else {
-        request.resolve_client_history(&mut history)?;
-    }
+    request.resolve_client_history(&mut history)?;
     // A connection-local ID supplies an actual transcript and a required
     // source. It never permits cross-account checkpoint merging.
     let mode = if request.compact {
@@ -665,9 +661,16 @@ async fn start_inner(
     {
         return lease.complete(Err(error));
     }
-    let cancel = state.shutdown.child_token();
+    // Keep administrative cancellation separate from dropping the downstream
+    // stream. Both stop execution immediately, only the latter permits reuse.
+    let stop = state.shutdown.child_token();
+    let registration = state.profiles.register_inference(account, stop.clone())?;
+    let cancel = stop.child_token();
     let guard = CancelOnDrop(cancel.clone());
-    let registration = state.profiles.register_inference(account, cancel.clone())?;
+    request.connection = Some(request::Connection {
+        stop,
+        client: cancel.clone(),
+    });
     let job = RequestJob {
         request_id: lease.request_id(),
         account,
@@ -707,8 +710,12 @@ async fn start_inner(
                     terminal = Some(event);
                     continue;
                 }
-                if send(&tx, event, &cancel).await.is_err() {
-                    cancel.cancel();
+                if let Err(error) = send(&tx, event, &cancel).await {
+                    if error.code == "STREAM_CONSUMER_CLOSED" {
+                        cancel.cancel();
+                    } else {
+                        execution_cancel.cancel();
+                    }
                     break;
                 }
             }

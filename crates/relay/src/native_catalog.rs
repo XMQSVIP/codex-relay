@@ -180,7 +180,7 @@ pub(crate) async fn response_snapshot(
         Some(home) => snapshot(installation, home, cwd, model).await,
         None => None,
     };
-    let mut catalog: Value = if let Some(path) = &cached {
+    let catalog: Value = if let Some(path) = &cached {
         serde_json::from_slice(&tokio::fs::read(path).await?)?
     } else {
         // 由同一个原生程序解析用户模型目录（包括自定义目录），避免内置默认值
@@ -194,6 +194,13 @@ pub(crate) async fn response_snapshot(
         proxy.apply(&mut command).await?;
         read_models(command).await?
     };
+    write_snapshot(catalog, cwd, model).await
+}
+pub(crate) async fn write_snapshot(
+    mut catalog: Value,
+    cwd: &Path,
+    model: &str,
+) -> crate::error::Result<ResponseCatalog> {
     client_tools_only(&mut catalog)?;
     // 未知模型会触发原生的 fallback metadata；不能让 fallback 恢复宿主工具。
     let models: std::collections::HashMap<_, _> = catalog["models"]

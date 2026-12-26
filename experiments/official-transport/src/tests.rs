@@ -1,3 +1,4 @@
+use super::tests_media::{FRAME, WAV};
 use super::*;
 use crate::operations::{ApiKeyCreate, DEFAULT_GROUP};
 use axum::{
@@ -24,10 +25,10 @@ pub(super) fn base_url() -> String {
 fn token() -> String {
     token_for("test-account")
 }
-fn token_for(account: &str) -> String {
+pub(super) fn token_for(account: &str) -> String {
     let claims = json!({
         "sub":"local", "exp":crate::now_ms()/1000+3600,
-        "https://api.openai.com/auth":{"chatgpt_account_id":account}
+        "https://api.openai.com/auth":{"chatgpt_account_id":account,"chatgpt_plan_type":"plus"}
     });
     format!(
         "e30.{}.signature",
@@ -73,7 +74,7 @@ fn opt_in_is_strict_and_account_identity_is_checked() {
         raw["model"] = json!("test-model");
         raw["input"] = json!("hello");
         let guarded = Request::parse(raw).unwrap();
-        assert!(!supported(&route, &guarded, &guarded.input));
+        assert!(supported(&route, &guarded, &guarded.input));
     }
     verify(&route, &credential, &binding).unwrap();
     binding.generation = Uuid::new_v4().to_string();
@@ -128,11 +129,19 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
             fast_mode: false,
             name: "client".into(),
             group_ids: vec![DEFAULT_GROUP],
-            models: vec!["test-model".into()],
+            models: vec!["test-model".into(), super::tests_steer::LITE.into()],
             expires_in_days: None,
             max_concurrency: 1,
         })
         .unwrap();
+    let audio = Request::parse(json!({"model":"test-model","input":[{"role":"user","content":[{"type":"input_audio","audio_url":WAV}]}]})).unwrap();
+    let job = RequestJob {
+        request_id: Uuid::new_v4(),
+        account: id,
+        access: ops.authenticate_api_key(&key.secret).unwrap(),
+        provider: provider(&binding),
+        model: "test-model".into(),
+    };
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     let pending = Arc::new(tokio::sync::Notify::new());
@@ -154,7 +163,10 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
     let ws_name = expected_name.clone();
     let ws_ua = expected_ua.clone();
     let ws_token = format!("Bearer {}", credential.access_token);
+    let before_compact = Arc::new(OnceLock::<Value>::new());
+    let capture = before_compact.clone();
     let handler = move |headers: HeaderMap, body: Bytes| {
+        let capture = capture.clone();
         let n = count.fetch_add(1, Ordering::SeqCst);
         let expected = format!("Bearer {}", credential.access_token);
         let reached = reached.clone();
@@ -203,7 +215,10 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
             assert_eq!(body["stream"], true);
             assert!(body.get("previous_response_id").is_none());
             match n {
-                0 => tests_desktop::assert_desktop_wire(&body),
+                0 => {
+                    tests_desktop::assert_desktop_wire(&body);
+                    capture.set(body.clone()).unwrap();
+                }
                 1 => {
                     assert!(body.get("instructions").is_none() && body.get("text").is_none());
                     assert_eq!(
@@ -212,7 +227,26 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
                     );
                     assert_eq!(body["tools"][0]["name"], "lookup");
                     assert_eq!(body["input"][2]["type"], "function_call_output");
-                    assert_eq!(body["input"][2]["output"], "ok");
+                    let context = &body["input"][0]["content"][0];
+                    assert_eq!(context["type"], "input_text");
+                    let text = context["text"].as_str().unwrap();
+                    assert!(text.starts_with("# Files mentioned by the user:\n"));
+                    assert!(text.contains("\n> # Document\n"));
+                    assert!(text.ends_with("\n## My request:\n"));
+                    assert!(!body.to_string().contains("notes.md"));
+                    assert_eq!(
+                        body["input"][0]["content"][1],
+                        json!({"type":"input_text","text":"go"})
+                    );
+                    assert_eq!(
+                        body["input"][0]["content"][2],
+                        json!({"type":"input_image","image_url":FRAME,"detail":"original"})
+                    );
+                    assert_eq!(
+                        body["input"][2]["output"],
+                        json!([{"type":"input_text","text":"ok"},{"type":"input_audio","audio_url":WAV}])
+                    );
+                    assert!(!body.to_string().contains("file-relay-"));
                 }
                 2 => {
                     reached.notify_one();
@@ -269,6 +303,8 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
     let upgrades = Arc::new(AtomicUsize::new(0));
     let frames = Arc::new(AtomicUsize::new(0));
     let (attempts, seen) = (upgrades.clone(), frames.clone());
+    let sse_steer = Arc::new(super::tests_steer::Http::default());
+    let barriers = sse_steer.clone();
     let upgrade = move |ws: axum::extract::ws::WebSocketUpgrade, headers: HeaderMap| {
         use axum::response::IntoResponse;
         assert_eq!(
@@ -305,10 +341,14 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
         assert_eq!(headers["openai-beta"], "responses_websockets=2026-02-06");
         let n = attempts.fetch_add(1, Ordering::SeqCst);
         let seen = seen.clone();
+        let barriers = barriers.clone();
         async move {
             match n {
-                0..=4 => StatusCode::METHOD_NOT_ALLOWED.into_response(),
-                5..=8 => {
+                0..=4 | 12 => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                10 | 11 | 13..=16 => {
+                    ws.on_upgrade(move |socket| super::tests_steer::upstream(socket, n, barriers))
+                }
+                5..=9 => {
                     let mut response =
                         ws.on_upgrade(move |socket| mock_ws(socket, n, seen, handshake, name));
                     if n == 8 {
@@ -323,7 +363,142 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
             }
         }
     };
+    let image_count = Arc::new(AtomicUsize::new(0));
+    let image_calls = image_count.clone();
+    use axum::response::IntoResponse;
+    fn masked_edit() -> Vec<u8> {
+        let mut bytes=b"--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ntest-model\r\n--b\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\ntest image\r\n".to_vec();
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(FRAME.split_once(',').unwrap().1)
+            .unwrap();
+        for field in ["image", "mask"] {
+            bytes.extend(format!("--b\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"image.png\"\r\nContent-Type: image/png\r\n\r\n").as_bytes());
+            bytes.extend(&png);
+            bytes.extend(b"\r\n");
+        }
+        bytes.extend(b"--b--\r\n");
+        bytes
+    }
+    let images = move |headers: HeaderMap, body: Bytes| {
+        let n = image_calls.fetch_add(1, Ordering::SeqCst);
+        async move {
+            assert_eq!(headers["chatgpt-account-id"], "test-account");
+            assert!(
+                headers[AUTHORIZATION]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("Bearer e30.")
+            );
+            assert!(!headers.contains_key("session-id"));
+            let meta: Value =
+                serde_json::from_str(headers["x-codex-turn-metadata"].to_str().unwrap()).unwrap();
+            assert_eq!(
+                headers["x-codex-image-turn-id"],
+                meta["turn_id"].as_str().unwrap()
+            );
+            if n == 5 {
+                assert_eq!(headers["content-type"], "multipart/form-data; boundary=b");
+                assert_eq!(body, masked_edit());
+                return axum::Json(json!({"data":[{"b64_json":FRAME.split_once(',').unwrap().1}]}))
+                    .into_response();
+            }
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["prompt"], "test image");
+            assert_eq!(v["quality"], "high");
+            assert_eq!(v["model"], "test-model");
+            assert_eq!(v.get("images").is_some(), n == 1);
+            if n == 1 {
+                assert_eq!(v["images"], json!([{"image_url":FRAME}]));
+            }
+            if n == 2 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(json!({"error":{"message":"bad"}})),
+                )
+                    .into_response();
+            }
+            if n == 3 {
+                assert_eq!(v["image"], FRAME);
+                assert_eq!(v["mask"], FRAME);
+            }
+            if n == 4 {
+                assert_eq!(v["stream"], true);
+                assert_eq!(v["partial_images"], 1);
+                return ([("content-type","text/event-stream")],
+                    "data: {\"type\":\"image_generation.partial_image\",\"b64_json\":\"abc\"}\n\ndata: {\"type\":\"image_generation.completed\",\"b64_json\":\"def\",\"usage\":{\"output_tokens\":9}}\n\n").into_response();
+            }
+            (
+                StatusCode::OK,
+                axum::Json(json!({"data":[{"b64_json":FRAME.split_once(',').unwrap().1}]})),
+            )
+                .into_response()
+        }
+    };
+    let mock = sse_steer.clone();
+    let regular = handler;
+    let handler = move |headers: HeaderMap, body: Bytes| {
+        let regular = regular.clone();
+        let before_compact = before_compact.clone();
+        let mock = mock.clone();
+        async move {
+            if headers.contains_key("x-codex-beta-features") {
+                let payload: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    payload["input"].as_array().unwrap().last().unwrap()["type"],
+                    "compaction_trigger"
+                );
+                assert_eq!(headers["x-codex-beta-features"], "remote_compaction_v2");
+                if payload.to_string().contains("test-input-24688") {
+                    let before = before_compact.get().unwrap();
+                    let meta = &payload["client_metadata"];
+                    let old = &before["client_metadata"];
+                    assert_eq!(payload["tools"], before["tools"]);
+                    assert_eq!(payload["reasoning"], before["reasoning"]);
+                    assert_eq!(payload["prompt_cache_key"], before["prompt_cache_key"]);
+                    assert!(!payload.to_string().contains("wire-canary-9475-"));
+                    let mut items = payload["input"].as_array().unwrap().clone();
+                    items.pop();
+                    assert_eq!(Value::Array(items), before["input"]);
+                    let details = |m: &Value| {
+                        serde_json::from_str::<Value>(m["x-codex-turn-metadata"].as_str().unwrap())
+                            .unwrap()
+                    };
+                    assert_eq!(details(meta)["request_kind"], "compaction");
+                    for field in [
+                        "session_id",
+                        "thread_id",
+                        "context_window_id",
+                        "window_number",
+                        "window_id",
+                    ] {
+                        assert_eq!(details(meta)[field], details(old)[field], "{field}");
+                    }
+                    assert_eq!(headers["session-id"], old["session_id"].as_str().unwrap());
+                    assert_eq!(headers["thread-id"], old["thread_id"].as_str().unwrap());
+                    assert_eq!(
+                        headers["x-codex-window-id"],
+                        old["x-codex-window-id"].as_str().unwrap()
+                    );
+                }
+                axum::Json(json!({"id":"cmp_test","object":"response.compaction","output":[{"type":"compaction","encrypted_content":"opaque"}]})).into_response()
+            } else if !headers.contains_key("x-codex-turn-metadata")
+                && headers.contains_key("content-encoding")
+            {
+                super::tests_accounts::diagnostics(headers, body)
+            } else {
+                if mock.enabled() {
+                    mock.serve(body)
+                } else {
+                    regular(headers, body).await.into_response()
+                }
+            }
+        }
+    };
     let server = Router::new()
+        .merge(super::tests_features::routes())
+        .merge(super::tests_accounts::routes())
+        .route("/images/generations", post(images.clone()))
+        .route("/images/edits", post(images))
         .route("/responses", post(handler).get(upgrade))
         .route("/appcast.xml", get(feed));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -342,6 +517,45 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
     let response = app.clone().oneshot(req).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let limit = Duration::from_secs(5);
+    let enhanced = Request::parse(json!({"model":"test-model","input":"test","reasoning":{"effort":"custom_effort"},"service_tier":"ultrafast"})).unwrap();
+    let choose = || selected(&state.profiles, &job, ops, &audio, &audio.input);
+    assert!(matches!(choose().await, Err(e) if e.code == "CAPABILITY_UNAVAILABLE"));
+    for (stale, modalities, supported) in [
+        (true, json!(["audio"]), false),
+        (false, json!(["image"]), false),
+        (false, json!(["audio", "image"]), true),
+    ] {
+        ops.publish_capabilities(
+            id,
+            crate::operations::NativeCapabilities {
+                checked_at: crate::now_ms(),
+                provider: crate::operations::runtime::fingerprint(&job.provider),
+                stale,
+                models: vec![json!({"id":"test-model","inputModalities":modalities,"serviceTiers":[{"id":"ultrafast"}],"supportedReasoningEfforts":[{"reasoningEffort":"custom_effort"}]})],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(matches!(choose().await, Ok(Some(_))), supported);
+        if !supported {
+            assert!(matches!(choose().await, Err(e) if e.code == "CAPABILITY_UNAVAILABLE"));
+        }
+        assert_eq!(
+            matches!(
+                selected(&state.profiles, &job, ops, &enhanced, &enhanced.input).await,
+                Ok(Some(_))
+            ),
+            !stale
+        );
+    }
+    super::tests_accounts::exercise(&state, &job).await;
+    let upload = HttpRequest::post("/v1/files").header("host","127.0.0.1:4317")
+        .header(AUTHORIZATION,format!("Bearer {}",key.secret)).header("content-type","multipart/form-data; boundary=m")
+        .body(Body::from("--m\r\nContent-Disposition: form-data; name=\"file\"; filename=\"notes.md\"\r\nContent-Type: text/markdown\r\n\r\n# Document\r\n--m--\r\n")).unwrap();
+    let uploaded = app.clone().oneshot(upload).await.unwrap();
+    assert_eq!(uploaded.status(), StatusCode::OK);
+    let file: Value =
+        serde_json::from_slice(&to_bytes(uploaded.into_body(), 4096).await.unwrap()).unwrap();
     for n in 0..4 {
         if n == 3 {
             tokio::time::timeout(limit, websocket_request(state.clone(), &key.secret, false))
@@ -360,9 +574,9 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
             payload["tools"] = json!([{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}]);
             payload["input"] = json!([
                 {"type":"configuration_update","reasoning":{"effort":"high"}},
-                {"role":"user","content":"go"},
+                {"role":"user","content":[{"type":"input_text","text":"go"},{"type":"input_file","file_id":file["id"]},{"type":"input_image","image_url":FRAME,"detail":"original"}]},
                 {"type":"function_call","name":"lookup","call_id":"c1","arguments":"{}"},
-                {"type":"function_call_output","call_id":"c1","output":"ok"}
+                {"type":"function_call_output","call_id":"c1","output":[{"type":"input_text","text":"ok"},{"type":"input_audio","audio_url":WAV}]}
             ]);
         }
         let req = HttpRequest::post("/v1/responses")
@@ -402,6 +616,21 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
                 assert_eq!(status, StatusCode::OK, "{text}");
                 let doc: Value = serde_json::from_str(&text).unwrap();
                 assert_eq!(doc["output"][0]["id"], "msg_local");
+                if std::env::var_os("BRIDGE_TEST_DESKTOP_FIXTURES").is_none() {
+                    let req = HttpRequest::post("/v1/responses/compact")
+                        .header("host", "127.0.0.1:4317")
+                        .header(AUTHORIZATION, format!("Bearer {}", key.secret))
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap();
+                    let response = app.clone().oneshot(req).await.unwrap();
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&bytes).unwrap()["output"][0]["encrypted_content"],
+                        "opaque"
+                    );
+                }
             }
             1 => assert!(
                 text.contains("response.completed") && text.contains("response.output_text.delta"),
@@ -420,7 +649,7 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
                 if n == 1 {
                     tests_desktop::desktop("http", true)
                 } else {
-                    json!({"input":"ws from http","model":"test-model","stream":false})
+                    json!({"input":[{"role":"user","content":[{"type":"input_text","text":"ws from http"},{"type":"input_audio","audio_url":WAV}]}],"model":"test-model","stream":false})
                 }
                 .to_string(),
             ))
@@ -440,6 +669,61 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
     tokio::time::timeout(limit, websocket_request(state.clone(), &key.secret, true))
         .await
         .unwrap();
+    for n in 0..6 {
+        let mut body = json!({"model":"test-model","prompt":"test image","quality":"high"});
+        if n == 3 {
+            body["mask"] = json!(FRAME);
+        }
+        if n == 4 {
+            body["stream"] = json!(true);
+            body["partial_images"] = json!(1);
+        }
+        let path = if matches!(n, 1 | 3 | 5) {
+            body["image"] = json!(FRAME);
+            "/v1/images/edits"
+        } else {
+            "/v1/images/generations"
+        };
+        let (mime, payload) = if n == 5 {
+            ("multipart/form-data; boundary=b", masked_edit())
+        } else {
+            ("application/json", serde_json::to_vec(&body).unwrap())
+        };
+        let req = HttpRequest::post(path)
+            .header("host", "127.0.0.1:4317")
+            .header(AUTHORIZATION, format!("Bearer {}", key.secret))
+            .header("content-type", mime)
+            .body(Body::from(payload))
+            .unwrap();
+        let response = app.clone().oneshot(req).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = to_bytes(response.into_body(), 65536).await.unwrap();
+        assert_eq!(
+            status,
+            if n == 2 {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::OK
+            },
+            "{body:?}"
+        );
+        assert_eq!(headers["x-codex-relay-upstream-transport"], "official-http");
+        if n == 4 {
+            assert_eq!(headers["content-type"], "text/event-stream");
+            let stream = std::str::from_utf8(&body).unwrap();
+            assert!(stream.contains("image_generation.partial_image"));
+            assert!(stream.contains("image_generation.completed"));
+        }
+    }
+    assert_eq!(image_count.load(Ordering::SeqCst), 6);
+    super::tests_features::exercise(&app, &key.secret, state.clone()).await;
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        super::tests_steer::exercise(state.clone(), &key.secret, sse_steer),
+    )
+    .await
+    .unwrap();
     let denied = HttpRequest::post("/v1/responses")
         .header("host", "127.0.0.1:4317")
         .header(AUTHORIZATION, format!("Bearer {}", key.secret))
@@ -453,9 +737,36 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
         .unwrap()
         .unwrap();
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(upgrades.load(Ordering::SeqCst), 10);
-    assert_eq!(frames.load(Ordering::SeqCst), 6);
+    assert_eq!(upgrades.load(Ordering::SeqCst), 18);
+    assert_eq!(frames.load(Ordering::SeqCst), 7);
     assert_eq!(calls.load(Ordering::SeqCst), 5);
+    let now = crate::now_ms();
+    let soon = now + 3400_000;
+    assert!(
+        !state
+            .profiles
+            .official_refresh_due(id, soon, &json!({}))
+            .await
+    );
+    state.profiles.import_credentials(id,json!({"tokens":{"access_token":token(),"id_token":token(),"refresh_token":"synthetic-refresh","account_id":"test-account"}})).await.unwrap();
+    assert!(
+        !state
+            .profiles
+            .official_refresh_due(id, now, &json!({}))
+            .await
+    );
+    assert!(
+        state
+            .profiles
+            .official_refresh_due(id, soon, &json!({}))
+            .await
+    );
+    assert!(
+        !state
+            .profiles
+            .official_refresh_due(id, soon, &json!({"lastAttemptAt":soon-5000}))
+            .await
+    );
     state.shutdown.cancel();
     state.tasks.close();
     tokio::time::timeout(limit, state.tasks.wait())
@@ -471,20 +782,37 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
         lookups.load(Ordering::SeqCst),
         usize::from(setting == "auto")
     );
-    let stats = ops.statistics(Default::default()).unwrap();
+    let stats = ops
+        .statistics(crate::operations::StatsQuery {
+            page_size: Some(100),
+            ..Default::default()
+        })
+        .unwrap();
     let rows = stats["records"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r["inputTokens"] == 12 && r["outputTokens"] == 5)
+            .count(),
+        3,
+        "expected combined Lite WS, standard WS and SSE totals"
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r["status"] == "failed" && r["inputTokens"] == 5 && r["outputTokens"] == 2),
+        "first sample must still be charged on disconnect"
+    );
     assert_eq!(
         rows.iter()
             .filter(|r| r["upstreamTransport"] == "sse")
             .count(),
-        5
+        6
     );
     assert_eq!(rows.iter().filter(|r| r["outputTokens"] == 1).count(), 8);
     assert_eq!(
         rows.iter()
             .filter(|r| r["upstreamTransport"] == "ws")
             .count(),
-        7
+        14
     );
     task.abort();
 }
@@ -533,6 +861,7 @@ async fn mock_ws(
                     tests_desktop::assert_desktop_wire(&body);
                 } else {
                     assert_eq!(input[0]["content"][0]["text"], "ws from http");
+                    assert_eq!(input[0]["content"][1]["audio_url"], WAV);
                 }
             }
             2 => {
@@ -544,7 +873,7 @@ async fn mock_ws(
                 assert_eq!(connection, 7);
                 assert_eq!(body["previous_response_id"], "ws_2");
                 assert_eq!(input.len(), 1);
-                assert_eq!(input[0]["output"], "answer");
+                assert_eq!(input[0]["output"][0]["image_url"], FRAME);
             }
             4 => {
                 assert_eq!(connection, 8);
@@ -555,6 +884,26 @@ async fn mock_ws(
             5 => {
                 assert_eq!(connection, 8);
                 assert_eq!(body["previous_response_id"], "ws_4");
+                return;
+            }
+            6 => {
+                socket.send(Message::Text(json!({"type":"response.created","response":{"id":"ws_6","status":"in_progress","output":[]}}).to_string().into())).await.unwrap();
+                let Some(Ok(Message::Text(command))) = socket.recv().await else {
+                    panic!("missing interrupt");
+                };
+                assert_eq!(
+                    serde_json::from_str::<Value>(&command).unwrap(),
+                    json!({"type":"response.interrupt","response_id":"ws_6","mode":"discard_partial_items"})
+                );
+                for event in [
+                    json!({"type":"response.incomplete","response":{"id":"ws_6","status":"incomplete","output":[]}}),
+                    json!({"type":"response.interrupt.accepted","response_id":"ws_6"}),
+                ] {
+                    socket
+                        .send(Message::Text(event.to_string().into()))
+                        .await
+                        .unwrap();
+                }
                 return;
             }
             _ => panic!("replayed request"),
@@ -620,8 +969,7 @@ async fn websocket_request(state: Arc<crate::admin::AdminState>, secret: &str, u
                 frame["previous_response_id"] = json!(format!("ws_{}", n + 1));
             }
             if n == 1 {
-                frame["input"] =
-                    json!([{"type":"function_call_output","call_id":"call_ws","output":"answer"}]);
+                frame["input"] = json!([{"type":"function_call_output","call_id":"call_ws","output":[{"type":"input_image","image_url":FRAME}]}]);
             }
             if n >= 2 {
                 frame["instructions"] = json!("changed");
@@ -654,6 +1002,28 @@ async fn websocket_request(state: Arc<crate::admin::AdminState>, secret: &str, u
                     break;
                 }
                 _ => (),
+            }
+        }
+    }
+    if upstream_ws {
+        socket
+            .send(Message::Text(
+                json!({"type":"response.create","model":"test-model","input":"interrupt me"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let mut ack = false;
+        let mut terminal = false;
+        while !ack || !terminal {
+            let msg = socket.next().await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            match v["type"].as_str().unwrap(){
+              "response.created"=>socket.send(Message::Text(json!({"type":"response.interrupt","response_id":v["response"]["id"],"mode":"discard_partial_items"}).to_string().into())).await.unwrap(),
+              "response.interrupt.accepted"=>ack=true,
+              "response.incomplete"=>terminal=true,
+              _=>panic!("unexpected interrupt event: {v}")
             }
         }
     }
@@ -696,8 +1066,9 @@ async fn truncated_stream_fails_and_blocked_terminal_still_records_usage() {
     let req = || codex_client::Request::new(Method::POST, ENDPOINT.into());
     let mut observed = None;
     let (tx, mut rx) = mpsc::channel(1);
+    let request = Request::parse(json!({"model":"test-model","input":"hi"})).unwrap();
     let truncated = MockSse("data: {\"type\":\"response.created\"}\n\n");
-    let error = stream(&truncated, req(), "test-model", &tx, &mut observed)
+    let error = stream(&truncated, req(), &request, &tx, &mut observed)
         .await
         .unwrap_err();
     assert_eq!(error.code, "UPSTREAM_INVALID_RESPONSE");
@@ -706,13 +1077,13 @@ async fn truncated_stream_fails_and_blocked_terminal_still_records_usage() {
         r#"data: {"type":"response.incomplete","response":{"id":"resp_1","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}"#,
         "\n\n"
     ));
-    let error = stream(&terminal, req(), "test-model", &tx, &mut observed)
+    let error = stream(&terminal, req(), &request, &tx, &mut observed)
         .await
         .unwrap_err();
     assert_eq!(error.code, "STREAM_BACKPRESSURE");
     assert_eq!(observed.take().unwrap().usage.unwrap().total_tokens, 3);
     assert_eq!(rx.recv().await.unwrap()["type"], "response.created");
-    stream(&terminal, req(), "test-model", &tx, &mut observed)
+    stream(&terminal, req(), &request, &tx, &mut observed)
         .await
         .unwrap();
     assert_eq!(observed.unwrap().outcome, "incomplete");
@@ -806,16 +1177,17 @@ fn matching_id_requires_the_entire_input_and_output_prefix() {
 
 #[test]
 fn discard_private_metadata_and_reject_mixed_responses() {
-    let mut events = Events::default();
+    let request = Request::parse(json!({"model":"m","input":"hi"})).unwrap();
+    let mut events = Events::new(&request);
     let mut usage = None;
     let mut metadata =
         json!({"type":"codex.response.metadata","headers":{"x-private":"sensitive"}});
-    assert!(!events.observe("m", &mut metadata, &mut usage).unwrap());
+    assert!(!events.observe(&mut metadata, &mut usage).unwrap());
     let mut created = json!({"type":"response.created","response":{"id":"a","headers":{},"client_metadata":{"id":"private"},"prompt_cache_key":"private"},"headers":{},"client_metadata":{"id":"private"}});
-    assert!(events.observe("m", &mut created, &mut usage).unwrap());
+    assert!(events.observe(&mut created, &mut usage).unwrap());
     assert!(created.get("headers").is_none() && created["response"].get("headers").is_none());
     let mut different = json!({"type":"response.completed","response":{"id":"b"}});
-    assert!(events.observe("m", &mut different, &mut usage).is_err());
+    assert!(events.observe(&mut different, &mut usage).is_err());
     assert!(!created.to_string().contains("private"));
     assert!(usage.is_none());
 }
@@ -888,8 +1260,8 @@ async fn two_oauth_accounts_can_switch_independently_without_restarting() {
         });
     }
     let request = Request::parse(json!({"model":"test-model","input":"hello"})).unwrap();
-    let choose = |i: usize| selected(profiles, &jobs[i], &request, &request.input);
-    assert!(choose(0).await.is_none() && choose(1).await.is_none());
+    let choose = |i: usize| selected(profiles, &jobs[i], ops, &request, &request.input);
+    assert!(choose(0).await.unwrap().is_none() && choose(1).await.unwrap().is_none());
     let mut config = Settings {
         revision: 0,
         enabled: true,
@@ -902,8 +1274,8 @@ async fn two_oauth_accounts_can_switch_independently_without_restarting() {
         .await
         .unwrap();
     assert_eq!(saved["accounts"].as_array().unwrap().len(), 2);
-    assert!(choose(0).await.is_none());
-    let dispatched = choose(1).await.unwrap();
+    assert!(choose(0).await.unwrap().is_none());
+    let dispatched = choose(1).await.unwrap().unwrap();
     config.revision = 1;
     config.account_ids = vec![jobs[0].account];
     config.user_agent = Some("Client/2".into());
@@ -911,7 +1283,7 @@ async fn two_oauth_accounts_can_switch_independently_without_restarting() {
         .transport_settings(Some(config.clone()))
         .await
         .unwrap();
-    assert!(choose(0).await.is_some() && choose(1).await.is_none());
+    assert!(choose(0).await.unwrap().is_some() && choose(1).await.unwrap().is_none());
     assert_eq!(
         user_agent::get(profiles, &dispatched).await.unwrap(),
         "Client/1"
@@ -919,5 +1291,5 @@ async fn two_oauth_accounts_can_switch_independently_without_restarting() {
     config.revision = 2;
     config.enabled = false;
     profiles.transport_settings(Some(config)).await.unwrap();
-    assert!(choose(0).await.is_none() && choose(1).await.is_none());
+    assert!(choose(0).await.unwrap().is_none() && choose(1).await.unwrap().is_none());
 }

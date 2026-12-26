@@ -258,6 +258,10 @@ fn eligible(inner: &Inner, a: &AccountPolicy, model: &str) -> bool {
         && runtime::available(inner, a, Some(model))
 }
 fn due(inner: &Inner, a: &AccountPolicy) -> bool {
+    // An experimental ChatGPT plan registration never opts into background paid turns.
+    if a.route.as_ref().is_some_and(|p| p.is_siwc()) {
+        return false;
+    }
     let config = &inner.settings.model_trace;
     let trace = &inner.runtime.model_trace;
     let Some(startup) = trace.startup.get(&a.id) else {
@@ -589,7 +593,14 @@ impl Run {
             inner.storage_healthy = false;
         }
         saved.map_err(storage)?;
+        let was_warned = inner.runtime.model_trace.has_warning(self.id);
         inner.runtime.model_trace.reports.insert(self.id, next);
+        // A warning change can also affect continuations bound to a sibling.
+        if inner.settings.model_trace_skip_degraded
+            && was_warned != inner.runtime.model_trace.has_warning(self.id)
+        {
+            inner.changed.notify_waiters();
+        }
         Ok(())
     }
 }

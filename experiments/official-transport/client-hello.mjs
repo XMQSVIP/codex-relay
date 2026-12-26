@@ -1,11 +1,11 @@
-// Local synthetic provider only. Stop after ClientHello unless a fixture verifies the HTTP route.
+// Local synthetic provider only. Verify the Responses route before accepting a capture.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
 export function capabilities(record) {
@@ -37,7 +37,7 @@ export function capabilities(record) {
   return { version, ciphers, extensions };
 }
 
-export async function capture(executable, { websocket = false, ca, verify } = {}) {
+export async function capture(executable, { websocket, ca, verify }) {
   const home = mkdtempSync(join(tmpdir(), 'relay-hello-'));
   const server = createServer();
   const hello = Promise.withResolvers();
@@ -51,16 +51,11 @@ export async function capture(executable, { websocket = false, ca, verify } = {}
         data = Buffer.concat([data, chunk]);
         if (data.length >= 5 && data.length >= 5 + data.readUInt16BE(3)) {
           socket.off('data', read);
-          if (verify) {
-            socket.pause();
-            socket.unshift(data);
-            verify(socket).then((accepted) => {
-              if (accepted) hello.resolve(data);
-            }, hello.reject);
-            return;
-          }
-          hello.resolve(data);
-          socket.destroy();
+          socket.pause();
+          socket.unshift(data);
+          verify(socket).then((accepted) => {
+            if (accepted) hello.resolve(data);
+          }, hello.reject);
         }
       };
       socket.on('data', read);
@@ -97,7 +92,7 @@ export async function capture(executable, { websocket = false, ca, verify } = {}
       stdio: ['pipe', 'pipe', 'ignore'],
     });
     child.on('error', hello.reject);
-    child.on('exit', (code) => hello.reject(new Error('worker exit ' + code)));
+    child.on('exit', (code) => hello.reject(new Error('codex exit ' + code)));
     child.stdin.on('error', hello.reject);
     const send = (id, method, params) =>
       child.stdin.write(JSON.stringify({ id, method, params }) + '\n');
@@ -135,16 +130,4 @@ export async function capture(executable, { websocket = false, ca, verify } = {}
     server.close();
     rmSync(home, { recursive: true, force: true });
   }
-}
-
-if (import.meta.main) {
-  const baseline = await capture(process.argv[2] || 'codex');
-  const candidate = await capture(
-    process.argv[3] ||
-      resolve(
-        'target/core/relay-core-0.180.0-alpha.5.1' + (process.platform === 'win32' ? '.exe' : ''),
-      ),
-  );
-  assert.deepEqual(candidate, baseline);
-  console.log('ClientHello stable fields match', baseline);
 }

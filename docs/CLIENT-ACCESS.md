@@ -16,7 +16,7 @@ HTTP/SSE 模式下，客户端 WS 使用 SSE 事件桥接；WS 优先模式可�
 
 ## 设置
 
-在“账户管理 → 添加账户”选择“使用本机 Codex”。Windows/macOS 自动模式会检测安装并读取本机配置，无需提前检测或启动官方桌面。使用独立模式或托管安装时，先[配置原生运行环境](../README.md#codex-安装与更新)。确认检测结果、账户备注和分组后，点击“连接并启用”。
+在“账户管理 → 添加账户”选择“使用本机 Codex”。Windows/macOS 自动模式会检测安装并读取本机配置，无需提前检测或启动官方桌面。使用独立模式或托管安装时，先[配置原生运行环境](CODEX-INSTALLATION.md)。确认检测结果、账户备注和分组后，点击“连接并启用”。
 
 实例使用自己的工作目录与进程，自动识别本机 Codex 的提供方和凭证：ChatGPT 账户登录、第三方中转（含局域网与公网地址）以及官方 API Key。认证、令牌刷新和模型连接均由原生 app-server 完成。Bridge 进程须能访问同一 CODEX_HOME、系统凭据存储和所需环境变量。更换本机提供方或登录方式后，在账户详情“登录与凭据”中点击“重新检测并更新”，核对结果后点击“更新并启用”。新建本机配置实例使用 nativeConfig，存储类型为 native-config。这里的“独立”指进程与会话；多个实例可能使用同一上游账户和额度。实例归组后创建同组密钥。
 
@@ -86,6 +86,8 @@ WebSocket 在错误事件的 `status` 字段返回相同状态码。超限的单
 生成的完整配置使用 `OpenAI` 自定义提供方和 Responses 协议，通过 `experimental_bearer_token` 直接包含当前密钥；同时包含 `model_reasoning_effort = "max"`、`service_tier = "default"`、`capabilities.remote_compaction = "v2"`、`X-OpenAI-Actor-Authorization = "proxy-managed"`，以及 `features.image_generation = true` 和 `features.goals = true`。`proxy-managed` 是客户端的服务端托管认证标记，实际网关鉴权仍使用当前密钥。显式远程压缩复用原生账户认证，通过 HTTP 收发真实压缩条目，正文仅经过内存；中转站内部原生自动压缩后仍可沿用同一线程。
 
 默认开启“加速新会话（中转专用）”。**需要沿用本机 ChatGPT 登录时，请在复制配置前取消勾选。** 默认使用 HTTP/SSE，勾选“启用 WebSocket”后，Codex 使用同一 Base URL 下的 `/v1/responses` WebSocket。预览框可滚动查看完整内容，复制不会截断。
+
+同时启用中转专用模式和 WebSocket 时，生成的 `[features]` 包含 `interrupt_on_cancel = true`。支持该实验选项的客户端和模型在点停止时可发出明确的中断请求，便于 A 方案校验后复用线程。该设置影响整个客户端，旧配置不会自动更新。恢复非专用客户端时请一并移除或还原此项。普通断流会立即触发取消。若中转站能确认原生终态，重连时提交完整历史和新消息也有机会复用线程，详见[中断与续聊边界](NATIVE-CACHE-CAPABILITIES.md#能力对照)。
 
 将配置合并到**客户端用户级**配置文件，保留已有其他配置，然后完全退出并重启 Codex：Windows 为 `%USERPROFILE%\.codex\config.toml`，macOS/Linux 为 `~/.codex/config.toml`；设置了 `CODEX_HOME` 时使用该目录中的 `config.toml`。无需改写 `auth.json`。配置包含完整密钥，不应分享或提交到仓库。客户端与中转站同机时，服务端应使用指向真实上游的独立账户配置，避免请求回到中转站自身。
 

@@ -26,6 +26,48 @@ fn output() -> Value {
 }
 
 #[test]
+fn interrupted_prefix_requires_same_owner_identity_settings_and_complete_items() {
+    if !crate::native_cache::enabled() {
+        return;
+    }
+    let owner = access();
+    let mut first = request("start");
+    first.client_session = Some([1; 32]);
+    let mut session = Session::new(
+        "native".into(),
+        "fixture".into(),
+        &owner,
+        &first,
+        &first.input,
+        &[output()],
+    )
+    .unwrap();
+    session.require_exact_continuation();
+    let mut next = request("continue");
+    next.client_session = first.client_session;
+    let user = json!({"role":"user", "content":"continue"});
+    let history =
+        super::super::request::normalize_input(json!([first.input[0], output(), user])).unwrap();
+    let matches = |key: &ClientAccess, request: &Request, items: &[Value]| {
+        session.continuation(key, request, items).unwrap()
+    };
+    assert_eq!(matches(&owner, &next, &history), Some(2));
+    assert_eq!(matches(&access(), &next, &history), None);
+    assert_eq!(matches(&owner, &next, &history[..2]), None);
+    let mut changed = history.clone();
+    changed[1].as_object_mut().unwrap().remove("id");
+    assert_eq!(matches(&owner, &next, &changed), None);
+    let mut changed = history.clone();
+    changed[0]["content"][0]["text"] = json!("edited");
+    assert_eq!(matches(&owner, &next, &changed), None);
+    next.client_session = Some([2; 32]);
+    assert_eq!(matches(&owner, &next, &history), None);
+    next.client_session = first.client_session;
+    next.reasoning["effort"] = json!("high");
+    assert_eq!(matches(&owner, &next, &history), None);
+}
+
+#[test]
 fn steered_transcript_requires_the_exact_addition_before_the_reply() {
     let owner = access();
     let first = request("root");
@@ -71,7 +113,7 @@ fn explicit_compaction_can_only_hint_one_exact_idle_transcript() {
         request
     };
     let first = parse(json!("first"));
-    let session = Session::new(
+    let mut session = Session::new(
         thread.to_string(),
         "fixture".into(),
         &owner,
@@ -81,8 +123,14 @@ fn explicit_compaction_can_only_hint_one_exact_idle_transcript() {
     )
     .unwrap();
     let compact = parse(json!([first.input[0],output(),{"type":"compaction_trigger"}]));
+    session.use_responses_lite = true;
     let lookup = |s: &Session, access: &ClientAccess, r: &Request| {
-        Session::compaction_hint(std::slice::from_ref(s), access, r, &r.input).unwrap()
+        Session::compaction_hint(std::slice::from_ref(s), access, r, &r.input)
+            .unwrap()
+            .map(|h| {
+                assert!(h.use_responses_lite);
+                h.thread
+            })
     };
     assert_eq!(lookup(&session, &owner, &compact), Some(thread));
     let mut endpoint = compact.clone();
@@ -141,6 +189,72 @@ fn explicit_compaction_can_only_hint_one_exact_idle_transcript() {
         arguments: [0; 32],
     });
     assert!(lookup(&changed, &owner, &compact).is_none());
+}
+
+#[test]
+fn compaction_inherits_only_missing_effort_on_one_exact_child_branch() {
+    if !crate::native_cache::enabled() {
+        return;
+    }
+    let owner = access();
+    let parse = |thread: &str, root: &str, effort: Value, compact: bool| {
+        let mut items = vec![json!({"role":"user","content":"same"})];
+        if compact {
+            items.extend([output(), json!({"type":"compaction_trigger"})]);
+        }
+        let mut req = Request::parse(json!({"model":"m","input":items,
+            "client_metadata":{"thread_id":thread,"session_id":root},"prompt_cache_key":root,
+            "reasoning":{"effort":effort}}))
+        .unwrap();
+        super::super::affinity::apply(&mut req, Default::default());
+        let mut input = std::mem::take(&mut req.input);
+        req.resolve_client_history(&mut input).unwrap();
+        req.input = input;
+        req
+    };
+    let open = |child, effort: &str| {
+        let req = parse(child, "parent", json!(effort), false);
+        Session::new(
+            Uuid::new_v4().to_string(),
+            "fixture".into(),
+            &owner,
+            &req,
+            &req.input,
+            &[output()],
+        )
+        .unwrap()
+    };
+    let high = open("one", "high");
+    let sibling = open("two", "high");
+    let query = |sessions: &[Session], r: &Request| {
+        Session::compaction_hint(sessions, &owner, r, &r.input).unwrap()
+    };
+    let compact = parse("one", "parent", Value::Null, true);
+    let found = query(&[sibling.clone(), high.clone()], &compact).unwrap();
+    assert_eq!(found.thread.to_string(), high.thread);
+    assert_eq!(found.inherited_effort.as_deref(), Some("high"));
+    assert_eq!(compact.reasoning["effort"], "low");
+    assert!(query(&[sibling], &compact).is_none());
+    assert!(query(&[high.clone(), open("one", "low")], &compact).is_none());
+    let mut summary = compact.clone();
+    summary.reasoning["summary"] = json!("auto");
+    let mut tier = compact.clone();
+    tier.service_tier = Some("priority".into());
+    let mut tool = compact.clone();
+    tool.tools.push(json!({"type":"function","name":"other"}));
+    for other in [
+        summary,
+        tier,
+        tool,
+        parse("parent", "parent", Value::Null, true),
+        parse("one", "another", Value::Null, true),
+        parse("one", "parent", json!("none"), true),
+        parse("one", "parent", json!("medium"), true),
+    ] {
+        assert!(query(std::slice::from_ref(&high), &other).is_none());
+    }
+    let exact = parse("one", "parent", json!("high"), true);
+    assert!(query(&[high], &exact).unwrap().inherited_effort.is_none());
 }
 
 #[test]

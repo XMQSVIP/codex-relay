@@ -19,8 +19,9 @@ export function accountProxyLabel(
 }
 
 const credentialNames = {
+  siwc: 'SIWC · 使用 ChatGPT 套餐',
   'api-key': 'API Key · 直接连接上游',
-  managed: '原生凭据 · 自动续期',
+  managed: '托管凭据 · 自动续期',
   external: 'Access Token · 手动续期',
   desktop: '已绑定本机 Codex 登录',
   'native-login': '独立原生登录',
@@ -43,6 +44,12 @@ export function loginStatus(
   policy?: AccountPolicy,
   access?: AccountStatus,
 ): Status {
+  if (account.source === 'siwc')
+    return {
+      label: 'SIWC 实验',
+      detail: account.credentialSource ? '使用 ChatGPT 套餐' : '等待授权',
+      tone: account.credentialSource ? 'success' : 'neutral',
+    };
   if (account.source === 'api-key')
     return {
       label: 'API Key',

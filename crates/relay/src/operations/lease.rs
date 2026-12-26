@@ -63,6 +63,20 @@ impl Lease {
             );
         }
         self.owner.capacity_changed(&inner);
+        drop(inner);
+        if result.is_err() {
+            crate::service_log::diagnostic(format_args!(
+                "request_storage_failed: {} OPERATIONS_STORAGE",
+                self.id
+            ));
+        }
+        if status == "failed" {
+            crate::service_log::event!(
+                "request_failed: {} {}",
+                self.id,
+                error.unwrap_or("UNKNOWN")
+            );
+        }
         result.map_err(storage)?;
         Ok(())
     }

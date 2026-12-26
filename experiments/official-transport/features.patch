@@ -1,0 +1,641 @@
+diff --git a/crates/relay/src/admin/quota.rs b/crates/relay/src/admin/quota.rs
+--- a/crates/relay/src/admin/quota.rs
++++ b/crates/relay/src/admin/quota.rs
+@@ -323,7 +323,8 @@
+                 }
+                 // Quota reads use a separate backend and do not reserve inference
+                 // capacity. A continuously busy account must still be refreshed.
+-                if !refresh_due(&q, now, || state.operations.account_recently_used(id, now.saturating_sub(IDLE_AFTER_MS)).unwrap_or(true)) { continue; }
++                if !refresh_due(&q, now, || state.operations.account_recently_used(id, now.saturating_sub(IDLE_AFTER_MS)).unwrap_or(true))
++                    && !state.profiles.official_refresh_due(id, now, &q).await { continue; }
+                 due.push(id);
+             }
+             use futures_util::StreamExt;
+diff --git a/crates/relay/src/client_api.rs b/crates/relay/src/client_api.rs
+--- a/crates/relay/src/client_api.rs
++++ b/crates/relay/src/client_api.rs
+@@ -179,7 +179,9 @@
+                 | "/alpha/search"
+         ) | (&Method::GET, "/responses" | "/native")
+     );
+-    if model_request && let Err(error) = state.access.check_user_agent(client_user_agent(headers)) {
++    if (model_request || crate::profiles::cloud::endpoint(request.uri().path()))
++        && let Err(error) = state.access.check_user_agent(client_user_agent(headers))
++    {
+         return client_error(error);
+     }
+     if *request.method() == Method::POST
+@@ -277,6 +279,7 @@
+         .route("/images/generations", post(crate::images::generate))
+         .route("/images/edits", post(crate::images::edit))
+         .route("/alpha/search", post(crate::search::create))
++        .merge(crate::profiles::cloud::routes())
+         .route("/native", get(crate::native_session::endpoint))
+         .route(
+             "/responses",
+diff --git a/crates/relay/src/debug_capture.rs b/crates/relay/src/debug_capture.rs
+--- a/crates/relay/src/debug_capture.rs
++++ b/crates/relay/src/debug_capture.rs
+@@ -237,7 +237,9 @@
+     request: Request,
+     next: Next,
+ ) -> Response {
+-    if request.method() != axum::http::Method::POST {
++    if request.method() != axum::http::Method::POST
++        || crate::profiles::cloud::endpoint(request.uri().path())
++    {
+         return next.run(request).await;
+     }
+     let Some(context) = request
+diff --git a/crates/relay/src/network.rs b/crates/relay/src/network.rs
+--- a/crates/relay/src/network.rs
++++ b/crates/relay/src/network.rs
+@@ -372,10 +372,12 @@
+                 | ("/v1/images/generations", Some("POST"))
+                 | ("/v1/images/edits", Some("POST"))
+                 | ("/v1/alpha/search", Some("POST"))
+-        ) || (path
+-            .strip_prefix("/v1/responses/")
+-            .is_some_and(|id| !id.is_empty() && id != "compact" && !id.contains('/'))
+-            && matches!(method, Some("GET" | "DELETE")));
++        ) || (method == Some("POST")
++            && crate::profiles::cloud::preflight(path))
++            || (path
++                .strip_prefix("/v1/responses/")
++                .is_some_and(|id| !id.is_empty() && id != "compact" && !id.contains('/'))
++                && matches!(method, Some("GET" | "DELETE")));
+         let allowed_headers = request
+             .headers()
+             .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
+diff --git a/crates/relay/src/operations/admission.rs b/crates/relay/src/operations/admission.rs
+--- a/crates/relay/src/operations/admission.rs
++++ b/crates/relay/src/operations/admission.rs
+@@ -753,6 +753,14 @@
+             super::RequestClass::ImageGeneration => "images.generations",
+             super::RequestClass::ImageEdit => "images.edits",
+             super::RequestClass::Search => "web.search",
++            super::RequestClass::Multimodal
++                if request
++                    .endpoint
++                    .as_deref()
++                    .is_some_and(crate::profiles::cloud::endpoint) =>
++            {
++                "codex.media"
++            }
+             _ if request.compaction => "responses.compact",
+             _ => "responses",
+         };
+diff --git a/crates/relay/src/operations/runtime.rs b/crates/relay/src/operations/runtime.rs
+--- a/crates/relay/src/operations/runtime.rs
++++ b/crates/relay/src/operations/runtime.rs
+@@ -363,6 +363,61 @@
+ }
+ 
+ impl Operations {
++    pub(crate) fn transport_accounts(
++        &self,
++        access: &super::ClientAccess,
++        configured: &[Uuid],
++        model: Option<&str>,
++    ) -> Vec<(Uuid, Provider)> {
++        let inner = self.inner.lock().unwrap();
++        inner
++            .settings
++            .accounts
++            .iter()
++            .filter(|a| a.enabled && !a.deleting && configured.contains(&a.id))
++            .filter_map(|a| {
++                let route = a.route.as_ref()?;
++                let model = model.unwrap_or(&route.model);
++                (access
++                    .scopes()
++                    .any(|s| s.allows_here(model) && a.belongs_to(s.group_id))
++                    && available(&inner, a, Some(model)))
++                .then(|| (a.id, route.clone()))
++            })
++            .collect()
++    }
++    pub(crate) fn transport_model_options(
++        &self,
++        account: Uuid,
++        provider: &Provider,
++        model: &str,
++        ultra: bool,
++        effort: Option<&str>,
++    ) -> bool {
++        let key = fingerprint(provider);
++        let inner = self.inner.lock().unwrap();
++        inner
++            .runtime
++            .catalogs
++            .get(&account)
++            .filter(|c| c.provider == key && !c.is_stale())
++            .and_then(|c| {
++                c.models
++                    .iter()
++                    .find(|m| m["model"] == model || m["id"] == model)
++            })
++            .is_some_and(|m| {
++                (!ultra
++                    || m["serviceTiers"]
++                        .as_array()
++                        .is_some_and(|a| a.iter().any(|v| v["id"] == "ultrafast")))
++                    && effort.is_none_or(|e| {
++                        m["supportedReasoningEfforts"]
++                            .as_array()
++                            .is_some_and(|a| a.iter().any(|v| v["reasoningEffort"] == e))
++                    })
++            })
++    }
+     pub(crate) fn transport_modality(&self, account: Uuid, provider: &Provider, model: &str, feature: Feature) -> Option<bool> {
+         let key = fingerprint(provider);
+         let inner = self.inner.lock().unwrap();
+diff --git a/crates/relay/src/profiles/compaction.rs b/crates/relay/src/profiles/compaction.rs
+--- a/crates/relay/src/profiles/compaction.rs
++++ b/crates/relay/src/profiles/compaction.rs
+@@ -46,14 +46,22 @@
+         } else {
+             None
+         };
+-        let (auth, hint) = tokio::select! {
+-            biased;
+-            _ = cancel.cancelled() => return ExecutionOutcome::failed(Error::new("REQUEST_CANCELLED", "压缩请求已取消。")),
+-            host = self.compaction_host(job, request, history, location.as_ref(), siwc.as_ref()) => match host {
+-                Ok(host) => host,
+-                Err(error) => return ExecutionOutcome::failed(error),
++        let official = super::oauth::official::settings_for(self, job).await;
++        let (auth, hint) = if official.is_some() {
++            super::oauth::official::repair_compaction(&mut body.options, history);
++            (None, None)
++        } else {
++            tokio::select! {
++                biased;
++                _ = cancel.cancelled() => return ExecutionOutcome::failed(Error::new("REQUEST_CANCELLED", "压缩请求已取消。")),
++                host = self.compaction_host(job, request, history, location.as_ref(), siwc.as_ref()) => match host {
++                    Ok(host) => host,
++                    Err(error) => return ExecutionOutcome::failed(error),
++                }
+             }
+         };
++        let projected = official.is_some()
++            && super::oauth::official::project_compaction(request, history, &mut body.options);
+         if let Some(matched) = &hint {
+             if let Some(effort) = &matched.inherited_effort {
+                 body.options["reasoning"]["effort"] = json!(effort);
+@@ -72,33 +80,49 @@
+         let mut observed = None;
+         let observation = &mut observed;
+         let cancellation = cancel.clone();
+-        let send = |client: reqwest::Client, url: url::Url, headers| async move {
++        let send = |client: reqwest::Client, url: url::Url, headers, scope: Option<WireScope>| async move {
++            let window = scope.as_ref().and_then(|s| s.context_window.clone());
+             let headers = transport::prepare(
+                 job,
+                 request,
+                 &mut body.options,
+                 headers,
+-                transport::native_scope(request, hint.map(|h| h.thread)),
++                scope.or_else(|| transport::native_scope(request, hint.map(|h| h.thread))),
+             )?;
+             // One POST only. An interrupted/unknown result must never be replayed.
+-            let response = client
+-                .post(url)
+-                .headers(headers)
+-                .json(&body)
++            let post = client.post(url).headers(headers);
++            let response = if projected {
++                post.json(&super::oauth::official::CompactBody { options: &body.options, input: &body.input })
++            } else {
++                post.json(&body)
++            }
+                 .timeout(std::time::Duration::from_secs(300))
+                 .send()
+                 .await
+                 .map_err(crate::upstream::http_error)?;
+-            read(response, &outgoing, &cancellation, observation).await
++            let summary = read(response, &outgoing, &cancellation, observation).await?;
++            if let (Some(window), Some(digest)) = (window, summary)
++                && !cancellation.is_cancelled() && job.revalidate(ops).is_ok()
++            {
++                super::oauth::official::remember_compaction(self, job, history, &window, digest);
++            }
++            Ok(())
+         };
+-        let result = match auth {
+-            Some(auth) => {
+-                self.authenticated_http(job, ops, "responses", auth, cancel, send)
+-                    .await
+-            }
+-            None => {
+-                self.standalone_request(job, ops, "responses", cancel, send)
+-                    .await
++        let result = if let Some(settings) = official {
++            super::oauth::official::dispatch(
++                self, job, ops, settings, super::oauth::official::Endpoint::Compact(request), cancel, send,
++            ).await
++        } else {
++            let send = |client, url, headers| send(client, url, headers, None);
++            match auth {
++                Some(auth) => {
++                    self.authenticated_http(job, ops, "responses", auth, cancel, send)
++                        .await
++                }
++                None => {
++                    self.standalone_request(job, ops, "responses", cancel, send)
++                        .await
++                }
+             }
+         };
+         finish(observed, result)
+@@ -327,7 +351,7 @@
+     outgoing: &mpsc::Sender<Value>,
+     cancel: &CancellationToken,
+     observed: &mut Option<StreamSummary>,
+-) -> Result<()> {
++) -> Result<Option<[u8; 32]>> {
+     if !response.status().is_success() {
+         return Err(rejection(response).await);
+     }
+@@ -400,7 +424,7 @@
+     sent_item: bool,
+     outgoing: &mpsc::Sender<Value>,
+     cancel: &CancellationToken,
+-) -> Result<()> {
++) -> Result<Option<[u8; 32]>> {
+     // Codex installs the encrypted item from output_item.done, even when the
+     // upstream returned it only in the completed response or a JSON document.
+     if !sent_item
+@@ -419,7 +443,14 @@
+         }
+     }
+     event["sequence_number"] = sequence.into();
+-    send_event(event, outgoing, cancel).await
++    let summary = if event["type"] == "response.completed" {
++        event["response"]["output"].as_array()
++            .and_then(|items| super::oauth::official::summary_digest(items))
++    } else {
++        None
++    };
++    send_event(event, outgoing, cancel).await?;
++    Ok(summary)
+ }
+ 
+ async fn send_event(
+diff --git a/crates/relay/src/profiles/search.rs b/crates/relay/src/profiles/search.rs
+--- a/crates/relay/src/profiles/search.rs
++++ b/crates/relay/src/profiles/search.rs
+@@ -18,10 +18,15 @@
+         cleanup_confirmed: &mut bool,
+     ) -> Result<SearchResponse> {
+         let api_key = self.is_api_key(job.account).await?;
+-        let plan = super::native_tools::Request::search(request);
+         let existing = crate::upstream::search_native_mode(ops, &job.access, &request.binding)?;
+-        let native = existing.unwrap_or(!api_key && plan.is_ok());
+-        if native {
++        let official = if api_key || existing == Some(true) {
++            None
++        } else {
++            super::oauth::official::settings_for(self, job).await
++        };
++        let plan = (official.is_none() && !api_key && existing != Some(false))
++            .then(|| super::native_tools::Request::search(request));
++        if let Some(plan) = plan.filter(|plan| existing.unwrap_or(plan.is_ok())) {
+             let plan = plan.map_err(|_| {
+                 Error::new(
+                     "INVALID_INPUT",
+@@ -80,6 +85,23 @@
+             );
+             Ok(response)
+         };
++        if let Some(settings) = official {
++            let mut response = super::oauth::official::dispatch(
++                self,
++                job,
++                ops,
++                settings,
++                super::oauth::official::Endpoint::Search,
++                cancel,
++                |client, url, headers, _| send(client, url, headers),
++            )
++            .await?;
++            response.headers.insert(
++                "x-codex-relay-upstream-transport",
++                "official-http".parse().unwrap(),
++            );
++            return Ok(response);
++        }
+         if !api_key {
+             return self
+                 .standalone_request(job, ops, "alpha/search", cancel, send)
+diff --git a/crates/relay/src/profiles.rs b/crates/relay/src/profiles.rs
+--- a/crates/relay/src/profiles.rs
++++ b/crates/relay/src/profiles.rs
+@@ -25,6 +25,7 @@
+ mod login;
+ mod native_tools;
+ mod oauth;
++pub(crate) use oauth::official::cloud;
+ mod pool;
+ mod quota;
+ pub(crate) mod resources;
+diff --git a/crates/relay/src/responses/compatibility.rs b/crates/relay/src/responses/compatibility.rs
+--- a/crates/relay/src/responses/compatibility.rs
++++ b/crates/relay/src/responses/compatibility.rs
+@@ -243,6 +243,12 @@
+         .as_array_mut()
+         .ok_or_else(|| invalid("tools 必须是数组。"))?;
+     for tool in list {
++        if matches!(
++            tool["type"].as_str(),
++            Some("web_search_preview" | "web_search_preview_2025_03_11")
++        ) {
++            tool["type"] = json!("web_search");
++        }
+         match tool["type"].as_str() {
+             Some("function") => {
+                 // Native dynamic functions have no strict-mode switch. Preserve
+@@ -322,6 +328,12 @@
+             "service_tier",
+         ],
+     )?;
++    if matches!(
++        value["tool_choice"]["type"].as_str(),
++        Some("web_search_preview" | "web_search_preview_2025_03_11")
++    ) {
++        value["tool_choice"]["type"] = json!("web_search");
++    }
+     if !super::tool_policy::supported(&value["tool_choice"]) {
+         value["tool_choice"] = json!("auto");
+     }
+diff --git a/crates/relay/src/responses/control.rs b/crates/relay/src/responses/control.rs
+--- a/crates/relay/src/responses/control.rs
++++ b/crates/relay/src/responses/control.rs
+@@ -26,9 +26,18 @@
+     Uncertain,
+ }
+ 
++pub(crate) struct SteerCommand {
++    pub items: Vec<Value>,
++    pub limit: super::RequestLimit,
++    pub reply: tokio::sync::oneshot::Sender<Result<()>>,
++}
++
+ #[derive(Default)]
+ pub(super) struct Control {
++    steering: Mutex<Option<tokio::sync::mpsc::Sender<SteerCommand>>>,
++    output_prefix: std::sync::atomic::AtomicUsize,
+     active: Mutex<Option<(Rpc, String, String)>>,
++    upstream: Mutex<Option<tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<Result<()>>>>>,
+     history: Mutex<Option<Additions>>,
+     interrupt_requested: AtomicBool,
+     interrupt_accepted: AtomicBool,
+@@ -67,7 +76,39 @@
+         self.history.lock().unwrap().get_or_insert_default();
+         *self.active.lock().unwrap() = Some((rpc.clone(), thread.into(), turn.into()));
+     }
++    pub(super) fn interrupt_channel(
++        &self,
++        sender: tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<Result<()>>>,
++    ) {
++        *self.upstream.lock().unwrap() = Some(sender);
++    }
++    pub(super) fn steering_channel(&self) -> tokio::sync::mpsc::Receiver<SteerCommand> {
++        let (tx, rx) = tokio::sync::mpsc::channel(1);
++        *self.steering.lock().unwrap() = Some(tx);
++        rx
++    }
++    pub(super) fn commit_step(
++        &self,
++        output: &[Value],
++        items: Vec<Value>,
++        limits: Vec<super::RequestLimit>,
++    ) {
++        // The connection ledger must replay output *before* the user message that followed it.
++        let mut history = self.history.lock().unwrap();
++        let h = history.get_or_insert_default();
++        let all = Arc::make_mut(&mut h.items);
++        all.extend_from_slice(output);
++        all.extend(items);
++        h.limits.extend(limits);
++        self.output_prefix
++            .fetch_add(output.len(), Ordering::Relaxed);
++    }
++    pub(super) fn output_prefix(&self) -> usize {
++        self.output_prefix.load(Ordering::Relaxed)
++    }
+     pub fn finish(&self) {
++        self.steering.lock().unwrap().take();
++        self.upstream.lock().unwrap().take();
+         self.active.lock().unwrap().take();
+     }
+     pub fn take_additions(&self) -> (Vec<Value>, Vec<super::RequestLimit>) {
+@@ -109,6 +150,28 @@
+         let _operation = self.operation.lock().await;
+         if self.interrupt_accepted.load(Ordering::SeqCst) {
+             return Ok(());
++        }
++        let direct = self.upstream.lock().unwrap().clone();
++        if let Some(tx) = direct {
++            self.check_authorization()?;
++            let (ack, rx) = tokio::sync::oneshot::channel();
++            let inactive = || Error::new("RESPONSE_NOT_ACTIVE", "上游响应已结束或无法中断。");
++            tx.try_send(ack).map_err(|_| inactive())?;
++            self.interrupt_requested.store(true, Ordering::SeqCst);
++            let result = tokio::time::timeout(std::time::Duration::from_secs(10), rx)
++                .await
++                .map_err(|_| inactive())
++                .and_then(|r| r.map_err(|_| inactive()))
++                .and_then(|r| r);
++            self.interrupt_accepted
++                .store(result.is_ok(), Ordering::SeqCst);
++            if result
++                .as_ref()
++                .is_err_and(|e| e.code == "INTERRUPT_REJECTED")
++            {
++                self.interrupt_requested.store(false, Ordering::SeqCst);
++            }
++            return result;
+         }
+         let (rpc, thread, turn) = self
+             .active
+@@ -140,6 +203,22 @@
+             ));
+         }
+         let items = super::request::normalize_input(input)?;
++        let direct = self.steering.lock().unwrap().clone();
++        if let Some(tx) = direct {
++            self.check_authorization()?;
++            let (reply, rx) = tokio::sync::oneshot::channel();
++            let inactive = || Error::new("RESPONSE_NOT_ACTIVE", "响应已结束或不能再追加输入。");
++            tx.try_send(SteerCommand {
++                items,
++                limit,
++                reply,
++            })
++            .map_err(|_| inactive())?;
++            return tokio::time::timeout(std::time::Duration::from_secs(10), rx)
++                .await
++                .map_err(|_| inactive())?
++                .map_err(|_| inactive())?;
++        }
+         let mut native = vec![];
+         let mut features = vec![];
+         use crate::operations::Feature;
+diff --git a/crates/relay/src/responses/replay.rs b/crates/relay/src/responses/replay.rs
+--- a/crates/relay/src/responses/replay.rs
++++ b/crates/relay/src/responses/replay.rs
+@@ -62,6 +62,10 @@
+ #[derive(Clone, Debug, Default)]
+ pub(crate) struct Omitted(HashSet<String>);
+ impl Omitted {
++    #[cfg(test)]
++    pub(crate) fn omit_test_item(&mut self, item: &Value) {
++        self.0.extend(Store::history_keys(item));
++    }
+     pub(crate) fn is_empty(&self) -> bool {
+         self.0.is_empty()
+     }
+diff --git a/crates/relay/src/responses/request.rs b/crates/relay/src/responses/request.rs
+--- a/crates/relay/src/responses/request.rs
++++ b/crates/relay/src/responses/request.rs
+@@ -174,6 +174,37 @@
+ }
+ 
+ impl Request {
++    pub(crate) fn can_steer(&self) -> bool {
++        self.control.is_some()
++    }
++    pub(crate) fn stop_requested(&self) -> bool {
++        self.control
++            .as_ref()
++            .is_some_and(|c| c.interrupt_requested())
++    }
++    pub(crate) fn steering_channel(
++        &self,
++    ) -> Option<tokio::sync::mpsc::Receiver<super::SteerCommand>> {
++        self.control.as_ref().map(|c| c.steering_channel())
++    }
++    pub(crate) fn commit_step(
++        &self,
++        output: &[Value],
++        items: Vec<Value>,
++        limits: Vec<super::RequestLimit>,
++    ) {
++        if let Some(control) = &self.control {
++            control.commit_step(output, items, limits);
++        }
++    }
++    pub(crate) fn upstream_interrupts(
++        &self,
++    ) -> Option<tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<Result<()>>>> {
++        let control = self.control.as_ref()?;
++        let (tx, rx) = tokio::sync::mpsc::channel(1);
++        control.interrupt_channel(tx);
++        Some(rx)
++    }
+     pub(crate) fn client_disconnected(&self) -> bool {
+         self.connection.as_ref().is_some_and(|connection| {
+             connection.client.is_cancelled() && !connection.stop.is_cancelled()
+diff --git a/crates/relay/src/responses/storage.rs b/crates/relay/src/responses/storage.rs
+--- a/crates/relay/src/responses/storage.rs
++++ b/crates/relay/src/responses/storage.rs
+@@ -29,6 +29,8 @@
+     pub binding: Option<Binding>,
+ }
+ pub(super) struct Stored {
++    // B steers interleave earlier model outputs and user messages in history.
++    output_prefix: usize,
+     owner: Uuid,
+     history: Vec<Arc<Vec<Value>>>,
+     response: Value,
+@@ -65,10 +67,13 @@
+     // The response already owns its output. Only join the two halves if a
+     // client actually asks to replay the transcript.
+     fn transcript(&self) -> impl DoubleEndedIterator<Item = &Value> {
+-        self.history
+-            .iter()
+-            .flat_map(|chunk| chunk.iter())
+-            .chain(self.response["output"].as_array().into_iter().flatten())
++        self.history.iter().flat_map(|chunk| chunk.iter()).chain(
++            self.response["output"]
++                .as_array()
++                .and_then(|items| items.get(self.output_prefix..))
++                .into_iter()
++                .flatten(),
++        )
+     }
+ 
+     pub(super) fn last_configuration(&self) -> Option<&Value> {
+@@ -556,6 +562,17 @@
+         binding: Option<Binding>,
+         defaults: Option<Value>,
+     ) -> Result<()> {
++        self.save_with_prefix(access, history, response, binding, defaults, 0)
++    }
++    pub(super) fn save_with_prefix(
++        &self,
++        access: &ClientAccess,
++        history: Vec<Value>,
++        response: &Value,
++        binding: Option<Binding>,
++        defaults: Option<Value>,
++        output_prefix: usize,
++    ) -> Result<()> {
+         if self.disk.is_some() {
+             return Err(Error::new(
+                 "INVALID_INPUT",
+@@ -601,6 +618,7 @@
+                 entry.binding == binding && entry.response["model"] == response["model"]
+             });
+         let stored = Stored {
++            output_prefix,
+             owner: access.key_id,
+             history: Stored::history_chunks(history, previous.as_deref()),
+             response: response.clone(),
+diff --git a/crates/relay/src/responses/websocket.rs b/crates/relay/src/responses/websocket.rs
+--- a/crates/relay/src/responses/websocket.rs
++++ b/crates/relay/src/responses/websocket.rs
+@@ -753,7 +753,7 @@
+                         },
+                         Some("response.steer")=>{
+                             let (control,response)=lanes.get(&id).and_then(|l|l.active.as_ref()).ok_or_else(||Error::new("RESPONSE_NOT_ACTIVE","该 stream_id 没有进行中的响应。"))?;
+-                            if frame["response_id"].as_str().is_some_and(|id|response.as_deref()!=Some(id)){return Err(Error::new("RESPONSE_CHAIN_MISMATCH","追加输入的 response_id 不匹配。"));}
++                            if frame.get("response_id").is_some_and(|v|v.as_str().is_none_or(|id|response.as_deref()!=Some(id))){return Err(Error::new("RESPONSE_CHAIN_MISMATCH","追加输入的 response_id 不匹配。"));}
+                             let bytes=if crate::attachments::references(&frame) {
+                                 state.files.resolve(&access,&mut frame,&limit)?;
+                                 crate::media::json_size(&frame)?
+diff --git a/crates/relay/src/responses.rs b/crates/relay/src/responses.rs
+--- a/crates/relay/src/responses.rs
++++ b/crates/relay/src/responses.rs
+@@ -8,6 +8,7 @@
+ mod compatibility;
+ pub(crate) mod continuation;
+ mod control;
++pub(crate) use control::SteerCommand;
+ pub(crate) mod diagnostics;
+ mod events;
+ mod execute;
+@@ -761,7 +762,7 @@
+                         ]
+                     };
+                 }
+-                completed_affinity = if crate::native_cache::enabled() {
++                completed_affinity = if crate::native_cache::enabled() || request.control.as_ref().is_some_and(|c| c.output_prefix() != 0) {
+                     None
+                 } else {
+                     affinity::completed(&request, &history, &event["response"])
+@@ -769,12 +770,13 @@
+                 if response_error.is_none() {
+                     if let Some(cache) = &cache {
+                         response_error = cache
+-                            .save_bound(
++                            .save_with_prefix(
+                                 &access,
+                                 history,
+                                 &event["response"],
+                                 Some(current_binding),
+                                 None,
++                                request.control.as_ref().map_or(0, |c| c.output_prefix()),
+                             )
+                             .err();
+                     }

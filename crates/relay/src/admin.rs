@@ -30,6 +30,7 @@ mod chat_test;
 mod diagnostics;
 mod local_connection;
 mod location;
+mod logs;
 mod model_trace;
 mod native_runtime;
 mod operations;
@@ -120,6 +121,7 @@ fn conditional(headers: &HeaderMap, value: Value) -> Result<axum::response::Resp
 }
 
 pub struct AdminState {
+    logs: Mutex<crate::service_log::Settings>,
     pub responses: crate::responses::Store,
     pub(crate) files: Arc<crate::attachments::Files>,
     pub(crate) request_memory: crate::responses::RequestMemory,
@@ -193,7 +195,11 @@ impl AdminState {
         }
         operations.register_accounts(&profiles.metadata().await)?;
         let access = crate::admin_access::Access::open(root.join("admin-access.json")).await?;
+        profiles.configure_siwc(access.clone(), !network_endpoints.is_empty());
         let state = Arc::new(Self {
+            logs: Mutex::new(crate::service_log::Settings::load(
+                root.join("service-log.json"),
+            )?),
             responses: crate::responses::Store::with_persistent_bindings(operations.clone())?,
             request_memory: Default::default(),
             files: Default::default(),
@@ -332,6 +338,8 @@ pub fn router(state: Arc<AdminState>, web: PathBuf) -> Router {
         .route("/settings/model-mappings", post(set_model_mappings))
         .route("/settings/native-affinity", post(set_native_affinity))
         .route("/settings/request-body-limit", post(set_request_body_limit))
+        .route("/settings/service-log", get(logs::get).post(logs::save))
+        .route("/settings/service-log/clear", post(logs::clear))
         .route("/settings/retention", post(set_retention))
         .route(
             "/settings/debug",

@@ -31,7 +31,9 @@ pub(super) async fn create_account(
     Json(input): Json<NewAccount>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let _setup = state.account_setup.lock().await;
-    let source = if input.source.as_deref() == Some("api-key") {
+    let source = if input.source.as_deref() == Some("siwc") {
+        "siwc"
+    } else if input.source.as_deref() == Some("api-key") {
         "api-key"
     } else if input.native_config {
         "native-config"
@@ -66,6 +68,12 @@ pub(super) async fn create_account(
             .profiles
             .create_upstream(&input.name, config, &input.note)
             .await?
+    } else if source == "siwc" && !input.native_config && input.upstream.is_none() {
+        state.profiles.require_private_siwc()?;
+        state
+            .profiles
+            .create_configured(&input.name, source, None, &input.note, false)
+            .await?
     } else if input.source.is_some() || input.upstream.is_some() {
         return Err(Error::new("INVALID_INPUT", "账户来源或上游配置无效。"));
     } else if input.native_config {
@@ -82,7 +90,7 @@ pub(super) async fn create_account(
     state
         .operations
         .register_accounts(&[(profile.id, profile.name.clone())])?;
-    if profile.source == "api-key" {
+    if matches!(profile.source.as_str(), "api-key" | "siwc") {
         let revision = state.operations.snapshot()["revision"].as_u64().unwrap();
         state
             .operations
@@ -253,7 +261,6 @@ pub(super) async fn login_account(
     state.tasks.clone().spawn(async move {
         let result = async {
             let _setup = state.account_setup.edit(id).await;
-            require_oauth_profile(&state, id).await?;
             state.profiles.check_login_start(id, &input.kind).await?;
             state.operations.require_account_idle(id)?;
             let lease = state
@@ -397,6 +404,12 @@ pub(super) async fn logout_credentials(
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<Value>> {
     let _setup = state.account_setup.edit(id).await;
+    if state.profiles.is_siwc(id).await? {
+        state.operations.require_account_idle(id)?;
+        state.operations.invalidate_credentials(id)?;
+        let lease = maintenance_lease(&state, id, "logout_credentials")?;
+        return maintenance_result(lease, state.profiles.siwc_logout(id).await);
+    }
     require_oauth_profile(&state, id).await?;
     state.operations.invalidate_credentials(id)?;
     let lease = maintenance_lease(&state, id, "logout_credentials")?;

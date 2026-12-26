@@ -1,6 +1,7 @@
-//! Explicit remote compaction. Payloads remain in memory; app-server supplies auth only.
+//! Explicit remote compaction. In-memory payloads; native auth or standalone SIWC.
 mod host;
-mod transport;
+mod plan;
+pub(super) mod transport;
 
 use super::Profiles;
 use crate::{
@@ -17,6 +18,15 @@ use std::borrow::Cow;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+// All values originate in the relay or the verified native worker. This
+// identifies an upstream prefix only and never grants access to a thread.
+pub(super) struct WireScope {
+    pub(super) session: String,
+    pub(super) thread: String,
+    pub(super) number: u64,
+    pub(super) context_window: Option<String>,
+}
+
 impl Profiles {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn compaction_request(
@@ -28,6 +38,18 @@ impl Profiles {
         outgoing: mpsc::Sender<Value>,
         cancel: CancellationToken,
     ) -> ExecutionOutcome {
+        let siwc = if job.provider.is_siwc() {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return ExecutionOutcome::failed(plan::cancelled()),
+                result = self.plan_compaction_access(job, ops, request, history) => match result {
+                    Ok(access) => Some(access),
+                    Err(error) => return ExecutionOutcome::failed(error),
+                }
+            }
+        } else {
+            None
+        };
         let mut body = payload(request, history);
         let location = if let Some(settings) = &self.proxy_settings {
             tokio::select! {
@@ -40,19 +62,51 @@ impl Profiles {
         let (auth, hint) = tokio::select! {
             biased;
             _ = cancel.cancelled() => return ExecutionOutcome::failed(Error::new("REQUEST_CANCELLED", "压缩请求已取消。")),
-            host = self.compaction_host(job, request, history, location.as_ref()) => match host {
+            host = self.compaction_host(job, request, history, location.as_ref(), siwc.as_ref()) => match host {
                 Ok(host) => host,
                 Err(error) => return ExecutionOutcome::failed(error),
             }
         };
+        if let Some(matched) = &hint {
+            if let Some(effort) = &matched.inherited_effort {
+                body.options["reasoning"]["effort"] = json!(effort);
+            }
+            if let Some(input) = request.matched_compaction_input(
+                history,
+                &mut body.options,
+                matched.use_responses_lite,
+            ) {
+                body.input = input;
+            }
+        }
         if let Some(location) = location {
             align_location(&mut body, &location, chrono::Utc::now());
+        }
+        if let Some(access) = siwc {
+            return self
+                .plan_compaction(
+                    job,
+                    ops,
+                    request,
+                    body,
+                    access,
+                    hint.map(|h| h.thread),
+                    outgoing,
+                    cancel,
+                )
+                .await;
         }
         let mut observed = None;
         let observation = &mut observed;
         let cancellation = cancel.clone();
         let send = |client: reqwest::Client, url: url::Url, headers| async move {
-            let headers = transport::prepare(job, request, &mut body.options, headers, hint)?;
+            let headers = transport::prepare(
+                job,
+                request,
+                &mut body.options,
+                headers,
+                transport::native_scope(request, hint.map(|h| h.thread)),
+            )?;
             // One POST only. An interrupted/unknown result must never be replayed.
             let response = client
                 .post(url)
@@ -74,17 +128,21 @@ impl Profiles {
                     .await
             }
         };
-        match (observed, result) {
-            (Some(mut model), result) => {
-                model.cleanup_confirmed = result.is_ok();
-                ExecutionOutcome {
-                    model: Ok(model),
-                    cleanup_error: result.err(),
-                }
+        finish(observed, result)
+    }
+}
+
+fn finish(observed: Option<StreamSummary>, result: Result<()>) -> ExecutionOutcome {
+    match (observed, result) {
+        (Some(mut model), result) => {
+            model.cleanup_confirmed = result.is_ok();
+            ExecutionOutcome {
+                model: Ok(model),
+                cleanup_error: result.err(),
             }
-            (None, Err(error)) => ExecutionOutcome::failed(error),
-            (None, Ok(())) => ExecutionOutcome::failed(invalid()),
         }
+        (None, Err(error)) => ExecutionOutcome::failed(error),
+        (None, Ok(())) => ExecutionOutcome::failed(invalid()),
     }
 }
 
@@ -190,6 +248,7 @@ fn context_limit(value: &Value) -> Option<Error> {
 
 fn upstream_failure(value: &Value) -> Error {
     context_limit(value)
+        .or_else(|| super::siwc::usage_error(value))
         .unwrap_or_else(|| Error::new("UPSTREAM_REQUEST_FAILED", "上游远程压缩未完成。"))
 }
 

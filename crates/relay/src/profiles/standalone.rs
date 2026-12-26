@@ -32,6 +32,9 @@ impl Profiles {
         F: FnOnce(reqwest::Client, url::Url, reqwest::header::HeaderMap) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
+        if job.provider.is_siwc() {
+            return Err(super::siwc::unsupported());
+        }
         let installation = crate::installation::read_with_refresh().await?;
         crate::installation::check_worker(&installation, None)?;
         // A temporary auth process needs an exclusive slot. Prefer an empty

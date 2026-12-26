@@ -1,11 +1,11 @@
-//! One Responses turn per checked-out connection. HTTP fallback is possible only
+//! A logical Responses turn owns its checked-out connection. HTTP fallback is possible only
 //! while opening an unsupported upgrade, before any response.create is written.
 use super::*;
 use crate::app_server_proxy::ResolvedProxy;
 use codex_client::{HttpClientFactory, OutboundProxyPolicy, OutboundProxyRoute};
 use codex_websocket_client::{WebSocketConnection, WebSocketConnector};
-use codex_ws::tungstenite::{Error as WsError, Message, client::IntoClientRequest};
-use futures_util::{FutureExt, SinkExt};
+use codex_ws::tungstenite::{Error as WsError, client::IntoClientRequest};
+use futures_util::FutureExt;
 use pool::Cursor;
 
 pub(super) use crate::profiles::transport::Mode;
@@ -75,30 +75,25 @@ pub(super) async fn connect(
     }
 }
 
-pub(super) async fn prepare(
-    cached: Option<(WebSocketConnection, Cursor)>,
-    api: &codex_api::Provider,
-    proxy: &ResolvedProxy,
-    mode: Mode,
-    history: &[Value],
-    turn: &mut identity::Turn,
-) -> Result<Option<(WebSocketConnection, Option<Cursor>)>> {
-    if let Some((mut socket, cursor)) = cached {
-        // Discard any closed, errored or unexpectedly chatty idle connection before submission.
-        if cursor.matches(history)?
-            && wire::has_input(&history[cursor.end..])
-            && socket.next().now_or_never().is_none()
-        {
-            turn.resume(&cursor.turn, &history[cursor.end..]);
-            return Ok(Some((socket, Some(cursor))));
-        }
-    }
-    Ok(connect(api, proxy, mode, turn)
-        .await?
-        .map(|socket| (socket, None)))
+pub(super) fn idle(socket: &mut WebSocketConnection) -> bool {
+    socket.next().now_or_never().is_none()
 }
 
-fn metadata_state(event: &Value) -> Option<&str> {
+pub(super) fn resume(
+    cached: Option<(WebSocketConnection, Cursor)>,
+    history: &[Value],
+) -> Result<Option<(WebSocketConnection, Cursor)>> {
+    if let Some((mut socket, cursor)) = cached {
+        // Discard any closed, errored or unexpectedly chatty idle connection before submission.
+        if cursor.matches(history)? && wire::has_input(&history[cursor.end..]) && idle(&mut socket)
+        {
+            return Ok(Some((socket, cursor)));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn metadata_state(event: &Value) -> Option<&str> {
     if event["type"] != "response.metadata" {
         return None;
     }
@@ -107,52 +102,4 @@ fn metadata_state(event: &Value) -> Option<&str> {
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(identity::TURN_STATE))?;
     value.as_str().or_else(|| value.get(0)?.as_str())
-}
-
-pub(super) async fn run(
-    socket: &mut WebSocketConnection,
-    frame: String,
-    turn: &mut identity::Turn,
-    model: &str,
-    history: &[Value],
-    outgoing: &mpsc::Sender<Value>,
-    observed: &mut Option<StreamSummary>,
-) -> Result<Option<Cursor>> {
-    let mut events = Events::default();
-    socket
-        .send(Message::Text(frame.into()))
-        .await
-        .map_err(|_| failed())?;
-    let mut remaining = 64usize * 1024 * 1024;
-    while let Some(message) = socket.next().await {
-        let text = match message.map_err(|_| failed())? {
-            Message::Text(text) => text,
-            Message::Ping(_) => {
-                socket.flush().await.map_err(|_| failed())?;
-                continue;
-            }
-            Message::Pong(_) => continue,
-            _ => return Err(invalid()),
-        };
-        remaining = remaining
-            .checked_sub(text.len())
-            .ok_or_else(|| Error::new("PAYLOAD_TOO_LARGE", "上游响应超过 64 MiB。"))?;
-        let mut event: Value = serde_json::from_str(&text).map_err(|_| invalid())?;
-        if let Some(state) = metadata_state(&event) {
-            turn.remember_state(state);
-        }
-        if !events.observe(model, &mut event, observed)? {
-            continue;
-        }
-        let cursor = if event["type"] == "response.completed" {
-            Some(Cursor::completed(history, &event["response"], turn)?)
-        } else {
-            None
-        };
-        deliver(outgoing, event).await?;
-        if observed.is_some() {
-            return Ok(cursor);
-        }
-    }
-    Err(invalid())
 }

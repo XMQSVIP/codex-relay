@@ -64,6 +64,10 @@ pub(super) async fn apply(state: Arc<AdminState>, id: Uuid, generation: u64) {
             _ = state.operations.resolve_location(id, false) => {},
         }
         if restart && !state.shutdown.is_cancelled() {
+            if state.profiles.is_siwc(id).await? {
+                super::activation::schedule_start(&state, id);
+                return Ok(());
+            }
             state.profiles.start(id).await?;
             restarted = true;
         }

@@ -146,7 +146,21 @@ export function useQuotaClock(quotas: (Quota | undefined)[]) {
   return now;
 }
 
+function PlanUsageLink() {
+  return (
+    <a
+      className="text-button"
+      href="https://chatgpt.com/settings/usage"
+      target="_blank"
+      rel="noopener noreferrer"
+    >
+      查看 ChatGPT 用量
+    </a>
+  );
+}
+
 export function AccountQuotaCell({
+  siwc,
   quota,
   now,
   apiAccount = false,
@@ -157,6 +171,28 @@ export function AccountQuotaCell({
     quota.windows.some(
       (w) => isGeneralWindow(w) && w.usedPercent != null && w.resetsAt != null && w.resetsAt > now,
     );
+  if (siwc) {
+    const window = quota?.windows.find(
+      (w) =>
+        isGeneralWindow(w) && w.usedPercent != null && (w.resetsAt == null || w.resetsAt > now),
+    );
+    return (
+      <div className="quota-summary">
+        {window?.usedPercent != null && (
+          <span>
+            已用 {window.usedPercent.toFixed(1)}%{quota?.stale && ' · 已过期'}
+          </span>
+        )}
+        {quota?.credits && (
+          <span>
+            点数：{creditBalance(quota)}
+            {quota.stale && ' · 已过期'}
+          </span>
+        )}
+        <PlanUsageLink />
+      </div>
+    );
+  }
   if (apiAccount && !available) return <span className="helper">不支持</span>;
   return (
     <QuotaUsageCell now={now} quota={quota} reset={apiAccount ? undefined : { ...reset, quota }} />
@@ -385,7 +421,76 @@ function QuotaUsageCell({ quota, reset, now }: { quota?: Quota; reset?: QuotaPro
   );
 }
 
+function QuotaWindows({
+  value,
+  now,
+  passive = false,
+}: {
+  value?: Quota;
+  now: number;
+  passive?: boolean;
+}) {
+  return (
+    <>
+      {value?.windows.map((w) => {
+        const tone = quotaTone(w, now);
+        return (
+          <div className={`quota-window ${tone}`} key={`${w.bucket}:${w.window}`}>
+            <strong>
+              {w.bucket} · {quotaDuration(w.durationMins) ?? '未知'}窗口
+            </strong>
+            <span className={`quota-rate ${tone}`}>
+              {w.usedPercent == null ? '未知' : `已用 ${w.usedPercent.toFixed(1)}%`}
+            </span>
+            {w.usedPercent != null ? (
+              <progress
+                max={100}
+                value={Math.max(0, Math.min(100, w.usedPercent))}
+                aria-label={`${w.bucket} ${w.window} 已用比例`}
+              />
+            ) : null}
+            {w.resetsAt != null || !passive ? <small>重置：{timestamp(w.resetsAt)}</small> : null}
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
+function SiwcQuotaPanel({ quota }: { quota?: Quota }) {
+  const now = useQuotaClock([quota]);
+  const observed = quota?.credits || quota?.windows.length;
+  return (
+    <section className="account-quota-panel">
+      <div className="section-heading">
+        <h4>上游额度</h4>
+        <PlanUsageLink />
+      </div>
+      <p className="helper">
+        SIWC 不支持主动查询额度。请在 ChatGPT 中核对当前账户的套餐和应用限额。
+      </p>
+      {observed ? (
+        <>
+          <QuotaWindows value={quota} now={now} passive />
+          {quota?.credits && <p>点数：{creditBalance(quota)}</p>}
+          <p className="helper">
+            推理时上游报告于 {timestamp(quota?.checkedAt)}
+            {quota?.stale && ' · 数据已过期'}
+          </p>
+        </>
+      ) : (
+        <p>上游未报告套餐额度</p>
+      )}
+    </section>
+  );
+}
+
 export function AccountQuotaPanel(props: QuotaPanelProps) {
+  if (props.siwc) return <SiwcQuotaPanel quota={props.quota} />;
+  return <RefreshableQuotaPanel {...props} />;
+}
+
+function RefreshableQuotaPanel(props: QuotaPanelProps) {
   const { id, token, configured, onQuotaChange, resetControls = false } = props;
   const { value, now, pending, refreshError, refresh, reset } = useQuotaPanel(props);
   const remainingWindow = value?.windows.find((w) => w.bucket === 'codex' && w.usedPercent != null);
@@ -420,27 +525,7 @@ export function AccountQuotaPanel(props: QuotaPanelProps) {
           当前显示上次成功读取的数据（{timestamp(value.checkedAt)}）。刷新成功后更新。
         </p>
       ) : null}
-      {value?.windows.map((w) => {
-        const tone = quotaTone(w, now);
-        return (
-          <div className={`quota-window ${tone}`} key={`${w.bucket}:${w.window}`}>
-            <strong>
-              {w.bucket} · {quotaDuration(w.durationMins) ?? '未知'}窗口
-            </strong>
-            <span className={`quota-rate ${tone}`}>
-              {w.usedPercent == null ? '未知' : `已用 ${w.usedPercent.toFixed(1)}%`}
-            </span>
-            {w.usedPercent != null ? (
-              <progress
-                max={100}
-                value={Math.max(0, Math.min(100, w.usedPercent))}
-                aria-label={`${w.bucket} ${w.window} 已用比例`}
-              />
-            ) : null}
-            <small>重置：{timestamp(w.resetsAt)}</small>
-          </div>
-        );
-      })}
+      <QuotaWindows value={value} now={now} />
 
       {resetControls ? <QuotaResetControls value={value} pending={pending} reset={reset} /> : null}
       <p className="helper">

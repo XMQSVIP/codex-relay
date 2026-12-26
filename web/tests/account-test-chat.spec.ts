@@ -41,7 +41,7 @@ test('persistent is model-specific and a hidden choice is never sent', async ({ 
   await expect(dialog.getByRole('status')).toContainText('测试成功');
   expect(efforts).toEqual(['deep-v2', 'persistent', null]);
 });
-const success = events({ type: 'ready', model: 'test-model' }, { type: 'delta', text: 'OK <script>text</script>' }, { type: 'done', firstResponseMs: 42, totalMs: 1250, usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 } });
+const success = events({ type: 'ready', model: 'test-model' }, { type: 'delta', text: 'OK <script>text</script>' }, { type: 'done', firstResponseMs: 42, totalMs: 1250, usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7, cachedInputTokens: 3, reasoningOutputTokens: 1 } });
 
 test('reasoning selection and both puzzle shortcuts send immediately without duplicate requests', async ({ page }, info) => {
   await mockConsole(page);
@@ -113,6 +113,8 @@ test('selected account streams temporary multi-turn chat and clears on close', a
   await expect(dialog.getByText('OK <script>text</script>', { exact: true })).toBeVisible();
   await expect(dialog.getByText('首响 42 ms', { exact: true })).toBeVisible();
   await expect(dialog.getByText('Token 7', { exact: true })).toBeVisible();
+  await expect(dialog.getByText('缓存 3 / 5（60.0%）', { exact: true })).toBeVisible();
+  await expect(dialog.getByText('推理 Token 1', { exact: true })).toBeVisible();
   await dialog.getByLabel('测试消息').fill('继续测试');
   await dialog.getByLabel('测试消息').press('Control+Enter');
   await expect(dialog.getByRole('status')).toContainText('测试成功');

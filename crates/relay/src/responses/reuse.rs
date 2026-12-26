@@ -18,6 +18,8 @@ pub(crate) struct Session {
     // Only used to scope a direct HTTP compaction hint. Ordinary continuation
     // still checks the key's current permissions independently of its old group.
     compaction_group: Uuid,
+    compaction_branch: Option<super::affinity::CompactionBranch>,
+    pub(super) use_responses_lite: bool,
     settings: [u8; 32],
     thread_settings: [u8; 32],
     pending_settings: [u8; 32],
@@ -30,6 +32,7 @@ pub(crate) struct Session {
     pub(super) default_service_tier: Option<Option<String>>,
     prefix: [u8; 32],
     plain_reply: Option<[u8; 32]>,
+    strict_continuation: bool,
     count: usize,
     // The client transcript is an append-only verification ledger, not a copy
     // of native's current prompt. This checkpoint pairs that ledger with the
@@ -37,6 +40,12 @@ pub(crate) struct Session {
     pub(super) native_checkpoint: Option<[u8; 32]>,
     pub calls: Vec<super::continuation::Call>,
     reusable: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CompactionHint {
+    pub thread: Uuid,
+    pub use_responses_lite: bool,
+    pub inherited_effort: Option<String>,
 }
 pub(crate) struct Reuse<'a> {
     pub access: &'a ClientAccess,
@@ -199,20 +208,20 @@ pub(super) fn has_replay_identity(request: &Request, output: &[Value]) -> bool {
 }
 
 impl Session {
-    /// Return only an upstream prompt cache hint, never a claim on a thread.
+    pub(crate) fn require_exact_continuation(&mut self) {
+        self.strict_continuation = true;
+        self.plain_reply = None;
+    }
+
+    /// Return the wire identity and layout only, never a claim on a thread.
     /// Compare the whole pre-compaction transcript, with no relaxed ID matching.
     pub(crate) fn compaction_hint(
         sessions: &[Self],
         access: &ClientAccess,
         request: &Request,
         history: &[Value],
-    ) -> Result<Option<Uuid>> {
-        if !crate::native_cache::enabled()
-            || !request.compact
-            || !request.reuse_allowed
-            || !request.session_cache_hint()
-            || request.scoped_fork
-        {
+    ) -> Result<Option<CompactionHint>> {
+        if !crate::native_cache::enabled() || !request.native_compaction_candidate() {
             return Ok(None);
         }
         let history = match history {
@@ -224,7 +233,9 @@ impl Session {
             .filter(|s| {
                 s.owner == access.key_id
                     && s.compaction_group == access.group_id
+                    && s.compaction_branch == request.compaction_branch
                     && s.reusable
+                    && !s.strict_continuation
                     && s.calls.is_empty()
                     && s.native_checkpoint.is_none()
                     && s.count == history.len()
@@ -234,11 +245,39 @@ impl Session {
         if candidates.peek().is_none() {
             return Ok(None);
         }
-        let settings = settings(request)?;
         let prefix = transcript::fingerprint(history, &[], false)?.exact;
-        let mut matches = candidates.filter(|s| s.settings == settings && s.prefix == prefix);
+        // Only a missing effort (no explicit value or history update) may
+        // inherit. The pending digest omits effort, summary and tier, so
+        // compare the latter two separately. Never prefer a default-low match
+        // over another otherwise identical transcript with a different effort.
+        let inherit = request.effort_defaulted;
+        let expected = if inherit {
+            pending_settings(request)?
+        } else {
+            settings(request)?
+        };
+        let mut matches = candidates.filter(|s| {
+            s.prefix == prefix
+                && if inherit {
+                    s.pending_settings == expected
+                        && s.summary.as_deref() == request.reasoning["summary"].as_str()
+                        && s.service_tier.as_deref() == requested_tier(request)
+                } else {
+                    s.settings == expected
+                }
+        });
         Ok(match (matches.next(), matches.next()) {
-            (Some(s), None) => Uuid::try_parse(&s.thread).ok(),
+            (Some(s), None)
+                if !inherit || s.effort.as_deref().is_some_and(super::standard_effort) =>
+            {
+                Uuid::try_parse(&s.thread)
+                    .ok()
+                    .map(|thread| CompactionHint {
+                        thread,
+                        use_responses_lite: s.use_responses_lite,
+                        inherited_effort: if inherit { s.effort.clone() } else { None },
+                    })
+            }
             _ => None,
         })
     }
@@ -270,6 +309,12 @@ impl Session {
     ) -> bool {
         if crate::native_cache::enabled() && (!request.reuse_allowed || !self.reusable) {
             return false;
+        }
+        if self.strict_continuation {
+            return crate::native_cache::enabled()
+                && !request.scoped_fork
+                && request.client_session.is_some()
+                && self.settings == settings;
         }
         if !crate::native_cache::enabled() {
             return self.settings == settings;
@@ -366,6 +411,8 @@ impl Session {
             directory,
             owner: access.key_id,
             compaction_group: access.group_id,
+            compaction_branch: request.compaction_branch,
+            use_responses_lite: false,
             settings: settings(request)?,
             thread_settings: thread_settings(request)?,
             pending_settings: pending_settings(request)?,
@@ -378,6 +425,7 @@ impl Session {
             default_service_tier: None,
             prefix: fingerprint.exact,
             plain_reply: fingerprint.plain_reply,
+            strict_continuation: false,
             count: fingerprint.count,
             native_checkpoint: None,
             calls: vec![],

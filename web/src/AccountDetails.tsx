@@ -52,6 +52,7 @@ export function AccountDetails({
       setBaseRevision(data.operations.revision);
   }, [data.operations.revision, schedulingDirty, groupIds, policy]);
   const native = account.source === 'native-config';
+  const siwc = account.source === 'siwc';
   const direct = account.source === 'api-key';
   const currentSection =
     section === 'client' || section === 'runtime'
@@ -190,6 +191,7 @@ export function AccountDetails({
       ) : (
         <>
           {!direct &&
+          !siwc &&
           (native ||
             (showLoginOptions &&
               !account.credentialSource &&
@@ -226,6 +228,7 @@ export function AccountDetails({
           {!native && !direct ? (
             <div className="panel detail-form" hidden={currentSection !== 'login'}>
               <OAuthAccount
+                siwc={siwc}
                 id={account.id}
                 token={token}
                 policy={policy}
@@ -235,6 +238,7 @@ export function AccountDetails({
                 showLoginOptions={showLoginOptions}
                 loginResult={
                   <AccountLogin
+                    siwc={siwc}
                     id={account.id}
                     token={token}
                     disabled={!!pending || data.operations.draining}
@@ -344,7 +348,12 @@ export function AccountDetails({
                   <p>查看自动接入状态、调整能力开关，或按需运行诊断。</p>
                 </div>
               </div>
-              {direct ? (
+              {siwc ? (
+                <p className="helper">
+                  SIWC 支持普通
+                  Responses，可尝试显式压缩。压缩是否可用取决于上游授权，失败不会切换账户重试。
+                </p>
+              ) : direct ? (
                 <p className="helper">
                   请求参数与能力由上游处理。连接与用量可在接入测试和请求记录中查看。
                 </p>

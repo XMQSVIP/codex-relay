@@ -5,10 +5,11 @@
 ```text
 桌面界面 → 桌面官方 app-server → 中转站 → 服务端官方 app-server → 模型
 SDK/curl → 中转站 → 服务端官方 app-server → 模型
+桌面或 SDK/curl → 中转站 → B 方案的独立 OAuth 或 SIWC 账户 → 模型
 桌面或 SDK/curl → 中转站 → API Key 账户配置的上游 Responses 服务
 ```
 
-SDK/curl 所在机器无需安装 Codex，不需要桌面会话或专有请求头。默认不限制 User-Agent，若管理员启用了[模型请求 UA 白名单](NETWORK-ACCESS.md#模型请求-ua-白名单)，客户端须符合相应规则。原生账户的普通生成使用 prepare 检测到的官方原版程序，由它持有模型 HTTP/TLS、WebSocket、代理、认证及内部自动压缩；显式压缩使用账户认证的 HTTP 传输。API Key 账户已有独立的直接转发路径，无需 app-server；下文的原生 RPC 映射与限制针对原生账户，API Key 路径差异见[context_management 与直接转发](RESPONSES.md#context_management-与直接转发)。
+SDK/curl 所在机器无需安装 Codex，不需要桌面会话或专有请求头。默认不限制 User-Agent，若管理员启用了[模型请求 UA 白名单](NETWORK-ACCESS.md#模型请求-ua-白名单)，客户端须符合相应规则。A 方案的普通生成使用 prepare 检测到的官方原版程序，由它持有模型 HTTP/TLS、WebSocket、代理、认证及内部自动压缩；显式压缩使用账户认证的 HTTP 传输。API Key 账户已有独立的直接转发路径，无需 app-server；下文的原生 RPC 映射与限制针对原生账户，API Key 路径差异见[context_management 与直接转发](RESPONSES.md#context_management-与直接转发)。
 
 ## 桌面配置
 
@@ -41,6 +42,7 @@ curl "$BRIDGE_BASE_URL/responses" \
 | [录音和视频工具](RESPONSES.md#音频与视频工具输入) | 用户录音以 `input_audio.audio_url` 注入。工具返回的画面和音轨按顺序映射为 `inputImage` 和 `inputAudio`，含音频时提交前校验当前模型的 `inputModalities` |
 | [客户端视频读取](RESPONSES.md#客户端按需读取视频) | `video_read` 和 `input_video_reference` 的 client 模式映射到原生动态函数，支持元数据、按时间段读取、完整回放和 WebSocket 增量续接。原生账户不读取托管视频文件 |
 | 历史及扩展输入 | 按顺序 `thread/inject_items`；按 RPC 字节预算分批 |
+| 当前图文及音频输入 | 能完整映射的最后一条新 user 消息走 `turn/start.input`，保留顺序与图片精度参数。带额外字段或过大的消息整条注入历史，见[图片和音频处理](RESPONSES.md#图片和音频处理) |
 | 模型生成 | `turn/start`；reasoning、service tier、JSON Schema 映射到原生轮次参数 |
 | 已完成轮次的参数变化 | 同一 thread 的下一 turn 可调整强度、摘要、服务等级和 JSON Schema；省略覆盖值时恢复已确认默认值 |
 | 已完成轮次的模型切换 | 完整历史和所有权匹配、显式提供 `reasoning.effort`，新模型在进程已净化目录内且模型默认摘要和串行工具提示规则兼容时，通过 `turn/start.model` 继续同一 thread；否则重建，缓存用量仍以上游报告为准 |
@@ -73,8 +75,8 @@ curl "$BRIDGE_BASE_URL/responses" \
 - 同一连接的响应可以通过 previous_response_id 续接；HTTP 查询仍返回 404。服务最多接受 32 个 Responses WebSocket 连接，每个连接缓存最多 128 条/128 MiB、每条响应及历史合计 96 MiB、TTL 1 小时；淘汰旧记录并保护各流最新续接点。缺失返回 `previous_response_not_found`，客户端重新连接后应省略 previous_response_id 并完整回放。HTTP 查询/删除不暴露连接内缓存；客户端负责保留历史。
 - 同一 Key 改分组不清空连接历史；后续 `response.create` 重新检查当前分组对账户与模型的授权，并按新分组准入和结算。原账户仍获授权时，可继续使用存活的原生线程和工具回调。`response.steer` 在入队和实际执行时复核该轮准入时的权限；换组后不能向按旧分组记账的在途轮次追加输入，新轮次须重新准入。
 - `stream_id` 可省略，或为 1–256 个字母、数字、`_-.`。最多 32 个命名流和一个默认流；每个流 FIFO，不同流共用账户/Key/全局并发调度。待处理队列最多 64 项，按 64 MiB 预算排队。空队列可以接受单条超出预算的请求，在它出队前暂停接纳其他排队请求。
-- `response.steer` 包含同一 stream_id、可选匹配的 response_id、user 文本、图片或音频 input，转为 `turn/steer`。工具回调结果仍按原调用标识配对。
-- `response.interrupt` 必须包含 response_id 和 `mode:"discard_partial_items"`，可选 stream_id 必须匹配。第二层 turn/interrupt 确认后发 response.interrupt.accepted；失败发 response.interrupt.failed，重复已接受的中断幂等。原生实际中断产生 response.incomplete，incomplete_details.reason 为 interrupted，只将完整条目加入续接历史；用量缺失时为 null。正常完成与中断竞争以实际终态为准。中断不关闭连接，其他流继续工作。
+- `response.steer` 包含同一 stream_id、可选匹配的 response_id、user 文本、图片或音频 input。A 转为 `turn/steer`。B 按[生成中追加输入](../experiments/official-transport/README.md#生成中追加输入)排队，收到可续发的终态后继续。工具回调结果仍按原调用标识配对。
+- `response.interrupt` 必须包含 response_id 和 `mode:"discard_partial_items"`，可选 stream_id 必须匹配。A 由第二层 turn/interrupt 确认，B 由上游 WebSocket 确认。成功后发 response.interrupt.accepted；失败发 response.interrupt.failed，重复已接受的中断幂等。原生实际中断产生 response.incomplete，incomplete_details.reason 为 interrupted，只将完整条目加入续接历史；用量缺失时为 null。正常完成与中断竞争以实际终态为准。中断不关闭连接，其他流继续工作。
 - 可选 event_id 在连接内最多记录 4096 个，重复值拒绝；不提供跨连接或 HTTP 重试的全局 exactly-once 保证。
 - 连接最长 1 小时；每条消息和定时检查重新鉴权。关闭连接取消正在执行的请求并丢弃排队请求，恢复需完整回放。
 
@@ -86,13 +88,19 @@ curl "$BRIDGE_BASE_URL/responses" \
 
 除专用端点和末尾唯一的 `compaction_trigger` 外，独立请求也可在 `x-codex-turn-metadata` 请求头或 `client_metadata` 的同名字段中传入 `{"request_kind":"compaction"}` 的 JSON 字符串。标记冲突、预热、托管状态和空历史不能仅凭元数据识别为压缩。混合来源和出站过滤规则见 [保存、容量与生命周期](RESPONSES.md#保存容量与生命周期)。
 
-原生账户的显式压缩复用 `profiles/standalone.rs` 的账户认证、代理、槽位与取消清理，通过 HTTP 向官方 Responses 上游提交唯一的 `compaction_trigger`。正文和返回条目仅保存在请求内存，不创建压缩线程或 rollout；加密条目及其字段原样返回，不合成密文。上游失败或断线不重放请求，终态用量单独结算，未知缓存用量保持未知。
+[SIWC 实验账户](OAUTH-ACCOUNTS.md#使用-chatgpt-套餐siwc-实验)使用独立令牌，通过公共 HTTP 接口 `/responses/compact` 提交去掉压缩控制项的历史，保留有效的推理强度、缓存键及工具声明。不会向该接口传递 Codex 专属控制头或流式开关。是否获准由上游决定。
 
-显式压缩保留客户端明确给出的 `instructions` 和 `tools`，缺省时省略。中转站使用 app-server 提供的 UA 和来源，按当前请求生成追踪 ID，只从客户端的压缩元数据中取已识别的压缩选项和窗口编号。客户端安装标识、内部功能头、路由提示和认证头不透传。
+其余原生账户的显式压缩复用 `profiles/standalone.rs` 的账户认证、代理、槽位与取消清理，通过 HTTP 向官方 Responses 上游提交唯一的 `compaction_trigger`。正文和返回条目仅保存在请求内存，不创建压缩线程或 rollout；加密条目及其字段原样返回，不合成密文。上游失败或断线不重放请求，终态用量单独结算，未知缓存用量保持未知。
+
+原生路径的显式压缩默认保留客户端明确给出的 `instructions` 和 `tools`，缺省时省略。中转站使用 app-server 提供的 UA 和来源，按当前请求生成追踪 ID，只从客户端的压缩元数据中取已识别的压缩选项和窗口编号。客户端安装标识、内部功能头、路由提示和认证头不透传。
 
 启用原生缓存优化时，显式压缩可沿用当前逻辑会话的账户软亲和。调度仍优先校验加密历史绑定、当前授权和容量。匿名请求、身份冲突或仅有缓存提示时，不依靠历史前缀或父会话为压缩选路。压缩请求头和 `client_metadata` 使用按接入 Key、分组、账户、提供方路由、模型和逻辑会话隔离的标识。
 
-仅当客户端的 `prompt_cache_key` 与逻辑会话身份一致时，显式压缩才发送缓存提示。若同一 Key 和分组在该账户及路由下只有一个空闲线程与模型、设置、工具目录和压缩前完整历史精确匹配，且没有待答工具或内部压缩检查点，就使用该线程的原生 UUID 作为 `prompt_cache_key`。其他情况沿用独立的压缩标识。这个提示只影响上游缓存选路，不领取线程或替换历史。缓存读取量以上游报告的 `cached_tokens` 为准。
+A 方案默认只在客户端的 `prompt_cache_key` 与逻辑会话身份一致时发送缓存提示。若子线程的缓存键指向所属会话或父线程，生成与压缩必须各自提供相同的独立 `thread_id`、共享键及对应的分支信息。只有下述精确匹配成立时才沿用子线程的原生标识，不能凭父会话的键选用父线程或其他子线程。若同一 Key 和分组在该账户及路由下只有一个空闲线程与模型、设置、工具目录和压缩前完整历史精确匹配，且没有待答工具或内部压缩检查点，则 `prompt_cache_key`、`session-id`、`thread-id` 与该原生线程一致，窗口使用该线程的初始窗口，不采用客户端窗口编号。分支身份不明确、历史被编辑或需省略跨账户推理时不采用原生线程标识。匹配仅用于本次 HTTP 请求，不领取线程或替换历史。缓存读取量以上游报告的 `cached_tokens` 为准。
+
+两种显式压缩入口都优先按请求和历史解析推理强度。缺省且无历史更新时，匹配只允许推理强度这一项留空，仍须校验推理摘要、服务等级、工具和其他参数。只有唯一匹配且上一轮为标准强度时才在出站副本中继承。多个候选即使其中一个使用默认强度也不猜测。明确指定的强度或历史更新不被继承值覆盖。
+
+精确匹配且使用固定工具目录时，中转站按原生生成时的布局发送开发者指令、工具声明和配对调用。Responses Lite 的工具目录只在历史开头出现一次。动态工具、未识别的调用等不适合转换的历史沿用默认提交方式。客户端用摘要替换旧历史后，原生线程仍含旧内容，因此首轮按新历史重建，之后可增量续用。
 
 [显式压缩、独立图片和搜索共用的原生 HTTP 客户端](../crates/relay/src/codex_http.rs)在 macOS 默认使用系统 TLS，其他平台使用 rustls。设置了 `CODEX_CA_CERTIFICATE` 或 `SSL_CERT_FILE` 时使用 rustls 加载额外的 PEM 证书，前者优先，空值跳过，证书文件最大 1 MiB。所有路径均校验证书。支持流式解码 gzip 和 zstd 响应，解压后上限为 64 MiB。
 
@@ -104,7 +112,7 @@ curl "$BRIDGE_BASE_URL/responses" \
 
 普通原生对话收到 `contextWindowExceeded` 时，管理台同样记录 `UPSTREAM_CONTEXT_LENGTH_EXCEEDED`，Responses 的 `response.failed` 事件返回 `context_length_exceeded`。客户端应缩短或压缩历史后再提交。普通参数错误仍按上游拒绝处理。
 
-原生 function 调用适配为 custom 或工具搜索调用时，输出使用对应类型的 `ctc_` 或 `tsc_` 条目 ID，所有相关事件保持同一 ID；配对工具结果的 `call_id` 不变。显式压缩会省略这两种调用中误带的 `fc_` 可选条目 ID，使已有完整历史仍可提交；工具内容、调用配对、正确类型的 ID 和加密字段保持原值。
+原生 function 调用适配为 custom 或工具搜索调用时，输出使用对应类型的 `ctc_` 或 `tsc_` 条目 ID，所有相关事件保持同一 ID；配对工具结果的 `call_id` 不变。显式压缩会省略这两种调用中误带的 `fc_` 可选条目 ID，使已有完整历史仍可提交；按原生生成布局将 custom 调用和结果转回 function 时，也会省略不适用于新类型的条目 ID，保留用于配对的 `call_id`。客户端历史不变。
 
 模型失败返回 response.failed 或入口 error；原生条目标记 incomplete 时保留 response.incomplete。WebSocket 的入口及执行错误带有 HTTP 语义的数值 `status`，使官方客户端及时结束失败的压缩请求；上游拒绝沿用中转站的错误映射，不回显上游原文。用量来自原生事件，不根据文本估算。当前原生 raw completion RPC 不暴露全部上游 incomplete_details，所以不能恢复其未提供的终态原因；原生错误会明确作为失败返回。
 
@@ -131,6 +139,8 @@ node scripts/cargo-with-memory.mjs test --locked --test responses_api --test res
 ```powershell
 node scripts/cargo-with-memory.mjs build --locked
 $env:BRIDGE_NATIVE_INSTALLATION=(Resolve-Path .cache/launch-config.json).Path
+# 可选。使用本机模型目录中同时支持图片和音频的模型，额外校验混合输入的顺序、次数和录音内容。
+# $env:BRIDGE_NATIVE_AUDIO_MODEL="gpt-6.3-astra"
 node scripts/cargo-with-memory.mjs test --locked --test native_responses -- --ignored --nocapture
 npm install --prefix .cache/responses-sdk openai
 python -m pip install openai httpx websocket-client zstandard

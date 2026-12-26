@@ -1,5 +1,7 @@
 # 原生直连会话
 
+此入口仅适用于使用 app-server 的账户。选中 B 账户时返回 `ENDPOINT_NOT_SUPPORTED`，不会转给 A；请使用 [Responses](RESPONSES.md)。
+
 原生会话入口是 `/v1/native` WebSocket。标准 SDK 可使用 [Responses HTTP/SSE 入口](RESPONSES.md)。连接使用 `Authorization: Bearer <API Key>`，网络入口的 Host/Origin 校验、Key 分组/模型授权、队列及并发设置继续生效。可选择本机配置实例或已配置接入的 OAuth 账户；桌面登录复用也在独立推理进程中运行。
 
 ```text

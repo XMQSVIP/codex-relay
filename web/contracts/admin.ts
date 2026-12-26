@@ -25,6 +25,18 @@ export const transportConfigSchema = z.strictObject({
 });
 export type TransportConfig = z.infer<typeof transportConfigSchema>;
 
+const baseLevel = z.enum(['OFF', 'ERROR', 'WARN', 'INFO']);
+export const serviceLogSchema = z.strictObject({
+  level: baseLevel.or(z.literal('DEBUG')),
+  baseLevel,
+  debugUntil: z.number().int().positive().nullable(),
+  fileLogging: z.boolean(),
+  retentionDays: z.number().int().min(1).max(90),
+  fileMiB: z.number().int().min(1).max(50),
+  backups: z.number().int().min(0).max(2),
+  revision: z.number().int().nonnegative(),
+});
+export type ServiceLogSettings = z.infer<typeof serviceLogSchema>;
 export const debugSettingsSchema = z.object({
   enabled: z.boolean(),
   revision: z.number().int().nonnegative(),
@@ -211,7 +223,7 @@ export const accountSchema = z.object({
     })
     .nullable(),
   subscription: accountSubscriptionSchema.nullable().optional(),
-  source: z.enum(['isolated', 'native-config', 'shared-desktop', 'api-key']).optional(),
+  source: z.enum(['isolated', 'native-config', 'shared-desktop', 'api-key', 'siwc']).optional(),
   upstream: z
     .object({
       baseUrl: z.string(),
@@ -221,7 +233,7 @@ export const accountSchema = z.object({
     .nullable()
     .optional(),
   credentialSource: z
-    .enum(['managed', 'external', 'desktop', 'native-login', 'api-key'])
+    .enum(['managed', 'external', 'desktop', 'native-login', 'api-key', 'siwc'])
     .nullable()
     .optional(),
   planType: z.string().nullable().optional(),

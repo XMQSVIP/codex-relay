@@ -71,6 +71,8 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
     setError('');
     setMedia(undefined);
     try {
+      if (account.source === 'siwc' && !file.type.startsWith('image/'))
+        throw new Error('SIWC 测试仅支持图片附件。');
       const result = await testMedia(file, task.signal);
       if (task.signal.aborted) return;
       setMedia(result);
@@ -292,6 +294,18 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
       <div className="account-test-chat">
         <div className="test-chat-context">
           <strong>{account.name}</strong>
+          {account.source === 'siwc' && (
+            <small>
+              本次使用 ChatGPT 套餐或积分 ·{' '}
+              <a
+                href="https://chatgpt.com/settings/usage"
+                target="_blank"
+                rel="noreferrer noopener"
+              >
+                管理用量
+              </a>
+            </small>
+          )}
           <span title={proxy}>代理：{proxy}</span>
           <small>仅测试当前账户 · 对话仅在窗口内保留，关闭即清空</small>
         </div>
@@ -425,6 +439,23 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
                       <span>首响 {formatDuration(turn.metrics.firstResponseMs)}</span>
                       <span>总耗时 {formatDuration(turn.metrics.totalMs)}</span>
                       <span>Token {turn.metrics.usage?.totalTokens?.toLocaleString() ?? '—'}</span>
+                      {turn.metrics.usage?.cachedInputTokens != null &&
+                      turn.metrics.usage.inputTokens > 0 ? (
+                        <span>
+                          缓存 {turn.metrics.usage.cachedInputTokens.toLocaleString()} /{' '}
+                          {turn.metrics.usage.inputTokens.toLocaleString()}（
+                          {(
+                            (100 * turn.metrics.usage.cachedInputTokens) /
+                            turn.metrics.usage.inputTokens
+                          ).toFixed(1)}
+                          %）
+                        </span>
+                      ) : null}
+                      {turn.metrics.usage?.reasoningOutputTokens != null ? (
+                        <span>
+                          推理 Token {turn.metrics.usage.reasoningOutputTokens.toLocaleString()}
+                        </span>
+                      ) : null}
                     </div>
                   ) : null}
                 </div>
@@ -455,7 +486,11 @@ function TestChat({ account, policy, proxy, token, close }: Props & { close: () 
             type="file"
             hidden
             ref={picker}
-            accept="image/png,image/jpeg,image/webp,audio/*,video/*"
+            accept={
+              account.source === 'siwc'
+                ? 'image/png,image/jpeg,image/webp'
+                : 'image/png,image/jpeg,image/webp,audio/*,video/*'
+            }
             aria-label="选择测试附件"
             onChange={(e) => {
               const file = e.currentTarget.files?.[0];

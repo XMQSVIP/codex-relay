@@ -345,6 +345,28 @@ async fn stale_results_cannot_cool_a_changed_route_and_local_rejections_do_not_c
 }
 
 #[tokio::test(start_paused = true)]
+async fn siwc_native_usage_limit_cools_down_only_the_reporting_route() {
+    let f = Fixture::new(Execution::Native, "siwc:fixture");
+    let error = crate::profiles::siwc::request_error(crate::execution::native_failure(
+        &json!({"codexErrorInfo":"usageLimitExceeded"}),
+    ));
+    assert_eq!(error.code, "UPSTREAM_RATE_LIMITED");
+    assert!(error.message.contains("应用"));
+    assert_eq!(error.retry_after, None);
+    f.acquire(f.a)
+        .await
+        .finish_execution(&ExecutionOutcome::failed(error), None)
+        .unwrap();
+    assert_eq!(f.health()["state"], "cooling");
+    let q = f.ops.quota(f.a).unwrap();
+    assert_eq!(q["blocked"], false);
+    assert!(q["retryAt"].is_null());
+    assert!(f.ops.requested_quota_refreshes().is_empty());
+    assert!(f.ops.quota_refresh_state(f.a).is_none());
+    f.acquire(f.b).await.complete(Ok(())).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn exhausted_turn_blocks_before_dispatch_and_late_success_cannot_clear_it() {
     let f = Fixture::new(Execution::Native, "native-chatgpt:fixture");
     let first = f.acquire(f.a).await;
@@ -537,6 +559,69 @@ async fn cooldown_rejection_uses_earliest_eligible_deadline_and_preserves_bindin
     assert!(start.elapsed() >= Duration::from_millis(24_700));
     probe.complete(Ok(())).unwrap();
     assert_eq!(f.ops.snapshot()["queued"], 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn backup_group_cooldown_wakes_a_waiter_queued_under_the_primary() {
+    let f = Fixture::new(Execution::ApiKey, "api-key");
+    let ops = &f.ops;
+    let backup = ops
+        .save_group(
+            None,
+            crate::operations::GroupInput {
+                revision: revision(ops),
+                name: "backup".into(),
+                enabled: true,
+                models: None,
+                denied_models: None,
+            },
+        )
+        .unwrap();
+    for (id, group_id) in [(f.a, DEFAULT_GROUP), (f.b, backup)] {
+        ops.set_account(
+            id,
+            AccountInput {
+                revision: revision(ops),
+                group_id,
+                enabled: true,
+                max_concurrency: 1,
+            },
+        )
+        .unwrap();
+    }
+    ops.set_queue(revision(ops), 5, 1).unwrap();
+    let key = ops
+        .create_api_key(
+            serde_json::from_value(json!({
+                "name":"ordered", "groupIds":[DEFAULT_GROUP,backup]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let access = ops.authenticate_api_key(&key.secret).unwrap();
+    let first = ops.acquire_inference(&access, request()).await.unwrap();
+    let second = ops.acquire_inference(&access, request()).await.unwrap();
+    assert_eq!(
+        (first.account_id, second.account_id),
+        (Some(f.a), Some(f.b))
+    );
+    let mut waiting = Box::pin(ops.acquire_inference(&access, request()));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    assert_eq!(
+        ops.queue(Default::default()).unwrap()["records"][0]["groupId"],
+        json!(DEFAULT_GROUP)
+    );
+    limited(first);
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    // The next periodic check would land on the original deadline.
+    tokio::time::advance(Duration::from_millis(850)).await;
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    limited(second);
+    let error = waiting.await.err().unwrap();
+    assert_eq!(error.code, "ACCOUNT_COOLDOWN");
+    assert_eq!(error.retry_after, Some(30));
+    assert_eq!(ops.snapshot()["queued"], 0);
+    assert_eq!(ops.snapshot()["active"], 0);
 }
 
 #[tokio::test(start_paused = true)]

@@ -7,12 +7,69 @@ use super::PreparedTurn;
 use crate::{
     error::{Error, Result},
     provider::Provider,
-    rpc::Rpc,
+    rpc::{Rpc, TurnInput},
 };
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+/// Only split off a losslessly representable *new* user message. Projected
+/// video, client metadata, tool results and prior turns belong to history.
+pub(super) fn take_media_turn<'a>(
+    items: &mut Vec<Cow<'a, Value>>,
+    last: Option<&Value>,
+) -> Option<Vec<TurnInput<'a>>> {
+    let Cow::Borrowed(message) = *items.last()? else {
+        return None;
+    };
+    if !std::ptr::eq(message, last?)
+        || message["type"] != "message"
+        || message["role"] != "user"
+        || message.as_object()?.len() != 3
+    {
+        return None;
+    }
+    let parts = message["content"].as_array()?;
+    if !parts
+        .iter()
+        .any(|p| matches!(p["type"].as_str(), Some("input_image" | "input_audio")))
+    {
+        return None;
+    }
+    // Large historical items already have a chunked path with bounded echo
+    // handling. Don't turn those into unbounded turn/start notifications.
+    if crate::media::json_size(message).ok()? > crate::rpc::MAX_BYTES - 65536 {
+        return None;
+    }
+    let mut remaining_chars = 1usize << 20; // app-server MAX_USER_INPUT_TEXT_CHARS
+    let mut input = Vec::with_capacity(parts.len());
+    for part in parts {
+        let fields = part.as_object()?.len();
+        input.push(match part["type"].as_str()? {
+            "input_text" if fields == 2 => {
+                let text = part["text"].as_str()?;
+                remaining_chars = remaining_chars.checked_sub(text.chars().count())?;
+                TurnInput::Text {
+                    text: Cow::Borrowed(text),
+                    text_elements: [],
+                }
+            }
+            "input_image" if fields == 2 + usize::from(part.get("detail").is_some()) => {
+                TurnInput::Image {
+                    url: part["image_url"].as_str()?,
+                    detail: part["detail"].as_str(),
+                }
+            }
+            "input_audio" if fields == 2 => TurnInput::Audio {
+                url: part["audio_url"].as_str()?,
+            },
+            _ => return None,
+        });
+    }
+    items.pop();
+    Some(input)
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_turn(
@@ -216,8 +273,10 @@ pub(super) async fn prepare_turn(
     if let Some(timing) = &mut timing {
         timing.mark("thread_start");
     }
+    let mut media_input = None;
     let injection = if resumed_waiting.is_none() {
         let mut items = request.native_input(history, offset);
+        media_input = take_media_turn(&mut items, history.last());
         items.extend(
             rpc.location_search_item(&request.tools, request.tool_choice == "none")
                 .map(std::borrow::Cow::Owned),
@@ -328,7 +387,7 @@ pub(super) async fn prepare_turn(
         waiting.guard
     } else {
         let turn = rpc
-            .request_checked("turn/start", turn_params, || {
+            .start_responses_turn(turn_params, media_input, || {
                 if cancel.is_cancelled() {
                     Err(Error::new("REQUEST_CANCELLED", "请求已取消。"))
                 } else if outgoing.is_closed() {

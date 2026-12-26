@@ -185,6 +185,14 @@ async fn management_responses_cover_console_contract_variants() {
         "name":"Contract API", "source":"api-key",
         "upstream":{"baseUrl":"http://127.0.0.1:9/v1","apiKey":"synthetic-contract-only","transport":"http-sse"}
     }))).await;
+    call(&app,"/api/settings/access",Some(json!({"passwordEnabled":false,"allowPublicAccess":false,"userAgentAllowlist":{"regex":false,"rules":[]}}))).await;
+    let siwc = call(
+        &app,
+        "/api/accounts",
+        Some(json!({"source":"siwc","name":"SIWC contract"})),
+    )
+    .await;
+    assert_eq!(siwc["source"], "siwc");
     let id: Uuid = isolated["id"].as_str().unwrap().parse().unwrap();
     let provider = Provider {
         execution: Default::default(),
@@ -383,7 +391,7 @@ async fn management_responses_cover_console_contract_variants() {
     assert_eq!(bucket["cachedInputTokens"], 0);
     assert_eq!(bucket["cacheHitRate"], 0.0);
     let overview = call(&app, "/api/overview", None).await;
-    assert_eq!(overview["accounts"].as_array().unwrap().len(), 3);
+    assert_eq!(overview["accounts"].as_array().unwrap().len(), 4);
     let created = call(
         &app,
         "/api/api-keys",
@@ -431,7 +439,7 @@ async fn management_responses_cover_console_contract_variants() {
         let data = call(&app, &format!("/api/overview?view={view}"), None).await;
         assert_eq!(data["view"], view);
         assert_eq!(data["version"], overview["version"]);
-        assert_eq!(data["accountCount"], 3);
+        assert_eq!(data["accountCount"], 4);
         for key in ["draining", "storageHealthy", "revision", "queued"] {
             assert_eq!(data["operations"][key], overview["operations"][key]);
         }
@@ -443,7 +451,7 @@ async fn management_responses_cover_console_contract_variants() {
                 None,
             )
             .await;
-            assert_eq!(selected["accountCount"], 3);
+            assert_eq!(selected["accountCount"], 4);
             assert_eq!(selected["accounts"].as_array().unwrap().len(), 1);
             assert_eq!(selected["accounts"][0]["id"], id.to_string());
             assert_eq!(
@@ -502,6 +510,7 @@ async fn management_responses_cover_console_contract_variants() {
         .as_array()
         .unwrap()
         .iter()
+        .filter(|account| account["source"] != "siwc")
         .map(|account| account["id"].clone())
         .collect();
     let group = call(
@@ -573,6 +582,16 @@ async fn management_responses_cover_console_contract_variants() {
         "items":[{"note":"","autoName":false,"name":"Duplicate contract account","source":"isolated","document":exported["document"],"groupIds":[DEFAULT_GROUP],"maxConcurrency":3}]
     }))).await;
     assert_eq!(imported["items"][0]["code"], "DUPLICATE_ACCOUNT");
+    let logs = call(&app, "/api/settings/service-log", None).await;
+    assert_eq!(logs["level"], "INFO");
+    let mut update = json!({"revision":0,"settings":{"level":"DEBUG","fileMiB":5,"backups":1,"retentionDays":3}});
+    let verbose = call(&app, "/api/settings/service-log", Some(update.clone())).await;
+    assert_eq!(verbose["level"], "DEBUG");
+    assert!(verbose["debugUntil"].is_number());
+    update["revision"] = json!(1);
+    update["settings"]["level"] = json!("INFO");
+    let normal = call(&app, "/api/settings/service-log", Some(update)).await;
+    assert!(normal["debugUntil"].is_null());
     let debug_off = call(&app, "/api/settings/debug", None).await;
     let debug_on = call(
         &app,
@@ -651,6 +670,7 @@ async fn management_responses_cover_console_contract_variants() {
         "managedCodex": overview["managedCodex"],
         "installations": installations,
         "transportSettings":[{"name":"default","value":transport_default}],
+        "serviceLogs":[{"name":"default","value":logs},{"name":"debug","value":verbose},{"name":"normal","value":normal}],
         "debugSettings":[{"name":"off","value":debug_off},{"name":"on","value":debug_on},{"name":"disabled","value":debug_disabled}],
         "requestContents":[{"name":"raw","value":raw_content},{"name":"cleared","value":debug_content}],
         "operations":state.operations.snapshot(),

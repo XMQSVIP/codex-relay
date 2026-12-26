@@ -337,8 +337,9 @@ pub(super) fn view(inner: &Inner, account: &AccountPolicy, batch: &mut UsageBatc
             "retrying" => ("supported", None),
             status => (status, q.error_code.as_deref()),
         };
+        let resettable = q.verified && !q.identity.starts_with("account:") && !account.route.as_ref().is_some_and(|p| p.is_siwc());
         json!({"status":status,"checkedAt":if q.checked_at==0 {None}else{Some(q.checked_at)},"lastAttemptAt":q.attempted_at,"windows":q.windows,"errorCode":error,
-            "credits":q.credits,"resetCredits":q.reset_credits,"resetContext":if q.verified && !q.identity.starts_with("account:") {Some(reset_context(account.id, &q.identity, &q.generation))}else{None},"blocked":q.blocked,"retryAt":q.retry_at,"stale":!q.verified || q.refresh_requested || q.status!="supported" || crate::now_ms().saturating_sub(q.checked_at)>300_000})
+            "credits":q.credits,"resetCredits":q.reset_credits,"resetContext":if resettable {Some(reset_context(account.id, &q.identity, &q.generation))}else{None},"blocked":q.blocked,"retryAt":q.retry_at,"stale":!q.verified || q.refresh_requested || q.status!="supported" || crate::now_ms().saturating_sub(q.checked_at)>300_000})
     })
 }
 impl Operations {
@@ -442,7 +443,10 @@ impl Operations {
             .accounts
             .iter()
             .filter(|a| {
-                a.enabled && !a.deleting && current(&inner, a).is_some_and(|q| q.refresh_requested)
+                a.enabled
+                    && !a.deleting
+                    && a.route.as_ref().is_some_and(|p| !p.is_siwc())
+                    && current(&inner, a).is_some_and(|q| q.refresh_requested)
             })
             .map(|a| a.id)
             .collect()
@@ -451,11 +455,10 @@ impl Operations {
     // The maintenance loop needs only scheduling evidence, never display totals.
     pub(crate) fn quota_refresh_state(&self, id: Uuid) -> Option<Value> {
         let inner = self.inner.lock().unwrap();
-        let account = inner
-            .settings
-            .accounts
-            .iter()
-            .find(|a| a.id == id && a.enabled && a.route.is_some())?;
+        let account =
+            inner.settings.accounts.iter().find(|a| {
+                a.id == id && a.enabled && a.route.as_ref().is_some_and(|p| !p.is_siwc())
+            })?;
         Some(
             current(&inner, account)
                 .map(|q| {

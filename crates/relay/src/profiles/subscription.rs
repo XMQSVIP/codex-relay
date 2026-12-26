@@ -45,6 +45,9 @@ impl Profiles {
         expected: &Provider,
         manual: bool,
     ) -> Result<()> {
+        if self.is_siwc(id).await? {
+            return Err(super::siwc::unsupported());
+        }
         let isolated = self.is_oauth(id).await?;
         let installation = crate::installation::read_with_refresh().await?;
         let directory = self.inspection_directory()?;

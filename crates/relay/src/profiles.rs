@@ -30,6 +30,7 @@ mod quota;
 pub(crate) mod resources;
 mod search;
 mod shared;
+pub(crate) mod siwc;
 mod standalone;
 mod standby;
 mod store;
@@ -96,6 +97,7 @@ pub struct Profiles {
     response_slots: Mutex<HashMap<uuid::Uuid, Vec<Slot>>>,
     response_preparations: Mutex<HashMap<uuid::Uuid, Arc<Mutex<()>>>>,
     native_tool_gates: std::sync::Mutex<HashMap<[u8; 32], std::sync::Weak<Mutex<()>>>>,
+    siwc: siwc::Controls,
     auth_binding: Mutex<()>,
     standby_start_limit: tokio::sync::Semaphore,
     deletion: Mutex<()>,

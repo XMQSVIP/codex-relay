@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { capture, capabilities } from '../../scripts/compare-core-tls.mjs';
+import { capture, capabilities } from './client-hello.mjs';
 
 const executable = process.argv[2] || 'codex';
 const script = fileURLToPath(new URL('run.mjs', import.meta.url));

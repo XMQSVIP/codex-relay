@@ -1,5 +1,7 @@
 //! Short-lived, caller-owned attachments. No provider credentials or host paths.
 //! Resolve local IDs before routing, so existing media policies and limits still apply.
+mod desktop;
+
 use crate::{
     admin::AdminState,
     client_api::client_error,
@@ -12,6 +14,7 @@ use axum::{
     extract::{Extension, Path, Request, State},
     response::{IntoResponse, Response},
 };
+#[cfg(test)]
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
@@ -24,12 +27,19 @@ use uuid::Uuid;
 const PREFIX: &str = "file-relay-";
 const TTL: Duration = Duration::from_secs(3600);
 const MIB: usize = 1024 * 1024;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Image,
+    Audio,
+    Text,
+}
 struct File {
     _expiry: tokio_util::sync::DropGuard,
     owner: (Uuid, Uuid),
     expires: Instant,
-    image: bool,
-    url: Arc<str>,
+    kind: Kind,
+    content: Arc<str>,
+    encoded_len: usize,
     metadata: Value,
 }
 #[derive(Default)]
@@ -43,22 +53,45 @@ fn missing() -> Error {
 fn invalid() -> Error {
     Error::new(
         "INVALID_INPUT",
-        "请以 multipart/form-data 上传一个受支持的图片或音频文件。",
+        "请以 multipart/form-data 上传受支持的图片、音频或 UTF-8 文本文件。",
     )
 }
 fn owner(a: &ClientAccess) -> (Uuid, Uuid) {
     (a.key_id, a.group_id)
 }
 
-fn media_url(name: &str, mime: &str, bytes: &[u8]) -> Result<(bool, String)> {
+fn content(name: &str, mime: &str, bytes: &[u8]) -> Result<(Kind, String)> {
+    const TEXT_EXTENSIONS: &[&str] = &[
+        "txt", "md", "markdown", "csv", "tsv", "json", "jsonl", "xml", "yaml", "yml", "toml",
+        "log", "py", "rs", "java", "js", "jsx", "ts", "tsx", "go", "c", "cpp", "h", "sh", "sql",
+        "html", "css",
+    ];
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    let unknown = matches!(mime, "" | "application/octet-stream");
+    if mime.starts_with("text/")
+        || matches!(
+            mime,
+            "application/json"
+                | "application/xml"
+                | "application/javascript"
+                | "application/yaml"
+                | "application/toml"
+        )
+        || (unknown && TEXT_EXTENSIONS.contains(&extension.as_str()))
+    {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| invalid())?
+            .trim_start_matches('\u{feff}');
+        if text.trim().is_empty() || text.contains('\0') || text.starts_with("%PDF-") {
+            return Err(invalid());
+        }
+        return Ok((Kind::Text, text.to_owned()));
+    }
     let mime = match mime {
-        "" | "application/octet-stream" => match name
-            .rsplit('.')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .as_str()
-        {
+        "" | "application/octet-stream" => match extension.as_str() {
             "jpg" | "jpeg" => "image/jpeg",
             "png" => "image/png",
             "webp" => "image/webp",
@@ -73,14 +106,9 @@ fn media_url(name: &str, mime: &str, bytes: &[u8]) -> Result<(bool, String)> {
         },
         m => m,
     };
-    let url = format!("data:{mime};base64,{}", STANDARD.encode(bytes));
+    let url = crate::media::upload_url(mime, bytes)?;
     let image = mime.starts_with("image/");
-    if image {
-        crate::media::inline_image(&url)?;
-    } else {
-        crate::media::inline_audio(&url)?;
-    }
-    Ok((image, url))
+    Ok((if image { Kind::Image } else { Kind::Audio }, url))
 }
 async fn read_upload(request: Request) -> Result<(String, String, Vec<u8>, String)> {
     let content = request
@@ -157,9 +185,20 @@ async fn store(state: &AdminState, access: &ClientAccess, request: Request) -> R
     let (name, mime, bytes, purpose) = read_upload(request).await?;
     let size = bytes.len();
     let filename = name.clone();
-    let (image, url) = tokio::task::spawn_blocking(move || media_url(&name, &mime, &bytes))
-        .await
-        .map_err(|_| invalid())??;
+    let (kind, content, encoded_len) = tokio::task::spawn_blocking(move || {
+        let (kind, value) = content(&name, &mime, &bytes)?;
+        let encoded_len = if kind == Kind::Text {
+            crate::media::json_size(&value)? - 2
+        } else {
+            value.len()
+        };
+        Ok::<_, Error>((kind, value, encoded_len))
+    })
+    .await
+    .map_err(|_| invalid())??;
+    if kind == Kind::Text && purpose != "user_data" {
+        return Err(invalid());
+    }
     state.operations.check_steering_access(access, None)?;
     let id = format!("{PREFIX}{}", Uuid::new_v4().simple());
     let now = crate::now_ms() / 1000;
@@ -169,8 +208,9 @@ async fn store(state: &AdminState, access: &ClientAccess, request: Request) -> R
         _expiry: expiry.clone().drop_guard(),
         owner: owner(access),
         expires: Instant::now() + TTL,
-        image,
-        url: url.into(),
+        kind,
+        content: content.into(),
+        encoded_len,
         metadata: metadata.clone(),
     };
     let mut files = state.files.0.lock().unwrap();
@@ -178,8 +218,8 @@ async fn store(state: &AdminState, access: &ClientAccess, request: Request) -> R
     let mine = files.values().filter(|f| f.owner.0 == access.key_id);
     if files.len() >= 512
         || mine.clone().count() >= 64
-        || mine.map(|f| f.url.len()).sum::<usize>() + file.url.len() > 48 * MIB
-        || files.values().map(|f| f.url.len()).sum::<usize>() + file.url.len() > 128 * MIB
+        || mine.map(|f| f.content.len()).sum::<usize>() + file.content.len() > 48 * MIB
+        || files.values().map(|f| f.content.len()).sum::<usize>() + file.content.len() > 128 * MIB
     {
         return Err(Error::new(
             "RESPONSE_STORAGE_FULL",
@@ -242,16 +282,16 @@ pub(crate) fn references(body: &Value) -> bool {
     })
 }
 impl Files {
-    fn lookup(&self, access: &ClientAccess, id: &str, image: bool) -> Result<Arc<str>> {
+    fn lookup(&self, access: &ClientAccess, id: &str, kind: Kind) -> Result<(Arc<str>, usize)> {
         let files = self.0.lock().unwrap();
         let file = files
             .get(id)
             .filter(|f| f.owner == owner(access) && f.expires > Instant::now())
             .ok_or_else(missing)?;
-        if file.image != image {
+        if file.kind != kind {
             return Err(invalid());
         }
-        Ok(file.url.clone())
+        Ok((file.content.clone(), file.encoded_len))
     }
     pub(crate) fn resolve(
         &self,
@@ -264,43 +304,67 @@ impl Files {
         }
         let mut size = crate::media::json_size(body)?;
         let mut replacements = Vec::new();
-        for item in body
+        let mut contexts = Vec::new();
+        for (index, item) in body
             .get_mut("input")
             .and_then(Value::as_array_mut)
             .into_iter()
             .flatten()
+            .enumerate()
         {
             let Some(field) = parts(item) else {
                 continue;
             };
-            for part in item
-                .get_mut(field)
-                .and_then(Value::as_array_mut)
-                .into_iter()
-                .flatten()
-            {
+            let user = field == "content" && item["role"] == "user";
+            let Some(parts) = item.get_mut(field).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            let mut context = desktop::Context::new(parts);
+            for part in parts {
                 let Some(id) = local_id(part) else {
                     continue;
                 };
-                let key = match part["type"].as_str() {
-                    Some("input_image") => "image_url",
-                    Some("input_audio") => "audio_url",
+                let (kind, key) = match part["type"].as_str() {
+                    Some("input_image") => (Kind::Image, "image_url"),
+                    Some("input_audio") => (Kind::Audio, "audio_url"),
+                    Some("input_file")
+                        if (user || field == "output")
+                            && part.as_object().is_some_and(|m| m.len() == 2) =>
+                    {
+                        (Kind::Text, "text")
+                    }
                     _ => return Err(invalid()),
                 };
                 if part.get("image_url").is_some() || part.get("audio_url").is_some() {
                     return Err(invalid());
                 }
-                let url = self.lookup(access, id, key == "image_url")?;
+                let (content, encoded_len) = self.lookup(access, id, kind)?;
+                // input_file and input_text have the same serialized length. Account
+                // for escaping before allocating even the first expanded copy.
                 size = size
-                    .saturating_sub(id.len() + 7)
-                    .saturating_add(url.len() + key.len());
+                    .saturating_sub(id.len() + "file_id".len())
+                    .saturating_add(encoded_len + key.len());
                 limit.check(size as u64)?;
-                replacements.push((part, key, url));
+                if user && kind == Kind::Text {
+                    size = size.saturating_add(context.push(content)?);
+                    limit.check(size as u64)?;
+                } else {
+                    replacements.push((part, key, content));
+                }
+            }
+            if !context.is_empty() {
+                contexts.push((index, context));
             }
         }
-        for (part, key, url) in replacements {
+        for (part, key, content) in replacements {
             part.as_object_mut().unwrap().remove("file_id");
-            part[key] = Value::String(url.to_string());
+            if key == "text" {
+                part["type"] = json!("input_text");
+            }
+            part[key] = Value::String(content.to_string());
+        }
+        for (index, context) in contexts {
+            context.apply(body["input"][index]["content"].as_array_mut().unwrap());
         }
         Ok(())
     }
@@ -326,7 +390,8 @@ impl Files {
                         return Err(invalid());
                     }
                     let image = part["type"] == "input_image";
-                    let url = self.lookup(access, id, image)?;
+                    let (url, _) =
+                        self.lookup(access, id, if image { Kind::Image } else { Kind::Audio })?;
                     bytes += url.len();
                     if bytes > crate::media::BODY_LIMIT {
                         return Err(Error::new("PAYLOAD_TOO_LARGE", "附件超限。"));
@@ -348,7 +413,15 @@ impl Files {
                 if part["type"] != "audio" && part["type"] != "image" || part.get("url").is_some() {
                     return Err(invalid());
                 }
-                let url = self.lookup(access, id, part["type"] == "image")?;
+                let (url, _) = self.lookup(
+                    access,
+                    id,
+                    if part["type"] == "image" {
+                        Kind::Image
+                    } else {
+                        Kind::Audio
+                    },
+                )?;
                 bytes += url.len();
                 if bytes > crate::media::BODY_LIMIT {
                     return Err(Error::new("PAYLOAD_TOO_LARGE", "附件超限。"));
@@ -357,17 +430,19 @@ impl Files {
                 part["url"] = Value::String(url.to_string());
             }
         }
-        Ok(())
+        if msg["method"] == "turn/start" {
+            crate::media::codex_audio_parts(msg.pointer_mut("/params/toolOutput/output"))?;
+        }
+        crate::media::codex_audio_parts(msg.pointer_mut("/params/input"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn references_require_ownership_type_lifetime_and_expanded_budget() {
-        let files = Files::default();
-        let access = ClientAccess {
+
+    fn test_access() -> ClientAccess {
+        ClientAccess {
             key_id: Uuid::new_v4(),
             group_id: Uuid::new_v4(),
             fast_mode: false,
@@ -375,15 +450,189 @@ mod tests {
             group_models: vec![],
             denied_models: vec![],
             models: vec![],
+        }
+    }
+
+    #[test]
+    fn native_normalizes_owned_audio_and_checks_tool_containers() {
+        let files = Files::default();
+        let access = test_access();
+        let id = "file-relay-audio";
+        let opus = format!(
+            "data:audio/opus;base64,{}",
+            STANDARD.encode(b"OggS1234567890")
+        );
+        files.0.lock().unwrap().insert(
+            id.into(),
+            File {
+                owner: owner(&access),
+                expires: Instant::now() + TTL,
+                kind: Kind::Audio,
+                encoded_len: opus.len(),
+                content: opus.clone().into(),
+                metadata: json!({}),
+                _expiry: tokio_util::sync::CancellationToken::new().drop_guard(),
+            },
+        );
+        for method in [
+            "turn/start",
+            "turn/steer",
+            "thread/queue/add",
+            "thread/queue/update",
+        ] {
+            let mut msg =
+                json!({"method":method,"params":{"input":[{"type":"audio","fileId":id}]}});
+            assert_eq!(
+                files.native(&test_access(), &mut msg).unwrap_err().code,
+                "FILE_NOT_FOUND"
+            );
+            files.native(&access, &mut msg).unwrap();
+            assert_eq!(
+                msg["params"]["input"][0],
+                json!({"type":"audio","url":opus.replace("audio/opus","audio/ogg")})
+            );
+        }
+        let mut bad = json!({"method":"turn/start","params":{"toolOutput":{"output":[{"type":"input_audio","audio_url":"data:audio/flac;base64,AA=="}]}}});
+        assert_eq!(
+            files.native(&access, &mut bad).unwrap_err().code,
+            "INVALID_INPUT"
+        );
+    }
+
+    #[test]
+    fn text_attachments_are_user_content_and_escaping_counts_against_the_budget() {
+        let (kind, source) = content(
+            "notes.MD",
+            "application/octet-stream",
+            b"\xef\xbb\xbf# title",
+        )
+        .unwrap();
+        assert!(kind == Kind::Text && source == "# title");
+        for bytes in [b"\0binary".as_slice(), b"%PDF-1.4", b"\xff", b" "] {
+            assert!(content("notes.txt", "text/plain", bytes).is_err());
+        }
+        let files = Files::default();
+        let access = test_access();
+        let id = "file-relay-document";
+        let text = "\"".repeat(550_000);
+        files.0.lock().unwrap().insert(
+            id.into(),
+            File {
+                owner: owner(&access),
+                expires: Instant::now() + TTL,
+                kind,
+                encoded_len: crate::media::json_size(&text).unwrap() - 2,
+                content: text.into(),
+                metadata: json!({}),
+                _expiry: tokio_util::sync::CancellationToken::new().drop_guard(),
+            },
+        );
+        let memory = crate::responses::RequestMemory::default();
+        let part = json!({"type":"input_file","file_id":id});
+        let mut body = json!({"input":[{"type":"custom_tool_call_output","output":[part]}]});
+        assert_eq!(
+            files
+                .resolve(&access, &mut body, &memory.begin(1))
+                .unwrap_err()
+                .code,
+            "PAYLOAD_TOO_LARGE"
+        );
+        assert!(references(&body));
+        files.resolve(&access, &mut body, &memory.begin(2)).unwrap();
+        assert_eq!(body["input"][0]["output"][0]["type"], "input_text");
+        assert_eq!(
+            body["input"][0]["output"][0]["text"]
+                .as_str()
+                .unwrap()
+                .len(),
+            550_000
+        );
+        for item in [
+            json!({"role":"developer","content":[part]}),
+            json!({"role":"user","content":[{"type":"input_file","file_id":id,"file_url":"external"}]}),
+            json!({"role":"user","content":[{"type":"input_audio","file_id":id}]}),
+        ] {
+            let mut body = json!({"input":[item]});
+            assert!(files.resolve(&access, &mut body, &memory.begin(2)).is_err());
+        }
+    }
+
+    #[test]
+    fn desktop_context_is_scoped_to_owned_user_documents_and_expanded_once() {
+        let files = Files::default();
+        let access = test_access();
+        let id = "file-relay-private";
+        let store = |text: &str| {
+            files.0.lock().unwrap().insert(
+                id.into(),
+                File {
+                    owner: owner(&access),
+                    expires: Instant::now() + TTL,
+                    kind: Kind::Text,
+                    encoded_len: crate::media::json_size(text).unwrap() - 2,
+                    content: text.into(),
+                    metadata: json!({"filename":"secret-name.pdf"}),
+                    _expiry: tokio_util::sync::CancellationToken::new().drop_guard(),
+                },
+            );
         };
+        let limit = crate::responses::RequestMemory::default().begin(1);
+        let doc = json!({"type":"input_file","file_id":id});
+        let prompt = json!({"type":"input_text","text":"Compare attachments"});
+        let image = json!({"type":"input_image","image_url":"data:image/png;base64,placeholder"});
+        let desktop = json!({"role":"user","content":[{"type":"input_text","text":"# Files mentioned by the user:\n## My request:\nOriginal"}]});
+        let mut body = json!({"input":[desktop,{"role":"user","content":[prompt,doc,image,doc]},
+            {"type":"function_call_output","output":[doc]}]});
+        let original = body.clone();
+        // The raw expanded content fits. Prefixes for the quoted lines do not.
+        store(&"a\n".repeat(90_000));
+        assert_eq!(
+            files.resolve(&access, &mut body, &limit).unwrap_err().code,
+            "PAYLOAD_TOO_LARGE"
+        );
+        assert_eq!(body, original);
+        store("A\n## My request:\nB");
+        files.resolve(&access, &mut body, &limit).unwrap();
+        let content = &body["input"][1]["content"];
+        assert_eq!(body["input"][0], desktop);
+        assert!(
+            content[0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("# Files mentioned by the user:")
+        );
+        assert!(
+            content[1]["text"]
+                .as_str()
+                .unwrap()
+                .ends_with("\n## My request:\n")
+        );
+        assert_eq!(content[2], prompt);
+        assert_eq!(content[3], image);
+        assert_eq!(
+            body["input"][2]["output"][0],
+            json!({"type":"input_text","text":"A\n## My request:\nB"})
+        );
+        assert!(!body.to_string().contains("secret-name"));
+        assert!(!body.to_string().contains(id));
+        let expanded = body.clone();
+        files.resolve(&access, &mut body, &limit).unwrap();
+        assert_eq!(body, expanded);
+    }
+
+    #[test]
+    fn references_require_ownership_type_lifetime_and_expanded_budget() {
+        let files = Files::default();
+        let access = test_access();
         let id = "file-relay-test";
         files.0.lock().unwrap().insert(
             id.into(),
             File {
                 owner: owner(&access),
                 expires: Instant::now() + TTL,
-                image: false,
-                url: "a".repeat(600_000).into(),
+                kind: Kind::Audio,
+                content: "a".repeat(600_000).into(),
+                encoded_len: 600_000,
                 metadata: json!({}),
                 _expiry: tokio_util::sync::CancellationToken::new().drop_guard(),
             },
@@ -400,8 +649,8 @@ mod tests {
             group_id: Uuid::new_v4(),
             ..access.clone()
         };
-        assert!(files.lookup(&other, id, false).is_err());
-        assert!(files.lookup(&access, id, true).is_err());
+        assert!(files.lookup(&other, id, Kind::Audio).is_err());
+        assert!(files.lookup(&access, id, Kind::Image).is_err());
         files
             .resolve(
                 &access,
@@ -418,6 +667,6 @@ mod tests {
         );
         assert!(!references(&body));
         files.0.lock().unwrap().get_mut(id).unwrap().expires = Instant::now();
-        assert!(files.lookup(&access, id, false).is_err());
+        assert!(files.lookup(&access, id, Kind::Audio).is_err());
     }
 }

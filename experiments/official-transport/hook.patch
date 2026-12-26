@@ -29,7 +29,7 @@ diff --git a/crates/relay/src/profiles/direct.rs b/crates/relay/src/profiles/dir
              ));
          }
          if !request.compact {
-+            if let Some(settings) = official::selected(self, job, request, history).await {
++            if let Some(settings) = official::selected(self, job, ops, request, history).await {
 +                return official::execute(self, job, ops, request, history, outgoing, cancel, settings).await;
 +            }
              return self
@@ -92,6 +92,11 @@ diff --git a/crates/relay/src/responses/request.rs b/crates/relay/src/responses/
 diff --git a/crates/relay/src/responses.rs b/crates/relay/src/responses.rs
 --- a/crates/relay/src/responses.rs
 +++ b/crates/relay/src/responses.rs
+@@ -29,3 +29,3 @@
+ mod tool_catalog;
+-mod video;
++pub(crate) mod video;
+ pub mod websocket;
 @@ -451,4 +451,8 @@
      cache: Option<Arc<Store>>,
  ) -> Result<(mpsc::Receiver<Value>, CancelOnDrop, String)> {
@@ -131,25 +136,36 @@ diff --git a/crates/relay/Cargo.toml b/crates/relay/Cargo.toml
 diff --git a/crates/relay/src/lib.rs b/crates/relay/src/lib.rs
 --- a/crates/relay/src/lib.rs
 +++ b/crates/relay/src/lib.rs
-@@ -1,3 +1,3 @@
+@@ -1,3 +1,5 @@
  /// Set only by the portable build that also installs the transport hooks.
 -pub const OFFICIAL_TRANSPORT_VERSION: Option<&str> = None;
 +pub const OFFICIAL_TRANSPORT_VERSION: Option<&str> = Some(env!("BRIDGE_OFFICIAL_BUILD_VERSION"));
++mod documents;
++pub use documents::run_document_worker;
  pub mod account_location;
 diff --git a/crates/relay/src/responses/affinity/identity.rs b/crates/relay/src/responses/affinity/identity.rs
 --- a/crates/relay/src/responses/affinity/identity.rs
 +++ b/crates/relay/src/responses/affinity/identity.rs
-@@ -34,2 +34,4 @@
+@@ -34,2 +34,6 @@
      thread: Field,
 +    turn: Field,
 +    window: Field,
++    window_context: Field,
++    window_number: Field,
      parent: Field,
-@@ -54,2 +56,4 @@
+@@ -54,2 +58,5 @@
              (&mut self.thread, &["thread_id"][..]),
 +            (&mut self.turn, &["turn_id"][..]),
 +            (&mut self.window, &["window_id", "x-codex-window-id"][..]),
++            (&mut self.window_context, &["context_window_id"][..]),
          ] {
-@@ -120,2 +124,7 @@
+@@ -60,2 +67,5 @@
+             }
++        }
++        if let Some(number) = value["window_number"].as_u64().filter(|n| *n <= u32::MAX as u64) {
++            self.window_number.add(&number.to_string());
+         }
+@@ -130,2 +140,7 @@
          result.plain.declared_identity |= headers.contains_key("x-codex-window-id");
 +        for raw in headers.get_all("x-codex-window-id") {
 +            if let Ok(window) = raw.to_str() {
@@ -157,7 +173,10 @@ diff --git a/crates/relay/src/responses/affinity/identity.rs b/crates/relay/src/
 +            }
 +        }
          for raw in headers.get_all("x-codex-parent-thread-id") {
-@@ -192,2 +201,11 @@
+@@ -199,2 +214,11 @@
+         result
++    }
++
 +    pub(crate) fn resolve_for_transport(self, mut headers: Headers, websocket: bool) -> Identity {
 +        // A handshake turn cannot be a default for subsequent WebSocket frames.
 +        // HTTP headers, in contrast, are specific to a single request.
@@ -165,17 +184,17 @@ diff --git a/crates/relay/src/responses/affinity/identity.rs b/crates/relay/src/
 +            headers.metadata.turn = Field::default();
 +        }
 +        self.resolve(headers)
-+    }
-+
-     pub(crate) fn resolve(self, headers: Headers) -> Identity {
-         let levels = [
-@@ -234,2 +252,5 @@
+     }
+@@ -244,2 +268,7 @@
                  own: Some(scope),
 +                session: None,
 +                turn: None,
 +                window: None,
++                window_context: None,
++                window_number: None,
                  parent: parent.value,
-@@ -288,3 +309,10 @@
+@@ -298,4 +327,13 @@
+         });
 +        let hint = |get: fn(Fields) -> Field| {
 +            let field = select(get, count);
 +            field.value.filter(|_| !field.conflict)
@@ -185,10 +204,125 @@ diff --git a/crates/relay/src/responses/affinity/identity.rs b/crates/relay/src/
 +            session: session.value,
 +            turn: hint(|f| f.turn),
 +            window: hint(|f| f.window),
++            window_context: hint(|f| f.window_context),
++            window_number: hint(|f| f.window_number),
              parent: if conflict || !distinct_child {
-@@ -304,2 +332,5 @@
+@@ -322,2 +360,7 @@
      pub own: Option<Digest>,
 +    pub session: Option<Digest>,
 +    pub turn: Option<Digest>,
 +    pub window: Option<Digest>,
++    pub window_context: Option<Digest>,
++    pub window_number: Option<Digest>,
      pub parent: Option<Digest>,
+diff --git a/crates/relay/src/responses/video.rs b/crates/relay/src/responses/video.rs
+--- a/crates/relay/src/responses/video.rs
++++ b/crates/relay/src/responses/video.rs
+@@ -80,3 +80,3 @@
+
+-pub(super) fn function(name: &str) -> Value {
++pub(crate) fn function(name: &str) -> Value {
+     let length = json!({"type":"integer","minimum":1});
+@@ -180,3 +180,3 @@
+
+-pub(super) fn arguments(item: &Value) -> Value {
++pub(crate) fn arguments(item: &Value) -> Value {
+     Value::Object(
+@@ -189,3 +189,3 @@
+
+-pub(super) fn call(request: &Request, call_id: &str, mut args: Value) -> Result<Value> {
++pub(crate) fn call(request: &Request, call_id: &str, mut args: Value) -> Result<Value> {
+     let bad = || {
+@@ -408,3 +408,3 @@
+
+-pub(super) fn content(out: &Value) -> Value {
++pub(crate) fn content(out: &Value) -> Value {
+     if out.is_string() {
+@@ -420,3 +420,7 @@
+         );
+-        parts.push(json!({"type":"input_image","image_url":frame["image_url"]}));
++        let mut image = json!({"type":"input_image","image_url":frame["image_url"]});
++        if frame["detail"] == "original" {
++            image["detail"] = json!("original");
++        }
++        parts.push(image);
+     }
+diff --git a/crates/relay/src/operations/runtime.rs b/crates/relay/src/operations/runtime.rs
+--- a/crates/relay/src/operations/runtime.rs
++++ b/crates/relay/src/operations/runtime.rs
+@@ -365,2 +365,7 @@
+ impl Operations {
++    pub(crate) fn transport_modality(&self, account: Uuid, provider: &Provider, model: &str, feature: Feature) -> Option<bool> {
++        let key = fingerprint(provider);
++        let inner = self.inner.lock().unwrap();
++        inner.runtime.catalogs.get(&account).filter(|c| c.provider == key)?.supports(feature, model)
++    }
+     pub fn record_native_health(
+diff --git a/crates/relay/src/profiles/images.rs b/crates/relay/src/profiles/images.rs
+--- a/crates/relay/src/profiles/images.rs
++++ b/crates/relay/src/profiles/images.rs
+@@ -19,2 +19,5 @@
+     ) -> Result<ImageResponse> {
++        if let Some(result) = super::oauth::official::image(self, job, ops, request, &cancel, output).await {
++            return result;
++        }
+         if !request.stream
+diff --git a/crates/relay/src/main.rs b/crates/relay/src/main.rs
+--- a/crates/relay/src/main.rs
++++ b/crates/relay/src/main.rs
+@@ -20,2 +20,4 @@
+     #[command(hide = true)]
++    DocumentWorker { format: String },
++    #[command(hide = true)]
+     TransportVersion,
+@@ -89,2 +91,3 @@
+         Action::ModelTraceWorker => return codex_relay::run_model_trace_worker(),
++        Action::DocumentWorker { format } => return codex_relay::run_document_worker(&format),
+         Action::Serve {
+diff --git a/crates/relay/src/attachments.rs b/crates/relay/src/attachments.rs
+--- a/crates/relay/src/attachments.rs
++++ b/crates/relay/src/attachments.rs
+@@ -52,3 +52,3 @@
+         "INVALID_INPUT",
+-        "请以 multipart/form-data 上传受支持的图片、音频或 UTF-8 文本文件。",
++        "请以 multipart/form-data 上传受支持的图片、音频、UTF-8 文本、PDF、DOCX 或 XLSX 文件。",
+     )
+@@ -189,2 +189,12 @@
+     let filename = name.clone();
++    let (mime, bytes) = if let Some(format) = crate::documents::format(&name, &mime) {
++        if purpose != "user_data" { return Err(invalid()); }
++        let text = tokio::select! {
++            _ = state.shutdown.cancelled() => return Err(invalid()),
++            result = crate::documents::convert(format, &bytes) => result?,
++        };
++        ("text/plain".to_owned(), text)
++    } else {
++        (mime, bytes)
++    };
+     let (kind, content, encoded_len) = tokio::task::spawn_blocking(move || {
+diff --git a/crates/relay/src/images.rs b/crates/relay/src/images.rs
+--- a/crates/relay/src/images.rs
++++ b/crates/relay/src/images.rs
+@@ -450,2 +450,10 @@
+     ) -> Result<ImageResponse> {
++        self.forward_with_transport(response, operation, "direct-http").await
++    }
++    pub(crate) async fn forward_with_transport(
++        &mut self,
++        response: reqwest::Response,
++        operation: Operation,
++        transport: &'static str,
++    ) -> Result<ImageResponse> {
+         if !response
+@@ -468,3 +476,3 @@
+             "x-codex-relay-upstream-transport",
+-            header::HeaderValue::from_static("direct-http"),
++            header::HeaderValue::from_static(transport),
+         );
+diff --git a/crates/relay/src/media.rs b/crates/relay/src/media.rs
+--- a/crates/relay/src/media.rs
++++ b/crates/relay/src/media.rs
+@@ -162,2 +162,3 @@
+             Some("function_call_output" | "custom_tool_call_output") => &item["output"],
++            Some("image_generation_call") => return kind == "input_image",
+             Some("computer_call_output") => {

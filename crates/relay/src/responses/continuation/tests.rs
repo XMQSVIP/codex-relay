@@ -242,6 +242,37 @@ async fn cancelled_cleanup_attempt_keeps_its_original_notification_receiver() {
     server.await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn dropping_receipt_wait_preserves_the_already_consumed_terminal() {
+    let (client, peer) = tokio::io::duplex(4096);
+    let (read, write) = tokio::io::split(client);
+    let rpc = Rpc::from_io(read, write);
+    let (tx, events) = notifications::channel(8);
+    let mut guard = TurnGuard::new(rpc.clone(), "thread".into(), "turn".into(), events, None);
+    let mut lines = BufReader::new(peer).lines();
+    let server = async {
+        let frame: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(frame["method"], "turn/interrupt");
+        tx.send(json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"interrupted"}}})).unwrap();
+    };
+    let (_, result) = tokio::join!(
+        server,
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            guard.cleanup_observed(|_, _, _| true)
+        )
+    );
+    assert!(
+        result.is_err(),
+        "still waiting for the missing acknowledgement"
+    );
+    assert!(guard.completed);
+    assert!(guard.cleanup().await);
+    rpc.close();
+    assert!(lines.next_line().await.unwrap().is_none());
+}
+
 #[tokio::test]
 async fn model_deltas_while_waiting_invalidate_continuation_without_losing_cleanup() {
     for method in [

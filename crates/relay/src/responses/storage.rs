@@ -30,7 +30,7 @@ pub(super) struct Continuation {
 }
 pub(super) struct Stored {
     owner: Uuid,
-    history: Vec<Value>,
+    history: Vec<Arc<Vec<Value>>>,
     response: Value,
     expires: Instant,
     bytes: usize,
@@ -38,11 +38,36 @@ pub(super) struct Stored {
     defaults: Option<Value>,
 }
 impl Stored {
+    // Share only unchanged chunks, not the parent entry: its response and
+    // defaults must be releasable on eviction. Normalization can rewrite old
+    // tool calls, and compaction can replace the entire history.
+    fn history_chunks(mut history: Vec<Value>, previous: Option<&Self>) -> Vec<Arc<Vec<Value>>> {
+        let mut chunks = Vec::new();
+        let mut shared = 0;
+        if let Some(previous) = previous {
+            for chunk in &previous.history {
+                if !history[shared..].starts_with(chunk) {
+                    break;
+                }
+                chunks.push(Arc::clone(chunk));
+                shared += chunk.len();
+            }
+        }
+        if shared < history.len() {
+            if shared != 0 {
+                history = history.split_off(shared);
+            }
+            chunks.push(Arc::new(history));
+        }
+        chunks
+    }
+
     // The response already owns its output. Only join the two halves if a
     // client actually asks to replay the transcript.
     fn transcript(&self) -> impl DoubleEndedIterator<Item = &Value> {
         self.history
             .iter()
+            .flat_map(|chunk| chunk.iter())
             .chain(self.response["output"].as_array().into_iter().flatten())
     }
 
@@ -562,15 +587,22 @@ impl Store {
                 "聊天正文只允许保存在连接内存缓存中。",
             ));
         }
+        // Charge each replay its full logical size, regardless of sharing.
         let bytes = crate::media::json_size(&history)?
             + crate::media::json_size(response)?
             + crate::media::json_size(&defaults)?;
         if bytes > MAX_ENTRY_BYTES {
             return Ok(());
         }
+        let previous = response["previous_response_id"]
+            .as_str()
+            .and_then(|id| self.cached(access, id).ok())
+            .filter(|entry| {
+                entry.binding == binding && entry.response["model"] == response["model"]
+            });
         let stored = Stored {
             owner: access.key_id,
-            history,
+            history: Stored::history_chunks(history, previous.as_deref()),
             response: response.clone(),
             expires: Instant::now() + TTL,
             bytes,
@@ -626,10 +658,9 @@ impl Store {
 mod tests {
     use super::*;
     use serde_json::json;
-    #[test]
-    fn cached_output_is_stored_once_and_joined_only_on_replay() {
-        let cache = Store::default();
-        let access = ClientAccess {
+
+    fn access() -> ClientAccess {
+        ClientAccess {
             alternatives: vec![],
             group_models: vec![],
             denied_models: vec![],
@@ -637,7 +668,119 @@ mod tests {
             key_id: Uuid::new_v4(),
             group_id: Uuid::new_v4(),
             models: vec![],
+        }
+    }
+
+    #[test]
+    fn branches_share_history_but_not_parent_entries_or_replay_budgets() {
+        let cache = Store::default();
+        let access = access();
+        let input = json!({"role":"user","content":"hello"});
+        let output = json!({"role":"assistant","content":"hi"});
+        let root = json!({"id":"root","model":"m","output":[output]});
+        cache.save(&access, vec![input.clone()], &root).unwrap();
+        let parent = cache.cached(&access, "root").unwrap();
+        for id in ["left", "right"] {
+            let mut history = cache.history(&access, "root").unwrap();
+            history.push(json!({"role":"user","content":id}));
+            let response = json!({"id":id,"model":"m","previous_response_id":"root","output":[]});
+            let bytes = crate::media::json_size(&history).unwrap()
+                + crate::media::json_size(&response).unwrap()
+                + crate::media::json_size(&Value::Null).unwrap();
+            cache.save(&access, history, &response).unwrap();
+            let child = cache.cached(&access, id).unwrap();
+            assert!(Arc::ptr_eq(&child.history[0], &parent.history[0]));
+            assert_eq!(child.history[1].len(), 2);
+            assert_eq!(child.bytes, bytes);
+        }
+        let weak = Arc::downgrade(&parent);
+        drop(parent);
+        cache.delete(&access, "root").unwrap();
+        assert!(weak.upgrade().is_none());
+        for id in ["left", "right"] {
+            assert_eq!(
+                cache.history(&access, id).unwrap(),
+                vec![
+                    input.clone(),
+                    output.clone(),
+                    json!({"role":"user","content":id})
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn history_sharing_stays_within_the_key_and_route() {
+        let cache = Store::default();
+        let owner = access();
+        let other = access();
+        let route = Binding {
+            account: Uuid::new_v4(),
+            model: "m".into(),
+            provider: [1; 32],
         };
+        let another = Binding {
+            account: Uuid::new_v4(),
+            ..route.clone()
+        };
+        let input = json!({"role":"user","content":"hello"});
+        let root = json!({"id":"root","model":"m","output":[]});
+        cache
+            .save_bound(
+                &owner,
+                vec![input.clone()],
+                &root,
+                Some(route.clone()),
+                None,
+            )
+            .unwrap();
+        let parent = cache.cached(&owner, "root").unwrap();
+        for (id, client, binding) in [("key", &other, &route), ("account", &owner, &another)] {
+            let response = json!({"id":id,"model":"m","previous_response_id":"root","output":[]});
+            cache
+                .save_bound(
+                    client,
+                    vec![input.clone()],
+                    &response,
+                    Some(binding.clone()),
+                    None,
+                )
+                .unwrap();
+            let entry = cache.cached(client, id).unwrap();
+            assert!(!Arc::ptr_eq(&parent.history[0], &entry.history[0]));
+        }
+        cache.invalidate_account(route.account);
+        assert!(cache.cached(&owner, "root").is_err());
+        assert!(cache.cached(&other, "key").is_err());
+        assert!(cache.cached(&owner, "account").is_ok());
+    }
+
+    #[test]
+    fn rewritten_tool_calls_and_compaction_do_not_reuse_stale_history() {
+        let cache = Store::default();
+        let access = access();
+        let input = json!({"type":"local_shell_call","id":"tool"});
+        let root = json!({"id":"root","model":"m","output":[]});
+        cache.save(&access, vec![input.clone()], &root).unwrap();
+        let mut updated = cache.history(&access, "root").unwrap();
+        updated.push(json!({"type":"local_shell_call_output","id":"tool","output":"ok"}));
+        crate::responses::request::resolve_local_ids(&mut updated).unwrap();
+        let next = json!({"id":"next","model":"m","previous_response_id":"root","output":[]});
+        cache.save(&access, updated.clone(), &next).unwrap();
+        assert_eq!(cache.history(&access, "next").unwrap(), updated);
+        assert_eq!(cache.history(&access, "root").unwrap(), vec![input]);
+
+        let item = json!({"type":"compaction","encrypted_content":"opaque"});
+        let compact =
+            json!({"id":"compact","model":"m","previous_response_id":"next","output":[item]});
+        cache.save(&access, vec![], &compact).unwrap();
+        assert_eq!(cache.history(&access, "compact").unwrap(), vec![item]);
+    }
+
+    #[test]
+    fn cached_output_is_stored_once_and_joined_only_on_replay() {
+        let cache = Store::default();
+        let access = access();
         let input = json!({"role":"user","content":"hello"});
         let response =
             json!({"id":"prev","model":"m","output":[{"role":"assistant","content":"hi"}]});

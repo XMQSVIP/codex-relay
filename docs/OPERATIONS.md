@@ -259,7 +259,7 @@ API 密钥支持 `fastMode`（默认 `false`）。创建和编辑窗口可开启
 
 `python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --capacity` 额外创建 10 个隔离账户，各允许 10 并发；让本地模拟上游同时挂起 100 个请求，断言每账户均有 10 个在途请求，再释放并核对全部完成。该测试使用真实原生进程，但不调用真实模型，也不代表真实 ChatGPT 服务端限流、长上下文内存峰值或长时间运行容量。大范围统计仍扫描匹配记录，深分页使用 OFFSET；应使用实际数据量测量开销，不以单次跑分承诺性能。其他检查入口见 [开发检查](DEVELOPMENT-CHECKS.md#验证边界)。
 
-请求准备日志 `request_preflight` 区分 `session_match`、`account_preparation_wait`、`slot_selection`、`native_worker` 和 `account_and_route`，便于分别衡量锁外历史匹配、账户锁等待、实例选择/启动和并行认证配置的耗时。已认证实例复用与当前绑定及凭据摘要匹配的有效认证结果；凭据变更或接近到期会重新读取，并发刷新合并。客户端密钥权限仍逐请求校验。
+启用 DEBUG 后，请求准备日志 `request_preflight` 区分 `session_match`、`account_preparation_wait`、`slot_selection`、`native_worker` 和 `account_and_route`，便于分别衡量锁外历史匹配、账户锁等待、实例选择/启动和并行认证配置的耗时。已认证实例复用与当前绑定及凭据摘要匹配的有效认证结果；凭据变更或接近到期会重新读取，并发刷新合并。客户端密钥权限仍逐请求校验。
 
 同一原生进程、同一工作目录的提供方配置读取可合并到尚未完成的 `config/read`。读取结束后，后续请求重新向原生进程查询。合并范围不含登录凭据、会话历史和工具回调，账户身份、密钥权限、模型授权和路由仍按请求核对。
 

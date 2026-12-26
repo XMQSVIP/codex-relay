@@ -77,6 +77,9 @@ impl Provider {
         self.route_identity() == other.route_identity()
     }
 
+    pub(crate) fn is_siwc(&self) -> bool {
+        self.execution == Execution::Native && self.auth.starts_with("siwc:")
+    }
     pub(crate) fn is_chatgpt_account(&self) -> bool {
         self.execution == Execution::Native
             && (self.auth == "chatgpt"

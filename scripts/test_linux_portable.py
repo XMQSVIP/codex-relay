@@ -107,7 +107,9 @@ def verify_archive(archive):
             token = None
             while time.monotonic() < deadline:
                 require(process.poll() is None, "Linux 启动器提前退出。")
-                match = re.search(r"#token=([^\s]+)", log.read_text())
+                require("#token=" not in log.read_text(), "日志包含管理令牌。")
+                link = next((package / "data").glob(f"admin-{port}-*"), None)
+                match = link and re.search(r"#token=([^\s]+)", link.read_text())
                 if match:
                     token = match[1]
                     try:
@@ -138,6 +140,7 @@ def verify_archive(archive):
                     "重复启动未被拒绝或影响了原服务。")
             process.send_signal(signal.SIGTERM)
             require(process.wait(timeout=30) == 0, "SIGTERM 未正常退出。")
+            require(not link.exists(), "退出后仍有管理链接文件。")
             with socket.socket() as connection:
                 require(connection.connect_ex(("127.0.0.1", port)) != 0, "服务退出后端口仍在监听。")
             # Restart with the same data directory to check that the storage lock was released.

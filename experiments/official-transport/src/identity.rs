@@ -66,16 +66,46 @@ pub(super) async fn installation(directory: &Path) -> Result<Uuid> {
     .map_err(|_| invalid())
 }
 
+// Compare only like-for-like hints. Learning an additional field mid-window
+// (or losing one when a client changes transport) is not itself a transition.
+#[derive(Clone, Copy, Default)]
+struct WindowHints([Option<Digest>; 3]);
+impl From<Identity> for WindowHints {
+    fn from(identity: Identity) -> Self {
+        Self([
+            identity.window,
+            identity.window_context,
+            identity.window_number,
+        ])
+    }
+}
+impl WindowHints {
+    fn changed(self, next: Self) -> bool {
+        self.0
+            .into_iter()
+            .zip(next.0)
+            .find_map(|(a, b)| Some(a? != b?))
+            .unwrap_or(false)
+    }
+    fn merge(&mut self, next: Self) {
+        for (field, hint) in self.0.iter_mut().zip(next.0) {
+            if hint.is_some() {
+                *field = hint;
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Thread {
     session: SessionId,
     id: ThreadId,
     window: ContextWindowId,
     window_number: u64,
-    window_hint: Option<Digest>,
+    hints: WindowHints,
 }
 impl Thread {
-    fn new(session: Option<SessionId>, root: bool, window_hint: Option<Digest>) -> Self {
+    fn new(session: Option<SessionId>, root: bool, hints: WindowHints) -> Self {
         let session = session.unwrap_or_default();
         // core/src/session/session.rs: a root thread owns its session.
         let id = if root {
@@ -88,7 +118,7 @@ impl Thread {
             id,
             window: ContextWindowId::new_uuid_v7(),
             window_number: 0,
-            window_hint,
+            hints,
         }
     }
 }
@@ -107,7 +137,7 @@ impl Turn {
     pub(super) fn fresh(installation: Uuid) -> Self {
         Self {
             installation,
-            thread: Thread::new(None, true, None),
+            thread: Thread::new(None, true, WindowHints::default()),
             id: Uuid::now_v7(),
             hint: None,
             explicit: false,
@@ -134,6 +164,8 @@ impl Turn {
                     Some(
                         "function_call_output"
                             | "custom_tool_call_output"
+                            | "video_metadata_call_output"
+                            | "video_read_call_output"
                             | "additional_tools"
                             | "configuration_update"
                     )
@@ -171,6 +203,9 @@ impl Turn {
     }
     pub(super) fn installation(&self) -> String {
         self.installation.to_string()
+    }
+    pub(super) fn id(&self) -> Uuid {
+        self.id
     }
     pub(super) fn turn_json(&self) -> String {
         let mut data = json!({
@@ -212,12 +247,20 @@ struct Entry {
     tree: Digest,
     own: Digest,
     turn: Turn,
+    // One unconsumed summary issued for this exact window, never its contents.
+    pending_summary: Option<Digest>,
     touched: Instant,
 }
 #[derive(Default)]
 pub(super) struct Registry(Mutex<VecDeque<Entry>>);
 impl Registry {
-    pub(super) fn begin(&self, route: &Route, installation: Uuid, input: Option<Identity>) -> Turn {
+    pub(super) fn begin(
+        &self,
+        route: &Route,
+        installation: Uuid,
+        input: Option<Identity>,
+        adopted: Option<Digest>,
+    ) -> Turn {
         let Some(identity) = input.filter(|i| i.reusable) else {
             return Turn::fresh(installation);
         };
@@ -232,17 +275,23 @@ impl Registry {
                 && e.tree == tree
                 && e.touched.elapsed() < EXPIRE
         };
+        let mut pending_summary = None;
+        let hints = WindowHints::from(identity);
         let turn = if let Some(index) = entries.iter().position(|e| same_tree(e) && e.own == own) {
-            let mut previous = entries.remove(index).unwrap().turn;
-            // Only a change in an explicit, bounded local hint signals a window
-            // transition. Never adopt caller-provided window IDs or counters.
-            if let Some(window) = identity.window {
-                let thread = &mut previous.thread;
-                if thread.window_hint.is_some_and(|old| old != window) {
-                    thread.window_number = thread.window_number.saturating_add(1);
-                    thread.window = ContextWindowId::new_uuid_v7();
-                }
-                thread.window_hint = Some(window);
+            let entry = entries.remove(index).unwrap();
+            let mut previous = entry.turn;
+            let thread = &mut previous.thread;
+            // Receipt and explicit window change can refer to the same cut.
+            // Advance exactly once, using only locally generated identifiers.
+            if thread.hints.changed(hints)
+                || (adopted.is_some() && adopted == entry.pending_summary)
+            {
+                thread.window_number = thread.window_number.saturating_add(1);
+                thread.window = ContextWindowId::new_uuid_v7();
+                thread.hints = hints;
+            } else {
+                pending_summary = entry.pending_summary;
+                thread.hints.merge(hints);
             }
             if identity.turn.is_none() || identity.turn != previous.hint {
                 previous.id = Uuid::now_v7();
@@ -256,7 +305,7 @@ impl Registry {
                 .map(|e| e.turn.thread.session);
             Turn {
                 installation,
-                thread: Thread::new(session, own == tree, identity.window),
+                thread: Thread::new(session, own == tree, hints),
                 id: Uuid::now_v7(),
                 hint: identity.turn,
                 explicit: true,
@@ -271,9 +320,56 @@ impl Registry {
             tree,
             own,
             turn: turn.clone(),
+            pending_summary,
             touched: Instant::now(),
         });
         turn
+    }
+    // Correlate a standalone HTTP compaction with an existing B window.
+    // Never claim a socket, copy turn state, or advance a window on a request
+    // which might fail, be cancelled or arrive late from the previous window.
+    pub(super) fn compaction_scope(
+        &self,
+        route: &Route,
+        install: Uuid,
+        input: Option<Identity>,
+    ) -> Option<crate::profiles::compaction::WireScope> {
+        let identity = input.filter(|i| i.reusable && !i.scoped_fork)?;
+        let own = identity.own?;
+        let tree = identity.session.unwrap_or(own);
+        let entries = self.0.lock().unwrap();
+        let entry = entries.iter().find(|e| {
+            e.route == *route
+                && e.turn.installation == install
+                && e.tree == tree
+                && e.own == own
+                && e.touched.elapsed() < EXPIRE
+        })?;
+        let thread = &entry.turn.thread;
+        if thread.hints.changed(identity.into()) {
+            return None;
+        }
+        Some(crate::profiles::compaction::WireScope {
+            session: entry.turn.session(),
+            thread: entry.turn.thread(),
+            number: thread.window_number,
+            context_window: Some(thread.window.to_string()),
+        })
+    }
+    pub(super) fn remember_summary(&self, window: &str, digest: Digest) {
+        // The context UUID came from compaction_scope, never the client. If the
+        // route retired or another turn advanced meanwhile, ignore a late result.
+        let Ok(window) = serde_json::from_value::<ContextWindowId>(json!(window)) else {
+            return;
+        };
+        let mut entries = self.0.lock().unwrap();
+        if let Some(entry) = entries
+            .iter_mut()
+            .rev()
+            .find(|e| e.turn.thread.window == window && e.touched.elapsed() < EXPIRE)
+        {
+            entry.pending_summary = Some(digest);
+        }
     }
     pub(super) fn retire(&self, account: Uuid) {
         self.0

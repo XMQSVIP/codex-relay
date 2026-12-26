@@ -101,14 +101,12 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("{port}");
                 return Ok(());
             }
-            if launcher_logs {
-                service_log::start(port).map_err(|_| {
-                    Error::new(
-                        "LAUNCHER_LOGS",
-                        "无法打开服务日志，请检查 .cache 目录和端口占用。",
-                    )
-                })?;
-            }
+            service_log::start(port, launcher_logs).map_err(|_| {
+                Error::new(
+                    "LAUNCHER_LOGS",
+                    "无法初始化服务日志，请检查日志设置、.cache 目录和端口占用。",
+                )
+            })?;
             if !web_dir.join("index.html").is_file() {
                 return Err(Error::new(
                     "WEB_BUILD_REQUIRED",

@@ -90,6 +90,7 @@ export function AccountInsights({
     <section className="account-insights" aria-label={`${account.name}的详情`}>
       {account.source !== 'api-key' ? (
         <AccountQuotaPanel
+          siwc={account.source === 'siwc'}
           id={account.id}
           token={token}
           quota={policy?.quota}

@@ -65,7 +65,7 @@ impl Settings {
         if self.account_ids.iter().any(|id| !ids.insert(*id)) || (self.enabled && ids.is_empty()) {
             return Err(Error::new(
                 "INVALID_INPUT",
-                "启用 B 方案需要选择独立 OAuth 账户，账户不能重复。",
+                "启用 B 方案需要选择独立 OAuth 或 SIWC 账户，账户不能重复。",
             ));
         }
         if let Some(ua) = &mut self.user_agent {

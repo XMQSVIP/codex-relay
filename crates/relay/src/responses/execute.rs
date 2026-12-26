@@ -39,6 +39,8 @@ struct TurnOutput {
     steering: Steering,
     callbacks: Vec<continuation::Call>,
     turn_ended: bool,
+    clean_interrupt: bool,
+    transcript: stream::Transcript,
 }
 
 pub async fn run(
@@ -79,6 +81,8 @@ pub(crate) async fn run_profiled(
         steering: Steering::default(),
         callbacks: Vec::new(),
         turn_ended: false,
+        clean_interrupt: false,
+        transcript: Default::default(),
     };
     collected.output.model_started_at = Some(prepared.model_started_at);
     // Keep all guards in this future while collecting. A response boundary may
@@ -92,11 +96,17 @@ pub(crate) async fn run_profiled(
         &mut collected,
     )
     .await;
+    let work = if provider.is_siwc() {
+        work.map_err(crate::profiles::siwc::request_error)
+    } else {
+        work
+    };
     let PreparedTurn {
         guard: mut turn_guard,
         mut directory,
         native_context,
         can_keep_tools,
+        tracker,
         default_effort,
         default_summary,
         default_service_tier,
@@ -109,6 +119,8 @@ pub(crate) async fn run_profiled(
         steering,
         callbacks,
         turn_ended,
+        clean_interrupt,
+        mut transcript,
     } = collected;
     // Final output validation must join the same failure/cleanup path as stream
     // errors, before a live turn can be parked or a success summary is returned.
@@ -134,7 +146,40 @@ pub(crate) async fn run_profiled(
         && !cancel.is_cancelled()
         && history.len() + output.items().len() <= 1024
         && continuation::calls_match(&callbacks, output.items());
-    if !parked && !turn_ended && (output.has_calls() || work.is_err()) {
+    let strict_candidate = can_keep_tools
+        && transcript.safe
+        && request.client_session.is_some()
+        && !request.scoped_fork
+        && history.last().is_some_and(|item| {
+            item["role"] == "user" && reuse::text_history(std::slice::from_ref(item))
+        })
+        && callbacks.is_empty()
+        && !output.has_calls()
+        && !output.has_pending_native_tools()
+        && native_context.reusable()
+        && native_context.checkpoint().is_none();
+    let can_recover = strict_candidate && matches!(cache_history, CacheHistory::Original);
+    let mut recovered = false;
+    if !turn_ended
+        && can_recover
+        && request.client_disconnected()
+        && work
+            .as_ref()
+            .is_err_and(|e| crate::execution::cancelled(&e.code))
+    {
+        let terminal = transcript
+            .disconnect(&mut turn_guard, request, &mut output, tracker.as_ref())
+            .await;
+        cleanup_confirmed = terminal.is_some();
+        recovered = match terminal {
+            Some(continuation::Terminal::Interrupted) if !transcript.response_finished => {
+                output.interrupted();
+                true
+            }
+            Some(continuation::Terminal::Completed) => true,
+            _ => false,
+        } && output.validate_completed().is_ok();
+    } else if !parked && !turn_ended && (output.has_calls() || work.is_err()) {
         cleanup_confirmed = turn_guard.cleanup().await;
     }
     if !parked {
@@ -146,39 +191,28 @@ pub(crate) async fn run_profiled(
             continuation.owner = owner;
         }
     }
-    if let Err(error) = work {
-        let _ = send(&outgoing, output.failed(&error), &cancel).await;
-        if let Ok(mut summary) = output.summary(&thread, &turn) {
-            summary.cleanup_confirmed = cleanup_confirmed;
-            summary.outcome = if crate::execution::cancelled(&error.code) {
-                "cancelled"
-            } else {
-                "failed"
-            }
-            .into();
-            summary.error_code = Some(error.code);
-            summary.error_message = Some(error.message);
-            summary.native_status = Some(
-                if summary.outcome == "cancelled" {
-                    "interrupted"
-                } else {
-                    "failed"
-                }
-                .into(),
-            );
-            return Ok(summary);
-        }
-        return Err(error);
-    }
     let mut summary = output.summary(&thread, &turn)?;
     summary.cleanup_confirmed = cleanup_confirmed;
     if parked {
         summary.native_status = Some("waiting_for_tool".into());
     }
-    let completed = output.completed()?;
-    if let Some(reuse) = &mut reuse {
+    if (work.is_ok() || recovered)
+        && let Some(reuse) = &mut reuse
+    {
+        // A confirmed interruption is still incomplete for delivery, usage
+        // and accounting. Only its sealed transcript can be kept for matching.
+        let interrupted = if clean_interrupt
+            && strict_candidate
+            && !cancel.is_cancelled()
+            && let Some(control) = &request.control
+        {
+            control.confirmed_unsteered_interrupt().await
+        } else {
+            false
+        };
         let additions = match &cache_history {
             CacheHistory::Original => Some([].as_slice()),
+            CacheHistory::Uncertain if interrupted => Some([].as_slice()),
             CacheHistory::Appended(items)
                 if turn_ended && !output.has_calls() && native_context.checkpoint().is_none() =>
             {
@@ -186,7 +220,7 @@ pub(crate) async fn run_profiled(
             }
             _ => None,
         };
-        if summary.outcome == "completed"
+        if (summary.outcome == "completed" || interrupted || recovered)
             && request.reuse_allowed
             && replayable
             && let Some(extra) = additions
@@ -194,33 +228,60 @@ pub(crate) async fn run_profiled(
             && native_context.reusable()
             && (crate::native_cache::enabled()
                 || (request.tools.is_empty() && reuse::text_history(history)))
-            && history.len()
-                + extra.len()
-                + completed["response"]["output"].as_array().unwrap().len()
-                <= 1024
+            && history.len() + extra.len() + output.items().len() <= 1024
         {
-            *reuse.session = Some(reuse::Session::new(
+            let mut session = reuse::Session::new(
                 thread,
                 directory.take().unwrap(),
                 reuse.access,
                 request,
                 history.iter().chain(extra),
-                completed["response"]["output"].as_array().unwrap(),
-            )?);
-            reuse.session.as_mut().unwrap().default_effort = default_effort;
-            reuse.session.as_mut().unwrap().default_summary = default_summary;
-            reuse.session.as_mut().unwrap().default_service_tier = default_service_tier;
-            reuse.session.as_mut().unwrap().native_checkpoint = native_context.checkpoint();
-            if parked {
-                reuse.session.as_mut().unwrap().calls = callbacks;
+                output.items(),
+            )?;
+            session.use_responses_lite = reuse.defaults.use_responses_lite;
+            session.default_effort = default_effort;
+            session.default_summary = default_summary;
+            session.default_service_tier = default_service_tier;
+            session.native_checkpoint = native_context.checkpoint();
+            if interrupted || recovered {
+                session.require_exact_continuation();
             }
+            if let Some(continuation) = reuse.continuation.as_mut() {
+                continuation.can_recover_disconnect = can_recover && cleanup_confirmed;
+            }
+            if parked {
+                session.calls = callbacks;
+            }
+            *reuse.session = Some(session);
         }
     }
+    if let Err(error) = work {
+        let _ = send(&outgoing, output.failed(&error), &cancel).await;
+        let cancelled = crate::execution::cancelled(&error.code);
+        summary.outcome = if cancelled { "cancelled" } else { "failed" }.into();
+        summary.error_code = Some(error.code);
+        summary.error_message = Some(error.message);
+        // Internal cleanup never acknowledges a user-issued interrupt. Keep
+        // actual native completion separate from failed downstream delivery.
+        summary.interrupt_acknowledged = false;
+        if !recovered {
+            summary.native_status = Some(if cancelled { "interrupted" } else { "failed" }.into());
+        }
+        return Ok(summary);
+    }
+    let completed = output.completed()?;
     if let Err(error) = send(&outgoing, completed, &cancel).await {
-        // Terminal delivery can fail after all native events were consumed.
-        // Retain their usage/cleanup evidence and revoke any provisional session.
         if let Some(reuse) = &mut reuse {
-            *reuse.session = None;
+            if can_recover
+                && request.client_disconnected()
+                && crate::execution::cancelled(&error.code)
+            {
+                if let Some(session) = reuse.session.as_mut() {
+                    session.require_exact_continuation();
+                }
+            } else {
+                *reuse.session = None;
+            }
         }
         if parked {
             summary.cleanup_confirmed = turn_guard.cleanup().await;

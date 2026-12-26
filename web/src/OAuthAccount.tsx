@@ -9,8 +9,9 @@ import { AccountCredentialExport } from './AccountCredentialExport';
 type Group = 'login' | 'credentials';
 type Feedback = { group: Group; message: string; error?: boolean };
 const credentialNames = {
+  siwc: 'SIWC · 使用 ChatGPT 套餐 · 自动续期',
   'api-key': 'API Key',
-  managed: '原生管理凭据 · 自动续期',
+  managed: '托管凭据 · 自动续期',
   external: 'Access Token · 手动续期',
   desktop: '已绑定本机 Codex 登录',
   'native-login': '独立原生登录',
@@ -46,6 +47,7 @@ function AccountGroup({
 }
 
 export function OAuthAccount({
+  siwc = false,
   id,
   token,
   policy,
@@ -55,6 +57,7 @@ export function OAuthAccount({
   loginResult,
   onChange,
 }: {
+  siwc?: boolean;
   id: string;
   token: string;
   policy?: AccountPolicy;
@@ -128,8 +131,12 @@ export function OAuthAccount({
     <div className="oauth-account account-groups">
       <AccountGroup
         {...groupProps('login')}
-        title="ChatGPT 登录"
-        description="登录凭据只保存在此独立账户中。"
+        title={siwc ? '使用 ChatGPT 套餐（SIWC 实验）' : 'ChatGPT 登录'}
+        description={
+          siwc
+            ? '请在运行中转站的电脑上完成授权。仅限个人使用，启用前请确认分组内的 Key 均由本人持有。'
+            : '登录凭据只保存在此独立账户中。'
+        }
         icon={<LogIn size={18} />}
       >
         {showLoginOptions && credentialSource === 'desktop' ? (
@@ -154,11 +161,19 @@ export function OAuthAccount({
             </button>
           </details>
         ) : null}
+        {siwc && (
+          <p className="helper">
+            推理将使用你的 ChatGPT 套餐或积分。
+            <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noreferrer noopener">
+              管理用量
+            </a>
+          </p>
+        )}
         {loginResult}
         {message('login')}
       </AccountGroup>
 
-      {showLoginOptions ? (
+      {showLoginOptions && !siwc ? (
         <AccountGroup
           id={`${prefix}-import`}
           className="credential-import"
@@ -218,7 +233,7 @@ export function OAuthAccount({
               </select>
             </div>
             <p id={`${prefix}-token-help`} className="helper">
-              JSON 按字段识别，无需选择类型。单独 RT 会先联网补全凭据，再交由原生后端自动续期。
+              JSON 按字段识别，无需选择类型。单独 RT 会先联网补全凭据，之后由所选方案自动续期。
             </p>
           </div>
           <div className="account-field">
@@ -262,7 +277,11 @@ export function OAuthAccount({
           {...groupProps('credentials')}
           title="凭据管理"
           description={
-            credentialSource ? credentialNames[credentialSource] : '尚未配置 · 可导入已有凭据'
+            credentialSource
+              ? credentialNames[credentialSource]
+              : siwc
+                ? '尚未授权'
+                : '尚未配置 · 可导入已有凭据'
           }
           icon={<KeyRound size={18} />}
         >
@@ -288,9 +307,13 @@ export function OAuthAccount({
               }
             >
               <Unplug size={15} aria-hidden="true" />
-              退出此实例 / 解除绑定
+              {siwc ? '退出 SIWC' : '退出此实例 / 解除绑定'}
             </button>
-            <p className="helper">仅清除此实例凭据，不会退出本机桌面登录。</p>
+            <p className="helper">
+              {siwc
+                ? '退出会尝试撤销此会话，保留本机注册。不会影响原生 Codex 登录。'
+                : '仅清除此实例凭据，不会退出本机桌面登录。'}
+            </p>
           </div>
         </AccountGroup>
       ) : null}

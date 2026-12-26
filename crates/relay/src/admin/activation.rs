@@ -38,6 +38,10 @@ pub(super) async fn activate_locked(
     if input.enabled {
         state.profiles.require_no_login(id)?;
     }
+    let siwc = input.enabled && state.profiles.is_siwc(id).await?;
+    if siwc {
+        state.profiles.require_private_siwc()?;
+    }
     let inspected = if input.enabled && configured.is_none() {
         state.operations.require_account_idle(id)?;
         Some(inspect_access(state, id).await?)
@@ -53,7 +57,7 @@ pub(super) async fn activate_locked(
     if let Some((_, caps)) = inspected {
         state.operations.publish_capabilities(id, caps)?;
     }
-    if input.enabled {
+    if input.enabled && !siwc {
         let task_state = state.clone();
         state.tasks.spawn(async move {
             let _ = super::quota::refresh_one(&task_state, id).await;

@@ -184,6 +184,7 @@ test('native account creation then API key creation', async ({ page }) => {
   const state = await mockConsole(page, { count: 0, emptyKeys: true });
   await page.goto('/');
   await page.getByRole('button', { name: '添加账户', exact: true }).click();
+  await page.getByRole('radio', { name: '使用本机 Codex' }).check();
   await page.getByLabel('账户备注', { exact: false }).fill('接入测试账户');
   await page.getByRole('button', { name: '连接并启用', exact: true }).click();
   await expect(page.getByText('接入测试账户 · 已连接并启用')).toBeVisible();

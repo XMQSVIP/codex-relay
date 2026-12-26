@@ -69,7 +69,9 @@ impl Default for RequestContext {
 /// Local preparation ends at submission to app-server, before model output.
 /// This is not a measurement of when encrypted upstream bytes leave the host.
 pub(crate) struct PreflightTiming {
-    context: RequestContext,
+    id: Uuid,
+    started: Instant,
+    tracing: bool,
     last: Instant,
     stages: Vec<serde_json::Value>,
     pub cached_catalog: bool,
@@ -84,7 +86,9 @@ pub(crate) struct PreflightTiming {
 impl PreflightTiming {
     pub fn new(context: &RequestContext) -> Self {
         Self {
-            context: context.clone(),
+            id: context.id,
+            started: context.started,
+            tracing: crate::service_log::debug_enabled(),
             last: context.started,
             stages: Vec::new(),
             cached_catalog: false,
@@ -98,6 +102,9 @@ impl PreflightTiming {
         }
     }
     pub fn mark(&mut self, stage: &'static str) {
+        if !self.tracing {
+            return;
+        }
         let now = Instant::now();
         self.stages.push(
             serde_json::json!({"stage":stage,"ms":now.duration_since(self.last).as_millis()}),
@@ -105,6 +112,9 @@ impl PreflightTiming {
         self.last = now;
     }
     pub fn mark_history(&mut self, items: usize, batches: usize, rpc_time: std::time::Duration) {
+        if !self.tracing {
+            return;
+        }
         let now = Instant::now();
         self.stages.push(serde_json::json!({
             "stage":"history_injection","ms":now.duration_since(self.last).as_millis(),
@@ -116,10 +126,13 @@ impl PreflightTiming {
         self.submitted_as("native_turn_start_submit");
     }
     pub fn submitted_as(&self, end: &str) {
+        if !self.tracing || !crate::service_log::debug_enabled() {
+            return;
+        }
         let mut event = serde_json::json!({
-            "event":"request_preflight","requestId":self.context.id,
+            "event":"request_preflight","requestId":self.id,
             "measurementEnd":end,
-            "totalMs":self.context.started.elapsed().as_millis(),
+            "totalMs":self.started.elapsed().as_millis(),
             "cachedNativeCatalog":self.cached_catalog,"reusedNativeProcess":self.reused_process,"nativeProcessId":self.native_process_id,
             "reusedNativeThread":self.reused_thread,"preconnectedNativeThread":self.preconnected,"stages":self.stages,
             "nativeReuseReason": if self.reused_thread {
@@ -132,17 +145,20 @@ impl PreflightTiming {
         if self.scoped_fork {
             event["nativeIdentitySource"] = serde_json::json!("scoped_fork");
         }
-        crate::service_log::event!("{event}");
+        crate::service_log::debug(format_args!("{event}"));
     }
     pub fn acknowledged(&self) {
-        crate::service_log::event!(
+        if !self.tracing || !crate::service_log::debug_enabled() {
+            return;
+        }
+        crate::service_log::debug(format_args!(
             "{}",
             serde_json::json!({
-                "event":"native_turn_start_ack","requestId":self.context.id,
-                "totalMs":self.context.started.elapsed().as_millis(),
+                "event":"native_turn_start_ack","requestId":self.id,
+                "totalMs":self.started.elapsed().as_millis(),
                 "afterSubmitMs":self.last.elapsed().as_millis()
             })
-        );
+        ));
     }
 }
 

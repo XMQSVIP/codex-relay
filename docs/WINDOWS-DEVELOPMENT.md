@@ -34,7 +34,7 @@ if (Test-Path -LiteralPath '.\codex-relay.exe') {
 
 源码更新后按[开发检查](DEVELOPMENT-CHECKS.md#日常检查与构建复用)选择对应的快速检查及相关回归。构建和常规检查无需切换代理节点或发送真实模型请求。
 
-安装与模型目录缓存应在目标机器生成。Windows 商店升级可能保留旧目录，因此自动模式还会核对当前已注册的应用包位置。各模式的升级、重试和实例回收规则见 [Codex 安装与更新](../README.md#codex-安装与更新)。
+安装与模型目录缓存应在目标机器生成。Windows 商店升级可能保留旧目录，因此自动模式还会核对当前已注册的应用包位置。各模式的升级、重试和实例回收规则见 [Codex 安装与更新](CODEX-INSTALLATION.md)。
 
 ## 准备 Windows 开发环境
 
@@ -43,7 +43,7 @@ if (Test-Path -LiteralPath '.\codex-relay.exe') {
 1. 安装 [Visual Studio C++ Build Tools](https://rust-lang.github.io/rustup/devel/installation/windows-msvc.html)，选择“使用 C++ 的桌面开发”，包含 x64/x86 MSVC 编译工具和 Windows SDK。
 2. 按 [Rust 官方安装说明](https://rust-lang.org/learn/get-started/)安装 rustup，选择默认 MSVC 工具链及当前 stable，并安装 rustfmt 和 Clippy。
 3. 安装 [Node.js 24](https://nodejs.org/en/download)，保持项目要求的主版本 24；然后运行 `npm.cmd install --global pnpm@10.30.3`，与 package.json 固定版本一致。
-4. 使用本机配置或 ChatGPT 账户时，在这台 Windows 电脑准备官方 Codex。自动模式优先复用已校验的安装缓存，首次使用或升级后通过 `Get-AppxPackage` 查找当前用户安装的最新 `OpenAI.Codex` 包及其内置后端，无需启动桌面；独立模式只需支持 `app-server` 的 `codex.exe`，在管理台校验并保存绝对路径。也可在管理台选择[托管安装](../README.md#codex-安装与更新)，由中转站下载并管理官方后端。仅使用 API Key 直连账户时可跳过。源码包不携带官方程序或登录状态。
+4. 使用本机配置或 ChatGPT 账户时，在这台 Windows 电脑准备官方 Codex。自动模式优先复用已校验的安装缓存，首次使用或升级后通过 `Get-AppxPackage` 查找当前用户安装的最新 `OpenAI.Codex` 包及其内置后端，无需启动桌面；独立模式只需支持 `app-server` 的 `codex.exe`，在管理台校验并保存绝对路径。也可在管理台选择[托管安装](CODEX-INSTALLATION.md)，由中转站下载并管理官方后端。仅使用 API Key 直连账户时可跳过。源码包不携带官方程序或登录状态。
 5. 仅运行 Python 辅助脚本或制作 Windows 便携包时才需要 Python；现有 Windows 打包脚本使用 `hashlib.file_digest`，请安装 Python 3.11 或以上。继续用 ZIP 交接和保留 Git 版本记录时，也可安装 Git。
 
 安装后重新打开 PowerShell；编译时若找不到 MSVC/link.exe，使用 Visual Studio 的“Developer PowerShell”。环境可按 [Microsoft 的 Rust/Windows 说明](https://learn.microsoft.com/en-us/windows/dev-environment/rust/setup)检查。pnpm 的安装方式参考 [pnpm 10 文档](https://pnpm.io/10.x/installation)。
@@ -80,7 +80,7 @@ pnpm.cmd start
 pnpm.cmd run prepare:desktop
 ```
 
-服务运行期间，可在管理台的[原生运行环境](../README.md#codex-安装与更新)重新检测安装。独立模式在此校验并保存 `codex.exe` 路径。随后添加本机配置实例，或添加并登录/绑定 OAuth 账户，启用接入，为对应分组创建 API Key。Windows 的安装路径、签名摘要和认证情况必须在本机重新取得，不能复用其他机器的安装缓存。准备命令只检测原生安装，不等于已配置可用推理路由。API Key 直连账户可跳过原生安装准备。
+服务运行期间，可在管理台的[原生运行环境](CODEX-INSTALLATION.md)重新检测安装。独立模式在此校验并保存 `codex.exe` 路径。随后添加本机配置实例，或添加并登录/绑定 OAuth 账户，启用接入，为对应分组创建 API Key。Windows 的安装路径、签名摘要和认证情况必须在本机重新取得，不能复用其他机器的安装缓存。准备命令只检测原生安装，不等于已配置可用推理路由。API Key 直连账户可跳过原生安装准备。
 
 客户端身份检测先读取 `package.json.main` 定位启动入口目录，再扫描该目录及子目录中的 JS/CJS/MJS 脚本，按内容寻找唯一的初始化声明；不依赖目录名、文件名前缀、哈希后缀或分块编号。支持内联 `clientInfo` 和 `--startup-client-info` + `JSON.stringify` 参数。初始化声明的结构保持不变时，入口目录或文件改名、拆分后可重新检测，无需为文件名变化重新编译。扫描排除 `node_modules`，最多 256 个脚本、总计 128 MiB，核对原生客户端名称/标题和有效的 Electron 包版本，不执行归档中的 JavaScript。如果协议或身份声明结构本身变化、内容有歧义，则明确报错，需要更新适配；无需删除账户数据或重新登录。
 
