@@ -148,13 +148,17 @@ for (const theme of ['light', 'dark'] as const) {
       await expect(desktop.getByText('无法读取进程路径', { exact: true })).toBeVisible();
       await expect(desktop.getByText('26.1209.22210', { exact: true })).toBeVisible();
       await expect(desktop.getByText('1.0.0', { exact: true })).toBeVisible();
-      const panel = page.locator('.panel').filter({ has: runtime });
-      await expect(panel.getByRole('heading', { name: '环境与诊断', exact: true })).toBeVisible();
-      const main = await panel.boundingBox();
+      await expect(runtime.getByRole('heading', { name: '环境与诊断', exact: true })).toHaveCount(0);
+      await expect(runtime.getByRole('link', { name: '管理账户与接入' })).toHaveAttribute('href', '?view=accounts');
+      const main = await runtime.boundingBox();
       const tools = await page
         .getByRole('region', { name: '请求原文调试', exact: true })
         .boundingBox();
       if (width === 1440) {
+        expect(tools!.width).toBeGreaterThanOrEqual(380);
+        const tops = await runtime.locator('.runtime-versions dt').evaluateAll(labels => labels.map(label => label.getBoundingClientRect().top));
+        expect(tops).toEqual([tops[0], tops[0], tops[0]]);
+        await expect(page.getByRole('heading', { name: '本机环境检查' })).toBeInViewport();
         expect(tools!.x).toBeGreaterThan(main!.x + main!.width);
         expect(tools!.y).toBe(main!.y);
       } else {

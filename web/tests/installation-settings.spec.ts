@@ -172,6 +172,13 @@ test('runtime versions distinguish draining instances even when version labels m
 
 test('diagnostics show native upstream UAs grouped by live instance without guessing', async ({ page }) => {
   const { data, writes } = await mockConsole(page);
+  const copied: string[] = [];
+  await page.exposeFunction('recordCopy', (value: string) => { copied.push(value); });
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: (value: string) => (window as any).recordCopy(value) },
+    });
+  });
   const install = data.installation!;
   const agent = 'Codex Desktop/0.177.1 (Mac OS; arm64) unknown (Codex Desktop; 26.1209)';
   const client = { pid: 81, appServerVersion: install.appServerVersion, appServerSha256: install.appServerSha256,
@@ -187,6 +194,9 @@ test('diagnostics show native upstream UAs grouped by live instance without gues
   await expect(panel).toContainText('PID 81、82');
   await expect(panel).toContainText('old-agent/1');
   await expect(panel).toContainText('实例未上报 UA');
+  await panel.getByRole('button', { name: '复制原生上游 UA（PID 81、82）' }).click();
+  await panel.getByRole('button', { name: '复制Codex 路径' }).click();
+  await expect.poll(() => copied).toEqual([agent, install.appServerExecutable]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   expect(writes).toEqual([]);
 });

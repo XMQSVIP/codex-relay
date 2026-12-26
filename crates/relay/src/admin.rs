@@ -14,12 +14,14 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, SemaphorePermit};
 use tokio_util::task::TaskTracker;
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
+use uuid::Uuid;
 
 mod access;
 mod accounts;
@@ -120,6 +122,35 @@ fn conditional(headers: &HeaderMap, value: Value) -> Result<axum::response::Resp
     tagged(headers, tag(&bytes), || Ok(bytes))
 }
 
+// Quota and subscription refreshes have independent cooldowns and capacity.
+struct Refreshes {
+    slots: Mutex<HashMap<Uuid, Arc<Mutex<u64>>>>,
+    permits: Semaphore,
+    shutdown_code: &'static str,
+}
+
+impl Refreshes {
+    fn new(shutdown_code: &'static str) -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+            permits: Semaphore::new(2),
+            shutdown_code,
+        }
+    }
+
+    async fn lock_account(&self, id: Uuid) -> OwnedMutexGuard<u64> {
+        let slot = self.slots.lock().await.entry(id).or_default().clone();
+        slot.lock_owned().await
+    }
+
+    async fn acquire(&self) -> Result<SemaphorePermit<'_>> {
+        self.permits
+            .acquire()
+            .await
+            .map_err(|_| crate::error::Error::new(self.shutdown_code, "服务正在退出。"))
+    }
+}
+
 pub struct AdminState {
     logs: Mutex<crate::service_log::Settings>,
     pub responses: crate::responses::Store,
@@ -142,8 +173,8 @@ pub struct AdminState {
     account_stops: std::sync::Mutex<activation::PendingStops>,
     local_inspections: Mutex<local_connection::Inspections>,
     local_detection: Mutex<()>,
-    quota_refreshes: quota::Refreshes,
-    subscription_refreshes: subscription::Refreshes,
+    quota_refreshes: Refreshes,
+    subscription_refreshes: Refreshes,
     batch_lock: Mutex<()>,
     installation_check: std::sync::Mutex<Option<(serde_json::Value, u64)>>,
     busy: AtomicBool,
@@ -226,8 +257,8 @@ impl AdminState {
             account_stops: std::sync::Mutex::new(Default::default()),
             local_inspections: Mutex::new(Default::default()),
             local_detection: Mutex::new(()),
-            quota_refreshes: quota::Refreshes::default(),
-            subscription_refreshes: subscription::Refreshes::default(),
+            quota_refreshes: Refreshes::new("SERVICE_DRAINING"),
+            subscription_refreshes: Refreshes::new("SERVICE_SHUTDOWN"),
             batch_lock: Mutex::new(()),
             installation_check: Default::default(),
             busy: AtomicBool::new(false),

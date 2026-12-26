@@ -55,7 +55,6 @@ export function RequestDebug({ token }: { token: string }) {
         <FileText size={18} aria-hidden="true" />
         <h2 id="request-debug-title">请求原文调试</h2>
       </header>
-      <p className="helper">保存新请求与响应的原文，用于排查对话和工具调用。</p>
       <div className="request-debug-control">
         <div>
           <strong>
@@ -89,6 +88,7 @@ export function RequestDebug({ token }: { token: string }) {
           </span>
         </button>
       </div>
+      <p className="helper">保存新请求与响应的原文，用于排查对话和工具调用。</p>
       <p className="request-debug-policy" id="request-debug-policy">
         关闭或重启服务会清空原文，保留请求统计。原文包含对话、工具参数和附件；每侧最多 32
         MiB，超出时标记截断。

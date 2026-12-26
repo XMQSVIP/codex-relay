@@ -1,5 +1,5 @@
 //! One-time RT import exchange. Never used for ongoing account refresh.
-use super::{Credential, LIMIT, claims, invalid, parse};
+use super::{Credential, claims, invalid, parse, parse_tokens, token_data, token_field};
 use crate::{
     app_server_proxy::ProxyConfig,
     error::{Error, Result},
@@ -10,24 +10,6 @@ use std::time::Duration;
 const ENDPOINT: &str = "https://auth.openai.com/oauth/token";
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const RESPONSE_LIMIT: usize = 128 * 1024;
-
-fn field(data: &Value, snake: &str, camel: &str) -> Result<Option<String>> {
-    let a = data.get(snake).filter(|v| !v.is_null());
-    let b = data.get(camel).filter(|v| !v.is_null());
-    if a.is_some() && b.is_some() && a != b {
-        return Err(invalid());
-    }
-    a.or(b)
-        .map(|v| {
-            v.as_str()
-                .filter(|s| {
-                    !s.is_empty() && s.len() <= 32768 && !s.chars().any(char::is_whitespace)
-                })
-                .map(str::to_owned)
-                .ok_or_else(invalid)
-        })
-        .transpose()
-}
 
 fn exchange_error() -> Error {
     Error::new(
@@ -52,19 +34,12 @@ async fn prepare_with_endpoint(
     proxy: &ProxyConfig,
     endpoint: &str,
 ) -> Result<Credential> {
-    if serde_json::to_vec(document)?.len() > LIMIT {
-        return Err(invalid());
+    let data = token_data(document)?;
+    if let Some(access_token) = token_field(data, "access_token", "accessToken")? {
+        return parse_tokens(document, data, access_token);
     }
-    let data = if document["tokens"].is_object() {
-        &document["tokens"]
-    } else {
-        document
-    };
-    if field(data, "access_token", "accessToken")?.is_some() {
-        return parse(document);
-    }
-    let rt = field(data, "refresh_token", "refreshToken")?.ok_or_else(invalid)?;
-    let original_id = field(data, "id_token", "idToken")?;
+    let rt = token_field(data, "refresh_token", "refreshToken")?.ok_or_else(invalid)?;
+    let original_id = token_field(data, "id_token", "idToken")?;
     if let Some(id) = &original_id {
         claims(id)?;
     }
@@ -146,13 +121,13 @@ async fn prepare_with_endpoint(
         })?;
     // Never return response bodies, tokens, URLs from transport errors, or parser details.
     let tokens: Value = serde_json::from_slice(&body).map_err(|_| incomplete())?;
-    let at = field(&tokens, "access_token", "accessToken")
+    let at = token_field(&tokens, "access_token", "accessToken")
         .map_err(|_| incomplete())?
         .ok_or_else(incomplete)?;
-    let id = field(&tokens, "id_token", "idToken")
+    let id = token_field(&tokens, "id_token", "idToken")
         .map_err(|_| incomplete())?
         .ok_or_else(incomplete)?;
-    let rt = field(&tokens, "refresh_token", "refreshToken")
+    let rt = token_field(&tokens, "refresh_token", "refreshToken")
         .map_err(|_| incomplete())?
         .unwrap_or(rt);
     let mut completed = data.clone();
@@ -187,6 +162,7 @@ async fn prepare_with_endpoint(
 mod tests {
     use super::*;
     use crate::app_server_proxy::ProxyMode;
+    use crate::oauth::LIMIT;
     use axum::{
         Json, Router,
         body::Body,
@@ -327,6 +303,38 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn complete_import_and_parse_agree_on_nested_aliases_without_exchange() {
+        let server = mock(StatusCode::OK, response_tokens().to_string()).await;
+        let mut document =
+            json!({"tokens":response_tokens(),"last_refresh":"2026-01-01T00:00:00Z"});
+        let tokens = &mut document["tokens"];
+        tokens["accessToken"] = tokens["access_token"].clone();
+        tokens["idToken"] = tokens["id_token"].take();
+        let imported = prepare_with_endpoint(&document, &direct(), &server.url)
+            .await
+            .unwrap();
+        assert_eq!(
+            imported.native_document(),
+            parse(&document).unwrap().native_document()
+        );
+        assert_eq!(
+            imported.native_document()["last_refresh"],
+            document["last_refresh"]
+        );
+        for alias in ["accessToken", "refreshToken"] {
+            let mut conflicting = document.clone();
+            conflicting["tokens"][alias] = json!("different");
+            assert!(parse(&conflicting).is_err());
+            assert!(
+                prepare_with_endpoint(&conflicting, &direct(), &server.url)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(server.requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

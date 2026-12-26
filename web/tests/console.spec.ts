@@ -355,6 +355,20 @@ test('polling and manual refresh preserve settings drafts and open dialogs', asy
   await expect(page.getByLabel('同时执行上限', { exact: true })).toHaveValue('9');
 });
 
+test('token and password screens share the selected theme', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'light' });
+  await page.route('**/api/session', route => route.fulfill({
+    json: { requiresToken: true, passwordEnabled: true, authenticated: false, allowPublicAccess: false },
+  }));
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: '连接本机工作台' })).toBeVisible();
+  await page.getByRole('button', { name: '切换为深色模式' }).click();
+  await page.getByLabel('管理令牌', { exact: true }).fill('a'.repeat(64));
+  await page.getByRole('button', { name: '连接工作台' }).click();
+  await expect(page.getByRole('heading', { name: '登录管理后台' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '切换为浅色模式' })).toBeVisible();
+});
+
 test('connection failure recovers and session expiry shows login', async ({ page }) => {
   const state = await mockConsole(page);
   state.offline = true;
@@ -443,7 +457,11 @@ test('empty states do not fabricate activity', async ({ page }) => {
   await expect(page.getByRole('heading', { name: '添加第一个账户', exact: true })).toBeVisible();
   await page.goto('/?view=statistics');
   await expect(page.getByText('当前范围暂无模型请求', { exact: true })).toBeVisible();
-  await expect(page.locator('.chart-column:not(.is-empty)')).toHaveCount(0);
+  const trend = page.locator('.usage-trend-canvas');
+  const lines = trend.locator('.usage-series-line');
+  await expect(lines).toHaveCount(4);
+  for (const line of await lines.all()) await expect(line).toHaveAttribute('d', /^\s*$/);
+  await expect(trend.locator('circle')).toHaveCount(0);
   await page.goto('/?view=requests');
   await expect(page.getByRole('heading', { name: '当前范围没有请求记录' })).toBeVisible();
 });

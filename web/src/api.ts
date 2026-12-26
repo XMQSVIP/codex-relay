@@ -6,10 +6,8 @@ import type {
   NativeFeature,
   NativeAffinitySettings,
   AccountMembership,
-  AccountSubscriptionInfo,
   Account,
   AccountQuota,
-  SchedulingDecision,
   RequestRecord,
   RequestPage,
   UsageRanking,
@@ -25,20 +23,17 @@ export type {
   TestChatAttachment,
   AccountBackup,
   AccountBatchResult,
-  GroupKeys,
   ModelCatalog,
 } from '../contracts/admin';
 export type { CopiedGroupKey } from '../contracts/admin';
-export type { Installation, InstallationPaths } from '../contracts/admin';
+export type { Installation } from '../contracts/admin';
 export type { ManagedCodex } from '../contracts/admin';
 export type {
   AccessConfig,
   ClientKey,
   NativeCapabilities,
-  AccountSubscriptionInfo,
   Account,
   AccountQuota,
-  SchedulingDecision,
   RequestRecord,
   RequestPage,
   UsageRanking,
@@ -223,7 +218,6 @@ export class ApiError extends Error {
   }
 }
 export type AccountMetrics = import('../contracts/admin').AccountMetrics;
-export type AccountMetric = AccountMetrics['accounts'][number];
 export type { RequestContent } from '../contracts/admin';
 
 export interface Login {

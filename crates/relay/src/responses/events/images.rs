@@ -1,113 +1,33 @@
 //! Adapt app-server's image_gen.imagegen lifecycle to a hosted Responses tool.
-use super::{Output, protocol};
+use super::protocol;
 use crate::error::{Error, Result};
 use serde_json::{Value, json};
 
-pub(super) struct NativeImage {
-    index: usize,
-    completed: bool,
-    output_received: bool,
-}
-
-impl NativeImage {
-    pub(super) fn pending(&self) -> bool {
-        !self.completed || !self.output_received
+pub(super) fn apply_result(native: &Value, item: &mut Value) -> Result<usize> {
+    if native["status"] != "completed" {
+        return Err(Error::new(
+            "UPSTREAM_TOOL_FAILED",
+            "原生生图工具未完成，未重发请求。",
+        ));
     }
-}
-
-impl Output {
-    pub(super) fn native_image_started(&mut self, raw: &Value, out: &mut Vec<Value>) -> Result<()> {
-        let arguments = raw["arguments"].as_str().ok_or_else(protocol)?;
-        if !serde_json::from_str::<Value>(arguments).is_ok_and(|value| value.is_object()) {
-            return Err(protocol());
-        }
-        let call = self.call_id(raw)?.to_owned();
-        let index = self.items.len();
-        let item = json!({"type":"image_generation_call","id":format!("ig_{}",uuid::Uuid::new_v4().simple()),"status":"in_progress","result":null});
-        self.items.push(item.clone());
-        self.native_images.insert(
-            call,
-            NativeImage {
-                index,
-                completed: false,
-                output_received: false,
-            },
-        );
-        self.bytes += arguments.len();
-        self.first.get_or_insert(crate::now_ms());
-        out.push(
-            self.event(
-                json!({"type":"response.output_item.added","output_index":index,"item":item}),
-            ),
-        );
-        Ok(())
+    let result = native["result"].as_str().ok_or_else(protocol)?;
+    crate::media::generated_image(result)?;
+    item["result"] = json!(result);
+    let mut bytes = result.len();
+    if !native["revisedPrompt"].is_null() {
+        let prompt = native["revisedPrompt"].as_str().ok_or_else(protocol)?;
+        item["revised_prompt"] = json!(prompt);
+        bytes += prompt.len();
     }
-
-    pub(super) fn native_image_completed(
-        &mut self,
-        native: &Value,
-        out: &mut Vec<Value>,
-    ) -> Result<()> {
-        let call = native["id"].as_str().ok_or_else(protocol)?;
-        let Some(image) = self.native_images.get_mut(call) else {
-            // Hosted image_generation_call has its own raw completion event.
-            return Ok(());
-        };
-        if image.completed {
-            return Err(protocol());
-        }
-        if native["status"] != "completed" {
-            return Err(Error::new(
-                "UPSTREAM_TOOL_FAILED",
-                "原生生图工具未完成，未重发请求。",
-            ));
-        }
-        let result = native["result"].as_str().ok_or_else(protocol)?;
-        crate::media::generated_image(result)?;
-        let item = &mut self.items[image.index];
-        item["result"] = json!(result);
-        self.bytes += result.len();
-        if !native["revisedPrompt"].is_null() {
-            let prompt = native["revisedPrompt"].as_str().ok_or_else(protocol)?;
-            item["revised_prompt"] = json!(prompt);
-            self.bytes += prompt.len();
-        }
-        // savedPath is neither read nor exposed; the inline result is authoritative.
-        image.completed = true;
-        self.finish_native_image(call, out)
-    }
-
-    pub(super) fn native_image_output(&mut self, raw: &Value, out: &mut Vec<Value>) -> Result<()> {
-        let call = raw["call_id"].as_str().ok_or_else(protocol)?;
-        let image = self.native_images.get_mut(call).ok_or_else(protocol)?;
-        if image.output_received || !(raw["output"].is_string() || raw["output"].is_array()) {
-            return Err(protocol());
-        }
-        image.output_received = true;
-        self.bytes += crate::media::json_size(&raw["output"])?;
-        self.finish_native_image(call, out)
-    }
-
-    fn finish_native_image(&mut self, call: &str, out: &mut Vec<Value>) -> Result<()> {
-        let image = &self.native_images[call];
-        if !image.pending() {
-            let index = image.index;
-            self.items[index]["status"] = json!("completed");
-            let item = self.items[index].clone();
-            self.finished
-                .insert(item["id"].as_str().ok_or_else(protocol)?.to_owned());
-            out.push(self.event(
-                json!({"type":"response.output_item.done","output_index":index,"item":item}),
-            ));
-        }
-        Ok(())
-    }
+    // savedPath is neither read nor exposed; the inline result is authoritative.
+    Ok(bytes)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::super::Output;
     use crate::responses::Request;
+    use serde_json::{Value, json};
 
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFUlEQVR4nGNgYPhPIhrVMKph2GoAAJLb/wFh5Z4RAAAAAElFTkSuQmCC";
     fn request() -> Request {
@@ -154,6 +74,42 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn interleaved_search_and_image_events_only_finish_their_own_calls() {
+        let r = Request::parse(json!({"model":"m","input":"test","tools":[
+            {"type":"web_search"}, {"type":"image_generation"}
+        ]}))
+        .unwrap();
+        let mut output = Output::new(&r);
+        let search = json!({"method":"rawResponseItem/completed","params":{"item":{
+            "type":"function_call","id":"fc_web","call_id":"web","namespace":"web","name":"run","arguments":"{}"
+        }}});
+        output.consume(&call(), &r).unwrap();
+        output.consume(&search, &r).unwrap();
+        assert!(output.consume(&result(), &r).unwrap().is_empty());
+        let mut done = json!({"method":"item/completed","params":{"item":{
+            "type":"webSearch","id":"image","action":{"type":"search"}
+        }}});
+        // A UI event with a matching ID but the wrong tool must not finish the image.
+        assert!(output.consume(&done, &r).unwrap().is_empty());
+        done["params"]["item"]["id"] = json!("web");
+        assert!(output.consume(&done, &r).unwrap().is_empty());
+        let web_result = json!({"method":"rawResponseItem/completed","params":{"item":{
+            "type":"function_call_output","id":"fco_web","call_id":"web","output":"private result"
+        }}});
+        let web = output.consume(&web_result, &r).unwrap();
+        assert_eq!(web[0]["output_index"], 1);
+        assert!(output.has_pending_native_tools());
+        let image = output.consume(&completed(), &r).unwrap();
+        assert_eq!(image[0]["output_index"], 0);
+        let response = output.completed().unwrap();
+        let items = &response["response"]["output"];
+        assert_eq!(items[0]["result"], PNG);
+        assert!(items[0].get("action").is_none());
+        assert_eq!(items[1]["action"]["type"], "search");
+        assert!(!response.to_string().contains("private result"));
     }
 
     #[test]

@@ -9,9 +9,12 @@ use std::collections::HashMap;
 mod calls;
 mod images;
 mod message;
+mod native;
 mod reasoning;
 mod search;
 mod usage;
+
+use native::Tool;
 
 pub(super) struct Output {
     pub(super) model_started_at: Option<u64>,
@@ -22,8 +25,7 @@ pub(super) struct Output {
     positions: HashMap<String, usize>,
     finished: std::collections::HashSet<String>,
     call_ids: std::collections::HashSet<String>,
-    native_searches: HashMap<String, search::NativeSearch>,
-    native_images: HashMap<String, images::NativeImage>,
+    native_calls: HashMap<String, native::Call>,
     usage: Option<Usage>,
     usage_by_response: HashMap<String, Usage>,
     client_usage: usage::ClientUsage,
@@ -63,8 +65,7 @@ impl Output {
             positions: HashMap::new(),
             finished: Default::default(),
             call_ids: Default::default(),
-            native_searches: Default::default(),
-            native_images: Default::default(),
+            native_calls: Default::default(),
             usage: None,
             usage_by_response: HashMap::new(),
             client_usage: usage::ClientUsage::new(r),
@@ -126,10 +127,10 @@ impl Output {
                 ));
             }
             "item/completed" if p["item"]["type"] == "webSearch" => {
-                self.native_search_completed(&p["item"], &mut out)?;
+                self.native_completed(Tool::Search, &p["item"], &mut out)?;
             }
             "item/completed" if p["item"]["type"] == "imageGeneration" => {
-                self.native_image_completed(&p["item"], &mut out)?;
+                self.native_completed(Tool::Image, &p["item"], &mut out)?;
             }
             "item/reasoning/summaryTextDelta" => {
                 self.consume_reasoning_delta(p, &mut out)?;
@@ -212,26 +213,10 @@ impl Output {
                         self.finish_message(raw, &id, &mut out)?;
                     }
                     "function_call" | "custom_tool_call" => {
-                        // web.run is executed by app-server when hosted search
-                        // was requested. It never yields a client tool callback.
                         if kind == "function_call"
-                            && raw["namespace"] == "web"
-                            && raw["name"] == "run"
-                            && r.tool_choice != "none"
-                            && r.tools.iter().any(|tool| tool["type"] == "web_search")
+                            && let Some(tool) = Tool::requested(raw, r)
                         {
-                            self.native_search_started(raw, &mut out)?;
-                            return Ok(out);
-                        }
-                        if kind == "function_call"
-                            && raw["namespace"] == "image_gen"
-                            && raw["name"] == "imagegen"
-                            && r.tool_choice != "none"
-                            && r.tools
-                                .iter()
-                                .any(|tool| tool["type"] == "image_generation")
-                        {
-                            self.native_image_started(raw, &mut out)?;
+                            self.native_started(tool, raw, &mut out)?;
                             return Ok(out);
                         }
                         self.client_call(raw, kind, id, r, &mut out)?;
@@ -239,16 +224,9 @@ impl Output {
                     "function_call_output"
                         if raw["call_id"]
                             .as_str()
-                            .is_some_and(|id| self.native_searches.contains_key(id)) =>
+                            .is_some_and(|id| self.native_calls.contains_key(id)) =>
                     {
-                        self.native_search_output(raw, &mut out)?;
-                    }
-                    "function_call_output"
-                        if raw["call_id"]
-                            .as_str()
-                            .is_some_and(|id| self.native_images.contains_key(id)) =>
-                    {
-                        self.native_image_output(raw, &mut out)?;
+                        self.native_output(raw, &mut out)?;
                     }
                     "web_search_call" | "image_generation_call" => {
                         let tool = if kind == "web_search_call" {
@@ -347,18 +325,6 @@ impl Output {
     }
     pub fn has_calls(&self) -> bool {
         self.calls
-    }
-    pub fn has_pending_native_searches(&self) -> bool {
-        self.native_searches
-            .values()
-            .any(search::NativeSearch::pending)
-    }
-    pub fn has_pending_native_tools(&self) -> bool {
-        self.has_pending_native_searches()
-            || self
-                .native_images
-                .values()
-                .any(images::NativeImage::pending)
     }
     pub fn can_retain_tools(&self) -> bool {
         // app-server registers JSON functions only. A raw freeform call

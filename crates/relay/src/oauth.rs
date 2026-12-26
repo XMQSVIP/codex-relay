@@ -58,35 +58,44 @@ fn claims(token: &str) -> Result<Value> {
     serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).map_err(|_| invalid())?)
         .map_err(|_| invalid())
 }
-pub fn parse(document: &Value) -> Result<Credential> {
+fn token_data(document: &Value) -> Result<&Value> {
     if serde_json::to_vec(document)?.len() > LIMIT {
         return Err(invalid());
     }
-    let data = if document["tokens"].is_object() {
+    Ok(if document["tokens"].is_object() {
         &document["tokens"]
     } else {
         document
-    };
-    let field = |snake: &str, camel: &str| -> Result<Option<String>> {
-        let a = data.get(snake).filter(|v| !v.is_null());
-        let b = data.get(camel).filter(|v| !v.is_null());
-        if a.is_some() && b.is_some() && a != b {
-            return Err(invalid());
-        }
-        a.or(b)
-            .map(|v| {
-                v.as_str()
-                    .filter(|s| {
-                        !s.is_empty() && s.len() <= 32768 && !s.chars().any(char::is_whitespace)
-                    })
-                    .map(str::to_owned)
-                    .ok_or_else(invalid)
-            })
-            .transpose()
-    };
-    let access_token = field("access_token", "accessToken")?.ok_or_else(invalid)?;
+    })
+}
+
+fn token_field(data: &Value, snake: &str, camel: &str) -> Result<Option<String>> {
+    let a = data.get(snake).filter(|v| !v.is_null());
+    let b = data.get(camel).filter(|v| !v.is_null());
+    if a.is_some() && b.is_some() && a != b {
+        return Err(invalid());
+    }
+    a.or(b)
+        .map(|v| {
+            v.as_str()
+                .filter(|s| {
+                    !s.is_empty() && s.len() <= 32768 && !s.chars().any(char::is_whitespace)
+                })
+                .map(str::to_owned)
+                .ok_or_else(invalid)
+        })
+        .transpose()
+}
+
+pub fn parse(document: &Value) -> Result<Credential> {
+    let data = token_data(document)?;
+    let access_token = token_field(data, "access_token", "accessToken")?.ok_or_else(invalid)?;
+    parse_tokens(document, data, access_token)
+}
+
+fn parse_tokens(document: &Value, data: &Value, access_token: String) -> Result<Credential> {
     let access = claims(&access_token)?;
-    let id_token = field("id_token", "idToken")?;
+    let id_token = token_field(data, "id_token", "idToken")?;
     let id = id_token
         .as_deref()
         .map(claims)
@@ -131,7 +140,7 @@ pub fn parse(document: &Value) -> Result<Credential> {
         .or_else(|| id["sub"].as_str())
         .map(str::to_owned);
     let expires_at = access["exp"].as_u64();
-    let refresh_token = field("refresh_token", "refreshToken")?;
+    let refresh_token = token_field(data, "refresh_token", "refreshToken")?;
     if refresh_token.is_some() && id_token.is_none() {
         return Err(Error::new(
             "OAUTH_IMPORT_INCOMPLETE",

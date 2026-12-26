@@ -620,7 +620,6 @@ main#main {
   margin-right: auto;
 }
 .inventory-filters,
-.time-range,
 .example-switch {
   display: flex;
   align-items: center;
@@ -628,7 +627,6 @@ main#main {
   flex-wrap: wrap;
 }
 .inventory-filters button,
-.time-range button,
 .example-switch button {
   display: inline-flex;
   align-items: center;
@@ -641,7 +639,6 @@ main#main {
   border: 1px solid transparent;
 }
 .inventory-filters button[aria-pressed='true'],
-.time-range button[aria-pressed='true'],
 .example-switch button[aria-pressed='true'] {
   background: var(--selected);
   color: var(--link);

@@ -17,8 +17,6 @@ import {
 import { useQuotaPanel, type QuotaProps, type QuotaPanelProps } from './useQuotaPanel';
 import { QuotaResetControls } from './QuotaResetControls';
 
-export { quotaLabel, creditBalance } from './quotaStatus';
-
 const resetWeekday = new Intl.DateTimeFormat('zh-CN', { weekday: 'short' });
 
 function ResetCountdown({ resetsAt, now }: { resetsAt?: number | null; now: number }) {

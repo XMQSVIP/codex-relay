@@ -117,15 +117,6 @@
   background: var(--line);
   margin: 0 5px;
 }
-.statistics-filters > summary {
-  padding: 16px 22px;
-  gap: 10px;
-}
-.filter-summary {
-  font-size: 12px;
-  color: var(--muted);
-  margin-left: auto;
-}
 .statistics-filters .section-heading {
   padding-top: 0;
   padding-bottom: 12px;
@@ -193,107 +184,6 @@
 .queue-metrics .metric > strong {
   font-size: 19px;
 }
-.statistics-overview {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 20px;
-}
-.live-capacity {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--muted);
-  font-size: 12px;
-}
-.live-capacity strong {
-  color: var(--ink);
-}
-.traffic-chart {
-  position: relative;
-  margin: 0 24px;
-  height: 200px;
-  border-bottom: 1px solid var(--line);
-  background: repeating-linear-gradient(to top, transparent 0, transparent 49px, var(--line) 50px);
-}
-.chart-columns {
-  display: flex;
-  height: 100%;
-  gap: 5px;
-  align-items: end;
-}
-.chart-columns > button {
-  height: 100%;
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: end;
-  padding: 0;
-  position: relative;
-}
-.chart-column {
-  display: block;
-  position: relative;
-  width: 100%;
-  max-width: 40px;
-  margin: 0 auto;
-  background: var(--accent);
-  border-radius: 3px 3px 0 0;
-  min-height: 2px;
-}
-.chart-column > span {
-  display: block;
-  position: absolute;
-  bottom: 0;
-  width: 100%;
-  background: var(--warning);
-  border-radius: 2px;
-}
-.chart-column.is-empty {
-  background: var(--line);
-}
-.chart-columns .is-active {
-  background: var(--selected);
-}
-.traffic-empty {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  pointer-events: none;
-  font-size: 13px;
-  color: var(--muted);
-}
-.chart-readout,
-.chart-caption {
-  display: flex;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 12px 24px;
-  color: var(--muted);
-  font-size: 11px;
-  min-height: 42px;
-}
-.chart-readout strong {
-  color: var(--ink);
-}
-.chart-caption {
-  justify-content: space-between;
-  border-top: 1px solid var(--line);
-}
-.chart-caption i {
-  display: inline-block;
-  width: 7px;
-  height: 7px;
-  border-radius: 2px;
-  margin: 0 5px 0 8px;
-}
-.legend-total {
-  background: var(--accent);
-}
-.legend-rejected {
-  background: var(--warning);
-}
 .statistics-records-link {
   align-self: flex-start;
 }
@@ -353,59 +243,6 @@
 .settings-page > .panel {
   margin-bottom: 20px;
 }
-.connection-settings-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 18px;
-  padding: 0 24px 20px;
-  font-size: 13px;
-  color: var(--muted);
-}
-.connection-settings-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 30px;
-  padding: 0 24px 24px;
-}
-.connection-field-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 16px;
-}
-.connection-field-heading h3 {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-}
-.connection-field-heading > span {
-  font-size: 12px;
-  color: var(--muted);
-}
-.connection-capacity-meter {
-  width: 100%;
-  height: 5px;
-  accent-color: var(--link);
-  margin: 0 0 20px;
-}
-.connection-limit-form,
-.connection-queue-form {
-  display: flex;
-  align-items: flex-end;
-  flex-wrap: wrap;
-  gap: 12px;
-}
-.connection-limit-form > div,
-.connection-queue-form > div {
-  flex: 1;
-  min-width: 120px;
-}
-.connection-limit-form .helper,
-.connection-queue-form .helper {
-  width: 100%;
-}
 .connection-number {
   display: flex;
   align-items: center;
@@ -446,19 +283,6 @@
   font-size: 12px;
   color: var(--muted);
   margin-top: 10px;
-}
-.connection-rules {
-  border-top: 1px solid var(--line);
-  padding: 4px 24px;
-}
-.connection-rules > summary {
-  font-size: 12px;
-  color: var(--muted);
-}
-.connection-rules ul {
-  font-size: 12px;
-  color: var(--muted);
-  padding-left: 18px;
 }
 .service-settings,
 .installation-settings {
@@ -1849,25 +1673,6 @@ main#main.requests-page {
     min-width: 0;
   }
 }
-.connection-affinity {
-  border-top: 1px solid var(--line);
-  padding: 24px;
-}
-.connection-affinity > .helper {
-  margin-bottom: 16px;
-}
-.connection-affinity .field-error {
-  width: 100%;
-}
-
-.connection-affinity .connection-limit-form {
-  max-width: 560px;
-}
-.connection-affinity input,
-.connection-affinity button {
-  min-height: 44px;
-}
-
 .records-table .record-endpoint {
   white-space: nowrap;
 }

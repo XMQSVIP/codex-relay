@@ -3,17 +3,16 @@
 }
 
 .environment-page {
-  --environment-gap: 24px;
+  --environment-gap: 16px;
 }
 
 .runtime-settings {
   container-type: inline-size;
-  border-top: 1px solid var(--line);
 }
 
 .environment-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 340px;
+  grid-template-columns: minmax(0, 1fr) clamp(380px, 30%, 440px);
   align-items: start;
   gap: var(--environment-gap);
 }
@@ -30,7 +29,7 @@
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 24px;
+  padding: 16px 20px;
 }
 
 .environment-section-heading > div {
@@ -107,17 +106,59 @@
 }
 
 .runtime-current {
-  min-width: 0;
-  margin: 0 24px 24px;
-  padding: 16px;
-  border: 1px solid var(--line);
-  border-left: 3px solid var(--accent);
-  border-radius: 6px;
-  background: var(--surface-subtle);
+  margin: 0 20px;
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
 }
 
-.runtime-current.unconfigured {
-  border-left-color: var(--warning);
+.runtime-current-heading .text-button {
+  margin-left: auto;
+}
+
+.runtime-versions {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 16px;
+  padding: 12px 0 16px;
+}
+
+.runtime-versions dd {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.runtime-value {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.runtime-value .text-button {
+  flex: none;
+  width: 32px;
+  min-height: 32px;
+  justify-content: center;
+}
+
+@container (max-width: 520px) {
+  .runtime-versions {
+    grid-auto-flow: row;
+    gap: 8px;
+  }
+  .runtime-versions > div {
+    display: grid;
+    grid-template-columns: 100px minmax(0, 1fr);
+    align-items: baseline;
+  }
+  .runtime-versions dd {
+    margin: 0;
+  }
+  .runtime-value .text-button {
+    width: 44px;
+    min-height: 44px;
+  }
 }
 
 .runtime-current-heading {
@@ -131,15 +172,14 @@
 
 .runtime-paths {
   display: grid;
-  gap: 12px;
-  margin-top: 16px;
-  padding-top: 16px;
+  gap: 2px;
+  padding-top: 10px;
   border-top: 1px solid var(--line);
 }
 
 .runtime-paths > div {
   display: grid;
-  grid-template-columns: 112px minmax(0, 1fr);
+  grid-template-columns: 148px minmax(0, 1fr);
   gap: 12px;
   align-items: baseline;
   min-width: 0;
@@ -155,7 +195,7 @@
   user-select: text;
 }
 
-.runtime-paths .runtime-pending {
+.runtime-versions .runtime-pending {
   margin: 6px 0 0;
   font-size: 12px;
   line-height: 1.6;
@@ -171,7 +211,7 @@
   display: grid;
   gap: 20px;
   min-width: 0;
-  padding: 0 24px 20px;
+  padding: 0 20px 16px;
 }
 
 .runtime-form .account-field {
@@ -507,7 +547,7 @@
 }
 
 .request-debug-settings {
-  padding: 16px 20px 12px;
+  padding: 8px 20px;
 }
 
 .request-debug-settings > .helper {
@@ -519,7 +559,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-block: 20px;
+  margin-block: 6px 12px;
 }
 
 .request-debug-control strong {
@@ -587,6 +627,7 @@
 }
 
 .request-debug-policy {
+  margin-top: 10px;
   padding: 12px;
   border-radius: 6px;
   background: var(--surface-subtle);
@@ -601,7 +642,7 @@
 
 .desktop-debug > summary,
 .diagnostic-history > summary {
-  padding: 16px 20px;
+  padding: 8px 20px;
 }
 
 .environment-page .desktop-debug > summary > svg:first-child,
@@ -645,7 +686,7 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
-  margin-block: 20px 12px;
+  margin-block: 12px;
 }
 
 .desktop-debug-actions .button {
@@ -765,22 +806,10 @@
   font-size: 12px;
 }
 
-@media (max-width: 1200px) {
-  .environment-page {
-    --environment-gap: 20px;
-  }
-
-  .environment-layout {
-    grid-template-columns: minmax(0, 1fr) 300px;
-  }
-
+@container (max-width: 600px) {
   .runtime-paths > div {
     grid-template-columns: minmax(0, 1fr);
     gap: 4px;
-  }
-
-  .desktop-debug-actions {
-    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -807,15 +836,6 @@
 
   .environment-section-heading p {
     font-size: 12px;
-  }
-
-  .runtime-current {
-    margin: 0 20px 20px;
-    padding: 12px;
-  }
-
-  .runtime-form {
-    padding: 0 20px 16px;
   }
 
   .environment-tools {

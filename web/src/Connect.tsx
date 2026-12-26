@@ -2,6 +2,22 @@ import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { ThemePicker, useTheme } from './theme';
 
+export function ConnectHeading(theme: ReturnType<typeof useTheme>) {
+  return (
+    <div className="connect-heading">
+      <img
+        className="brand-symbol"
+        src="/relay-icon-128.png"
+        width={34}
+        height={34}
+        alt=""
+        aria-hidden="true"
+      />
+      <ThemePicker {...theme} />
+    </div>
+  );
+}
+
 export function Connect({
   onConnect,
   theme,
@@ -25,17 +41,7 @@ export function Connect({
   return (
     <main className="connect-screen">
       <div className="connect-panel">
-        <div className="connect-heading">
-          <img
-            className="brand-symbol"
-            src="/relay-icon-128.png"
-            width={34}
-            height={34}
-            alt=""
-            aria-hidden="true"
-          />
-          <ThemePicker {...theme} />
-        </div>
+        <ConnectHeading {...theme} />
         <h1>连接本机工作台</h1>
         <p>从启动终端打开完整管理链接，或在下方输入管理令牌。</p>
         <form onSubmit={submit}>

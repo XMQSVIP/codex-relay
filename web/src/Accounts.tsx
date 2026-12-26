@@ -31,8 +31,6 @@ import { AccountTestChatButton } from './AccountTestChat';
 import { accountProxyLabel, accountSettingsUrl, StatusBadge, loginStatus } from './AccountSummary';
 import { useAccountActions } from './useAccountActions';
 
-export { AccountSummary, accountProxyLabel, accountSettingsUrl } from './AccountSummary';
-
 export function Accounts({
   data,
   token,

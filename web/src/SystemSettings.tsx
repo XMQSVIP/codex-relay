@@ -90,20 +90,12 @@ export function SystemSettings({
         <div className="environment-page environment-width">
           <div className="environment-layout">
             <div className="environment-main">
-              <div className="panel">
-                <header className="settings-panel-header">
-                  <h2>环境与诊断</h2>
-                  <a className="text-button" href="?view=accounts">
-                    管理账户与接入
-                  </a>
-                </header>
-                <InstallationSettings
-                  token={token}
-                  data={data}
-                  disabled={pending || data.operations.draining || !data.operations.storageHealthy}
-                  reload={reload}
-                />
-              </div>
+              <InstallationSettings
+                token={token}
+                data={data}
+                disabled={pending || data.operations.draining || !data.operations.storageHealthy}
+                reload={reload}
+              />
               <Diagnostics data={data} disabled={pending || data.busy} startJob={startJob} />
             </div>
             <aside className="environment-tools" aria-label="调试工具与检查记录">

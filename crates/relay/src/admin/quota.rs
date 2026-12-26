@@ -5,8 +5,7 @@ use axum::{
     extract::{Path, State},
 };
 use serde_json::Value;
-use std::{collections::HashMap, sync::Arc};
-use tokio::sync::{Mutex, Semaphore};
+use std::sync::Arc;
 use uuid::Uuid;
 
 const ACTIVE_REFRESH_MS: u64 = 5 * 60_000;
@@ -44,18 +43,6 @@ fn refresh_due(quota: &Value, now: u64, recently_used: impl FnOnce() -> bool) ->
     age >= ACTIVE_REFRESH_MS && recently_used()
 }
 
-pub(super) struct Refreshes {
-    slots: Mutex<HashMap<Uuid, Arc<Mutex<u64>>>>,
-    permits: Semaphore,
-}
-impl Default for Refreshes {
-    fn default() -> Self {
-        Self {
-            slots: Mutex::new(HashMap::new()),
-            permits: Semaphore::new(2),
-        }
-    }
-}
 pub(super) async fn read(
     State(state): State<Arc<AdminState>>,
     Path(id): Path<Uuid>,
@@ -86,25 +73,27 @@ pub(super) async fn refresh(
         .map_err(|_| Error::new("SERVICE_SHUTDOWN", "额度刷新任务已结束。"))??;
     Ok(Json(state.operations.quota(id)?))
 }
-pub(super) async fn consume_reset(
-    State(state): State<Arc<AdminState>>,
-    Path(id): Path<Uuid>,
-    Json(request): Json<crate::operations::quota::ResetRequest>,
-) -> Result<Json<Value>> {
-    require_active_query(&state, id).await?;
+async fn require_reset_account(state: &AdminState, id: Uuid) -> Result<()> {
+    require_active_query(state, id).await?;
     if state.profiles.is_api_key(id).await? {
         return Err(Error::new(
             "INVALID_INPUT",
             "API Key 账户不适用 ChatGPT 额度重置。",
         ));
     }
+    Ok(())
+}
+
+pub(super) async fn consume_reset(
+    State(state): State<Arc<AdminState>>,
+    Path(id): Path<Uuid>,
+    Json(request): Json<crate::operations::quota::ResetRequest>,
+) -> Result<Json<Value>> {
+    require_reset_account(&state, id).await?;
     request.validate()?;
-    let operation_state = state.clone();
-    state.tasks.spawn(async move {
-        let state = operation_state;
-        let slot = state.quota_refreshes.slots.lock().await.entry(id).or_default().clone();
-        let mut last = slot.lock().await;
-        let _permit = state.quota_refreshes.permits.acquire().await.map_err(|_| Error::new("SERVICE_DRAINING", "服务正在退出。"))?;
+    state.tasks.clone().spawn(async move {
+        let mut last = state.quota_refreshes.lock_account(id).await;
+        let _permit = state.quota_refreshes.acquire().await?;
         let _setup = state.account_setup.lock().await;
         let provider = state.operations.configured_provider(id).ok_or_else(|| Error::new("INFERENCE_DISABLED", "请先配置账户接入。"))?;
         if !provider.auth.starts_with(crate::oauth::AUTH) && provider.auth != "chatgpt" {
@@ -145,13 +134,7 @@ pub(super) async fn update_automation(
     Path(id): Path<Uuid>,
     Json(input): Json<AutomationUpdate>,
 ) -> Result<Json<Value>> {
-    require_active_query(&state, id).await?;
-    if state.profiles.is_api_key(id).await? {
-        return Err(Error::new(
-            "INVALID_INPUT",
-            "API Key 账户不适用 ChatGPT 额度重置。",
-        ));
-    }
+    require_reset_account(&state, id).await?;
     state
         .operations
         .set_reset_automation(id, input.enabled, input.revision)?;
@@ -167,21 +150,8 @@ async fn auto_reset(state: &Arc<AdminState>, id: Uuid) -> Result<()> {
     if state.profiles.is_api_key(id).await? || state.profiles.is_siwc(id).await? {
         return Ok(());
     }
-    let slot = state
-        .quota_refreshes
-        .slots
-        .lock()
-        .await
-        .entry(id)
-        .or_default()
-        .clone();
-    let mut last = slot.lock().await;
-    let _permit = state
-        .quota_refreshes
-        .permits
-        .acquire()
-        .await
-        .map_err(|_| Error::new("SERVICE_DRAINING", "服务正在退出。"))?;
+    let mut last = state.quota_refreshes.lock_account(id).await;
+    let _permit = state.quota_refreshes.acquire().await?;
     let _setup = state.account_setup.lock().await;
     if !state.operations.reset_auto_due(id, crate::now_ms()) {
         return Ok(());
@@ -229,15 +199,7 @@ async fn refresh_account(state: &Arc<AdminState>, id: Uuid, requested_only: bool
     if state.profiles.is_api_key(id).await? || state.profiles.is_siwc(id).await? {
         return Ok(());
     }
-    let slot = state
-        .quota_refreshes
-        .slots
-        .lock()
-        .await
-        .entry(id)
-        .or_default()
-        .clone();
-    let mut last = slot.lock().await;
+    let mut last = state.quota_refreshes.lock_account(id).await;
     let skip = || {
         let now = crate::now_ms();
         now.saturating_sub(*last) < MIN_REFRESH_MS
@@ -255,12 +217,7 @@ async fn refresh_account(state: &Arc<AdminState>, id: Uuid, requested_only: bool
     if skip() {
         return Ok(());
     }
-    let _permit = state
-        .quota_refreshes
-        .permits
-        .acquire()
-        .await
-        .map_err(|_| Error::new("SERVICE_DRAINING", "服务正在退出。"))?;
+    let _permit = state.quota_refreshes.acquire().await?;
     let _setup = state.inspection_guard(id).await?;
     // Another route for the same identity may have delivered an update while
     // we waited for a worker or for the credential guard.
@@ -356,6 +313,29 @@ pub(super) fn start(state: &Arc<AdminState>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn quota_and_subscription_have_independent_limits_and_cooldowns() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AdminState::new_with_network(4317, dir.path().join("accounts"), None, vec![])
+            .await
+            .unwrap();
+        let id = Uuid::new_v4();
+        let mut last = state.quota_refreshes.lock_account(id).await;
+        *last = 42;
+        let _permits = state.quota_refreshes.permits.try_acquire_many(2).unwrap();
+        assert_eq!(state.quota_refreshes.permits.available_permits(), 0);
+        assert_eq!(state.subscription_refreshes.permits.available_permits(), 2);
+        let subscription = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            state.subscription_refreshes.lock_account(id),
+        )
+        .await
+        .unwrap();
+        assert_eq!(*subscription, 0);
+        drop(last);
+        assert_eq!(*state.quota_refreshes.lock_account(id).await, 42);
+    }
 
     #[tokio::test]
     async fn exhausted_lease_wakes_refresh_immediately_and_rechecks_after_waiting() {

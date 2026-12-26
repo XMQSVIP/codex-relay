@@ -1,12 +1,12 @@
 import { useState } from 'react';
 import { X } from 'lucide-react';
 import { api } from './api';
-import { ThemePicker, useTheme } from './theme';
+import { useTheme } from './theme';
 import { useConsoleSession } from './useConsoleSession';
 import { useConsoleNavigation } from './navigation';
 import { ConsoleShell } from './ConsoleShell';
 import { StopService } from './StopService';
-import { Connect } from './Connect';
+import { Connect, ConnectHeading } from './Connect';
 import { PasswordLogin } from './AccessSettings';
 import { Accounts } from './Accounts';
 import { AccountDetails } from './AccountDetails';
@@ -89,17 +89,7 @@ export function App() {
     return (
       <main className="connect-screen">
         <section className="connect-panel">
-          <div className="connect-heading">
-            <img
-              className="brand-symbol"
-              src="/relay-icon-128.png"
-              width={34}
-              height={34}
-              alt=""
-              aria-hidden="true"
-            />
-            <ThemePicker {...theme} />
-          </div>
+          <ConnectHeading {...theme} />
           <h1>连接管理台</h1>
           {state.sessionError ? (
             <>

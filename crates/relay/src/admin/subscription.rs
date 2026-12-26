@@ -5,22 +5,8 @@ use axum::{
     extract::{Path, State},
 };
 use serde_json::Value;
-use std::{collections::HashMap, sync::Arc};
-use tokio::sync::{Mutex, Semaphore};
+use std::sync::Arc;
 use uuid::Uuid;
-
-pub(super) struct Refreshes {
-    slots: Mutex<HashMap<Uuid, Arc<Mutex<u64>>>>,
-    permits: Semaphore,
-}
-impl Default for Refreshes {
-    fn default() -> Self {
-        Self {
-            slots: Mutex::new(HashMap::new()),
-            permits: Semaphore::new(2),
-        }
-    }
-}
 
 pub(super) async fn read(
     State(state): State<Arc<AdminState>>,
@@ -63,27 +49,14 @@ pub(super) async fn refresh_one(state: &Arc<AdminState>, id: Uuid, manual: bool)
     {
         return Ok(());
     }
-    let slot = state
-        .subscription_refreshes
-        .slots
-        .lock()
-        .await
-        .entry(id)
-        .or_default()
-        .clone();
-    let mut last = slot.lock().await;
+    let mut last = state.subscription_refreshes.lock_account(id).await;
     let now = crate::now_ms();
     if now.saturating_sub(*last) < crate::operations::subscription::MANUAL_INTERVAL_MS
         || !state.operations.subscription_due(id, now, manual)
     {
         return Ok(());
     }
-    let _permit = state
-        .subscription_refreshes
-        .permits
-        .acquire()
-        .await
-        .map_err(|_| Error::new("SERVICE_SHUTDOWN", "服务正在退出。"))?;
+    let _permit = state.subscription_refreshes.acquire().await?;
     let _setup = state.inspection_guard(id).await?;
     if !state
         .operations

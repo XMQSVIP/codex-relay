@@ -1,144 +1,49 @@
 //! app-server executes web.run itself and reports its result separately from
 //! model output. Keep this lifecycle separate from client function callbacks.
-use super::{Output, protocol};
+use super::protocol;
 use crate::error::{Error, Result};
 use serde_json::{Value, json};
 
-pub(super) struct NativeSearch {
-    index: usize,
-    completed: bool,
-    output_received: bool,
-}
-
-impl NativeSearch {
-    pub(super) fn pending(&self) -> bool {
-        !self.completed || !self.output_received
+pub(super) fn apply_result(native: &Value, item: &mut Value) -> Result<usize> {
+    if (!native["status"].is_null() && native["status"] != "completed")
+        || !native["action"].is_object()
+    {
+        return Err(Error::new(
+            "UPSTREAM_TOOL_FAILED",
+            "原生网页搜索未完成，未重发请求。",
+        ));
     }
-}
-
-impl Output {
-    pub(super) fn native_search_started(
-        &mut self,
-        raw: &Value,
-        out: &mut Vec<Value>,
-    ) -> Result<()> {
-        let arguments = raw["arguments"].as_str().ok_or_else(protocol)?;
-        if !serde_json::from_str::<Value>(arguments).is_ok_and(|value| value.is_object()) {
-            return Err(protocol());
-        }
-        let call = self.call_id(raw)?.to_owned();
-        let index = self.items.len();
-        // This changes item type, so do not reuse the native function's fc_ ID.
-        let item = json!({"type":"web_search_call","id":format!("ws_{}",uuid::Uuid::new_v4().simple()),"status":"in_progress"});
-        self.items.push(item.clone());
-        self.native_searches.insert(
-            call,
-            NativeSearch {
-                index,
-                completed: false,
-                output_received: false,
-            },
-        );
-        self.bytes += arguments.len();
-        self.first.get_or_insert(crate::now_ms());
-        out.push(
-            self.event(
-                json!({"type":"response.output_item.added","output_index":index,"item":item}),
-            ),
-        );
-        Ok(())
+    let mut action = native["action"].clone();
+    match action["type"].as_str().ok_or_else(protocol)? {
+        "openPage" => action["type"] = json!("open_page"),
+        "findInPage" => action["type"] = json!("find_in_page"),
+        _ => {}
     }
-
-    pub(super) fn native_search_completed(
-        &mut self,
-        native: &Value,
-        out: &mut Vec<Value>,
-    ) -> Result<()> {
-        let Some(call) = native["id"].as_str() else {
-            return Err(protocol());
-        };
-        let Some(search) = self.native_searches.get_mut(call) else {
-            // Hosted web_search_call also produces UI events; its raw item is
-            // already handled by the ordinary server-tool conversion.
-            return Ok(());
-        };
-        if search.completed {
-            return Err(protocol());
-        }
-        if (!native["status"].is_null() && native["status"] != "completed")
-            || !native["action"].is_object()
-        {
-            return Err(Error::new(
-                "UPSTREAM_TOOL_FAILED",
-                "原生网页搜索未完成，未重发请求。",
-            ));
-        }
-        let mut action = native["action"].clone();
-        match action["type"].as_str().ok_or_else(protocol)? {
-            "openPage" => action["type"] = json!("open_page"),
-            "findInPage" => action["type"] = json!("find_in_page"),
-            _ => {}
-        }
-        if !native["results"].is_null() {
-            let results = native["results"].as_array().ok_or_else(protocol)?;
-            let sources: Vec<_> = results
-                .iter()
-                .filter_map(|result| {
-                    let url = result["url"].as_str()?;
-                    let mut source = json!({"type":"url","url":url});
-                    if let Some(title) = result["title"].as_str() {
-                        source["title"] = json!(title);
-                    }
-                    Some(source)
-                })
-                .collect();
-            action["sources"] = json!(sources);
-        }
-        self.bytes += crate::media::json_size(&action)?;
-        self.items[search.index]["action"] = action;
-        search.completed = true;
-        self.finish_native_search(call, out)
+    if !native["results"].is_null() {
+        let results = native["results"].as_array().ok_or_else(protocol)?;
+        let sources: Vec<_> = results
+            .iter()
+            .filter_map(|result| {
+                let url = result["url"].as_str()?;
+                let mut source = json!({"type":"url","url":url});
+                if let Some(title) = result["title"].as_str() {
+                    source["title"] = json!(title);
+                }
+                Some(source)
+            })
+            .collect();
+        action["sources"] = json!(sources);
     }
-
-    pub(super) fn native_search_output(&mut self, raw: &Value, out: &mut Vec<Value>) -> Result<()> {
-        let call = raw["call_id"].as_str().ok_or_else(protocol)?;
-        let search = self.native_searches.get_mut(call).ok_or_else(protocol)?;
-        if search.output_received || !(raw["output"].is_string() || raw["output"].is_array()) {
-            return Err(protocol());
-        }
-        if crate::search::native_output_failed(raw) {
-            return Err(Error::new(
-                "UPSTREAM_TOOL_FAILED",
-                "原生网页搜索执行失败，未重发请求。",
-            ));
-        }
-        search.output_received = true;
-        // Account for internal output without exposing it as a client callback
-        // or retaining the full search text in the public response.
-        self.bytes += crate::media::json_size(&raw["output"])?;
-        self.finish_native_search(call, out)
-    }
-
-    fn finish_native_search(&mut self, call: &str, out: &mut Vec<Value>) -> Result<()> {
-        let search = &self.native_searches[call];
-        if search.completed && search.output_received {
-            let index = search.index;
-            self.items[index]["status"] = json!("completed");
-            let item = self.items[index].clone();
-            self.finished
-                .insert(item["id"].as_str().ok_or_else(protocol)?.to_owned());
-            out.push(self.event(
-                json!({"type":"response.output_item.done","output_index":index,"item":item}),
-            ));
-        }
-        Ok(())
-    }
+    let bytes = crate::media::json_size(&action)?;
+    item["action"] = action;
+    Ok(bytes)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::super::Output;
     use crate::responses::Request;
+    use serde_json::{Value, json};
 
     fn request() -> Request {
         Request::parse(json!({"model":"m","input":"search","tools":[{"type":"web_search"}]}))
@@ -171,7 +76,7 @@ mod tests {
             let id = events[0]["item"]["id"].as_str().unwrap().to_owned();
             assert!(id.starts_with("ws_"));
             assert!(!output.has_calls());
-            assert!(output.has_pending_native_searches());
+            assert!(output.has_pending_native_tools());
             let (first, second) = if reversed {
                 (result(), completed())
             } else {
@@ -183,7 +88,7 @@ mod tests {
             assert_eq!(events.len(), 1);
             assert_eq!(events[0]["type"], "response.output_item.done");
             assert_eq!(events[0]["item"]["id"], id);
-            assert!(!output.has_pending_native_searches());
+            assert!(!output.has_pending_native_tools());
             assert!(!output.has_calls());
             let done = output.completed().unwrap();
             assert_eq!(done["type"], "response.completed");
@@ -309,6 +214,6 @@ mod tests {
         assert_eq!(events.last().unwrap()["item"]["type"], "function_call");
         assert_eq!(events.last().unwrap()["item"]["namespace"], "web");
         assert!(output.has_calls());
-        assert!(!output.has_pending_native_searches());
+        assert!(!output.has_pending_native_tools());
     }
 }

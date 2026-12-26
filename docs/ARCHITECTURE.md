@@ -178,7 +178,7 @@ RPC 通知和工具回调按 threadId 隔离。`TurnGuard` 从执行、工具等
 
 ## Responses 事件与工具
 
-- [events.rs](../crates/relay/src/responses/events.rs) 持有同一响应的输出位置、事件序号和大小计数。修改文本、推理摘要或客户端工具事件时，分别查看 `events/message.rs`、`events/reasoning.rs`、`events/calls.rs`。原生托管搜索和生图分别由 `events/search.rs`、`events/images.rs` 跟踪，不能当成客户端回调。
+- [events.rs](../crates/relay/src/responses/events.rs) 持有同一响应的输出位置、事件序号和大小计数。修改文本、推理摘要或客户端工具事件时，分别查看 `events/message.rs`、`events/reasoning.rs`、`events/calls.rs`。[events/native.rs](../crates/relay/src/responses/events/native.rs) 按调用 ID 跟踪原生搜索和生图，核对工具类型，等执行完成通知和内部输出都到达后才发出完成事件。`events/search.rs` 和 `events/images.rs` 分别校验并转换结果，内部输出不能当成客户端回调。
 - [tool_catalog.rs](../crates/relay/src/responses/tool_catalog.rs) 负责原生名称映射和调用身份匹配。[registration.rs](../crates/relay/src/responses/tool_catalog/registration.rs) 负责校验声明、转换工具和合并后续声明。[history.rs](../crates/relay/src/responses/tool_catalog/history.rs) 负责转换原生输入和历史，保持调用与结果的关联及顺序。
 - 调整工具转换时一起核对注册、输出事件和历史回放。单元测试见 `events/tests.rs` 和 `tool_catalog/tests.rs`，HTTP 与 WebSocket 集成回归见[开发检查](DEVELOPMENT-CHECKS.md#按模块选择回归)。
 
@@ -217,7 +217,7 @@ API Key 直连的传输位于 `upstream/transport.rs`。转发使用按账户隔
 
 停止接口只发出取消信号，统一退出流程负责取消推理、释放等待队列、等待请求和任务结束，再停止桌面调试与账户进程。停止账户、取消登录和登出使用原有维护租约逻辑，不能因调度暂停或额度占满而失去清理能力。
 
-`admin/setup.rs` 协调账户操作。独立账户读取额度和订阅时按账户互斥，同一账户的编辑等待检查完成。编辑之间仍然串行，批量操作和本机共享配置检查保留全局互斥。不要持有编辑锁排队等待另一账户的检查。
+`admin/setup.rs` 协调账户操作。额度和订阅刷新各自使用独立的 `Refreshes` 实例，分别记录账户冷却时间，并各自最多并发两次。独立账户读取额度和订阅时按账户互斥，同一账户的编辑等待检查完成。编辑之间仍然串行，批量操作和本机共享配置检查保留全局互斥。不要持有编辑锁排队等待另一账户的检查。
 
 持有 `account_setup` 的维护入口使用 `account_lease_now`，不得在该锁内排队等待执行额度；普通账户检查与测试聊天仍使用等待准入。接入及能力检查的临时目录由所属 Backend 持有，沿用 `warm::stop_owned` 清理；停止失败或清理任务取消时保留槽位、进程和目录，等待后续清理重试，进程树退出后才释放目录。
 

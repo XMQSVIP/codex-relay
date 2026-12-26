@@ -1,10 +1,34 @@
 import { useState } from 'react';
 import { Check, CircleAlert, Copy, LoaderCircle, RefreshCw, Terminal } from 'lucide-react';
+import { useToast } from './Toast';
 import { copyText } from './clipboard';
 import { api } from './api';
 import type { DiagnosticOverview } from './api';
 import { ManagedCodexSettings } from './ManagedCodexSettings';
 import { InstallationVersions } from './InstallationVersions';
+
+function RuntimeValue({ label, value }: { label: string; value: string }) {
+  const notify = useToast();
+  return (
+    <div className="runtime-value">
+      <code>{value}</code>
+      <button
+        type="button"
+        className="text-button"
+        aria-label={'复制' + label}
+        title={'复制' + label}
+        onClick={() =>
+          void copyText(value).then(
+            () => notify(label + '已复制', 'success'),
+            () => notify('复制失败，请手动选择文本复制。', 'error'),
+          )
+        }
+      >
+        <Copy size={15} aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
 
 const pathFields = [
   ['appServerExecutable', 'Codex 路径'],
@@ -69,9 +93,9 @@ export function InstallationSettings({
       clients.map((client) => client.appServerVersion?.replace(/^codex-cli /, '') ?? '未知版本'),
     ),
   ].sort();
-  const agents = new Map<string, number[]>();
+  const agents = new Map<string | null, number[]>();
   for (const client of clients) {
-    const agent = client.userAgent?.trim() || '实例未上报 UA';
+    const agent = client.userAgent?.trim() || null;
     const pids = agents.get(agent);
     if (pids) pids.push(client.pid);
     else agents.set(agent, [client.pid]);
@@ -132,7 +156,7 @@ export function InstallationSettings({
     </button>
   );
   return (
-    <section className="runtime-settings" aria-labelledby="installation-title">
+    <section className="panel runtime-settings" aria-labelledby="installation-title">
       <header className="environment-section-heading">
         <span className="environment-section-icon">
           <Terminal size={20} aria-hidden="true" />
@@ -301,7 +325,7 @@ export function InstallationSettings({
           </details>
         ) : null}
       </form>
-      <div className={`runtime-current ${ready ? 'ready' : 'unconfigured'}`}>
+      <div className="runtime-current">
         <div className="runtime-current-heading">
           <span className={`badge ${ready ? 'success' : 'warning'}`}>
             {ready ? (
@@ -316,6 +340,9 @@ export function InstallationSettings({
               ? `${ready ? '当前生效' : '上次保存'} · ${modeNames[savedMode]}`
               : '尚未准备原生环境'}
           </span>
+          <a className="text-button" href="?view=accounts">
+            管理账户与接入
+          </a>
         </div>
         {data.installationError && (
           <p className="field-error" role="alert">
@@ -323,45 +350,61 @@ export function InstallationSettings({
           </p>
         )}
         {installation ? (
-          <dl className="runtime-paths">
-            <InstallationVersions installation={installation} />
-            <div>
-              <dt>运行中的后端</dt>
-              <dd>
-                {running.length ? <code>{running.join(' / ')}</code> : '暂无运行实例'}
-                {pending > 0 && (
-                  <p className="runtime-pending" role="status">
-                    {pending} 个旧实例等待退出。现有请求和工具回调结束后会自动回收。
-                  </p>
-                )}
-              </dd>
-            </div>
-            <div>
-              <dt>原生上游 UA</dt>
-              <dd>
-                {!agents.size && '原生实例启动后显示'}
-                {Array.from(agents, ([agent, pids]) => (
-                  <div key={agent}>
-                    <code>{agent}</code>
-                    {clients.length > 1 && <small> · PID {pids.join('、')}</small>}
+          <>
+            <dl className="runtime-versions">
+              <InstallationVersions installation={installation} />
+              <div>
+                <dt>运行中的后端</dt>
+                <dd>
+                  {running.length ? <code>{running.join(' / ')}</code> : '暂无运行实例'}
+                  {pending > 0 && (
+                    <p className="runtime-pending" role="status">
+                      {pending} 个旧实例等待退出。现有请求和工具回调结束后会自动回收。
+                    </p>
+                  )}
+                </dd>
+              </div>
+            </dl>
+            <dl className="runtime-paths">
+              <div>
+                <dt>原生上游 UA</dt>
+                <dd>
+                  {!agents.size && '原生实例启动后显示'}
+                  {Array.from(agents, ([agent, pids]) => (
+                    <div key={agent}>
+                      {agent ? (
+                        <RuntimeValue
+                          label={
+                            agents.size > 1
+                              ? '原生上游 UA（PID ' + pids.join('、') + '）'
+                              : '原生上游 UA'
+                          }
+                          value={agent}
+                        />
+                      ) : (
+                        '实例未上报 UA'
+                      )}
+                      {clients.length > 1 && <small> · PID {pids.join('、')}</small>}
+                    </div>
+                  ))}
+                </dd>
+              </div>
+              {pathFields
+                .filter(
+                  ([key]) =>
+                    installation[key] &&
+                    (savedMode === 'automatic' || key === 'appServerExecutable'),
+                )
+                .map(([key, label]) => (
+                  <div key={key}>
+                    <dt>{label}</dt>
+                    <dd>
+                      <RuntimeValue label={label} value={installation[key]!} />
+                    </dd>
                   </div>
                 ))}
-              </dd>
-            </div>
-            {pathFields
-              .filter(
-                ([key]) =>
-                  installation[key] && (savedMode === 'automatic' || key === 'appServerExecutable'),
-              )
-              .map(([key, label]) => (
-                <div key={key}>
-                  <dt>{label}</dt>
-                  <dd>
-                    <code>{installation[key]}</code>
-                  </dd>
-                </div>
-              ))}
-          </dl>
+            </dl>
+          </>
         ) : (
           <p className="helper">完成安装配置后即可为账户启动原生进程。</p>
         )}

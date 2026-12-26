@@ -4,7 +4,8 @@ import type { FormEvent } from 'react';
 import { Globe2, KeyRound, ListFilter } from 'lucide-react';
 import { api } from './api';
 import type { AccessConfig } from './api';
-import { ThemePicker, useTheme } from './theme';
+import { ConnectHeading } from './Connect';
+import type { useTheme } from './theme';
 
 const desktopUserAgentPattern = '^Codex Desktop/';
 
@@ -338,17 +339,7 @@ export function PasswordLogin({
   return (
     <main className="connect-screen">
       <div className="connect-panel">
-        <div className="connect-heading">
-          <img
-            className="brand-symbol"
-            src="/relay-icon-128.png"
-            width={34}
-            height={34}
-            alt=""
-            aria-hidden="true"
-          />
-          <ThemePicker {...theme} />
-        </div>
+        <ConnectHeading {...theme} />
         <h1>登录管理后台</h1>
         <p>输入后台密码，继续管理账户与客户端接入。</p>
         <form onSubmit={(event) => void submit(event)}>

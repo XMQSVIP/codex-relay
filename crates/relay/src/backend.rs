@@ -138,18 +138,7 @@ impl Backend {
         cwd: &Path,
         home: Option<&Path>,
     ) -> Result<Self> {
-        Self::start_inner(
-            installation,
-            cwd,
-            home,
-            None,
-            home.is_some(),
-            true,
-            false,
-            false,
-            &Default::default(),
-        )
-        .await
+        Self::start_direct_features(installation, cwd, home, false).await
     }
     pub(crate) async fn probe_direct(
         installation: &Installation,
@@ -181,15 +170,11 @@ impl Backend {
         home: Option<&Path>,
         image_generation: bool,
     ) -> Result<Self> {
-        Self::start_inner(
+        Self::start_direct_with_proxy(
             installation,
             cwd,
             home,
-            None,
-            home.is_some(),
-            true,
             image_generation,
-            false,
             &Default::default(),
         )
         .await
@@ -304,18 +289,7 @@ impl Backend {
         self.cached_catalog
     }
     pub async fn start_auth_reader(installation: &Installation, cwd: &Path) -> Result<Self> {
-        Self::start_inner(
-            installation,
-            cwd,
-            None,
-            None,
-            false,
-            false,
-            false,
-            true,
-            &Default::default(),
-        )
-        .await
+        Self::start_auth_reader_with_proxy(installation, cwd, &Default::default()).await
     }
     pub async fn start_auth_reader_with_proxy(
         installation: &Installation,

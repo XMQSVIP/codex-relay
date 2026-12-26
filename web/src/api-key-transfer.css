@@ -21,14 +21,6 @@
 .key-transfer-form .key-dialog-actions {
   margin-top: 10px;
 }
-.retention-settings {
-  padding: 24px;
-  margin-bottom: 20px;
-}
-.retention-settings .connection-limit-form {
-  max-width: 640px;
-  margin-top: 18px;
-}
 @media (max-width: 600px) {
   .key-toolbar-actions {
     width: 100%;
@@ -40,8 +32,5 @@
   }
   .key-transfer-form {
     padding: 0 16px 16px;
-  }
-  .retention-settings {
-    padding: 18px;
   }
 }
