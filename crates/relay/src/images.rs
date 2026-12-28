@@ -60,8 +60,10 @@ pub(crate) struct ImageResponse {
 }
 impl ImageResponse {
     pub(crate) fn error(&self) -> Option<Error> {
-        (!self.status.is_success())
-            .then(|| crate::upstream::response_error(self.status, &self.value))
+        (!self.status.is_success()).then(|| {
+            crate::upstream::QuotaScope::from_headers(&self.headers)
+                .response_error(self.status, &self.value)
+        })
     }
     fn response(self) -> Response {
         let mut response = (self.status, self.body).into_response();

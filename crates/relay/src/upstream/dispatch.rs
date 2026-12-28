@@ -917,6 +917,8 @@ pub(crate) async fn forward(
         response_headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
     }
     let (tx, rx) = mpsc::channel::<Result<Bytes>>(16);
+    // A WS terminal converted into an HTTP reply has no response headers of its own.
+    let (failure, mut observed_failure) = tokio::sync::oneshot::channel::<Error>();
     let stream_cancel = cancel.clone();
     let delivery = Delivery {
         state: state.clone(),
@@ -925,6 +927,7 @@ pub(crate) async fn forward(
         path: raw.path,
         method: raw.method,
         aggregate,
+        failure: aggregate.then_some(failure),
         history_input,
         binding,
         transfer,
@@ -943,8 +946,14 @@ pub(crate) async fn forward(
             Ok(bytes) => {
                 let value = parse_document(&bytes).unwrap_or(Value::Null);
                 let status = if value["type"] == "error" {
+                    if let Ok(error) = observed_failure.try_recv()
+                        && let Some(seconds) = error.retry_seconds()
+                    {
+                        response_headers.insert(header::RETRY_AFTER, seconds.into());
+                    }
                     value["status"]
                         .as_u64()
+                        .or_else(|| value["status_code"].as_u64())
                         .and_then(|n| u16::try_from(n).ok())
                         .and_then(|n| axum::http::StatusCode::from_u16(n).ok())
                         .filter(|s| s.is_client_error() || s.is_server_error())
@@ -969,6 +978,7 @@ struct Delivery {
     path: String,
     method: Method,
     aggregate: bool,
+    failure: Option<tokio::sync::oneshot::Sender<Error>>,
     history_input: crate::responses::HistoryInput,
     binding: Binding,
     transfer: transport::Transfer,
@@ -1015,6 +1025,7 @@ impl Delivery {
         mut revoked: futures_util::future::BoxFuture<'static, Error>,
     ) {
         let status = self.transfer.status;
+        let scope = super::QuotaScope::from_headers(&self.transfer.headers);
         let sse = self
             .transfer
             .headers
@@ -1044,6 +1055,7 @@ impl Delivery {
                     biased;
                     _=self.cancel.cancelled()=>return Err(Error::new("REQUEST_CANCELLED","请求已取消。")),
                     _=&mut deadline=>Some(Err(Error::new("UPSTREAM_TIMEOUT","上游请求超过 30 分钟。"))),
+                    _=tokio::time::sleep_until(self.transfer.progress.deadline)=>Some(Err(self.transfer.progress.timeout())),
                     _=tx.closed()=>return Err(Error::new("STREAM_CONSUMER_CLOSED","客户端已断开。")),
                     error=&mut revoked=>return Err(error),
                     chunk=self.transfer.chunks.next()=>chunk,
@@ -1066,8 +1078,9 @@ impl Delivery {
                             }
                             continue;
                         }
+                        self.transfer.progress.event(&value);
                         if first.is_none() && kind.ends_with(".delta") {first=Some(crate::now_ms());}
-                        if matches!(kind,"response.failed"|"error") {event_error=Some(transport::response_error(status,&value));}
+                        if matches!(kind,"response.failed"|"error") {event_error=Some(scope.response_error(status,&value));}
                         if kind=="response.incomplete" {event_error=Some(Error::new("UPSTREAM_INCOMPLETE","上游响应未完成。"));}
                         if kind=="response.cancelled" {event_error=Some(Error::new("REQUEST_CANCELLED","上游响应已取消。"));}
                         let accepted = kind == "response.completed"
@@ -1087,6 +1100,7 @@ impl Delivery {
                     }
                 } else {
                     if !responses && document.len()+chunk.len()>64*1024*1024 {return Err(Error::new("PAYLOAD_TOO_LARGE","上游响应超过 64 MiB。"));}
+                    if !chunk.is_empty() {self.transfer.progress.data();}
                     document.extend_from_slice(&chunk);
                 }
                 if !aggregate {send(&tx,Ok(chunk)).await?;}
@@ -1119,21 +1133,26 @@ impl Delivery {
                     terminal = accepted;
                     self.remember(&last,accepted,&mut notice).await?;
                 }
-                if last["status"]=="failed" || last["error"].is_object() {event_error=Some(transport::response_error(status,&last));}
+                if last["status"]=="failed" || last["error"].is_object() {event_error=Some(scope.response_error(status,&last));}
                 if last["status"]=="incomplete" {event_error=Some(Error::new("UPSTREAM_INCOMPLETE","上游响应未完成。"));}
             }
             if status.is_success() && self.method==Method::DELETE {
                 bindings::delete(&self.state.operations,&self.access,self.path.trim_start_matches("responses/"))?;
             }
-            if aggregate {send(&tx,Ok(serde_json::to_vec(&last)?.into())).await?;}
+            if aggregate {
+                if let (Some(failure),Some(error))=(self.failure.take(),&event_error) {
+                    let _=failure.send(error.clone());
+                }
+                send(&tx,Ok(serde_json::to_vec(&last)?.into())).await?;
+            }
             complete=!status.is_success() || !sse || terminal;
-            if !status.is_success(){return Err(transport::response_error(status,&last));}
+            if !status.is_success(){return Err(scope.response_error(status,&last));}
             if sse && !terminal{return Err(Error::new("UPSTREAM_INVALID_RESPONSE","上游流未返回终态。"));}
             if access_only {
                 // A standalone error envelope reports a failed lookup. A stored
                 // response.failed event instead describes the original generation.
                 if last["type"] == "error" || (last["status"].is_null() && last["error"].is_object()) {
-                    return Err(transport::response_error(status, &last));
+                    return Err(scope.response_error(status, &last));
                 }
                 if self.method == Method::GET && self.binding.pending_request.is_some() {
                     bindings::reconcile_background(&self.state.operations, &self.access,
@@ -1151,7 +1170,10 @@ impl Delivery {
             }
         }
         if access_only {
-            self.lease.retry_after = transport::retry_after(&self.transfer.headers);
+            self.lease.retry_after = self
+                .transfer
+                .retry_after
+                .or_else(|| result.as_ref().err()?.retry_after);
             let _ = self.lease.finish_response_access(result);
             let _ = self
                 .state
@@ -1193,7 +1215,10 @@ impl Delivery {
             model: Ok(summary),
             cleanup_error: None,
         };
-        self.lease.retry_after = transport::retry_after(&self.transfer.headers);
+        self.lease.retry_after = self
+            .transfer
+            .retry_after
+            .or_else(|| model_error?.retry_after);
         let _ = self
             .lease
             .finish_observed(&outcome, response_error, notice.as_ref(), None);

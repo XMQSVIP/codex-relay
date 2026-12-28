@@ -325,6 +325,7 @@ fn inference_usage_is_persisted_once_and_missing_usage_remains_unknown() {
         outcome: "completed".into(),
         native_status: Some("completed".into()),
         error_code: None,
+        retry_after: None,
         error_message: None,
         delta_count: 1,
         text_bytes: 3,

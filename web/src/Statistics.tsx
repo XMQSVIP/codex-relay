@@ -354,7 +354,7 @@ export function StatisticsPage({
                 <Metric
                   label="队列满拒绝"
                   value={s ? number.format(s.queueFull) : '—'}
-                  sub="包含在拒绝请求总数中"
+                  sub="中转队列满计入拒绝，原生队列满计入失败"
                 />
                 <Metric
                   label="平均排队"

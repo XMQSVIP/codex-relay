@@ -454,6 +454,7 @@ def check(work, base, key, other_key, admin, wire, account):
                 check_desktop_prefix(native, settings, wire)
 
             def failed_compact(thread_id, marker):
+                previous = {row["id"] for row in admin("/api/statistics")["records"]}
                 native.call("thread/inject_items", {"threadId": thread_id, "items": [{"type": "message",
                     "role": "user", "content": [{"type": "input_text", "text": marker}]}]})
                 before = len(wire)
@@ -465,16 +466,26 @@ def check(work, base, key, other_key, admin, wire, account):
                     if event.get("method") == "turn/completed" and event["params"]["threadId"] == thread_id:
                         turn = event["params"]["turn"]
                         assert turn["status"] == "failed", turn
-                        assert len(wire) == before + 1, "Rejected compaction was replayed"
+                        # Official responses_retry switches from WS to HTTP on a
+                        # server-directed 429 even with stream_max_retries=0.
+                        # Count relay submissions per distinct client request.
+                        rows = [row for row in admin("/api/statistics")["records"] if row["id"] not in previous]
+                        rows.sort(key=lambda row: row["startedAt"])
+                        expected = ["ws", "sse"] if marker == "TEST_HTTP_FAILURE" else ["sse"]
+                        assert [row["clientTransport"] for row in rows] == expected
+                        assert all(row["action"] == "responses.compact" and row["status"] == "failed" for row in rows)
+                        assert len(wire) - before == len({row["id"] for row in rows}), "Relay replayed compaction"
+                        if marker == "TEST_HTTP_FAILURE":
+                            assert all(row["errorCode"] == "UPSTREAM_RATE_LIMITED" for row in rows)
+                            assert rows[1]["startedAt"] - rows[0]["startedAt"] >= 950
                         error = turn["error"]
                         assert "stream closed before response.completed" not in error["message"], error
                         assert CANARY not in str(error) and CIPHER not in str(error)
                         return error
 
-            # Preserve the WebSocket HTTP status. On SSE, check the client sees
-            # the diagnostic after an item and a typed rejection before any item.
+            # The fallback SSE request returns the provider's typed 429.
             error = failed_compact(thread, "TEST_HTTP_FAILURE")
-            assert error["codexErrorInfo"]["responseTooManyFailedAttempts"]["httpStatusCode"] == 429, error
+            assert error["codexErrorInfo"] == "rateLimitExceeded", error
             settings["config"]["model_providers.synthetic.supports_websockets"] = False
             thread = native.call("thread/start", settings)["result"]["thread"]["id"]
             error = failed_compact(thread, "TEST_TRUNCATED")
@@ -539,7 +550,7 @@ def check(work, base, key, other_key, admin, wire, account):
                             "history", "ambiguous", "pending_results", "pending_unavailable", "unsupported_identity_or_effort"},
                         ("rpcComparison", "firstDifference", "reason"): {"order", "metadata", "payload"},
                         ("rpcComparison", "firstDifference", "kind"): {"message", "function_call", "function_call_output",
-                            "reasoning", "agent_message", "additional_tools", "other"},
+                            "reasoning", "agent_message", "additional_tools", "compaction", "other"},
                     }
                     assert value in allowed.get(path, set()), path
             else:

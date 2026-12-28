@@ -4,7 +4,6 @@
 use super::*;
 use crate::responses::{RequestLimit, SteerCommand};
 use codex_ws::tungstenite::Message;
-use dial::WebSocketConnection;
 use futures_util::SinkExt;
 use serde_json::json;
 use std::{
@@ -12,6 +11,7 @@ use std::{
     collections::{HashSet, VecDeque},
 };
 use tokio::sync::oneshot;
+use websocket::Connection;
 
 const MAX_STEERS: usize = 16;
 const MAX_BYTES: usize = crate::media::BODY_LIMIT;
@@ -35,7 +35,7 @@ fn failed() -> Error {
 }
 
 pub(super) enum Link<'a> {
-    Socket(&'a mut WebSocketConnection),
+    Socket(&'a mut Connection),
     Http(&'a ReqwestTransport),
 }
 
@@ -304,13 +304,13 @@ fn committed(output: &[Value], interrupted: bool) -> Option<usize> {
 // This lease is consumed by one compaction and never returned to the pool.
 // Reuse the ordinary WS writer, pings, event framing and response size limit.
 pub(in crate::profiles) struct CompactionSocket {
-    socket: WebSocketConnection,
+    socket: Connection,
     cursor: pool::Cursor,
     ledger: Ledger,
     response_id: Option<String>,
 }
 impl CompactionSocket {
-    pub(super) fn new(socket: WebSocketConnection, cursor: pool::Cursor) -> Self {
+    pub(super) fn new(socket: Connection, cursor: pool::Cursor) -> Self {
         Self {
             socket,
             cursor,
@@ -344,6 +344,7 @@ impl CompactionSocket {
             "ws",
             "B 方案复用已核实的上游连接执行增量压缩",
         )?;
+        self.socket.check_submission()?;
         write(&mut self.socket, body).await
     }
     pub(in crate::profiles) async fn next(&mut self) -> Result<Value> {
@@ -362,10 +363,10 @@ impl CompactionSocket {
     }
 }
 
-async fn write(socket: &mut WebSocketConnection, frame: String) -> Result<()> {
+async fn write(socket: &mut Connection, frame: String) -> Result<()> {
     tokio::time::timeout(
         Duration::from_secs(10),
-        socket.send(Message::Text(frame.into())),
+        socket.raw.send(Message::Text(frame.into())),
     )
     .await
     .map_err(|_| timeout())?
@@ -391,6 +392,7 @@ impl Reader {
                         return Err(invalid());
                     };
                     match socket
+                        .raw
                         .next()
                         .await
                         .ok_or_else(invalid)?
@@ -401,7 +403,7 @@ impl Reader {
                             return serde_json::from_str(&text).map_err(|_| invalid());
                         }
                         Message::Ping(_) => {
-                            socket.flush().await.map_err(|_| failed())?;
+                            socket.raw.flush().await.map_err(|_| failed())?;
                         }
                         Message::Pong(_) => (),
                         _ => return Err(invalid()),
@@ -496,6 +498,7 @@ impl Turn<'_> {
             Link::Socket(socket) => {
                 let frame = self.options.frame(self.api, input, previous, turn)?;
                 Queue::check(self, &queue.features, queue.count > 0)?;
+                socket.check_submission()?;
                 events.submitted();
                 write(socket, frame).await?;
                 Ok(Reader::Ws)
@@ -504,7 +507,11 @@ impl Turn<'_> {
                 let req = self.options.post(self.api, input, turn)?;
                 Queue::check(self, &queue.features, queue.count > 0)?;
                 events.submitted();
-                let response = transport.stream(req).await.map_err(upstream_error)?;
+                let response = events
+                    .progress
+                    .wait(transport.stream(req))
+                    .await?
+                    .map_err(upstream_error)?;
                 if !response
                     .headers
                     .get("content-type")
@@ -513,6 +520,7 @@ impl Turn<'_> {
                 {
                     return Err(invalid());
                 }
+                events.quota_scope = crate::upstream::QuotaScope::from_headers(&response.headers);
                 Ok(Reader::Sse(
                     response,
                     crate::upstream::dispatch::Events::responses(),
@@ -559,6 +567,7 @@ impl Turn<'_> {
                     biased;
                     _ = async { tokio::time::sleep_until(drain.deadline.unwrap()).await },
                         if drain.deadline.is_some() => return Err(timeout()),
+                    _ = tokio::time::sleep_until(events.progress.deadline) => return Err(events.progress.timeout()),
                     reply = async { interrupts.as_mut().unwrap().recv().await },
                         if interrupts.is_some() && created && drain.stop.is_none() && terminal.is_none() => {
                         let Some(reply) = reply else { interrupts = None; continue; };
@@ -616,8 +625,15 @@ impl Turn<'_> {
                 ) {
                     tool = true;
                 }
-                if !events.observe(&mut event, &mut sample)? {
-                    continue;
+                match events.observe(&mut event, &mut sample) {
+                    Err(error) => {
+                        if let Some(step) = sample.take() {
+                            ledger.account(observed, step)?;
+                        }
+                        return Err(error);
+                    }
+                    Ok(false) => continue,
+                    Ok(true) => {}
                 }
                 if event["type"] == "response.created" {
                     if created {

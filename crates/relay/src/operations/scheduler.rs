@@ -8,6 +8,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod predictions;
+
 const CAPACITY: usize = 4096;
 const SAMPLE_TTL: Duration = Duration::from_secs(600);
 const AFFINITY_TTL: Duration = Duration::from_secs(120);

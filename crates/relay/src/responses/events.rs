@@ -541,6 +541,7 @@ impl Output {
                 }
                 .into()
             }),
+            retry_after: None,
             error_message: None,
             delta_count: self.deltas,
             text_bytes: self.bytes,

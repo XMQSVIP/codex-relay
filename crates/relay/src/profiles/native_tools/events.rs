@@ -18,7 +18,8 @@ struct Call {
 }
 
 #[derive(Default)]
-struct Output {
+pub(super) struct Output {
+    expected: Option<super::search_commands::Expected>,
     images: Vec<Value>,
     results: Vec<Value>,
     text: Vec<String>,
@@ -49,6 +50,11 @@ impl Output {
                     };
                     if !valid {
                         return Err(invalid("模型选择了未开放的官方工具。"));
+                    }
+                    if let Some(expected) = &mut self.expected {
+                        // Drain to the real terminal even after a mismatch so confirmed
+                        // usage and a structured upstream failure take precedence.
+                        expected.observe(&item["arguments"]);
                     }
                     let id = item["call_id"]
                         .as_str()
@@ -177,7 +183,7 @@ impl Output {
         }
         Ok(())
     }
-    fn finish(self, image: bool) -> Result<Value> {
+    pub(super) fn finish(self, image: bool) -> Result<Value> {
         if let Some(error) = self.failure {
             return Err(error);
         }
@@ -198,6 +204,12 @@ impl Output {
             {
                 return Err(invalid("模型未完成所请求的搜索工具。"));
             }
+            if self.expected.is_some_and(|expected| !expected.complete()) {
+                return Err(Error::new(
+                    "UPSTREAM_INVALID_RESPONSE",
+                    "原生工具执行的搜索命令与请求不一致，已丢弃结果，未重发请求。",
+                ));
+            }
             let usage = self.usage.as_ref().map(Usage::responses);
             Ok(
                 json!({"output":self.text.join("\n"),"results":self.results,"usage":usage,"native_usage":self.usage,"transport":"official-app-server-tool-turn"}),
@@ -210,12 +222,16 @@ pub(super) async fn collect(
     rpc: &Rpc,
     thread: &str,
     turn: &str,
-    image: bool,
+    commands: Option<&Value>,
     events: &mut notifications::Receiver,
     cancel: CancellationToken,
     usage: &mut Option<Usage>,
-) -> Result<Value> {
-    let mut output = Output::default();
+) -> Result<Output> {
+    let image = commands.is_none();
+    let mut output = Output {
+        expected: commands.and_then(super::search_commands::Expected::new),
+        ..Default::default()
+    };
     loop {
         let event = tokio::select! {
             biased;
@@ -238,13 +254,15 @@ pub(super) async fn collect(
         if image && (output.failure.is_some() || !output.images.is_empty()) {
             // The caller stops and joins this exclusive native process before
             // settling the image lease. No model follow-up is needed for delivery.
-            return output.finish(true);
+            return Ok(output);
         }
         if event["method"] == "turn/completed" && p["turn"]["id"] == turn {
             if p["turn"]["status"] != "completed" {
                 return Err(crate::execution::native_failure(&p["turn"]["error"]));
             }
-            return output.finish(image);
+            // Only a confirmed terminal allows the caller to retire just this
+            // search thread if validation of the completed output fails.
+            return Ok(output);
         }
     }
 }
@@ -285,12 +303,14 @@ mod tests {
             &rpc,
             "thread",
             "turn",
-            false,
+            Some(&Value::Null),
             &mut rx,
             CancellationToken::new(),
             &mut usage,
         )
         .await
+        .unwrap()
+        .finish(false)
         .unwrap_err();
         assert_eq!(error.code, "NATIVE_TOOL_PROTOCOL");
         assert_eq!(usage.unwrap().total_tokens, 12);

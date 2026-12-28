@@ -1,7 +1,8 @@
 //! Compact, per-thread facts for the outgoing HTTP copy only. These are never
 //! used to choose a session or to accept an edited client transcript.
-use super::{CompactionHint, observed::Observation};
+use super::CompactionHint;
 use crate::rpc::item_ids::{InjectionStamps, ItemId, ItemKey, MAX_IDS};
+use crate::rpc::observation::{Observation, Projection};
 use codex_protocol::DEFAULT_FUNCTION_NAMESPACE;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -157,6 +158,9 @@ pub(in crate::responses) struct WirePrefix {
     // thread/start default. Injected configuration items lack harness provenance.
     pub(in crate::responses) injected_effort: Option<Box<str>>,
     pub(in crate::responses) injection_stamps: Option<Arc<InjectionStamps>>,
+    // Keep independent bounds so long initial histories never displace live echoes.
+    pub(in crate::responses) injected_observed: Arc<Vec<Observation>>,
+    pub(super) last_input: usize,
     pub(super) observed: Arc<Vec<Observation>>,
     ids: Arc<Vec<(ItemId, Detail)>>,
     outputs: Arc<Vec<([u8; 32], OutputShape)>>,
@@ -166,7 +170,7 @@ pub(in crate::responses) struct WirePrefix {
 
 #[derive(Default)]
 pub(in crate::responses) struct WireStep {
-    use_responses_lite: bool,
+    projection: Projection,
     observed: Vec<Observation>,
     ids: Vec<(ItemId, Detail)>,
     outputs: Vec<([u8; 32], OutputShape)>,
@@ -178,9 +182,9 @@ pub(in crate::responses) struct WireStep {
 }
 
 impl WireStep {
-    pub(in crate::responses) fn new(use_responses_lite: bool) -> Self {
+    pub(in crate::responses) fn new(projection: Projection) -> Self {
         Self {
-            use_responses_lite,
+            projection,
             ..Self::default()
         }
     }
@@ -229,7 +233,7 @@ impl WireStep {
             let item = &params["item"];
             if self.observed.len() < MAX_IDS
                 && crate::service_log::enabled(crate::service_log::Level::Info)
-                && let Some(entry) = Observation::from_rpc(item, self.use_responses_lite)
+                && let Some(entry) = Observation::from_rpc(item, self.projection)
             {
                 self.observed.push(entry);
             }
@@ -293,6 +297,19 @@ fn command_reset(item: &Value, turn: &str) -> Option<CommandReset> {
 }
 
 impl WirePrefix {
+    pub(in crate::responses) fn observe_injection(&mut self, seen: Vec<Observation>) {
+        if self.last_input == 0 {
+            self.injected_observed = Arc::new(seen);
+        } else {
+            // Later injections (e.g. a user turn carrying an ID) precede the
+            // current live step. Preserve their position among prior events.
+            let room = MAX_IDS.saturating_sub(self.observed.len());
+            if room > 0 && !seen.is_empty() {
+                Arc::make_mut(&mut self.observed).extend(seen.into_iter().take(room));
+            }
+        }
+    }
+
     pub(in crate::responses) fn extend(
         &mut self,
         injected: Vec<ItemId>,
@@ -300,6 +317,7 @@ impl WirePrefix {
         offset: usize,
         keep_stamps: bool,
     ) {
+        self.last_input = offset;
         let room = MAX_IDS.saturating_sub(self.observed.len());
         if room > 0 && !step.observed.is_empty() {
             Arc::make_mut(&mut self.observed).extend(step.observed.into_iter().take(room));
@@ -499,6 +517,74 @@ mod tests {
             use_responses_lite: true,
             inherited_effort: None,
         }
+    }
+
+    #[test]
+    fn oversized_http_item_and_ambiguous_rpc_echo_are_gaps() {
+        let mut input = vec![
+            json!({"id":"msg_1"}),
+            json!({"id":"msg_2"}),
+            json!({"type":"compaction_trigger"}),
+        ];
+        let mut wire = WirePrefix::default();
+        wire.observe_injection(input.iter().filter_map(Observation::read).collect());
+        wire.extend(vec![], WireStep::default(), 1, false);
+        wire.observe_injection(vec![Observation::read(&input[0]).unwrap()]);
+        wire.extend(vec![], WireStep::default(), 2, false);
+        input[1]["media"] = json!("a".repeat(crate::rpc::MAX_BYTES));
+        let bytes = serde_json::to_vec(&json!({"input":input})).unwrap();
+        let report = hint(wire, 2).compare_http(&bytes, &input, false).unwrap();
+        assert_eq!(report["prefix"]["checked"], 0);
+        assert_eq!(report["prefix"]["unchecked"], 2);
+        assert_eq!(report["prefix"]["firstUnchecked"], 0);
+        assert_eq!(report["prefix"]["matchingFromStart"], 0);
+    }
+
+    #[test]
+    fn encoded_compact_compares_injected_history_separately_from_the_new_output() {
+        let mut input:Vec<_>=(0..554).map(|i|json!({"id":format!("item_{i}"),"type":"message","role":"user","content":[{"type":"input_text","text":"private"}]})).collect();
+        let wire = WirePrefix {
+            injected_observed: Arc::new(
+                input[..552].iter().filter_map(Observation::read).collect(),
+            ),
+            observed: Arc::new(input[552..].iter().filter_map(Observation::read).collect()),
+            last_input: 553,
+            ..Default::default()
+        };
+        let h = hint(wire, 554);
+        input.push(json!({"type":"function_call_output","call_id":"pending","output":"private"}));
+        input.push(json!({"type":"compaction_trigger"}));
+        let history = input.clone();
+        let encode = |items: &[Value]| serde_json::to_vec(&json!({"input":items})).unwrap();
+        let compare = |items: &[Value]| h.compare_http(&encode(items), &history, true).unwrap();
+        input.insert(
+            555,
+            json!({"type":"message","role":"developer","content":[]}),
+        );
+        let result = compare(&input);
+        assert_eq!(result["injectedChecked"], 552);
+        assert_eq!(result["prefix"]["items"], 553);
+        assert_eq!(result["prefix"]["matchingFromStart"], 553);
+        assert_eq!(result["prefix"]["unchecked"], 0);
+        assert_eq!(result["unchecked"], 2);
+        input[553]["content"][0]["text"] = json!("output");
+        assert_eq!(compare(&input)["prefix"]["different"], 0);
+        input[33]["content"][0]["text"] = json!("private change");
+        input[43][METADATA] = json!({"opaque":"private"});
+        input[58]["id"] = json!("item_59");
+        let report = compare(&input);
+        assert_eq!(report["firstDifference"]["index"], 33);
+        assert_eq!(report["prefix"]["matchingFromStart"], 33);
+        assert_eq!(report["prefix"]["different"], 2);
+        assert_eq!(report["prefix"]["firstUnchecked"], 58);
+        assert_eq!(report["prefix"]["unchecked"], 2);
+        assert_eq!(report["prefix"]["uncheckedBlocks"], json!([1]));
+        assert!(!report.to_string().contains("private"));
+        assert!(h.compare_http(b"{}", &history, false).is_none());
+        assert!(
+            h.compare_http(&encode(&input[..555]), &history, false)
+                .is_none()
+        );
     }
 
     #[test]

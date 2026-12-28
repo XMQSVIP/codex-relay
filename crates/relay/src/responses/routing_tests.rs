@@ -211,8 +211,9 @@ fn failed_responses_and_early_errors_include_the_safe_reason_and_relay_request_i
     let early = failure_event(None, &error, id, 0);
     assert_eq!(early["type"], "error");
     assert_eq!(early["request_id"], id.to_string());
+    assert_eq!(early["code"], "UPSTREAM_QUOTA_EXHAUSTED");
+    assert_eq!(response["error"]["code"], "insufficient_quota");
     for body in [&response["error"], &early] {
-        assert_eq!(body["code"], "UPSTREAM_QUOTA_EXHAUSTED");
         let message = body["message"].as_str().unwrap();
         assert!(message.contains("账户额度已用尽"));
         assert!(message.contains(&id.to_string()));
@@ -399,7 +400,8 @@ async fn recovery_does_not_reverse_an_admitted_switch_or_displace_its_own_probe(
         .acquire_inference_on(&access, turn(), Some(original.account))
         .await
         .unwrap();
-    lease.retry_after = Some(10);
+    lease.retry_after =
+        codex_http_client::RetryAfter::from_delay(std::time::Duration::from_secs(10));
     lease
         .complete::<()>(Err(Error::new("UPSTREAM_RATE_LIMITED", "fixture")))
         .unwrap_err();

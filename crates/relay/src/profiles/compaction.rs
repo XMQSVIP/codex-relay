@@ -41,6 +41,25 @@ impl Profiles {
         cancel: CancellationToken,
         context: Option<&crate::execution::RequestContext>,
     ) -> ExecutionOutcome {
+        // Explicit compaction bypasses turn/start, so it has no live model/list
+        // check. Require a current catalog for the same authorized route.
+        let numeric_effort = request.reasoning["effort"]
+            .as_str()
+            .and_then(|id| id.parse::<u64>().ok());
+        if let Some(n) = numeric_effort
+            && !ops.transport_model_options(
+                job.account,
+                &job.provider,
+                &job.model,
+                false,
+                Some(&n.to_string()),
+            )
+        {
+            return ExecutionOutcome::failed(Error::new(
+                "REASONING_EFFORT_UNAVAILABLE",
+                "当前模型目录未确认该数字推理强度，请刷新账户模型目录或选择其他强度。",
+            ));
+        }
         let siwc = if job.provider.is_siwc() {
             tokio::select! {
                 biased;
@@ -130,6 +149,10 @@ impl Profiles {
                 lite = matched.use_responses_lite;
             }
         }
+        if let Some(n) = numeric_effort {
+            body.options["reasoning"]["effort"] = json!(n);
+        }
+        let has_time_item = location.is_some();
         if let Some(location) = location {
             align_location(&mut body, &location, chrono::Utc::now());
         }
@@ -172,41 +195,6 @@ impl Profiles {
                 lite,
                 context.map(|c| &c.identity_headers),
             )?;
-            if native_transport && crate::service_log::enabled(crate::service_log::Level::Info) {
-                let key = body.options["prompt_cache_key"].as_str();
-                let key_source = match key {
-                    None => "absent",
-                    Some(id)
-                        if hint
-                            .as_ref()
-                            .is_some_and(|h| uuid::Uuid::try_parse(id) == Ok(h.thread)) =>
-                    {
-                        "native_thread"
-                    }
-                    Some(_) => "isolated_session",
-                };
-                let (ids, resets) = aligned.unwrap_or_default();
-                let (_, details) = context
-                    .map(|c| &c.identity_headers)
-                    .unwrap_or(&Default::default())
-                    .compaction_metadata(request.compaction_body.as_ref().unwrap_or(&Value::Null));
-                crate::service_log::output(format_args!(
-                    "{}",
-                    json!({
-                        "event":"compaction_preflight", "requestId":job.request_id,
-                        "trigger":details["trigger"],"phase":details["phase"],
-                        "cacheKeySource":key_source, "eligible":request.native_compaction_candidate(),
-                        "matchedHistoryItems":hint.as_ref().map(|h| h.matched_items),
-                        "initialInjectedItems":hint.as_ref().map(|h| h.injected_items()),
-                        "filteredInjectedUpdates":filtered_updates,
-                        "nativeLayout":aligned.is_some(), "responsesLite":lite,
-                        "restoredItemIds":ids, "restoredCommandStates":resets,
-                        "ledgerCheck":check,
-                        "rpcComparison":hint.as_ref().filter(|_|aligned.is_some()).map(|h|h.compare_events(&body.input)),
-                        "wireItems":body.input.len()
-                    })
-                ));
-            }
             // Commit to one transport before submission. Never retry a WS write
             // or an unknown result over HTTP. Both paths validate the same summary.
             let summary = if let Some(mut socket) = connection {
@@ -238,7 +226,7 @@ impl Profiles {
                     )?;
                 }
                 let post = client.post(url).headers(headers);
-                let response = if projected {
+                let http = if projected {
                     post.json(&super::oauth::official::CompactBody {
                         options: &body.options,
                         input: &body.input,
@@ -249,9 +237,53 @@ impl Profiles {
                     post.json(&body)
                 }
                 .timeout(std::time::Duration::from_secs(300))
-                .send()
-                .await
+                .build()
                 .map_err(crate::upstream::http_error)?;
+                if native_transport && crate::service_log::enabled(crate::service_log::Level::Info)
+                {
+                    let key = body.options["prompt_cache_key"].as_str();
+                    let key_source = match key {
+                        None => "absent",
+                        Some(id)
+                            if hint
+                                .as_ref()
+                                .is_some_and(|h| uuid::Uuid::try_parse(id) == Ok(h.thread)) =>
+                        {
+                            "native_thread"
+                        }
+                        Some(_) => "isolated_session",
+                    };
+                    let (ids, resets) = aligned.unwrap_or_default();
+                    let (_, details) = context
+                        .map(|c| &c.identity_headers)
+                        .unwrap_or(&Default::default())
+                        .compaction_metadata(
+                            request.compaction_body.as_ref().unwrap_or(&Value::Null),
+                        );
+                    crate::service_log::output(format_args!(
+                        "{}",
+                        json!({
+                            "event":"compaction_preflight", "requestId":job.request_id,
+                            "trigger":details["trigger"],"phase":details["phase"],
+                            "cacheKeySource":key_source, "eligible":request.native_compaction_candidate(),
+                            "matchedHistoryItems":hint.as_ref().map(|h| h.matched_items),
+                            "initialInjectedItems":hint.as_ref().map(|h| h.injected_items()),
+                            "filteredInjectedUpdates":filtered_updates,
+                            "nativeLayout":aligned.is_some(), "responsesLite":lite,
+                            "restoredItemIds":ids, "restoredCommandStates":resets,
+                            "ledgerCheck":check,
+                            "rpcComparison":hint.as_ref().filter(|_|aligned.is_some()).and_then(|h|{
+                                let bytes = http.body()?.as_bytes()?;
+                                h.compare_http(bytes, history, has_time_item)
+                            }),
+                            "wireItems":body.input.len()
+                        })
+                    ));
+                }
+                let response = client
+                    .execute(http)
+                    .await
+                    .map_err(crate::upstream::http_error)?;
                 read(
                     response,
                     &outgoing,
@@ -412,10 +444,11 @@ fn context_limit(value: &Value) -> Option<Error> {
     })
 }
 
-fn upstream_failure(value: &Value) -> Error {
-    context_limit(value)
-        .or_else(|| super::siwc::usage_error(value))
-        .unwrap_or_else(|| Error::new("UPSTREAM_REQUEST_FAILED", "上游远程压缩未完成。"))
+fn upstream_failure(event: &Value, scope: crate::upstream::QuotaScope) -> Error {
+    context_limit(&event["response"])
+        .or_else(|| context_limit(event))
+        .or_else(|| super::siwc::usage_error(event))
+        .unwrap_or_else(|| scope.response_error(reqwest::StatusCode::OK, event))
 }
 
 // Only a structured code can confirm that the history was too long. Cap both
@@ -423,9 +456,13 @@ fn upstream_failure(value: &Value) -> Error {
 async fn rejection(response: reqwest::Response, request_id: uuid::Uuid) -> Error {
     let status = response.status();
     let mut error = crate::upstream::status_error(status);
-    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        error.retry_after = crate::upstream::retry_after(response.headers());
-    } else if matches!(status.as_u16(), 400 | 413 | 422) {
+    if matches!(status.as_u16(), 400 | 413 | 422 | 429) {
+        let limit = (status == reqwest::StatusCode::TOO_MANY_REQUESTS).then(|| {
+            (
+                crate::upstream::QuotaScope::from_headers(response.headers()),
+                crate::upstream::retry_after(response.headers()),
+            )
+        });
         let diagnostic = async {
             let mut stream = crate::upstream::native_http_chunks(response).ok()?;
             let mut bytes = Vec::new();
@@ -443,6 +480,13 @@ async fn rejection(response: reqwest::Response, request_id: uuid::Uuid) -> Error
             .ok()
             .flatten()
             .unwrap_or(Value::Null);
+        if let Some((scope, retry)) = limit {
+            let mut failure = scope.response_error(status, &body);
+            if failure.accepts_retry_after() {
+                failure.retry_after = retry.or(failure.retry_after);
+            }
+            return failure;
+        }
         let (code, param) = rejection_fields(&body);
         crate::service_log::event!(
             "{}",
@@ -521,6 +565,7 @@ fn rejection_fields(body: &Value) -> (Option<&str>, Option<&str>) {
 
 #[derive(Default)]
 struct Collector {
+    quota_scope: crate::upstream::QuotaScope,
     sequence: u64,
     items: Vec<Value>,
 }
@@ -592,12 +637,13 @@ impl Collector {
                 return Ok(Some(crate::upstream::summary(response, None)));
             }
             Some("response.failed" | "response.incomplete" | "response.cancelled") => {
+                let error = upstream_failure(event, self.quota_scope);
                 let mut response = event["response"].take();
-                let error = upstream_failure(&response);
                 let mut summary = crate::upstream::summary(&response, None);
                 summary.outcome = "failed".into();
                 summary.error_code = Some(error.code);
                 summary.error_message = Some(error.message);
+                summary.retry_after = error.retry_after;
                 // Native/provider error text can echo history. Only our diagnostic
                 // reaches the response or the failure journal.
                 let fields = response.as_object_mut().ok_or_else(invalid)?;
@@ -615,7 +661,7 @@ impl Collector {
                 event["response"] = response;
                 return Ok(Some(summary));
             }
-            Some("error") => return Err(upstream_failure(event)),
+            Some("error") => return Err(upstream_failure(event, self.quota_scope)),
             _ => {}
         }
         Ok(None)
@@ -646,6 +692,7 @@ async fn receive(
     if !response.status().is_success() {
         return Err(rejection(response, request_id).await);
     }
+    let quota_scope = crate::upstream::QuotaScope::from_headers(response.headers());
     let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -658,7 +705,7 @@ async fn receive(
             document.extend_from_slice(&chunk?);
         }
         let response = serde_json::from_slice::<Value>(&document).map_err(|_| invalid())?;
-        let (event, summary) = json_compaction_event(response)?;
+        let (event, summary) = json_compaction_event(response, quota_scope)?;
         *observed = Some(summary);
         return Ok((event, 0, false));
     }
@@ -670,7 +717,10 @@ async fn receive(
     }
     let mut stream = crate::upstream::native_http_chunks(response)?;
     let mut parser = crate::upstream::dispatch::Events::responses();
-    let mut collector = Collector::default();
+    let mut collector = Collector {
+        quota_scope,
+        ..Default::default()
+    };
     while let Some(chunk) = stream.next().await {
         for event in parser.push(&chunk?)? {
             if let Some(end) = collector
@@ -684,7 +734,10 @@ async fn receive(
     Err(invalid())
 }
 
-fn json_compaction_event(response: Value) -> Result<(Value, StreamSummary)> {
+fn json_compaction_event(
+    response: Value,
+    quota_scope: crate::upstream::QuotaScope,
+) -> Result<(Value, StreamSummary)> {
     if !response.is_object() {
         return Err(invalid());
     }
@@ -697,9 +750,12 @@ fn json_compaction_event(response: Value) -> Result<(Value, StreamSummary)> {
     if event["response"]["status"].is_null() {
         event["response"]["status"] = json!("completed");
     }
-    let summary = Collector::default()
-        .accept(&mut event)?
-        .ok_or_else(invalid)?;
+    let summary = Collector {
+        quota_scope,
+        ..Default::default()
+    }
+    .accept(&mut event)?
+    .ok_or_else(invalid)?;
     Ok((event, summary))
 }
 
@@ -979,6 +1035,16 @@ mod tests {
                 "UPSTREAM_REQUEST_REJECTED",
             ),
             (429, body.clone(), "UPSTREAM_RATE_LIMITED"),
+            (
+                429,
+                json!({"error":{"type":"usage_limit_reached"}}),
+                "UPSTREAM_QUOTA_EXHAUSTED",
+            ),
+            (
+                429,
+                json!({"error":{"type":"usage_limit_reached","message":"x".repeat(16384)}}),
+                "UPSTREAM_RATE_LIMITED",
+            ),
         ] {
             let response = axum::http::Response::builder()
                 .status(status)
@@ -1005,7 +1071,8 @@ mod tests {
             "error":{"code":"context_length_exceeded","message":"PRIVATE"},"metadata":{"text":"PRIVATE"}});
         let mut event = json!({"type":"response.failed","response":response,"message":"PRIVATE"});
         let summary = Collector::default().accept(&mut event).unwrap().unwrap();
-        let (json_event, json_summary) = json_compaction_event(response).unwrap();
+        let (json_event, json_summary) =
+            json_compaction_event(response, Default::default()).unwrap();
         assert_eq!(event, json_event);
         assert_eq!(event["response"]["output"], json!([]));
         assert!(!event.to_string().contains("PRIVATE"));
@@ -1045,7 +1112,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert_eq!(error.retry_after, expected);
+            assert_eq!(error.retry_seconds(), expected);
             assert!(!error.message.contains("private body"));
             assert!(observed.is_none() && rx.try_recv().is_err());
         }
@@ -1105,7 +1172,7 @@ mod tests {
             "id": "cmp_response",
             "output": [{"type":"compaction","encrypted_content":"opaque"}]
         });
-        let (event, summary) = json_compaction_event(response).unwrap();
+        let (event, summary) = json_compaction_event(response, Default::default()).unwrap();
         assert_eq!(event["type"], "response.completed");
         assert_eq!(event["response"]["status"], "completed");
         assert_eq!(

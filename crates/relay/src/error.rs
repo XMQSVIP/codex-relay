@@ -10,13 +10,35 @@ pub struct Error {
     pub code: String,
     pub message: String,
     #[serde(skip)]
-    pub(crate) retry_after: Option<u64>,
+    pub(crate) retry_after: Option<codex_http_client::RetryAfter>,
     /// Only for verified upstream input errors. Never carry a provider's raw body.
     #[serde(skip)]
     pub(crate) invalid_request: Option<(StatusCode, Option<&'static str>)>,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 impl Error {
+    pub(crate) fn accepts_retry_after(&self) -> bool {
+        matches!(
+            self.code.as_str(),
+            "UPSTREAM_RATE_LIMITED"
+                | "UPSTREAM_QUOTA_EXHAUSTED"
+                | "UPSTREAM_SCOPED_QUOTA_EXHAUSTED"
+                | "UPSTREAM_WS_EXPIRED"
+                | "UPSTREAM_PREVIOUS_RESPONSE_NOT_FOUND"
+                | "UPSTREAM_CAPACITY"
+                | "UPSTREAM_POLICY_CAPACITY"
+                | "UPSTREAM_UNAVAILABLE"
+        )
+    }
+
+    /// Round up only at the HTTP/JSON boundary. The scheduler uses the original instant.
+    pub(crate) fn retry_seconds(&self) -> Option<u64> {
+        self.retry_after.map(|advice| {
+            let remaining = advice.remaining_delay();
+            remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)
+        })
+    }
+
     pub fn new(code: &str, message: &str) -> Self {
         Self {
             code: code.into(),
@@ -73,7 +95,8 @@ impl IntoResponse for Error {
             | "OAUTH_IMPORT_REJECTED"
             | "OAUTH_TOKEN_EXPIRED"
             | "OAUTH_IDENTITY_MISMATCH" => StatusCode::BAD_REQUEST,
-            "ACCOUNT_ISOLATED"
+            "RPC_QUEUE_FULL"
+            | "ACCOUNT_ISOLATED"
             | "INFERENCE_DISABLED"
             | "DESKTOP_OAUTH_UNAVAILABLE"
             | "DESKTOP_INSTALLATION_STALE"
@@ -85,7 +108,7 @@ impl IntoResponse for Error {
             _ => StatusCode::BAD_GATEWAY,
         };
         let retry = self
-            .retry_after
+            .retry_seconds()
             .unwrap_or(if self.code == "ADMIN_LOGIN_RATE_LIMIT" {
                 60
             } else {

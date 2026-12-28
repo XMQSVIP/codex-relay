@@ -162,7 +162,7 @@ pub struct Operations {
 pub struct Lease {
     pub group_id: Option<Uuid>,
     model: Option<String>,
-    pub(crate) retry_after: Option<u64>,
+    pub(crate) retry_after: Option<codex_http_client::RetryAfter>,
     pub provider: Option<crate::provider::Provider>,
     owner: Arc<Operations>,
     id: Uuid,

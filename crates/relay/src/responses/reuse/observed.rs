@@ -1,128 +1,139 @@
-//! Diagnostics only. Compare a projected HTTP item with an actual, identified
-//! raw RPC event. Never use these truncated digests for history or authorization.
+//! Compare the encoded HTTP input to identified native events. An RPC echo is
+//! evidence of a recorded item, never proof of what reached a provider cache.
 use super::{BLOCK, CompactionHint};
-use serde::{Serialize, Serializer};
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, HashMap},
-};
+use crate::rpc::{item_ids::MAX_IDS, observation::Observation};
+use serde_json::{Value, json, value::RawValue};
+use std::collections::{BTreeMap, HashMap};
 
-const META: &str = "internal_chat_message_metadata_passthrough";
-type Tag = [u8; 16];
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
-pub(super) struct Observation {
-    id: Tag,
-    payload: Tag,
-    metadata: Tag,
-}
-fn tag(hash: Sha256) -> Tag {
-    hash.finalize()[..16].try_into().unwrap()
-}
-fn identity(item: &Value) -> Option<Tag> {
-    let id = item["id"]
-        .as_str()
-        .filter(|id| !id.is_empty() && id.len() <= 128)?;
-    Some(tag(Sha256::new().chain_update(id)))
+#[derive(serde::Deserialize)]
+struct HttpBody<'a> {
+    #[serde(borrow)]
+    input: Vec<&'a RawValue>,
+    #[serde(borrow)]
+    reasoning: Option<&'a RawValue>,
 }
 
-// Codex clears image detail on the model-facing Lite copy, after emitting the
-// raw RPC event. Hash that projection without copying inline media. Never
-// normalize the HTTP side: a detail still sent there is a real difference.
-struct LiteParts<'a>(&'a [Value]);
-impl Serialize for LiteParts<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        struct Part<'a>(&'a Value);
-        impl Serialize for Part<'_> {
-            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                if self.0["type"] == "input_image"
-                    && let Some(fields) = self.0.as_object()
-                {
-                    return serializer.collect_map(fields.iter().filter(|(k, _)| *k != "detail"));
-                }
-                self.0.serialize(serializer)
-            }
-        }
-        serializer.collect_seq(self.0.iter().map(Part))
+fn kind(item: &Value) -> &'static str {
+    match item["type"].as_str() {
+        Some("message") => "message",
+        Some("function_call") => "function_call",
+        Some("function_call_output") => "function_call_output",
+        Some("reasoning") => "reasoning",
+        Some("agent_message") => "agent_message",
+        Some("additional_tools") => "additional_tools",
+        Some("compaction" | "context_compaction") => "compaction",
+        _ => "other",
     }
 }
 
-impl Observation {
-    pub(super) fn read(item: &Value) -> Option<Self> {
-        Self::digest(item, false)
-    }
-
-    pub(super) fn from_rpc(item: &Value, lite: bool) -> Option<Self> {
-        Self::digest(item, lite)
-    }
-
-    fn digest(item: &Value, lite: bool) -> Option<Self> {
-        let id = identity(item)?;
-        let mut payload = Sha256::new();
-        let mut metadata = Sha256::new();
-        for (k, v) in item.as_object()? {
-            if lite
-                && matches!(
-                    (item["type"].as_str(), k.as_str()),
-                    (
-                        Some("function_call_output" | "custom_tool_call_output"),
-                        "output"
-                    ) | (Some("message"), "content")
-                )
-                && let Some(parts) = v.as_array()
-            {
-                serde_json::to_writer(&mut payload, &(k, LiteParts(parts))).ok()?;
-                continue;
-            }
-            let hash = if k == META {
-                &mut metadata
-            } else {
-                &mut payload
-            };
-            serde_json::to_writer(hash, &(k, v)).ok()?;
-        }
-        Some(Self {
-            id,
-            payload: tag(payload),
-            metadata: tag(metadata),
-        })
+fn block(blocks: &mut Vec<usize>, index: usize) {
+    let block = index / BLOCK;
+    if blocks.len() < 8 && blocks.last() != Some(&block) {
+        blocks.push(block);
     }
 }
 
 impl CompactionHint {
-    pub(crate) fn compare_events(&self, input: &[Cow<'_, Value>]) -> Value {
-        // No positional guess for injections, missing IDs or repeated IDs. The
-        // RPC echo is evidence of an item, not a capture of the model request.
+    /// Only the request built for submission is inspected. Parse one item at
+    /// a time, with the same size ceiling used for synthetic RPC echoes.
+    pub(crate) fn compare_http(
+        &self,
+        bytes: &[u8],
+        history: &[Value],
+        location: bool,
+    ) -> Option<Value> {
+        let body: HttpBody<'_> = serde_json::from_slice(bytes).ok()?;
+        let (trigger, items) = body.input.split_last()?;
+        if serde_json::from_str::<Value>(trigger.get()).ok()?["type"] != "compaction_trigger" {
+            return None;
+        }
+        // The last model output and its pending replies have not been a part
+        // of the preceding prompt. Catalogs are hoisted, and the location
+        // adapter can append one time item immediately before the trigger.
+        let tail = history
+            .get(self.wire.last_input..)?
+            .iter()
+            .filter(|item| {
+                !matches!(
+                    item["type"].as_str(),
+                    Some("additional_tools" | "compaction_trigger")
+                )
+            })
+            .count()
+            + usize::from(location);
+        let prefix = items.len().checked_sub(tail)?;
+        let mut rows = Vec::with_capacity(items.len());
+        for item in items {
+            if item.get().len() > crate::rpc::MAX_BYTES {
+                rows.push(("other", None));
+                continue;
+            }
+            let value: Value = serde_json::from_str(item.get()).ok()?;
+            rows.push((kind(&value), Observation::read(&value)));
+        }
+        let mut result = self.compare(&rows, prefix);
+        let effort_match = self.injected_effort().and_then(|first| {
+            let reasoning: Value = serde_json::from_str(body.reasoning?.get()).ok()?;
+            Some(first == reasoning["effort"].as_str()?)
+        });
+        result["effortMatchesFirstTurn"] = json!(effort_match);
+        Some(result)
+    }
+
+    #[cfg(test)]
+    pub(super) fn compare_events(&self, input: &[std::borrow::Cow<'_, Value>]) -> Value {
+        let rows: Vec<_> = input
+            .iter()
+            .filter(|item| item["type"] != "compaction_trigger")
+            .map(|item| (kind(item), Observation::read(item)))
+            .collect();
+        self.compare(&rows, rows.len())
+    }
+
+    fn compare(&self, rows: &[(&'static str, Option<Observation>)], prefix: usize) -> Value {
+        let injected = &self.wire.injected_observed;
+        let live = &self.wire.observed;
         let mut known = HashMap::new();
-        for (index, entry) in self.wire.observed.iter().enumerate() {
+        for (index, entry) in injected.iter().chain(live.iter()).enumerate() {
             known
                 .entry(entry.id)
                 .and_modify(|e| *e = None)
                 .or_insert(Some((index, entry)));
         }
         let mut counts = HashMap::new();
-        for id in input.iter().filter_map(|v| identity(v)) {
-            *counts.entry(id).or_insert(0usize) += 1;
+        for now in rows.iter().filter_map(|(_, v)| v.as_ref()) {
+            *counts.entry(now.id).or_insert(0usize) += 1;
         }
         let mut checked = 0;
+        let mut injected_checked = 0;
         let mut differences = 0;
         let mut by_kind = BTreeMap::new();
         let mut first = None;
         let mut last = None;
         let mut blocks = Vec::new();
-        for (index, item) in input.iter().enumerate() {
-            let Some(id) = identity(item) else { continue };
-            if counts.get(&id) != Some(&1) {
-                continue;
-            }
-            let Some(Some((position, prior))) = known.get(&id).copied() else {
-                continue;
-            };
-            let Some(now) = Observation::read(item) else {
+        let mut prefix_checked = 0;
+        let mut prefix_different = 0;
+        let mut first_unchecked = None;
+        let mut gaps = Vec::new();
+        let mut contiguous = 0;
+        for (index, (kind, now)) in rows.iter().enumerate() {
+            let found = now.as_ref().and_then(|now| {
+                if counts.get(&now.id) != Some(&1) {
+                    return None;
+                }
+                let (position, prior) = (*known.get(&now.id)?)?;
+                Some((position, prior, now))
+            });
+            let Some((position, prior, now)) = found else {
+                if index < prefix {
+                    first_unchecked.get_or_insert(index);
+                    block(&mut gaps, index);
+                }
                 continue;
             };
             checked += 1;
+            injected_checked += usize::from(position < injected.len());
+            prefix_checked += usize::from(index < prefix);
             let reason = if last.is_some_and(|last| position <= last) {
                 Some("order")
             } else if prior.payload != now.payload {
@@ -135,71 +146,20 @@ impl CompactionHint {
             last = Some(position);
             if let Some(reason) = reason {
                 differences += 1;
-                let block = index / BLOCK;
-                if blocks.len() < 8 && blocks.last() != Some(&block) {
-                    blocks.push(block);
-                }
-                // Use only protocol constants as log keys, once per differing item.
-                let kind = match item["type"].as_str() {
-                    Some(
-                        k @ ("message"
-                        | "function_call"
-                        | "function_call_output"
-                        | "reasoning"
-                        | "agent_message"
-                        | "additional_tools"),
-                    ) => k,
-                    _ => "other",
-                };
+                prefix_different += usize::from(index < prefix);
+                block(&mut blocks, index);
                 let counts = by_kind.entry(kind).or_insert_with(BTreeMap::new);
                 *counts.entry(reason).or_insert(0usize) += 1;
                 first.get_or_insert_with(|| json!({"index":index,"kind":kind,"reason":reason}));
+            } else if index < prefix && contiguous == index && position == index {
+                contiguous += 1;
             }
         }
-        json!({"observed":self.wire.observed.len(),"checked":checked,"unchecked":input.len().saturating_sub(1+checked),"different":differences,
+        json!({"observed":injected.len()+live.len(),"checked":checked,"unchecked":rows.len()-checked,"different":differences,
+            "injectedObserved":injected.len(),"injectedChecked":injected_checked,
+            "injectionLimitReached":injected.len()==MAX_IDS,"liveLimitReached":live.len()==MAX_IDS,
+            "prefix":{"items":prefix,"checked":prefix_checked,"unchecked":prefix-prefix_checked,"different":prefix_different,
+                "matchingFromStart":contiguous,"firstUnchecked":first_unchecked,"uncheckedBlocks":gaps},
             "firstDifference":first,"differentByKind":by_kind,"blockSize":BLOCK,"differentBlocks":blocks})
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lite_normalizes_only_native_image_detail_for_diagnostics() {
-        for (kind, field) in [
-            ("function_call_output", "output"),
-            ("custom_tool_call_output", "output"),
-            ("message", "content"),
-        ] {
-            let raw = json!({"id":"item", "type":kind, (field):[
-                {"type":"input_text","text":"label","detail":"keep"},
-                {"type":"input_image","image_url":"data:image/jpeg;base64,YQ==","detail":"original"},
-                {"type":"input_audio","audio_url":"data:audio/wav;base64,YQ=="},
-                {"type":"input_image","image_url":"data:image/jpeg;base64,Yg==","detail":"high"}
-            ]});
-            let mut sent = raw.clone();
-            for index in [1, 3] {
-                sent[field][index].as_object_mut().unwrap().remove("detail");
-            }
-            let lite = Observation::from_rpc(&raw, true).unwrap();
-            let regular = Observation::from_rpc(&raw, false).unwrap();
-            assert_eq!(Observation::read(&sent).unwrap(), lite);
-            assert_ne!(regular, lite);
-            assert_eq!(Observation::read(&raw).unwrap(), regular);
-            for (index, key) in [
-                (0, "detail"),
-                (1, "image_url"),
-                (1, "detail"),
-                (2, "audio_url"),
-                (3, "image_url"),
-            ] {
-                let mut changed = sent.clone();
-                changed[field][index][key] = json!("different");
-                assert_ne!(Observation::read(&changed).unwrap().payload, lite.payload);
-            }
-            sent[field].as_array_mut().unwrap().swap(1, 3);
-            assert_ne!(Observation::read(&sent).unwrap().payload, lite.payload);
-        }
     }
 }

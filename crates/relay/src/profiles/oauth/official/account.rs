@@ -6,6 +6,7 @@ use serde_json::json;
 use std::path::Path;
 pub(super) mod catalog;
 mod checks;
+pub(in crate::profiles) mod predictions;
 mod quota;
 
 pub(in crate::profiles) const GENERATION: &str =

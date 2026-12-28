@@ -33,6 +33,23 @@ fn request(
 }
 
 #[tokio::test]
+async fn native_queue_rejection_counts_pressure_once_without_creating_a_waiter() {
+    let dir = tempfile::tempdir().unwrap();
+    let ops = Operations::open(dir.path()).unwrap();
+    for code in ["RPC_QUEUE_FULL", "RPC_REMOTE", "RPC_TIMEOUT"] {
+        let lease = ops.acquire(None, None, "diagnostic", "turn").await.unwrap();
+        let result = lease.complete::<()>(Err(codex_relay::error::Error::new(code, "fixture")));
+        assert_eq!(result.unwrap_err().code, code);
+    }
+    let result = stats(&ops);
+    assert_eq!(result["summary"]["queueFull"], 1);
+    assert_eq!(result["summary"]["failed"], 3);
+    assert_eq!(result["summary"]["rejected"], 0);
+    assert_eq!(ops.snapshot()["active"], 0);
+    assert_eq!(ops.snapshot()["queued"], 0);
+}
+
+#[tokio::test]
 async fn bounded_fifo_releases_without_duplicate_records_or_lost_wakeups() {
     let dir = tempfile::tempdir().unwrap();
     let ops = Operations::open(dir.path()).unwrap();

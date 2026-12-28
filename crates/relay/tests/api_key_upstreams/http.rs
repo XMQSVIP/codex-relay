@@ -106,6 +106,21 @@ async fn direct_effort_defaults_match_request_records_and_preserve_options() {
 }
 
 #[tokio::test]
+async fn direct_numeric_effort_preserves_wire_type_and_records_the_effective_identifier() {
+    for effort in [json!(2048), json!("2048")] {
+        let f = Fixture::new("http-sse").await;
+        let body = json!({"model":"test-model","input":"x","reasoning":{"effort":effort}});
+        let (status, response) = f.json("/v1/responses", body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let sent: Value =
+            serde_json::from_slice(&f.upstream.calls.lock().unwrap().last().unwrap().2).unwrap();
+        assert_eq!(sent, body);
+        let data = f.state.operations.statistics(Default::default()).unwrap();
+        assert_eq!(data["records"][0]["reasoningEffort"], "2048");
+    }
+}
+
+#[tokio::test]
 async fn only_responses_normalizes_none_effort_in_client_configuration() {
     let f = Fixture::new("http-sse").await;
     for (path, effort, expected) in [

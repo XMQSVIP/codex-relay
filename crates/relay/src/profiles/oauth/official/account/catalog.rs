@@ -42,9 +42,8 @@ pub(in crate::profiles::oauth::official) fn parse(
             .into_iter()
             .flatten()
             .filter_map(|v| {
-                let effort = v["effort"]
-                    .as_str()
-                    .or_else(|| v["reasoning_effort"].as_str())?;
+                let effort = crate::responses::effort_id(&v["effort"])
+                    .or_else(|| crate::responses::effort_id(&v["reasoning_effort"]))?;
                 Some(json!({"reasoningEffort":effort,"description":v["description"]}))
             })
             .collect::<Vec<_>>();
@@ -58,7 +57,7 @@ pub(in crate::profiles::oauth::official) fn parse(
             })
             .collect::<Vec<_>>();
         caps.models.push(json!({"id":slug,"model":slug,"inputModalities":model["input_modalities"],
-            "supportedReasoningEfforts":levels,"defaultReasoningEffort":model["default_reasoning_level"],
+            "supportedReasoningEfforts":levels,"defaultReasoningEffort":crate::responses::effort_id(&model["default_reasoning_level"]),
             "serviceTiers":tiers,"defaultServiceTier":model["default_service_tier"]}));
     }
     if caps.models.is_empty() {

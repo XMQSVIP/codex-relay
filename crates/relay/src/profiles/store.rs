@@ -67,6 +67,7 @@ impl Profiles {
             deletion: Mutex::new(()),
             inference: Default::default(),
             official_pool: Default::default(),
+            predictions: Default::default(),
             continuations,
             catalog_refresh: Default::default(),
             runtime_clients: Default::default(),

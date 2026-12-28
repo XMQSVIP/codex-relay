@@ -116,6 +116,7 @@ pub struct Profiles {
     deletion: Mutex<()>,
     inference: Arc<std::sync::Mutex<InferenceRegistry>>,
     official_pool: Arc<oauth::official::Pool>,
+    predictions: oauth::official::account::predictions::Cache,
     continuations: Arc<continuations::Store>,
     catalog_refresh: crate::native_catalog::Refreshes,
     runtime_clients: std::sync::Mutex<HashMap<uuid::Uuid, Vec<std::sync::Weak<Backend>>>>,

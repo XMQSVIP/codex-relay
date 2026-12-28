@@ -10,6 +10,7 @@ use std::{collections::VecDeque, io::Read};
 // branch from an older ID, so previous_response_id alone is not a turn fence.
 #[derive(Default)]
 pub(super) struct Turns {
+    pub(super) discard: bool,
     current: Option<String>,
     finished: VecDeque<String>,
 }
@@ -56,6 +57,11 @@ pub(super) fn websocket_event(bytes: &[u8], turns: &mut Turns) -> Result<Option<
     let terminal = dispatch::response_terminal(kind);
     if !turns.observe(&event, terminal)? {
         return Ok(None);
+    }
+    // Check the turn fence first. Delayed errors from a previous response
+    // cannot close the current turn or invalidate the current socket.
+    if matches!(kind, "error" | "response.failed") && super::connection_error(&event).is_some() {
+        turns.discard = true;
     }
     let mut data = Vec::with_capacity(bytes.len() + 8);
     data.extend_from_slice(b"data: ");
@@ -184,7 +190,7 @@ pub(super) async fn normalize_response(transfer: &mut Transfer) -> Result<()> {
     let mut prefix = Vec::new();
     let mut chunks = Vec::new();
     while prefix.len() < 512 {
-        let Some(chunk) = transfer.chunks.next().await else {
+        let Some(chunk) = transfer.progress.wait(transfer.chunks.next()).await? else {
             break;
         };
         let chunk = chunk?;
@@ -225,11 +231,35 @@ mod tests {
 
     fn http(chunks: Vec<Bytes>) -> Transfer {
         Transfer {
+            progress: crate::upstream::Progress::new(),
+            retry_after: None,
             status: StatusCode::OK,
             headers: HeaderMap::new(),
             chunks: Box::pin(stream::iter(chunks.into_iter().map(Ok))),
             link: None,
             model_started_at: None,
+        }
+    }
+
+    #[test]
+    fn only_a_current_connection_failure_discards_the_socket() {
+        let mut turns = Turns::default();
+        for (event, discard) in [
+            (
+                serde_json::json!({"type":"response.completed","response":{"id":"old"}}),
+                false,
+            ),
+            (
+                serde_json::json!({"type":"error","response_id":"old","error":{"code":"websocket_connection_limit_reached"}}),
+                false,
+            ),
+            (
+                serde_json::json!({"type":"response.failed","response":{"id":"new","error":{"code":"websocket_connection_limit_reached"}}}),
+                true,
+            ),
+        ] {
+            websocket_event(event.to_string().as_bytes(), &mut turns).unwrap();
+            assert_eq!(turns.discard, discard);
         }
     }
 

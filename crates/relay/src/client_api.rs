@@ -16,6 +16,12 @@ pub(crate) fn response_error_code(code: &str) -> &str {
         // Codex uses this Responses code to stop retrying the same history.
         "UPSTREAM_CONTEXT_LENGTH_EXCEEDED" => "context_length_exceeded",
         "UPSTREAM_INVALID_JSON_SCHEMA" => "invalid_json_schema",
+        "UPSTREAM_QUOTA_EXHAUSTED" => "insufficient_quota",
+        "UPSTREAM_SCOPED_QUOTA_EXHAUSTED" => "rate_limit_exceeded",
+        "UPSTREAM_CAPACITY" => "server_is_overloaded",
+        "UPSTREAM_POLICY_CAPACITY" => "policy_capacity_unavailable",
+        "UPSTREAM_WS_EXPIRED" => "websocket_connection_limit_reached",
+        "UPSTREAM_PREVIOUS_RESPONSE_NOT_FOUND" => "previous_response_not_found",
         _ => code,
     }
 }
@@ -37,11 +43,14 @@ pub(crate) fn client_error_payload(error: &Error) -> (StatusCode, Value) {
         }
         "METHOD_NOT_ALLOWED" => (StatusCode::METHOD_NOT_ALLOWED, "invalid_request_error"),
         "UNSUPPORTED_MEDIA_TYPE" => (StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request_error"),
-        "RESPONSE_CHAIN_MISMATCH"
+        "UPSTREAM_PREVIOUS_RESPONSE_NOT_FOUND"
+        | "RESPONSE_CHAIN_MISMATCH"
         | "RESPONSE_NOT_ACTIVE"
         | "RESPONSE_CONTINUATION_BUSY"
         | "SEARCH_SESSION_EXPIRED" => (StatusCode::CONFLICT, "invalid_request_error"),
-        "REQUEST_MEMORY_PRESSURE" => (StatusCode::SERVICE_UNAVAILABLE, "server_error"),
+        "RPC_QUEUE_FULL" | "REQUEST_MEMORY_PRESSURE" => {
+            (StatusCode::SERVICE_UNAVAILABLE, "server_error")
+        }
         "PAYLOAD_TOO_LARGE" => (StatusCode::PAYLOAD_TOO_LARGE, "invalid_request_error"),
         "RESPONSE_NOT_FOUND" => (StatusCode::NOT_FOUND, "invalid_request_error"),
         "RESPONSE_STORAGE_FULL" => (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"),
@@ -49,7 +58,9 @@ pub(crate) fn client_error_payload(error: &Error) -> (StatusCode, Value) {
             (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error")
         }
         "QUEUE_TIMEOUT" | "UPSTREAM_TIMEOUT" => (StatusCode::GATEWAY_TIMEOUT, "server_error"),
-        "UPSTREAM_RATE_LIMITED" => (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"),
+        "UPSTREAM_RATE_LIMITED"
+        | "UPSTREAM_QUOTA_EXHAUSTED"
+        | "UPSTREAM_SCOPED_QUOTA_EXHAUSTED" => (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"),
         "UPSTREAM_AUTH_FAILED"
         | "UPSTREAM_ACCOUNT_DISABLED"
         | "UPSTREAM_PERMISSION_DENIED"
@@ -81,16 +92,17 @@ pub(crate) fn client_error(error: Error) -> Response {
             header::HeaderValue::from_static("Bearer"),
         );
     }
-    if (status == StatusCode::TOO_MANY_REQUESTS
-        && (error.code != "UPSTREAM_RATE_LIMITED" || error.retry_after.is_some()))
+    if (status == StatusCode::TOO_MANY_REQUESTS && !error.code.starts_with("UPSTREAM_"))
+        || (error.accepts_retry_after() && error.retry_after.is_some())
         || matches!(
             error.code.as_str(),
             "REQUEST_MEMORY_PRESSURE" | "ACCOUNT_ISOLATED"
         )
     {
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, error.retry_after.unwrap_or(1).into());
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            error.retry_seconds().unwrap_or(1).into(),
+        );
     }
     response
 }
@@ -218,6 +230,35 @@ async fn authorize(
     request.extensions_mut().insert(access);
     next.run(request).await
 }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PredictionQuery {
+    model: String,
+}
+
+async fn prediction_config(
+    State(state): State<Arc<AdminState>>,
+    Extension(access): Extension<ClientAccess>,
+    Extension(context): Extension<crate::execution::RequestContext>,
+    query: Result<axum::extract::Query<PredictionQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let Ok(axum::extract::Query(PredictionQuery { model })) = query else {
+        return client_error(Error::new("INVALID_INPUT", "请提供当前会话的 model。"));
+    };
+    let identity =
+        crate::responses::affinity::identity::Body::default().resolve(context.identity_headers);
+    let hint = crate::responses::affinity::compaction_routing(identity);
+    let lookup = state.prediction_config(&access, &model, hint);
+    tokio::select! {
+        biased;
+        _ = state.shutdown.cancelled() => client_error(Error::new("SERVICE_DRAINING", "服务正在退出。")),
+        result = lookup => match result {
+            Ok(value) => Json(value).into_response(),
+            Err(error) => client_error(error),
+        },
+    }
+}
+
 async fn models(
     State(state): State<Arc<AdminState>>,
     Extension(access): Extension<ClientAccess>,
@@ -280,6 +321,7 @@ pub(crate) fn router_with_policy(
 ) -> Router<Arc<AdminState>> {
     Router::new()
         .route("/models", get(models))
+        .route("/predictions/config", get(prediction_config))
         .route("/usage", get(usage))
         .route("/files", post(crate::attachments::upload))
         .route(

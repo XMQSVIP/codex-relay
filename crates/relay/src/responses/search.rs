@@ -150,6 +150,39 @@ mod tests {
     }
 
     #[test]
+    fn domain_exclusions_cannot_disappear_during_tool_normalization() {
+        for name in [
+            "web_search",
+            "web_search_preview",
+            "web_search_preview_2025_03_11",
+        ] {
+            for blocked in [
+                json!(["private.example"]),
+                json!("private.example"),
+                json!(false),
+            ] {
+                let tool = json!({"type":name,"filters":{"allowed_domains":["example.org"],"blocked_domains":blocked}});
+                for body in [
+                    json!({"model":"m","input":"search","tools":[tool]}),
+                    json!({"model":"m","input":[{"type":"additional_tools","role":"developer","tools":[tool]},{"role":"user","content":"search"}]}),
+                ] {
+                    let error = Request::parse(body).err().unwrap();
+                    assert_eq!(error.code, "INVALID_INPUT");
+                    assert!(error.message.contains("blocked_domains"));
+                    assert!(!error.message.contains("private.example"));
+                }
+            }
+        }
+        for empty in [Value::Null, json!([])] {
+            let mut search = tool();
+            search["filters"]["blocked_domains"] = empty;
+            let request =
+                Request::parse(json!({"model":"m","input":"search","tools":[search]})).unwrap();
+            assert_eq!(request.tools, [tool()]);
+        }
+    }
+
+    #[test]
     fn malformed_controls_fail_instead_of_silently_enabling_live_access() {
         for (key, value) in [
             ("external_web_access", json!("false")),

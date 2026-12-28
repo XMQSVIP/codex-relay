@@ -112,7 +112,7 @@ impl Selection {
             ("ACCOUNT_COOLDOWN", "候选账户均在限流冷却中")
         };
         let mut error = Error::new(code, &format!("{reason}，请在 {seconds} 秒后重试。"));
-        error.retry_after = Some(seconds);
+        error.retry_after = codex_http_client::RetryAfter::from_delay(remaining);
         Some(error)
     }
 }

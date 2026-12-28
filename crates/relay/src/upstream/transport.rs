@@ -257,6 +257,8 @@ impl Connections {
     }
 }
 pub(super) struct Transfer {
+    pub progress: super::Progress,
+    pub retry_after: Option<codex_http_client::RetryAfter>,
     pub model_started_at: Option<u64>,
     pub status: StatusCode,
     pub headers: HeaderMap,
@@ -284,52 +286,7 @@ pub(crate) fn status_error(status: StatusCode) -> Error {
         &format!("上游返回 HTTP {}。", status.as_u16()),
     )
 }
-// Only trusted response fields are inspected. Never parse human-readable messages.
-pub(crate) fn response_error(status: StatusCode, body: &Value) -> Error {
-    let event_status = body["status"]
-        .as_u64()
-        .and_then(|v| u16::try_from(v).ok())
-        .and_then(|v| StatusCode::from_u16(v).ok());
-    let status = if status.is_success() {
-        event_status.unwrap_or(status)
-    } else {
-        status
-    };
-    let code = body["error"]["code"]
-        .as_str()
-        .or_else(|| body["response"]["error"]["code"].as_str())
-        .or_else(|| body["code"].as_str());
-    if status == StatusCode::TOO_MANY_REQUESTS {
-        return status_error(status);
-    }
-    match code {
-        Some("account_deactivated" | "account_disabled" | "account_suspended") => {
-            Error::new("UPSTREAM_ACCOUNT_DISABLED", "上游账户已停用。")
-        }
-        Some("model_not_found" | "model_not_allowed" | "model_access_denied") => {
-            Error::new("UPSTREAM_MODEL_DENIED", "该账户无法使用请求的模型。")
-        }
-        Some("rate_limit_exceeded" | "rate_limit_error") => {
-            Error::new("UPSTREAM_RATE_LIMITED", "上游限流。")
-        }
-        Some("invalid_api_key" | "invalid_token") => {
-            Error::new("UPSTREAM_AUTH_FAILED", "上游拒绝凭据。")
-        }
-        _ if !status.is_success() => status_error(status),
-        _ => Error::new("UPSTREAM_REQUEST_FAILED", "上游请求失败。"),
-    }
-}
-
-pub(crate) fn retry_after(headers: &HeaderMap) -> Option<u64> {
-    let raw = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
-    if raw.bytes().all(|b| b.is_ascii_digit()) {
-        return raw.parse::<u64>().ok().filter(|n| *n > 0);
-    }
-    let at = chrono::DateTime::parse_from_rfc2822(raw).ok()?.timestamp();
-    u64::try_from(at - chrono::Utc::now().timestamp())
-        .ok()
-        .filter(|n| *n > 0)
-}
+pub(crate) use super::failure::{response_error, retry_after};
 
 pub(super) fn headers(source: &HeaderMap) -> HeaderMap {
     let dynamic: Vec<_> = source
@@ -374,8 +331,14 @@ pub(super) fn headers(source: &HeaderMap) -> HeaderMap {
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
-fn from_http(response: reqwest::Response, model_started_at: Option<u64>) -> Transfer {
+fn from_http(
+    response: reqwest::Response,
+    model_started_at: Option<u64>,
+    progress: super::Progress,
+) -> Transfer {
     Transfer {
+        progress,
+        retry_after: codex_http_client::RetryAfter::from_headers(response.headers()),
         model_started_at,
         status: response.status(),
         headers: headers(response.headers()),
@@ -497,7 +460,7 @@ pub(super) async fn send(
                     .await,
                 ));
             } else if ![404, 405, 426, 501].contains(&response.status().as_u16()) {
-                return Ok(from_http(response, None));
+                return Ok(from_http(response, None, super::Progress::new()));
             }
         }
         if socket.is_some() {
@@ -519,7 +482,8 @@ pub(super) async fn send(
             drop(value);
             let model_started_at = Some(crate::now_ms());
             link.charge(frame.len());
-            let reading = submit(socket, frame, reused).await?;
+            let progress = super::Progress::new();
+            let reading = progress.wait(submit(socket, frame, reused)).await??;
             if let Some(rx) = monitor {
                 link.monitor(&connections.links, rx);
             }
@@ -536,7 +500,7 @@ pub(super) async fn send(
                                 ) {
                                     Ok(None) => continue,
                                     Ok(Some((data, terminal))) => {
-                                        slot.completed = terminal;
+                                        slot.completed = terminal && !socket.turns.discard;
                                         return Some((Ok(data), (!terminal).then_some(slot)));
                                     }
                                     Err(error) => return Some((Err(error), None)),
@@ -559,6 +523,8 @@ pub(super) async fn send(
             let mut response_headers = HeaderMap::new();
             response_headers.insert(header::CONTENT_TYPE, "text/event-stream".parse().unwrap());
             return Ok(Transfer {
+                progress,
+                retry_after: None,
                 model_started_at,
                 status: StatusCode::OK,
                 headers: response_headers,
@@ -584,8 +550,9 @@ pub(super) async fn send(
         .timeout(Duration::from_secs(1800))
         .body(upload(body));
     let model_started_at = Some(crate::now_ms());
-    let response = request.send().await.map_err(http_error)?;
-    let mut transfer = from_http(response, model_started_at);
+    let progress = super::Progress::new();
+    let response = progress.wait(request.send()).await?.map_err(http_error)?;
+    let mut transfer = from_http(response, model_started_at, progress);
     if transfer.status.is_success() && (path == "responses" || path.starts_with("responses/")) {
         super::wire::normalize_response(&mut transfer).await?;
     }
@@ -1123,6 +1090,6 @@ mod scheduling_tests {
         }
         let date = (chrono::Utc::now() + chrono::Duration::seconds(90)).to_rfc2822();
         headers.insert(header::RETRY_AFTER, date.parse().unwrap());
-        assert!((88..=90).contains(&retry_after(&headers).unwrap()));
+        assert!((88..=90).contains(&retry_after(&headers).unwrap().remaining_delay().as_secs()));
     }
 }

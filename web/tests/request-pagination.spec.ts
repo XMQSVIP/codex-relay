@@ -90,6 +90,45 @@ test('request records default to 20 per page and reset paging when filters or si
   await pager.screenshot({ path: '../.cache/request-pagination-mobile.png' });
 });
 
+test('jumping to a page preserves filters and page size and supports browser history', async ({ page }) => {
+  const state = await mockConsole(page);
+  for (let i = 1; i < 103; i++) state.records.push({ ...state.records[0], id: 'jump-' + i });
+  await page.goto('/?view=requests&status=succeeded&pageSize=50');
+  const jump = page.getByRole('spinbutton', { name: '跳转到页码' });
+  await expect(jump).toBeEnabled();
+  await jump.click();
+  await page.keyboard.type('3');
+  await jump.press('Enter');
+  await expect(page.locator('.records-table tbody tr')).toHaveCount(3);
+  await expect(jump).toHaveValue('3');
+  await expect(page).toHaveURL(/[?&]page=3(&|$)/);
+  const query = state.statisticsQueries.at(-1)!;
+  expect(query.get('pageSize')).toBe('50');
+  expect(query.get('status')).toBe('succeeded');
+  await page.goBack();
+  await expect(jump).toHaveValue('1');
+  await expect(page.locator('.records-table tbody tr')).toHaveCount(50);
+});
+
+test('invalid and cancelled page jumps do not navigate', async ({ page }) => {
+  const state = await mockConsole(page);
+  for (let i = 1; i < 21; i++) state.records.push({ ...state.records[0], id: 'jump-' + i });
+  await page.goto('/?view=requests');
+  const jump = page.getByRole('spinbutton', { name: '跳转到页码' });
+  await expect(jump).toBeEnabled();
+  const queries = state.statisticsQueries.length;
+  for (const value of ['', '0', '1.5', '3']) {
+    await jump.fill(value);
+    await jump.press('Enter');
+    expect(await jump.evaluate((input: HTMLInputElement) => input.validity.valid)).toBe(false);
+    await expect(jump).toHaveValue(value);
+  }
+  await jump.fill('2');
+  await jump.press('Escape');
+  await expect(jump).toHaveValue('1');
+  expect(state.statisticsQueries).toHaveLength(queries);
+});
+
 test('pagination remains visible for empty records and out-of-range pages recover', async ({ page }) => {
   const state = await mockConsole(page);
   await page.goto('/?view=requests&page=999');
@@ -99,6 +138,7 @@ test('pagination remains visible for empty records and out-of-range pages recove
   state.records.splice(0);
   await page.getByRole('button', { name: '刷新请求记录', exact: true }).click();
   await expect(pager).toContainText('第 1 / 1 页 · 共 0 条');
+  await expect(pager.getByRole('spinbutton', { name: '跳转到页码' })).toBeDisabled();
   await expect(pager.getByRole('button', { name: '下一页' })).toBeDisabled();
 });
 

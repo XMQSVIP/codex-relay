@@ -83,6 +83,43 @@ async fn chunked_rpc_lines_preserve_split_unicode_crlf_and_following_responses()
 }
 
 #[tokio::test]
+async fn injected_fingerprints_are_opt_in_isolated_and_bounded() {
+    let (rpc, _) = Rpc::new();
+    let mut events = rpc.subscribe_thread("t");
+    let mut other = rpc.subscribe_thread("other");
+    let mut passive = rpc.subscribe_thread("t");
+    events.capture_injection_observations(Default::default());
+    other.capture_injection_observations(Default::default());
+    let emit = |item: Value| {
+        rpc.receive(
+            &json!({"method":"rawResponseItem/completed","params":{
+                "threadId":"t","turnId":"auto-compact-0","item":item
+            }})
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let first = json!({"type":"reasoning","id":"rs_one","encrypted_content":"private"});
+    emit(first.clone());
+    emit(json!({"type":"configuration_update","reasoning":{"effort":"high"}}));
+    for n in 0..item_ids::MAX_IDS {
+        emit(json!({"id":format!("msg_{n}"),"role":"user","type":"message"}));
+    }
+    let seen = events.take_injection_observations().unwrap();
+    assert_eq!(seen.len(), item_ids::MAX_IDS);
+    assert_eq!(seen[0], observation::Observation::read(&first).unwrap());
+    assert!(!format!("{:?}", seen[0]).contains("private"));
+    assert!(other.take_injection_observations().unwrap().is_empty());
+    assert!(passive.take_injection_observations().is_none());
+    emit(first);
+    assert!(events.take_injection_observations().is_none());
+    for receiver in [&mut events, &mut passive, &mut other] {
+        assert!(receiver.try_recv().is_err());
+        assert!(receiver.take_injected_ids().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn injection_ids_are_bounded_scoped_and_never_enter_the_event_queue() {
     let (rpc, _) = Rpc::new();
     let mut events = rpc.subscribe_thread("t");
@@ -1002,6 +1039,30 @@ async fn remote_errors_keep_method_code_and_safe_reason_without_replay() {
             "RPC_REMOTE",
             "保留命名空间冲突",
         ),
+        (
+            -32001,
+            "Server overloaded; retry later.",
+            "RPC_QUEUE_FULL",
+            "接收队列已满",
+        ),
+        (
+            -32001,
+            "Server overloaded; retry later. private",
+            "RPC_REMOTE",
+            "详情已隐藏",
+        ),
+        (
+            -32001,
+            "private attestation failure",
+            "RPC_REMOTE",
+            "详情已隐藏",
+        ),
+        (
+            -32603,
+            "Server overloaded; retry later.",
+            "RPC_REMOTE",
+            "内部错误",
+        ),
         (-32602, "private prompt", "RPC_REMOTE", "请求参数无效"),
         (-32603, "private internal error", "RPC_REMOTE", "内部错误"),
         (
@@ -1027,6 +1088,26 @@ async fn remote_errors_keep_method_code_and_safe_reason_without_replay() {
         assert!(messages.try_recv().is_err());
         assert!(!rpc.is_closed());
     }
+}
+
+#[tokio::test]
+async fn overloaded_turn_start_is_reported_once_and_does_not_close_the_rpc() {
+    let (rpc, mut messages) = test_rpc();
+    let sender = rpc.clone();
+    let pending = tokio::spawn(async move {
+        sender
+            .request("turn/start", json!({"threadId":"local"}))
+            .await
+    });
+    let sent = messages.recv().await.unwrap();
+    assert_eq!(sent["method"], "turn/start");
+    rpc.receive(&json!({"id":sent["id"],"error":{"code":-32001,"message":"Server overloaded; retry later."}}).to_string()).unwrap();
+    let error = pending.await.unwrap().unwrap_err();
+    assert_eq!(error.code, "RPC_QUEUE_FULL");
+    assert_eq!(crate::client_api::client_error_payload(&error).0, 503);
+    assert!(messages.try_recv().is_err());
+    assert!(rpc.inner.pending.lock().unwrap().is_empty());
+    assert!(!rpc.is_closed());
 }
 
 #[tokio::test]

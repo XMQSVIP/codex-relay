@@ -291,6 +291,14 @@ pub(super) fn tools(value: &mut Value) -> Result<()> {
                     ],
                 )?;
                 if !tool["filters"].is_null() {
+                    // The native tool has no exclusion list. Dropping one here
+                    // would silently broaden the search, including in history.
+                    let blocked = &tool["filters"]["blocked_domains"];
+                    if !blocked.is_null() && !blocked.as_array().is_some_and(Vec::is_empty) {
+                        return Err(invalid(
+                            "当前线路无法执行 web_search.filters.blocked_domains，请使用支持该限制的直连线路。",
+                        ));
+                    }
                     retain(&mut tool["filters"], &["allowed_domains"])?;
                 }
                 if !tool["user_location"].is_null() {

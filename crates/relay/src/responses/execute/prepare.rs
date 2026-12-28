@@ -341,6 +341,13 @@ pub(super) async fn prepare_turn<'a>(
         if request.has_new_input {
             user_input = take_user_turn(&mut items, history.last());
         }
+        if capture_prefix
+            && !items.is_empty()
+            && crate::service_log::enabled(crate::service_log::Level::Info)
+            && let (Some(events), Some(reuse)) = (&mut notifications, reuse.as_ref())
+        {
+            events.capture_injection_observations((&reuse.defaults).into());
+        }
         // Subsequent turns can append user input or fulfill live callbacks,
         // but never replace this thread's original injected history.
         if capture_prefix && offset.is_none() {
@@ -356,11 +363,6 @@ pub(super) async fn prepare_turn<'a>(
             wire_prefix.injected_effort = turn_params["effort"]
                 .as_str()
                 .filter(|effort| crate::responses::standard_effort(effort))
-                .filter(|_| {
-                    items
-                        .iter()
-                        .any(|item| item["type"] == "configuration_update")
-                })
                 .map(Into::into);
         }
         if user_input.is_some() {

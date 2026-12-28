@@ -234,3 +234,45 @@ fn both_transports_preserve_explicit_controls_without_fabricating_defaults() {
         assert!(!wire::has_input(&request.input[1..3]));
     }
 }
+
+#[test]
+fn numeric_efforts_use_the_sdk_wire_type_for_both_transports_and_compaction() {
+    for (effort, expected) in [
+        (json!(2048), 2048u64),
+        (json!("2048"), 2048),
+        (json!(u64::MAX), u64::MAX),
+    ] {
+        let request=Request::parse(json!({"model":"test-model","input":[
+            {"role":"user","content":"test"}, {"type":"configuration_update","reasoning":{"effort":effort}}
+        ],"reasoning":{"effort":"low","context":"all_turns","summary":"concise"}})).unwrap();
+        let resolved = request.with_history(&request.input).unwrap();
+        let turn = identity::Turn::fresh(Uuid::new_v4());
+        let options = protocol::Options::new(&resolved);
+        let api = protocol::provider("http://127.0.0.1".into(), Default::default());
+        let post = options.post(&api, &request.input, &turn).unwrap();
+        let Some(RequestBody::EncodedJson(encoded)) = post.body else {
+            panic!("expected encoded JSON")
+        };
+        let http: Value = serde_json::from_slice(encoded.as_bytes()).unwrap();
+        let ws: Value =
+            serde_json::from_str(&options.frame(&api, &request.input, None, &turn).unwrap())
+                .unwrap();
+        let mut compact = json!({});
+        assert!(standalone::project_compaction(
+            &resolved,
+            &request.input,
+            &mut compact
+        ));
+        let sdk = serde_json::to_value(crate::profiles::responses_wire::reasoning_controls(
+            &resolved.reasoning,
+        ))
+        .unwrap();
+        for wire in [&http, &ws, &compact] {
+            assert_eq!(wire["reasoning"]["effort"], expected);
+            assert_eq!(wire["reasoning"]["effort"], sdk["effort"]);
+            assert_eq!(wire["reasoning"]["summary"], "concise");
+        }
+        assert_eq!(http["input"].as_array().unwrap().len(), 1);
+        assert_eq!(ws["input"], http["input"]);
+    }
+}

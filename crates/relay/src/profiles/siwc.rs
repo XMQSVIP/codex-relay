@@ -183,7 +183,7 @@ fn unavailable() -> Error {
 pub(crate) fn request_error(error: Error) -> Error {
     if matches!(
         error.code.as_str(),
-        "UPSTREAM_QUOTA_EXHAUSTED" | "UPSTREAM_RATE_LIMITED"
+        "UPSTREAM_QUOTA_EXHAUSTED" | "UPSTREAM_SCOPED_QUOTA_EXHAUSTED" | "UPSTREAM_RATE_LIMITED"
     ) {
         let mut limited = rate_limited();
         limited.retry_after = error.retry_after;

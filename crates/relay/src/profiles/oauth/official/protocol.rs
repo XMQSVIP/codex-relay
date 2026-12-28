@@ -90,7 +90,7 @@ pub(super) fn provider(base_url: String, headers: HeaderMap) -> ApiProvider {
 #[derive(serde::Serialize)]
 struct Reasoning<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    effort: Option<&'a str>,
+    effort: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     summary: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -127,7 +127,12 @@ pub(super) struct Options<'a> {
 }
 impl<'a> Options<'a> {
     pub(super) fn new(request: &'a Request) -> Self {
-        let effort = request.reasoning["effort"].as_str();
+        // Match codex_api::Reasoning on both HTTP and WS after catalog validation.
+        let effort = request.reasoning["effort"].as_str().map(|id| {
+            id.parse::<u64>()
+                .map(Value::from)
+                .unwrap_or_else(|_| Value::from(id))
+        });
         let summary = request.reasoning["summary"]
             .as_str()
             .filter(|s| *s != "none");

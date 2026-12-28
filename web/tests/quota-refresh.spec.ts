@@ -169,6 +169,15 @@ for (const credits of [null, []]) {
   });
 }
 
+test('quota queue rejection is distinct from a timeout', async ({ page }) => {
+  const state = await mockConsole(page);
+  state.data.operations.accounts[0].quota = { ...failedQuota(), errorCode: 'RPC_QUEUE_FULL' };
+  await page.goto('/?view=accounts');
+  const cell = page.locator(`#account-${nativeId} .account-quota-cell`);
+  await cell.getByRole('button', { name: '查看当前周期用量详情' }).click();
+  await expect(page.getByRole('tooltip')).toContainText('原生程序接收队列已满，请稍后重新读取额度。');
+});
+
 test('quota timeout returned with HTTP 200 remains a visible failure and can recover', async ({ page }, info) => {
   await page.setViewportSize({ width: 375, height: 812 });
   const state = await mockConsole(page);

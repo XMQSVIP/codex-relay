@@ -10,6 +10,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
+pub(super) static PREDICTIONS: AtomicUsize = AtomicUsize::new(0);
 static RENEW: AtomicUsize = AtomicUsize::new(0);
 static LOST: AtomicUsize = AtomicUsize::new(0);
 fn expired() -> String {
@@ -22,6 +23,14 @@ pub(super) fn routes() -> Router {
         assert!(h.contains_key("authorization"));
         assert_eq!(uri.query(),Some(concat!("client_version=",env!("BRIDGE_OFFICIAL_BUILD_VERSION"))));
         Json(json!({"models":[{"slug":"test-model","visibility":"list","priority":1,"input_modalities":["audio","image","text"],"service_tiers":[{"id":"ultrafast"}],"supported_reasoning_levels":[{"effort":"custom_effort"}]}]}))
+    }))
+    .route("/wham/predictions/config",get(|h:HeaderMap,uri:axum::http::Uri|async move {
+        assert_eq!(h["chatgpt-account-id"],"test-account");
+        assert!(h["authorization"].to_str().unwrap().starts_with("Bearer e30."));
+        assert!(uri.query().is_none());
+        assert!(!h.contains_key("thread-id"));
+        PREDICTIONS.fetch_add(1,Ordering::SeqCst);
+        Json(json!({"is_enabled":true,"prompt":"synthetic next message","prompt_version":"fixture-v1","prediction_model":"","prediction_reasoning_effort":"high","unsupported_models":[super::tests_steer::LITE],"live_sample_rate":1.0,"catch_up_sample_rate":0.5,"private_field":"not for clients"}))
     }))
     .route("/wham/usage",get(|h:HeaderMap|async move {
         assert_eq!(h["chatgpt-account-id"],"test-account");

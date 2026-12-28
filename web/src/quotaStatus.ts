@@ -30,6 +30,7 @@ export function quotaFailure(quota?: Quota): string | null {
   const reasons: Record<string, string> = {
     QUOTA_TIMEOUT: '额度读取超时，请检查账户代理和上游网络连接。',
     RPC_TIMEOUT: '原生后端响应超时，请检查账户代理、上游网络连接和服务端进程状态。',
+    RPC_QUEUE_FULL: '原生程序接收队列已满，请稍后重新读取额度。',
     QUOTA_UNSUPPORTED: '当前提供方或原生版本未提供可识别的额度数据。',
     OAUTH_NOT_SIGNED_IN: '账户尚未登录，请重新登录或导入凭据。',
     OAUTH_TOKEN_EXPIRED: '账户令牌已过期，请重新登录或导入有效凭据。',

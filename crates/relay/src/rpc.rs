@@ -234,6 +234,7 @@ mod host_callbacks;
 pub(crate) mod item_ids;
 mod matching;
 pub(crate) mod notifications;
+pub(crate) mod observation;
 mod preparation;
 mod reclamation;
 mod remote_error;

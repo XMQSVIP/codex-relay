@@ -89,6 +89,79 @@ class Provider(Fixture):
             self.reply({"error":{"message":"Partial search fixture failed"}}, 400)
 
 
+def check_search_policy(admin, fixture, headers, native):
+    fixture.case = "direct_search"
+    count = len(fixture.requests)
+    tool = {"type":"web_search", "filters":{"blocked_domains":["private.example"]}}
+    for body in [{"input":"search", "tools":[tool]},
+                 {"input":[{"type":"additional_tools", "role":"developer", "tools":[tool]},
+                           {"role":"user", "content":"search"}]}]:
+        rejected = admin.post("/v1/responses", json={"model":MODEL, **body}, headers=headers)
+        assert rejected.status_code == 400 and "blocked_domains" in rejected.text, rejected.text
+        assert "private.example" not in rejected.text
+    papers = {"literature_search_query":[{"q":"papers"}]}
+    denied = admin.post("/v1/alpha/search", json={**native, "commands":papers}, headers=headers)
+    assert denied.status_code == 400 and "literature_search_query" in denied.text, denied.text
+    assert len(fixture.requests) == count, "An unsupported restriction or bound command reached the provider"
+    for i, commands in enumerate([papers, {"open":[{"ref_id":"https://example.test/document"}]},
+                                  {"find":[{"ref_id":"https://example.test/document","pattern":"needle"}]},
+                                  {"search_query":[{"q":"limited", "domains":["example.org"]}]}]):
+        result = admin.post("/v1/alpha/search", headers=headers,
+                            json={"id":f"exact-{i}","model":MODEL,"commands":commands})
+        assert result.status_code == 200 and result.headers["x-codex-relay-upstream-transport"] == "direct-http", result.text
+        assert len(fixture.requests) == count+i+1 and fixture.requests[-1]["body"]["commands"] == commands
+    print("PASS domain exclusions rejected before inference and precise commands preserved on direct searches", flush=True)
+
+
+def check_separate_windows(admin, fixture, headers, first, first_ref, first_id, second, query):
+    def send(window, commands):
+        return admin.post("/v1/alpha/search", json={**window, "commands":commands}, headers=headers)
+
+    def begin(case):
+        with fixture.lock:
+            fixture.requests.clear()
+            fixture.case = case
+
+    def search_id():
+        calls = [r["body"]["id"] for r in fixture.requests if r["path"] == "/v1/alpha/search"]
+        assert len(calls) == 1, calls
+        return calls[0]
+
+    begin("search")
+    reply = send(second, query)
+    assert reply.status_code == 200, reply.text
+    second_ref = reply.json()["results"][0]["ref_id"]
+    second_id = search_id()
+    assert second_ref != first_ref and second_id != first_id
+    prompt = json.dumps(next(r["body"]["input"] for r in fixture.requests if r["path"] == "/v1/responses"))
+    assert "after gap" in prompt and "shared question" not in prompt
+    begin("search")
+    third = {**second, "input":[{"role":"user", "content":value} for value in ("third", "fourth")]}
+    assert send(third, query).status_code == 409 and not fixture.requests
+    for window, own, foreign, expected in [(first, first_ref, second_ref, first_id),
+                                           (second, second_ref, first_ref, second_id)]:
+        begin("open")
+        assert send(window, {"open":[{"ref_id":foreign}]}).status_code == 409
+        assert not fixture.requests
+        reply = send(window, {"open":[{"ref_id":own}]})
+        assert reply.status_code == 200 and search_id() == expected, reply.text
+    print("PASS disjoint Desktop search windows keep separate live threads and references", flush=True)
+
+    # The fixture deliberately executes a plain query in place of the bound URL.
+    begin("search")
+    mismatch = send(second, {"open":[{"ref_id":"https://private.example/document"}]})
+    assert mismatch.status_code == 502 and mismatch.json()["error"]["code"] == "UPSTREAM_INVALID_RESPONSE", mismatch.text
+    assert "private.example" not in mismatch.text and "Native search output" not in mismatch.text
+    assert search_id() == second_id
+    row = next(r for r in admin.get("/api/statistics").json()["records"] if r["id"] == mismatch.headers["x-request-id"])
+    assert row["status"] == "failed" and row["inputTokens"] == 20 and row["outputTokens"] == 4, row
+    begin("open")
+    assert send(second, {"open":[{"ref_id":second_ref}]}).status_code == 409 and not fixture.requests
+    reply = send(first, {"open":[{"ref_id":first_ref}]})
+    assert reply.status_code == 200 and search_id() == first_id, reply.text
+    print("PASS rewritten web.run arguments fail without replay and retain usage and sibling references", flush=True)
+
+
 def run(binary, installation_path):
     fixture = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     fixture.daemon_threads = True
@@ -250,6 +323,7 @@ experimental_bearer_token="SYNTHETIC_NATIVE_TOOLS"
                                 assert changed.status_code == 409 and changed.json()["error"]["code"] == "SEARCH_SESSION_EXPIRED"
                                 assert len(fixture.requests) == count, "Changed search settings must not start another model turn"
                             print("PASS changed search settings preserve the original session boundary", flush=True)
+                            check_search_policy(admin, fixture, headers, search)
                     fixture.case = "direct_search"
                     upstream_id = None
                     for options, cause in [({"filters":{"blocked_domains":["private.example"]}}, "blocked_domains"),
@@ -275,6 +349,10 @@ experimental_bearer_token="SYNTHETIC_NATIVE_TOOLS"
                     content = admin.get(f"/api/requests/{partial.headers['x-request-id']}/content").json()
                     assert content["response"]["statusCode"] == 400 and content["response"]["body"] == partial.json(), content
                     assert "PRIVATE SEARCH DETAIL" not in json.dumps(content)
+                    record = next(r for r in admin.get("/api/statistics").json()["records"] if r["id"] == partial.headers["x-request-id"])
+                    assert record["status"] == "failed" and record["errorCode"] == "UPSTREAM_REQUEST_REJECTED", record
+                    assert record["inputTokens"] == 30 and record["outputTokens"] == 6, record
+                    print("PASS partial search failure preserves confirmed usage without success or replay", flush=True)
                     for r in fixture.requests:
                         if r["case"] == "search_partial" and r["path"] == "/v1/alpha/search":
                             settings = r["body"]["settings"]
@@ -288,28 +366,73 @@ experimental_bearer_token="SYNTHETIC_NATIVE_TOOLS"
                                if r["case"] == "search_partial" and r["path"] == "/v1/alpha/search"]
                     assert len(budgets) == 2 and all(b and b > 0 for b in budgets), budgets
                     print(f"PASS native search limits: explicit 4321, automatic {budgets}", flush=True)
-                    # The previous worker was cleaned up after the partial failure.
-                    # A fresh query can start over, even if the provider reuses a ref_id.
+                    # Desktop keeps the chat ID and includes visible messages after cleanup.
                     with fixture.lock:
                         fixture.requests.clear()
                     fixture.case = "search"
-                    renewed = admin.post("/v1/alpha/search", json={"id":"partial-session", "model":MODEL,
-                        "commands":{"search_query":[{"q":"native fixture"}]}}, headers=headers)
+                    def user_message(text):
+                        return {"type":"message", "role":"user", "content":[{"type":"input_text", "text":text}]}
+
+                    history = [user_message("fixture context"),
+                               {"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":"previous result turn0search0"}]},
+                               user_message("shared question")]
+                    chat = {"id":"partial-session", "model":MODEL, "input":history}
+                    for commands in ({}, old_ref["commands"]):
+                        rejected = admin.post("/v1/alpha/search", json={**chat, "commands":commands}, headers=headers)
+                        assert rejected.status_code == 409 and rejected.json()["error"]["code"] == "SEARCH_SESSION_EXPIRED"
+                    assert not fixture.requests, "A context-only follow-up or expired reference started a model turn"
+                    query = {"search_query":[{"q":"native fixture"}]}
+                    renewed = admin.post("/v1/alpha/search", json={**chat, "commands":query}, headers=headers)
                     assert renewed.status_code == 200, renewed.text
+                    assert renewed.headers["x-codex-relay-upstream-transport"] == "native-tools"
+                    assert sum(r["path"] == "/v1/alpha/search" for r in fixture.requests) == 1
+                    model_input = next(r["body"]["input"] for r in fixture.requests if r["path"] == "/v1/responses")
+                    assert "fixture context" in json.dumps(model_input) and "previous result turn0search0" in json.dumps(model_input)
                     ref = renewed.json()["results"][0]["ref_id"]
                     assert ref != "turn0search0" and ref in renewed.json()["output"]
                     count = len(fixture.requests)
-                    assert admin.post("/v1/alpha/search", json=old_ref, headers=headers).status_code == 409
-                    assert len(fixture.requests) == count, "Old reference reached replacement session"
+                    assert admin.post("/v1/alpha/search", json={**chat, "commands":old_ref["commands"]}, headers=headers).status_code == 409
+                    assert admin.post("/v1/alpha/search", json={**chat, "input":history[1:], "commands":query}, headers=headers).status_code == 409
+                    # Advance from A,B to B,C while the original worker is still live.
+                    window = [history[-1], {"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":"second answer"}]},
+                              user_message("new question")]
+                    advanced = {**chat, "input":window}
+                    reference = {"open":[{"ref_id":ref}]}
+                    for commands in ({}, reference, {**query, **reference}):
+                        rejected = admin.post("/v1/alpha/search", json={**advanced, "commands":commands}, headers=headers)
+                        assert rejected.status_code == 409 and rejected.json()["error"]["code"] == "SEARCH_SESSION_EXPIRED"
+                    assert len(fixture.requests) == count, "An old reference or changed live context reached the replacement session"
                     fixture.case = "open"
-                    follow = admin.post("/v1/alpha/search", json={**old_ref, "commands":{"open":[{"ref_id":ref}]}}, headers=headers)
+                    follow = admin.post("/v1/alpha/search", json={**chat, "commands":reference}, headers=headers)
                     assert follow.status_code == 200, follow.text
-                    print("PASS native search recovers with fresh references after cleanup", flush=True)
+                    ids = [r["body"]["id"] for r in fixture.requests if r["path"] == "/v1/alpha/search"]
+                    assert len(ids) == 2 and ids[0] == ids[1], "Rejected window must leave the old thread usable"
+                    print("PASS native search recovers in the same chat with context and fresh references", flush=True)
+                    with fixture.lock:
+                        fixture.requests.clear()
+                    fixture.case = "search"
+                    shifted = admin.post("/v1/alpha/search", json={**advanced, "commands":query}, headers=headers)
+                    assert shifted.status_code == 200, shifted.text
+                    assert shifted.headers["x-codex-relay-upstream-transport"] == "native-tools"
+                    new_ref = shifted.json()["results"][0]["ref_id"]
+                    assert new_ref not in (ref, "turn0search0") and new_ref in shifted.json()["output"]
+                    model_input = json.dumps(next(r["body"]["input"] for r in fixture.requests if r["path"] == "/v1/responses"))
+                    assert "shared question" in model_input and "new question" in model_input and "fixture context" not in model_input
+                    new_ids = [r["body"]["id"] for r in fixture.requests if r["path"] == "/v1/alpha/search"]
+                    assert len(new_ids) == 1 and new_ids[0] != ids[0], "The new window must search once in a fresh thread"
+                    count = len(fixture.requests)
+                    for late in (chat, advanced):
+                        stale = admin.post("/v1/alpha/search", json={**late, "commands":reference}, headers=headers)
+                        assert stale.status_code == 409 and stale.json()["error"]["code"] == "SEARCH_SESSION_EXPIRED"
+                    assert len(fixture.requests) == count, "The old reference reached the new thread"
+                    fixture.case = "open"
+                    follow = admin.post("/v1/alpha/search", json={**advanced, "commands":{"open":[{"ref_id":new_ref}]}}, headers=headers)
+                    assert follow.status_code == 200, follow.text
+                    assert [r["body"]["id"] for r in fixture.requests if r["path"] == "/v1/alpha/search"] == new_ids * 2
+                    print("PASS sliding search window isolates context and references without replay", flush=True)
+                    gap = {**chat, "input":[user_message("different turn"), user_message("after gap")]}
+                    check_separate_windows(admin, fixture, headers, advanced, new_ref, new_ids[0], gap, query)
                     assert fixture.failures.empty(), list(fixture.failures.queue)
-                    record = next(r for r in admin.get("/api/statistics").json()["records"] if r["id"] == partial.headers["x-request-id"])
-                    assert record["status"] == "failed" and record["errorCode"] == "UPSTREAM_REQUEST_REJECTED", record
-                    assert record["inputTokens"] == 30 and record["outputTokens"] == 6, record
-                    print("PASS partial search failure preserves confirmed usage without success or replay", flush=True)
                     fixture.case = "cancel"
                     with ThreadPoolExecutor(max_workers=1) as executor:
                         pending = executor.submit(admin.post, "/v1/images/generations", json=image, headers=headers)

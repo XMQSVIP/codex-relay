@@ -91,7 +91,9 @@ pub(crate) async fn verify_model(
                     && !model["supportedReasoningEfforts"]
                         .as_array()
                         .is_some_and(|efforts| {
-                            efforts.iter().any(|v| v["reasoningEffort"] == effort)
+                            efforts.iter().any(|v| {
+                                super::effort_id(&v["reasoningEffort"]).as_deref() == Some(effort)
+                            })
                         })
                 {
                     return Err(effort_error());
@@ -236,6 +238,13 @@ mod tests {
                 Some("SERVICE_TIER_UNAVAILABLE"),
             ),
             ("deep-v2", "deep-v2", "ultrafast", None),
+            ("2048", "2048", "ultrafast", None),
+            (
+                "2048",
+                "1024",
+                "ultrafast",
+                Some("REASONING_EFFORT_UNAVAILABLE"),
+            ),
             (
                 "invalid",
                 "high",
@@ -264,9 +273,14 @@ mod tests {
                     .await
                     .unwrap();
             });
+            let input = if requested == "2048" {
+                json!(2048)
+            } else {
+                json!(requested)
+            };
             let request = Request::parse(json!({"model":"gpt-6.3-astra","service_tier":"ultrafast",
                 "reasoning":{"context":"all_turns","effort":"low"},"input":[{"role":"user","content":"hi"},
-                    {"type":"configuration_update","reasoning":{"effort":requested}}]})).unwrap();
+                    {"type":"configuration_update","reasoning":{"effort":input}}]})).unwrap();
             let effective = request.with_history(&request.input).unwrap();
             let mut turn = json!({});
             effective.apply_turn(&mut turn);

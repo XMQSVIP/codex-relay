@@ -9,6 +9,45 @@ use pool::Cursor;
 
 pub(super) use crate::profiles::transport::Mode;
 
+// The idle limit belongs to the pool. The upstream connection lifetime must
+// survive checkout, active generation and returning a new cursor to the pool.
+pub(super) const LIFETIME: Duration = Duration::from_secs(60 * 60);
+pub(super) struct Connection {
+    pub(super) raw: WebSocketConnection,
+    opened: tokio::time::Instant,
+}
+impl Connection {
+    pub(super) fn new(raw: WebSocketConnection) -> Self {
+        Self {
+            raw,
+            opened: tokio::time::Instant::now(),
+        }
+    }
+    pub(super) fn expired(&self) -> bool {
+        self.opened.elapsed() >= LIFETIME
+    }
+    pub(super) fn discarded(&self, reason: &'static str) {
+        if crate::service_log::debug_enabled() {
+            crate::service_log::debug(format_args!(
+                "{}",
+                serde_json::json!({
+                    "event":"official_ws_discarded", "reason":reason, "ageSeconds":self.opened.elapsed().as_secs()
+                })
+            ));
+        }
+    }
+    pub(super) fn check_submission(&self) -> Result<()> {
+        if self.expired() {
+            self.discarded("lifetime");
+            return Err(Error::new(
+                "UPSTREAM_WS_EXPIRED",
+                "上游 WebSocket 已到使用时限，本次输入未提交。请携带完整历史重新请求。",
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn failed() -> Error {
     Error::new(
         "UPSTREAM_CONNECTION_FAILED",
@@ -22,7 +61,7 @@ pub(super) async fn connect(
     mode: Mode,
     turn: &mut identity::Turn,
     compact: bool,
-) -> Result<Option<WebSocketConnection>> {
+) -> Result<Option<Connection>> {
     let url = api
         .websocket_url_for_path(codex_api::RESPONSES_PATH)
         .map_err(|_| failed())?;
@@ -51,33 +90,44 @@ pub(super) async fn connect(
             {
                 turn.remember_state(state);
             }
-            Ok(Some(socket))
+            Ok(Some(Connection::new(socket)))
         }
         Err(WsError::Http(response)) => {
             let status = response.status();
             if mode == Mode::Auto && matches!(status.as_u16(), 404 | 405 | 426 | 501) {
                 return Ok(None);
             }
-            let mut error = crate::upstream::status_error(status);
-            error.retry_after = crate::upstream::retry_after(response.headers());
-            Err(error)
+            Err(crate::upstream::http_failure(
+                status,
+                response.body().as_deref(),
+                Some(response.headers()),
+                codex_http_client::RetryAfter::from_headers(response.headers()),
+            ))
         }
         Err(_) => Err(failed()),
     }
 }
 
-pub(super) fn idle(socket: &mut WebSocketConnection) -> bool {
-    socket.next().now_or_never().is_none()
+pub(super) fn idle(socket: &mut Connection) -> bool {
+    if socket.expired() {
+        socket.discarded("lifetime");
+    } else if socket.raw.next().now_or_never().is_some() {
+        socket.discarded("not_idle");
+    } else {
+        return true;
+    }
+    false
 }
 
 pub(super) fn resume(
-    cached: Option<(WebSocketConnection, Cursor)>,
+    cached: Option<(Connection, Cursor)>,
     history: &[Value],
-) -> Result<Option<(WebSocketConnection, Cursor)>> {
+) -> Result<Option<(Connection, Cursor)>> {
     if let Some((mut socket, cursor)) = cached {
         // Discard any closed, errored or unexpectedly chatty idle connection before submission.
-        if cursor.matches(history)? && wire::has_input(&history[cursor.end..]) && idle(&mut socket)
-        {
+        if !cursor.matches(history)? || !wire::has_input(&history[cursor.end..]) {
+            socket.discarded("history_mismatch");
+        } else if idle(&mut socket) {
             return Ok(Some((socket, cursor)));
         }
     }

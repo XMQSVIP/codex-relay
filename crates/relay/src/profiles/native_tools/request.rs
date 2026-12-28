@@ -18,6 +18,8 @@ type PlanResult<T> = Result<T, &'static str>;
 
 impl Request {
     pub(super) fn apply_search_config(&self, config: &mut serde_json::Map<String, Value>) {
+        // Keep the active subscription, but unload promptly when rotating the window.
+        config.insert("thread_unload_delay_secs".into(), json!(0));
         // Codex derives the standalone web.run HTTP budget from this thread setting.
         if let Some(limit) = self.max_output_tokens {
             config.insert("tool_output_token_limit".into(), json!(limit));
@@ -384,6 +386,36 @@ pub(super) fn context_continues(old: &Value, new: &Value) -> bool {
         || matches!((old.as_array(),new.as_array()),(Some(old),Some(new)) if new.starts_with(old))
 }
 
+// Desktop sends the previous and current user messages with any intervening
+// assistant text. Match the entire shared message, never just its text or ID.
+pub(super) fn context_slid(old: &Value, new: &Value) -> bool {
+    let (Some(old), Some(new)) = (old.as_array(), new.as_array()) else {
+        return false;
+    };
+    let [previous, replies @ .., current] = new.as_slice() else {
+        return false;
+    };
+    old.len() > 1
+        && old.last() == Some(previous)
+        && previous["role"] == "user"
+        && current["role"] == "user"
+        && replies.iter().all(|item| item["role"] == "assistant")
+}
+
+pub(super) fn separate_window(old: &Value, new: &Value) -> bool {
+    let (Some(old), Some(new)) = (old.as_array(), new.as_array()) else {
+        return false;
+    };
+    let [previous, replies @ .., current] = new.as_slice() else {
+        return false;
+    };
+    previous["role"] == "user"
+        && current["role"] == "user"
+        && replies.iter().all(|item| item["role"] == "assistant")
+        && old.last().is_some_and(|item| item["role"] == "user")
+        && !old.iter().any(|item| item == previous || item == current)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,6 +459,7 @@ mod tests {
         let mut plan = Request::search(&request).unwrap();
         let mut config = serde_json::Map::new();
         plan.apply_search_config(&mut config);
+        assert_eq!(config["thread_unload_delay_secs"], 0);
         assert_eq!(config["tools.web_search.context_size"], "high");
         assert_eq!(
             config["tools.web_search.allowed_domains"],
@@ -536,5 +569,52 @@ mod tests {
         assert!(context_continues(&json!([1]), &json!([1, 2])));
         assert!(!context_continues(&json!([1]), &json!([2])));
         assert!(!context_continues(&json!([1, 2]), &json!([1])));
+    }
+
+    #[test]
+    fn separate_windows_require_two_disjoint_user_turns() {
+        let a = json!({"role":"user","content":"a"});
+        let b = json!({"role":"user","content":"b"});
+        let c = json!({"role":"user","content":"c"});
+        let d = json!({"role":"user","content":"d"});
+        let reply = json!({"role":"assistant","content":"answer"});
+        let old = json!([a, reply, b]);
+        assert!(separate_window(&old, &json!([c, d])));
+        assert!(separate_window(&old, &json!([c, reply, d])));
+        for other in [
+            json!([c]),
+            json!([c, reply]),
+            json!([c, a, d]),
+            json!([b, c]),
+            json!([d, b]),
+            json!([a, d]),
+            json!([c, a]),
+        ] {
+            assert!(!separate_window(&old, &other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_sliding_window_needs_the_previous_user_message_and_a_new_turn() {
+        let a = json!({"role":"user","content":"a"});
+        let b = json!({"role":"user","content":"b"});
+        let c = json!({"role":"user","content":"c"});
+        let reply = json!({"role":"assistant","content":"answer"});
+        let old = json!([a, reply, b]);
+        for window in [json!([b, c]), json!([b, reply, reply, c])] {
+            assert!(context_slid(&old, &window));
+            assert!(!context_continues(&old, &window));
+        }
+        for other in [
+            json!([b]),
+            json!([b, reply]),
+            json!([a, c]),
+            json!([b, a, c]),
+            json!([{"role":"user","content":"b","id":"different"},c]),
+            json!("b"),
+            Value::Null,
+        ] {
+            assert!(!context_slid(&old, &other), "{other}");
+        }
     }
 }

@@ -6,6 +6,25 @@ const failure = {
   response: { body: { error: { code: 'UPSTREAM_REQUEST_REJECTED', message: '上游拒绝了请求：参数组合无效。' } }, transport: 'http', statusCode: 502, truncated: false },
 };
 
+test('native queue, cursor and capacity errors have specific explanations', async ({ page }) => {
+  const state = await mockConsole(page);
+  const errors = [
+    ['RPC_QUEUE_FULL', '原生程序接收队列已满'],
+    ['UPSTREAM_WS_EXPIRED', '上游 WebSocket 连接已到使用时限'],
+    ['UPSTREAM_SCOPED_QUOTA_EXHAUSTED', '上游专项额度或消费上限已用尽'],
+    ['UPSTREAM_PREVIOUS_RESPONSE_NOT_FOUND', '上游找不到上一条响应，请携带完整历史重新请求'],
+    ['UPSTREAM_POLICY_CAPACITY', '当前服务策略下的可用容量不足'],
+    ['REASONING_EFFORT_UNAVAILABLE', '模型目录未确认所选推理强度'],
+  ];
+  for (const [index, [errorCode]] of errors.entries()) {
+    state.records.push({ ...state.records[0], id: 'failure-' + index, status: 'failed', errorCode });
+  }
+  await page.goto('/?view=requests');
+  for (const [, reason] of errors) {
+    await expect(page.locator('.records-table').getByText(reason, { exact: true })).toBeVisible();
+  }
+});
+
 test('request errors show Chinese reasons and retain their codes in details', async ({ page }) => {
   const state = await mockConsole(page);
   Object.assign(state.records[0], { status: 'rejected', errorCode: 'INFERENCE_DISABLED' });

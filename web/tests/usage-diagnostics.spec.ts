@@ -1,6 +1,22 @@
 import { test, expect } from '@playwright/test';
 import { mockConsole, nativeId } from './fixtures';
 
+test('queue pressure includes native refusals without changing admission totals', async ({ page }) => {
+  const state = await mockConsole(page);
+  const source = state.records[0];
+  state.records.splice(0, state.records.length,
+    { ...source, id: 'relay-full', status: 'rejected', errorCode: 'QUEUE_FULL' },
+    { ...source, id: 'native-full', status: 'failed', errorCode: 'RPC_QUEUE_FULL' },
+    { ...source, id: 'other-rpc', status: 'failed', errorCode: 'RPC_REMOTE' },
+  );
+  await page.goto('/?view=statistics');
+  const panel = page.getByRole('region', { name: '运行质量与排队' });
+  await expect(panel).toContainText('2 次失败，1 次拒绝');
+  const queues = panel.locator('.metric').filter({ hasText: '队列满拒绝' });
+  await expect(queues.locator('strong')).toHaveText('2');
+  await expect(queues.locator('small')).toHaveText('中转队列满计入拒绝，原生队列满计入失败');
+});
+
 test('ranking diagnostics distinguish known inference samples from management and unknown data', async ({ page }) => {
   const state = await mockConsole(page);
   const source = state.records[0];

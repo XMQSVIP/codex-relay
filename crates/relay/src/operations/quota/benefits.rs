@@ -1,4 +1,4 @@
-use super::{QuotaWindow, normalize};
+use super::{QuotaWindow, normalize_windows};
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,6 +31,7 @@ pub struct ResetCredits {
 pub struct QuotaReading {
     pub plan_type: Option<String>,
     pub windows: Vec<QuotaWindow>,
+    pub(super) workspace_blocked: bool,
     pub credits: Option<Credits>,
     pub reset_credits: Option<ResetCredits>,
     pub complete: bool,
@@ -69,7 +70,7 @@ fn short_text(v: &Value, max: usize) -> Option<String> {
         .map(str::to_owned)
 }
 pub fn normalize_reading(raw: &Value, complete: bool) -> Result<QuotaReading> {
-    let windows = normalize(raw)?;
+    let (windows, workspace_blocked) = normalize_windows(raw)?;
     let now = crate::now_ms();
     let bucket = raw
         .get("rateLimitsByLimitId")
@@ -118,6 +119,7 @@ pub fn normalize_reading(raw: &Value, complete: bool) -> Result<QuotaReading> {
     Ok(QuotaReading {
         plan_type: super::super::subscription::plan(bucket.and_then(|b| b["planType"].as_str())),
         windows,
+        workspace_blocked,
         credits,
         reset_credits,
         complete,

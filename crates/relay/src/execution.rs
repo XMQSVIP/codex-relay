@@ -215,12 +215,7 @@ impl ExecutionOutcome {
                     .as_ref()
                     .ok()
                     .filter(|s| s.outcome != "completed")
-                    .map(|s| {
-                        Error::new(
-                            s.error_code.as_deref().unwrap_or("UPSTREAM_REQUEST_FAILED"),
-                            s.error_message.as_deref().unwrap_or("原生请求未完成。"),
-                        )
-                    })
+                    .map(|s| s.failure())
             })
             .or_else(|| self.cleanup_error.clone())
     }

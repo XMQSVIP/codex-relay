@@ -10,6 +10,10 @@ const SPARKLE: &str = "http://www.andymatuschak.org/xml-namespaces/sparkle";
 const FALLBACK: &str = "26.1218.51550";
 const TIMEOUT: Duration = Duration::from_secs(3);
 
+pub(super) fn default_header() -> HeaderValue {
+    automatic(FALLBACK)
+}
+
 fn automatic(version: &str) -> HeaderValue {
     let core = env!("BRIDGE_OFFICIAL_BUILD_VERSION");
     HeaderValue::from_str(&format!(
@@ -153,7 +157,7 @@ pub(super) async fn get(
     if rx.borrow().is_none() {
         let _ = tokio::time::timeout(TIMEOUT, rx.wait_for(Option::is_some)).await;
     }
-    Ok(rx.borrow().clone().unwrap_or_else(|| automatic(FALLBACK)))
+    Ok(rx.borrow().clone().unwrap_or_else(default_header))
 }
 
 #[cfg(test)]

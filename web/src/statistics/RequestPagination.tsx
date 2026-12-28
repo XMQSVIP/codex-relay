@@ -1,4 +1,4 @@
-import type { SetStateAction } from 'react';
+import { useState, type SetStateAction } from 'react';
 import { ArrowLeft, ArrowRight } from 'lucide-react';
 
 export function RequestPagination({
@@ -20,6 +20,10 @@ export function RequestPagination({
   setPage: (value: SetStateAction<number>) => void;
   setPageSize: (value: SetStateAction<number>) => void;
 }) {
+  const currentPage = displayedPage ?? page;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const [draft, setDraft] = useState<string | null>(null);
+
   return (
     <nav className="pagination" aria-label="请求记录分页">
       <label>
@@ -38,10 +42,36 @@ export function RequestPagination({
           <option value={100}>100 条</option>
         </select>
       </label>
-      <span aria-live="polite">
-        <span className="visually-hidden">第 </span>
-        {displayedPage ?? page} / {Math.max(1, Math.ceil(total / pageSize))}
-        <span className="visually-hidden"> 页 · 共 {total} 条</span>
+      <form
+        className="request-page-jump"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (draft !== null && Number(draft) !== currentPage) setPage(Number(draft));
+          setDraft(null);
+        }}
+      >
+        <input
+          type="number"
+          inputMode="numeric"
+          enterKeyHint="go"
+          aria-label="跳转到页码"
+          title="输入页码，按回车跳转"
+          min={1}
+          max={totalPages}
+          required
+          disabled={loading || error || totalPages === 1}
+          value={draft ?? currentPage}
+          onFocus={(event) => event.currentTarget.select()}
+          onChange={(event) => setDraft(event.target.value)}
+          onBlur={() => setDraft(null)}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') event.currentTarget.blur();
+          }}
+        />
+        <span aria-hidden="true">/ {totalPages}</span>
+      </form>
+      <span className="visually-hidden" aria-live="polite">
+        第 {currentPage} / {totalPages} 页 · 共 {total} 条
       </span>
       <button
         className="button secondary"

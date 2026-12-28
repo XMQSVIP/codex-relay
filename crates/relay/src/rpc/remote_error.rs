@@ -5,6 +5,14 @@ use serde_json::Value;
 
 pub(super) fn from_value(value: &Value) -> Error {
     let code = value["code"].as_i64();
+    // Attestation errors share -32001. Only the app-server transport's exact
+    // rejection is evidence of overload. Timeouts remain unknown outcomes.
+    if code == Some(-32001) && value["message"] == "Server overloaded; retry later." {
+        return Error::new(
+            "RPC_QUEUE_FULL",
+            "原生程序接收队列已满（-32001），请稍后重试。",
+        );
+    }
     let reason = if code == Some(-32601) {
         "原生后端不支持此接口。"
     } else {

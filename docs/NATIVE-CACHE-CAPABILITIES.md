@@ -95,6 +95,16 @@ A 方案开启原生复用后，内层线程关闭自动中断提示，外层客
 
 为对齐客户端自动压缩和手动压缩的 HTTP 输入，A 方案的每个存活线程最多额外保留 1024 个工具目录、调用和结果的原生条目标识，1024 个已完成助手消息的 ID 摘要，以及 64 个原生命令会话清空事件的位置和标识。调用按 `call_id` 的摘要配对，可附带完成状态和用于核对参数格式的 SHA-256 摘要。需要条目来源信息时，仅保留已验证的原生轮次 UUID 和时间戳。这些数据随线程释放，不保存对话正文、工具参数原文、结果内容或任意元数据。超限、缺少回显或无法唯一配对时，未确认的部分保持原有投影。
 
+### 压缩请求的前缀诊断
+
+启用 INFO 日志时，可以用请求 ID 在服务日志中定位 `compaction_preflight`。A 方案命中唯一线程且成功生成原生格式后，`rpcComparison` 从即将提交的 HTTP 请求体逐项读取 `input`，对照原生 `rawResponseItem/completed` 回显。这里只比较 JSON 字段值、条目顺序和元数据，忽略 JSON 对象键序。Lite 模型按[官方请求格式化逻辑](https://github.com/openai/codex/blob/cc8ab2ea5654c15673ca3095fee461c88429a0c3/codex-rs/core/src/client_common.rs#L95-L139)仅在原生回显一侧去掉图片的 `detail`。
+
+- `injectedObserved` 和 `injectedChecked` 分别表示建线程时收集的历史回显数量、能按唯一 ID 配对的数量。初始注入单独保留最多 1024 个指纹，后续注入与实时回显合计最多保留 1024 个指纹，达到上限时对应的 `injectionLimitReached` 或 `liveLimitReached` 为真。指纹随线程释放，不输出摘要值、原始标识或正文。
+- `prefix.items` 是按上一轮模型输入边界推算的 HTTP 前缀条数。它排除了最后一次模型输出、新回传的工具结果、额外插入的时间条目和压缩触发项。`prefix.checked` 包含核对后有差异的条目，`prefix.different` 单独统计其中的差异。`prefix.matchingFromStart` 是从头连续同位匹配的条数。
+- 没有可用回显、ID 缺失或重复、单项超过 8 MiB 时，该条计入 `prefix.unchecked`。`prefix.firstUnchecked` 和 `firstDifference.index` 都从 0 开始。未核对和差异块各最多记录 8 个块号，每块 32 条。外层统计覆盖除触发项外的整个 HTTP 输入，可能包含上次推理后新增的条目。
+
+原生 RPC 不提供模型请求的完整报文。[官方 WebSocket 客户端](https://github.com/openai/codex/blob/cc8ab2ea5654c15673ca3095fee461c88429a0c3/codex-rs/core/src/client.rs#L1987-L2016)还可能仅提交增量。诊断不会开启会写入请求正文的原生追踪。缺少比较结果或存在未核对项时不能认定前缀完整一致。即使所有回显都一致，也不能据此确定上游缓存的路由或失效原因。
+
 ## 按资源压力回收
 
 原生缓存优化开启时，每个共享 Responses 进程默认容量为 64 个存活线程及 128 MiB 上下文数据，可通过 `BRIDGE_NATIVE_MAX_THREADS`（1–256）和 `BRIDGE_NATIVE_CONTEXT_BUDGET_MIB`（32–1024 MiB）调整，重启生效。资源充足时没有空闲线程固定 TTL；资源不足时优先淘汰同一逻辑身份已被后续成功对话取代的空闲线程，再按最近成功使用顺序淘汰。编辑前的线程在资源充足时仍保留，但不会被当作修改后历史直接续用。为新请求腾出空间前，先按淘汰顺序计算可释放容量。如果释放全部候选也无法接纳请求，或会触发进程轮换，则跳过该进程的逐线程淘汰。每次确认关闭后重新计算。正在生成、等待工具回调及本次要续接的线程不参与淘汰。

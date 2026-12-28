@@ -64,6 +64,30 @@ API Key 直连将上游 SSE 转给 WebSocket 客户端时，收到完成、未�
 
 原生 WebSocket 预热只准备连接内历史与默认参数，不占用模型并发额度、不排队，也不创建推理记录。混合分组有可用原生路由时优先本地预热并绑定该路由；已有响应链的路由绑定仍优先，后续生成时重新验证账户及授权。只有 API Key 路由可用时继续使用上游预热规则。
 
+### 直连等待与错误处理
+
+B 方案普通 Responses 生成和 API Key 直连的请求发送、等待响应头与首个有效事件共用 300 秒。随后每次有效进展重新计时 300 秒。普通 JSON 以非空正文为进展，SSE 和 WebSocket 以创建响应、输出增量、工具或内容项进展、终态等事件为准。仅有心跳、注释、元数据或重复的进行中状态不会延长等待。原有的握手、下游写入和 30 分钟总时限仍生效。超时会释放请求占用，不自动重发已提交的请求。
+
+B 方案在丢弃上游诊断前读取结构化错误。普通 HTTP 错误仅解析不超过 16 KiB 的诊断 JSON。下表列出非流式 HTTP 的返回值，已开始的 SSE 使用失败事件传递错误。带有匹配响应 ID 和有效用量的 `response.failed` 会保留已确认用量，追加请求的用量与已完成的前序轮次合并结算。
+
+| 上游信息 | 交付与调度 |
+| --- | --- |
+| `context_length_exceeded` | 返回 400 和对应错误码，调用方可缩短历史或压缩上下文 |
+| 账户额度耗尽，`error.type` 为 `usage_limit_reached` 或 `insufficient_quota`，或错误码为 `insufficient_quota`、`credit_balance_exhausted`、`organization_usage_limit_exceeded` | 返回 429 和 `insufficient_quota`。ChatGPT 账户暂停接单并安排额度补查。SIWC 按应用限额处理，不推断订阅重置时间 |
+| 额度错误明确带有非 `codex` 的 `x-codex-active-limit`，或报告密钥、项目、组织等专项消费上限 | 专项限制优先。返回 429 和 `rate_limit_exceeded`，记录 `UPSTREAM_SCOPED_QUOTA_EXHAUSTED`，不触发整户降并发或额度阻塞 |
+| 普通 429、`slow_down`、`rate_limit_exceeded` | 当前账户限流，使用有效的 `Retry-After`，缺失时按原有策略退避 |
+| `server_is_overloaded`、`policy_capacity_unavailable` | 返回 503 并区分错误码，保留有效等待提示，不按账户限流降并发 |
+
+等待提示支持整数秒和 HTTP 日期。事件内优先使用错误对象中的 `headers`，其次查看事件顶层。记录和交付不转发原始诊断或任意上游头。API Key 的直连响应沿用上游透传规则，内部按结构化错误结算。中转站按收到提示时的截止时间计算剩余等待，账户冷却最多 1 小时，不会缩短已有的更长冷却窗口。
+
+### WebSocket 失效和原生排队
+
+B 方案的上游 WebSocket 空闲满 60 秒或自握手成功起达到 60 分钟时停止复用。活跃生成不因连接达到寿命而中断。重新借出连接、归还连接和生成新的响应 ID 均不重置连接年龄。收到 `websocket_connection_limit_reached` 或 `previous_response_not_found` 后丢弃相应连接，即使错误封装里带有 429，也不会触发账户限流冷却。请求记录分别显示 `UPSTREAM_WS_EXPIRED` 和 `UPSTREAM_PREVIOUS_RESPONSE_NOT_FOUND`。
+
+已提交的请求不会自动重发。客户端发起下一次请求时，B 方案可用完整历史或已在当前客户端连接内核实的完整历史重新建链，仍需通过原有账户、Key、模型和上下文检查。API Key 直连保留上游响应格式。失效连接上的旧响应 ID 无法继续使用时，请在下一次请求中移除 `previous_response_id` 并提供完整历史。无需新建桌面对话。
+
+中转站准入前的等待队列满会返回 `QUEUE_FULL`。原生程序明确拒绝入队时记录 `RPC_QUEUE_FULL`，非流式 HTTP 返回 503。统计中的“队列满拒绝”合计两者，前者计入拒绝，后者计入失败。超时、断线或其他 RPC 拒绝不会被当作原生队列满。
+
 ### 原生账户的参数与工具适配
 
 以下参数映射、输入类型及工具适配限制仅适用于原生账户。
@@ -239,7 +263,8 @@ A 方案通过 HTTP 发送自动或手动压缩时，默认 INFO 级别的服务
 当 A 方案唯一匹配当前原生线程并能还原生成布局时，`reasoning.context: "all_turns"` 的 HTTP 压缩副本会区分两种强度变更。
 
 - 建线程时随旧历史注入的 `configuration_update` 缺少原生来源标记。若已记录首轮提交的标准强度，且调整后生效的强度不变，中转站使用该首轮强度作为顶层值，从副本中移除这批旧变更。`filteredInjectedUpdates` 记录移除条数。切换模型后不沿用之前记录的首轮强度。
-- 当前线程中的后续变更仍保留。客户端压缩成功后，摘要开启新的上下文窗口。比如在第一窗口从 `high` 调到 `xhigh`，此后没有再改，下一窗口从 `xhigh` 开始，第二次压缩也使用 `xhigh`。
+- [官方采样和压缩共用同一窗口的首轮强度](https://github.com/openai/codex/blob/cc8ab2ea5654c15673ca3095fee461c88429a0c3/codex-rs/core/src/session/reasoning_effort.rs#L107-L156)。例如 Lite 线程从 `high` 调到 `xhigh`，首次压缩保留顶层 `high` 和生效的 `xhigh` 更新项。安装摘要后，下一窗口从 `xhigh` 开始，若未再改，第二次压缩的顶层也是 `xhigh`。数值或自定义强度按当前授权参数处理，不恢复旧数值。
+- `rpcComparison.effortMatchesFirstTurn` 核对已编码的压缩请求顶层强度与本窗口首轮提交的标准强度，证据不足时为 `null`。该字段不代表历史更新后实际生效的强度。
 
 摘要续聊时，使用 OpenAI 条目元数据的原生 Lite 线程可依据本线程的注入回显，补齐 HTTP 副本中缺失的上下文消息创建时间和摘要轮次标识。每个窗口最多核对 64 个候选，缺少唯一标识、回显冲突或客户端已有值时不补写。以上调整均保留用于授权和续聊匹配的完整客户端历史。
 
@@ -248,9 +273,11 @@ A 方案通过 HTTP 发送自动或手动压缩时，默认 INFO 级别的服务
 对比自动和手动压缩时，先核对 `trigger` 和 `phase`，再看两类独立的检查。下标均从 0 开始。
 
 - `ledgerCheck` 检查客户端历史。`reason=matched` 表示唯一匹配。仅有一个同作用域、同设置的可比较候选且历史内容不一致时，`historyDifference` 给出首个差异所在的左闭右开区间。每 32 条保留一个内存检查点，最多 64 个，更长的尾部合并为一个区间。无候选、设置不同或多候选时不猜测差异位置。
-- `rpcComparison` 检查完成原生布局转换的 HTTP 副本。`observed` 表示保留的原生回显摘要数，每个线程最多 1,024 条。`checked` 和 `unchecked` 分别统计可按唯一 ID 核对和无法核对的输入条目，不含末尾触发项。历史注入、缺失或重复 ID 可能无法核对。`different`、`firstDifference` 和 `differentBlocks` 记录有差异的条目数、首个差异及前 8 个存在差异的区块编号。每个区块 32 条，差异分类为条目内容（`payload`）、来源信息（`metadata`）或相对顺序（`order`）。`differentByKind` 按条目类型和差异原因统计数量，每条按顺序、内容、来源信息的优先级只计一次。类型是原生回显里的类型，自定义工具在原生侧包装为函数时计入 `function_call`。核对基于 RPC 回显，无法观察原生进程内部的最终模型请求。日志不写入正文、摘要值或上游状态。
+- `rpcComparison` 从准备提交的 HTTP 请求体读取 `input`，按唯一 ID 与原生回显核对。建线程时的注入回显单独保留最多 1,024 条指纹，后续注入与实时事件合计最多保留 1,024 条指纹，`observed` 是两者合计。`checked` 和 `unchecked` 统计可核对和无法核对的条目，不含末尾触发项。查看[上一轮输入前缀](NATIVE-CACHE-CAPABILITIES.md#压缩请求的前缀诊断)时使用 `prefix` 下的独立计数。
 
-原生 Responses Lite 在生成模型请求时会移除消息和工具结果中 `input_image` 的 `detail`。`rpcComparison` 按这一规则计算原生回显的摘要，HTTP 副本按实际发送的内容核对。图片数据、顺序、其他字段及非 Lite 请求仍逐项比较。诊断不修改客户端历史、续聊校验或出站请求。
+`different`、`firstDifference` 和 `differentBlocks` 记录差异数量、首个差异及前 8 个有差异的区块编号。每个区块 32 条。`differentByKind` 按 HTTP 条目类型和差异原因统计，每条按相对顺序（`order`）、内容（`payload`）、来源信息（`metadata`）的优先级只计一次。包装为原生函数的自定义工具计入 `function_call`。原生进程内部的最终模型请求不可见。日志不写入正文、摘要值或上游状态。
+
+按当前原生进程的提供方设置，非 OpenAI 提供方的回显指纹排除内部消息元数据。Responses Lite 的回显指纹还会排除消息和工具结果中图片的 `detail`。HTTP 侧按实际序列化的字段核对。诊断不修改客户端历史、续聊校验或出站请求。
 
 ### 原生请求计时与验证
 
@@ -286,6 +313,7 @@ A 方案通过 HTTP 发送自动或手动压缩时，默认 INFO 级别的服务
 | --- | --- |
 | `model`、`input`、`instructions` | 经鉴权、消息校验和转换交给原生后端；输入类型受本文限制 |
 | `reasoning.effort/summary`、`text.verbosity` | 原生配置/轮次参数，已覆盖参数映射测试 |
+| 数字 `reasoning.effort` | 顶层或 `configuration_update` 可传无符号 64 位整数或相应十进制字符串。以 `2048` 和 `"2048"` 为例，两者使用同一模型目录标识。A 方案的原生 RPC 使用字符串，B 方案的 HTTP 和 WebSocket 使用数字。生成前检查当前模型是否声明了该档位。显式压缩需要当前账户和路由的有效目录，并按实际生效的强度发送。负数、浮点数和溢出值不能作为数字档位。API Key 直连保留原始表示 |
 | `persistent` 和新增的 `reasoning.effort` | 扩展值限 1–64 个 ASCII 字符，以字母或数字开头，其余可含字母、数字、点、下划线和连字符。原生线路在提交轮次或工具结果前检查当前后端 `model/list` 的 `supportedReasoningEfforts`。模型未声明时返回 `REASONING_EFFORT_UNAVAILABLE`。官方客户端也可发送已展开的持续任务上下文和 `disabled`，中转站保留这种输入，避免重复注入。API Key 直连保留原始参数。模型和账户的实际能力由上游决定 |
 | `reasoning.context: "all_turns"` | 推理强度采用完整历史中最后一条 `configuration_update.reasoning.effort`，没有更新则使用顶层 `effort`，二者均未指定时使用 `low`。请求记录与原生轮次参数采用相同解析规则。普通请求仍优先使用显式顶层 `effort` |
 | `text.format.type=text/json_schema` | 普通输出 / 原生 `outputSchema`。已识别的 [Guardian 审批输出](#guardian-审批输出)还会在交付前校验 |
@@ -293,7 +321,7 @@ A 方案通过 HTTP 发送自动或手动压缩时，默认 INFO 级别的服务
 | `service_tier` | 支持 auto/default/flex/fast/priority/ultrafast；default 使用标准速度、auto 继承原生配置。显式 ultrafast 在发送 turn 或回答工具回调前检查当前原生进程的模型目录；未声明时返回 SERVICE_TIER_UNAVAILABLE，不静默降速。目录声明不代替上游账户授权或实际计费等级 |
 | `stream`、`store`、`previous_response_id`、`metadata` | 中转站实现 SSE 和同一 WebSocket 内的历史续接；store=true 被忽略，响应返回 store=false；metadata 仅随响应返回 |
 | `tools`、`tool_choice` | 支持函数、命名空间、custom、客户端操作、搜索、生图和 input.additional_tools。auto/none 保持原语义。required 校验至少一次调用，指定工具时只注册唯一匹配项，未声明或有歧义时拒绝。未知选择仍回退 auto |
-| `web_search.search_context_size/filters/user_location/external_web_access` | 映射到独立原生线程：搜索上下文 low/medium/high、最多 100 个域名、approximate 位置及实时访问布尔值；false 使用 cached，默认 live。账户位置策略优先；参数改变会重建线程，避免继承旧限制。生图工具选项仍未映射 |
+| `web_search.search_context_size/filters/user_location/external_web_access` | 映射到独立原生线程：搜索上下文 low/medium/high、最多 100 个允许域名、approximate 位置及实时访问布尔值；false 使用 cached，默认 live。账户位置策略优先；参数改变会重建线程，避免继承旧限制。生图工具选项仍未映射 |
 | `parallel_tool_calls` | false 限制每条响应最多一个客户端调用，true 允许多个。true 不向开发者指令追加并行提示，由原生程序决定实际并行调度。Responses Lite 已将该值设为 false 时，Bridge 不再追加串行提示，仍会拒绝交付额外调用。工具为空或禁用时不追加并行或串行提示。开启缓存优化且合并历史后的工具目录为空时，切换此参数不会单独触发线程重建。已声明工具时仍校验该参数，即使 `tool_choice=none` |
 | `include` | 忽略选择列表，不能用它要求额外返回或过滤字段；原生已提供且适配器支持的输出及用于续接的加密推理历史仍保留 |
 | `background`、`truncation` | 忽略，实际为 false / disabled，不提供后台任务或自动截断 |
@@ -369,7 +397,7 @@ A 方案通过 HTTP 发送自动或手动压缩时，默认 INFO 级别的服务
 
 ChatGPT/OAuth 账户的普通 Responses 生成仍通过 app-server 执行；账户认证的 HTTP 显式压缩是独立路径，不代表普通生成支持直接转发或 `context_management`。请求发出后不自动切换执行路径。
 
-原生显式压缩遇到上游 HTTP 429 时，当前账户按有效的 `Retry-After` 进入冷却，非流式 HTTP 响应也返回以秒计的等待时间。缺失或无效时沿用账户的默认退避。等待期只约束后续请求，已发送的压缩请求不会由中转自动重放。
+原生显式压缩遇到上游 HTTP 429 时，先按结构化错误区分账户额度与专项限制。普通限流时，当前账户按有效的 `Retry-After` 进入冷却，非流式 HTTP 响应也返回以秒计的等待时间。缺失或无效时沿用账户的默认退避。等待期只约束后续请求，已发送的压缩请求不会由中转自动重放。
 
 `api_key_upstreams` 回归覆盖参数保留、JSON/SSE/WS 压缩条目及扩展字段返回、压缩历史回放。这证明中转链路保留上游结果，不证明真实提供方按阈值执行了压缩；后者需对选定账户和模型另行验收。
 
@@ -470,7 +498,7 @@ A 方案开启原生缓存优化后，若中转站在等待首个有效输出时
 
 namespace 工具格式为 `{"type":"namespace","name":"client","description":"...","tools":[{"type":"function","name":"echo","parameters":{"type":"object"},"strict":false}]}`。返回的 function_call 保留 namespace、name 和 call_id，调用方执行真实函数后回传 function_call_output。
 
-搜索/生图分别使用 `{"type":"web_search"}`、`{"type":"image_generation"}`；搜索支持的参数见上方兼容表，其余工具参数自动忽略。输出保留原生 web_search_call / image_generation_call、引用与 base64 结果。官方程序通过 `web.run` / `image_gen.imagegen` 执行时，中转站等待工具完成通知及对应结果，再转换为标准工具条目，不当作客户端函数。搜索来源 URL 写入 `action.sources`，原生回答中的引用标注原样保留；生图校验内联数据并保留 `revised_prompt`。原生网页搜索即使缺少状态字段，也会检查对应工具输出中的 HTTP 失败信息。独立搜索的任一子调用失败时整次搜索失败，不把上游诊断正文拼接到结果中。工具失败或结果不完整时返回失败，不自动重放；与客户端函数并行时也须等服务端工具完成。原生 `savedPath` 不用于读取文件或返回给调用方；原生程序自行管理生成图片，请求工作目录在所属进程退出后清理，不开放本地文件下载接口。桌面 `image_gen` 使用的独立 Images 接口见 [图片接口](IMAGES.md)；桌面独立搜索见下节。通用文件上传、实时语音、托管 MCP 与 file_search 不在此适配范围。
+搜索/生图分别使用 `{"type":"web_search"}`、`{"type":"image_generation"}`；搜索支持的参数见上方兼容表。A 方案的原生工具仅支持 `filters.allowed_domains`。顶层工具或历史 `additional_tools` 中的 `filters.blocked_domains` 如有非空列表或格式不正确，在发起推理前返回 HTTP 400。省略、`null` 或空列表表示没有排除限制。输出保留原生 web_search_call / image_generation_call、引用与 base64 结果。官方程序通过 `web.run` / `image_gen.imagegen` 执行时，中转站等待工具完成通知及对应结果，再转换为标准工具条目，不当作客户端函数。搜索来源 URL 写入 `action.sources`，原生回答中的引用标注原样保留；生图校验内联数据并保留 `revised_prompt`。原生网页搜索即使缺少状态字段，也会检查对应工具输出中的 HTTP 失败信息。独立搜索的任一子调用失败时整次搜索失败，不把上游诊断正文拼接到结果中。工具失败或结果不完整时返回失败，不自动重放；与客户端函数并行时也须等服务端工具完成。原生 `savedPath` 不用于读取文件或返回给调用方；原生程序自行管理生成图片，请求工作目录在所属进程退出后清理，不开放本地文件下载接口。桌面 `image_gen` 使用的独立 Images 接口见 [图片接口](IMAGES.md)；桌面独立搜索见下节。通用文件上传、实时语音、托管 MCP 与 file_search 不在此适配范围。
 
 ### 临时媒体文件
 
@@ -591,15 +619,23 @@ python3 examples/media_client.py demo.mp4 "按时间说明演示画面和讲解�
 
 独立搜索的 `settings.search_context_size`、`filters.allowed_domains`、`user_location` 分别映射到原生 `context_size`、`allowed_domains`、`location`；未指定搜索范围时使用 medium。未指定域名或位置时不额外发送空域名列表或仅有类型的位置对象。显式空域名列表、原生无法表达的设置或会继承账户本地域名及位置偏好的新请求在发送前选用直连。一个轮次内每次 `web.run` 都须有完成通知和对应结果，部分成功不算整轮成功。`usage` / `native_usage` 累加本轮每次模型响应的用量，不把线程累计值或最后一次调用值当作整轮用量。
 
+A 方案为新搜索 `id` 选择路径时，论文检索 `literature_search_query`、子查询的 `domains`、包含完整网址的打开或查找操作，以及原生工具无法保留的扩展命令走直连。能否执行由上游决定。已绑定原生工具的搜索仍可打开或查找完整网址。遇到需要改走直连的命令时返回 HTTP 400，调用方需使用新的搜索 `id`。桌面对话可以继续使用。
+
+显式指定操作时，中转站核对原生模型实际发出的每次 `web.run` 调用，允许同类操作按顺序分批。操作、次数、参数或 `response_length` 不符时，已完成的搜索结果会被丢弃，返回 HTTP 502（`UPSTREAM_INVALID_RESPONSE`）。这项检查不能撤回已发出的搜索。若上游本身返回错误，优先保留其错误分类。仅提供上下文时由模型选择命令。
+
 原生搜索工具返回 HTTP 400 或 422 时，独立搜索接口和请求详情保留该状态，错误码为 `UPSTREAM_REQUEST_REJECTED`。仅从结构化错误中提取已知的搜索参数名作为 `error.param`，不转发上游错误原文或参数值。其他可识别的 HTTP 错误沿用上游错误分类，错误消息保留状态码。
 
 原生搜索失败、超时或取消时，请求记录仍保留此前已经收到的模型用量；没有上游用量事件的部分保持未知，不估算、不重放。失败结果和清理是否确认分别记录。
 
-官方搜索会话按 Key、分组、授权模型、账户、代理、参数及完整上下文隔离。同一会话串行执行，存活线程的上下文须相同或追加。绑定中只额外保存规范化搜索设置和输出预算的摘要。
+官方搜索会话按 Key、分组、授权模型、账户、代理、参数及完整上下文隔离。同一会话串行执行，只有上下文相同或在原内容后追加时才复用存活线程。同一工作区、用户及登录代次下，令牌正常续期不会因到期时间变化使原生搜索会话失效。更换登录或更改有效配置仍须重新校验。绑定中只额外保存规范化搜索设置和输出预算的摘要。
 
-原生工具进程可能因失败清理、空闲 120 秒、容量回收或重启而失效。此后，在原账户、模型和搜索设置下，可以用同一个 `id` 提交不依赖旧上下文的独立查询。`input` 应为空或省略，`commands` 提供 `search_query`、`image_query` 或基于完整 HTTP(S) 地址的 `open`、`find`。只有收到新的请求才会重新建会话，已提交的调用不会自动重放。
+桌面端只发送最近的对话片段。当用户消息从 A、B 滑到 B、C 时，原搜索 `id` 可以继续使用。中转站核对两个片段中 B 的完整消息，允许 B、C 之间包含助手回复。收到独立查询后，中转站在同一进程内确认旧搜索线程关闭，再创建新线程，仅传入本次片段。切换前若命令依赖旧引用，中转站返回 HTTP 409，原线程仍可在原上下文中使用。切换成功后请使用新结果的引用。
 
-恢复后请直接使用新响应中返回的引用。中转站为替换线程的 `turn…` 引用添加会话标识，发送后续原生工具请求前还原引用。旧引用、依赖历史的请求和不兼容的设置会返回 HTTP 409（`SEARCH_SESSION_EXPIRED`）。更换搜索设置或预算时应使用新的 `id`。直连引用生命周期仍由上游决定。请求上限 32 MiB，独立搜索的原生工具输入另受中转站 8 MiB 预算限制；超限在首请求前选择直连。结果上限 64 MiB，等待上限 300 秒。
+隔了多轮再搜索时，桌面端可能直接从 A、B 变为 C、D。若新片段由两条用户消息和可选的中间助手回复组成，两条用户消息均未出现在旧片段里，独立命令可在同一进程内另开一条线程。两组上下文和引用独立，同一个搜索 `id` 最多同时保留两条线程。跨线程引用、无法判断唯一续接目标或第三组无交叠片段返回 HTTP 409，不替换已有线程。已确认完成的搜索若结果校验失败，确认关闭该线程后可继续使用另一条线程。
+
+原生工具进程可能因失败清理、空闲 120 秒、容量回收或重启而失效。桌面对话仍可继续使用原搜索 `id`。账户、模型、搜索设置和输出预算保持不变时，中转站可为下一次独立请求重新启动搜索工具。`commands` 须明确提供 `search_query`、`image_query` 或基于完整 HTTP(S) 地址的 `open`、`find`。`input` 可以省略、留空，也可以携带文本或对话消息。中转站保留这些上下文，已提交的调用不会自动重放。
+
+恢复时仅提交上下文、携带旧工具调用记录或使用失效的 `ref_id` 会返回 HTTP 409（`SEARCH_SESSION_EXPIRED`）。恢复后请使用新响应中的引用。中转站为替换线程的 `turn…` 引用添加会话标识，发送后续原生工具请求前还原引用。更换搜索设置或预算时应使用新的 `id`。直连引用生命周期仍由上游决定。请求上限 32 MiB，独立搜索的原生工具输入另受中转站 8 MiB 预算限制；超限在首请求前选择直连。结果上限 64 MiB，等待上限 300 秒。
 
 搜索会话 `id` 按 Key 和分组绑定账户、模型及提供方版本；后续引用继续使用原账户，不能静默切换账户。更换模型应使用新 `id`。数据库仅保存 ID 摘要和路由绑定，不保存搜索上下文与查询正文。Key 撤销或更换分组沿用原有绑定清理机制。
 

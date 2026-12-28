@@ -203,12 +203,21 @@ fn client(proxy: &crate::app_server_proxy::ResolvedProxy) -> Result<reqwest::Cli
 fn upstream_error(error: TransportError) -> Error {
     match error {
         TransportError::Http {
-            status, headers, ..
-        } => {
-            let mut e = crate::upstream::status_error(status);
-            e.retry_after = headers.as_ref().and_then(crate::upstream::retry_after);
-            e
-        }
+            status,
+            headers,
+            body,
+            retry_after,
+            ..
+        } => crate::upstream::http_failure(
+            status,
+            body.as_deref().map(str::as_bytes),
+            headers.as_ref(),
+            retry_after.or_else(|| {
+                headers
+                    .as_ref()
+                    .and_then(codex_http_client::RetryAfter::from_headers)
+            }),
+        ),
         TransportError::Timeout => timeout(),
         TransportError::ResponseTooLarge { .. } => {
             Error::new("PAYLOAD_TOO_LARGE", "上游响应超过 64 MiB。")
@@ -254,6 +263,9 @@ fn sanitize_event(event: &mut Value, response_id: &mut Option<String>) -> Result
 }
 
 struct Events<'a> {
+    progress: crate::upstream::Progress,
+    quota_scope: crate::upstream::QuotaScope,
+    siwc: bool,
     request: &'a Request,
     started: Option<u64>,
     first_model_activity: Option<u64>,
@@ -266,6 +278,9 @@ impl<'a> Events<'a> {
     fn new(request: &'a Request) -> Self {
         Self {
             request,
+            progress: crate::upstream::Progress::new(),
+            quota_scope: Default::default(),
+            siwc: false,
             started: None,
             first_model_activity: None,
             first: None,
@@ -276,6 +291,8 @@ impl<'a> Events<'a> {
     }
     // A steer can submit multiple samples on the same admission lease.
     fn submitted(&mut self) {
+        self.progress = crate::upstream::Progress::new();
+        self.quota_scope = Default::default();
         self.started.get_or_insert_with(crate::now_ms);
     }
     fn record_output(&mut self, received_at: Option<u64>) {
@@ -291,11 +308,41 @@ impl<'a> Events<'a> {
         deliver(outgoing, event).await
     }
     fn observe(&mut self, event: &mut Value, observed: &mut Option<StreamSummary>) -> Result<bool> {
+        // Read only structured failure details before discarding transport headers.
+        let failure = matches!(
+            event["type"].as_str(),
+            Some("error" | "response.failed" | "response.cancelled")
+        )
+        .then(|| {
+            if self.siwc
+                && let Some(mut error) = crate::profiles::siwc::usage_error(event)
+            {
+                error.retry_after = crate::upstream::event_retry_after(event);
+                return error;
+            }
+            self.quota_scope
+                .response_error(reqwest::StatusCode::OK, event)
+        });
         sanitize_event(event, &mut self.response_id)?;
+        if let Some(error) = failure {
+            // Only the verified terminal may report usage for this sample. Do not
+            // surface its provider-supplied output, diagnostics or headers.
+            if event["type"] == "response.failed" && event["response"]["id"].is_string() {
+                let mut summary = crate::upstream::summary(&event["response"], self.first);
+                if summary.usage.is_some() {
+                    summary.model_started_at = self.started;
+                    summary.first_model_activity_at = self.first_model_activity;
+                    summary.outcome = "failed".into();
+                    *observed = Some(summary);
+                }
+            }
+            return Err(error);
+        }
         let kind = event["type"].as_str().ok_or_else(invalid)?;
         if kind != "error" && !kind.starts_with("response.") {
             return Ok(false);
         }
+        self.progress.event(event);
         // Do not charge local image decoding or tool projection to the model.
         // Commit the arrival timestamp only once the output is known to be valid.
         let received_at = self.first_model_activity.is_none().then(crate::now_ms);
@@ -315,12 +362,6 @@ impl<'a> Events<'a> {
         }
         match kind {
             "response.metadata" => return Ok(false),
-            "error" | "response.failed" | "response.cancelled" => {
-                return Err(crate::upstream::response_error(
-                    reqwest::StatusCode::OK,
-                    event,
-                ));
-            }
             "response.output_item.done" => {
                 if !event["item"].is_object() {
                     return Err(invalid());
@@ -409,8 +450,13 @@ async fn stream_with_quota(
     plan: Option<(&Operations, Uuid, &Provider)>,
 ) -> Result<()> {
     let mut events = Events::new(request);
+    events.siwc = plan.is_some();
     events.submitted();
-    let mut response = transport.stream(req).await.map_err(upstream_error)?;
+    let mut response = events
+        .progress
+        .wait(transport.stream(req))
+        .await?
+        .map_err(upstream_error)?;
     if !response
         .headers
         .get("content-type")
@@ -419,24 +465,18 @@ async fn stream_with_quota(
     {
         return Err(invalid());
     }
+    events.quota_scope = crate::upstream::QuotaScope::from_headers(&response.headers);
     if let Some((ops, id, provider)) = plan {
         crate::profiles::siwc::quota::observe(ops, id, provider, &response.headers);
     }
     let mut parser = crate::upstream::dispatch::Events::responses();
-    while let Some(chunk) = response.bytes.next().await {
+    while let Some(chunk) = events.progress.wait(response.bytes.next()).await? {
         for mut event in parser.push(&chunk.map_err(upstream_error)?)? {
-            if let Some((ops, id, provider)) = plan {
-                if event["type"] == "codex.rate_limits" {
-                    plan::observe_event(ops, id, provider, &event);
-                    continue;
-                }
-                if matches!(
-                    event["type"].as_str(),
-                    Some("error" | "response.failed" | "response.cancelled")
-                ) && let Some(error) = crate::profiles::siwc::usage_error(&event)
-                {
-                    return Err(error);
-                }
+            if let Some((ops, id, provider)) = plan
+                && event["type"] == "codex.rate_limits"
+            {
+                plan::observe_event(ops, id, provider, &event);
+                continue;
             }
             if !events.observe(&mut event, observed)? {
                 continue;
@@ -635,6 +675,7 @@ pub(in crate::profiles) async fn execute(
     match observed {
         Some(mut summary) if summary.outcome == "failed" => {
             if let Err(e) = result {
+                summary.retry_after = e.retry_after;
                 summary.error_code = Some(e.code);
                 summary.error_message = Some(e.message);
             }

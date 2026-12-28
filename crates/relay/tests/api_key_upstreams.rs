@@ -308,6 +308,17 @@ async fn websocket(State(state): State<Arc<Upstream>>, ws: WebSocketUpgrade) -> 
             assert_eq!(value["type"],"response.create");assert!(value.get("stream").is_none());
             state.calls.lock().unwrap().push(("ws".into(),"Bearer upstream-test-secret".into(),Bytes::from(text.to_string())));
             if value["model"]=="disconnect" {break;}
+            if matches!(value["input"].as_str(), Some("websocket_connection_limit_reached" | "previous_response_not_found")) {
+                let error=json!({"type":"error","status_code":429,"error":{"code":value["input"]}});
+                socket.send(Message::Text(error.to_string().into())).await.unwrap();
+                continue;
+            }
+            if value["input"]=="wrapped-error" {
+                let error=json!({"type":"error","status_code":429,"headers":{"Retry-After":60},
+                    "error":{"headers":{"Retry-After":"11","x-private":"fixture"},"code":"unknown"}});
+                socket.send(Message::Text(error.to_string().into())).await.unwrap();
+                continue;
+            }
             let id=format!("ws_{}",state.ids.fetch_add(1,Ordering::SeqCst));
             let mut response=with_response_tier(&state,json!({"id":id,"status":"completed","model":"test-model","output":automatic_compaction_output(&value,&id),"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2},"vendor":7}));
             if value["input"]=="next-answer" {

@@ -966,3 +966,61 @@ async fn error_sse_without_a_terminal_finishes_the_websocket_lane_once() {
     socket.close(None).await.unwrap();
     server.abort();
 }
+
+#[tokio::test]
+async fn expired_cursor_drops_only_its_connection_and_never_replays_or_cools_the_account() {
+    for (code, recorded) in [
+        ("websocket_connection_limit_reached", "UPSTREAM_WS_EXPIRED"),
+        (
+            "previous_response_not_found",
+            "UPSTREAM_PREVIOUS_RESPONSE_NOT_FOUND",
+        ),
+    ] {
+        let f = Fixture::new("ws-first").await;
+        let send = |input: &str, prev: &Value| {
+            let mut body = json!({"model":"test-model", "input":input});
+            if !prev.is_null() {
+                body["previous_response_id"] = prev.clone();
+            }
+            f.json("/v1/responses", body)
+        };
+        let (status, first) = send("first", &Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, other) = send("sibling", &Value::Null).await;
+        let (status, failed) = send(code, &first["id"]).await;
+        // An API-key route keeps the provider's own wire status and JSON.
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(failed["error"]["code"], code);
+        let ops = &f.state.operations;
+        assert_eq!(
+            ops.snapshot()["accounts"][0]["health"]["state"],
+            "available"
+        );
+        let stats = ops.statistics(Default::default()).unwrap();
+        assert!(
+            stats["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["errorCode"] == recorded)
+        );
+        let (status, stale) = send("stale", &first["id"]).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+        assert_eq!(stale["error"]["code"], "RESPONSE_CHAIN_MISMATCH");
+        assert_eq!(send("sibling next", &other["id"]).await.0, StatusCode::OK);
+        assert_eq!(f.upstream.sockets.load(Ordering::SeqCst), 2);
+        assert_eq!(send("full history", &Value::Null).await.0, StatusCode::OK);
+        assert_eq!(f.upstream.sockets.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            f.upstream
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|v| v.0 == "ws")
+                .count(),
+            5
+        );
+        assert_eq!(ops.snapshot()["active"], 0);
+    }
+}

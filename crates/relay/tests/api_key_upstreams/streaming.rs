@@ -240,3 +240,74 @@ async fn event_stream_layouts_preserve_wire_bytes_usage_and_ownership() {
         to_bytes(retrieved.into_body(), 1024 * 1024).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn wrapped_websocket_error_keeps_status_and_only_uses_the_nested_retry_hint() {
+    let f = Fixture::new("ws-first").await;
+    let response = f
+        .request(
+            "POST",
+            "/v1/responses",
+            json!({"model":"test-model","input":"wrapped-error"}).to_string(),
+            "application/json",
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()["retry-after"], "11");
+    assert!(!response.headers().contains_key("x-private"));
+    let _ = to_bytes(response.into_body(), 4096).await.unwrap();
+    let ops = &f.state.operations;
+    let health = &ops.snapshot()["accounts"][0]["health"];
+    assert_eq!(health["state"], "cooling");
+    assert_eq!(
+        ops.statistics(Default::default()).unwrap()["records"][0]["errorCode"],
+        "UPSTREAM_RATE_LIMITED"
+    );
+    assert_eq!(ops.snapshot()["active"], 0);
+    assert_eq!(
+        f.upstream
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.0 == "ws")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn stalled_stream_releases_the_lease_without_replay() {
+    use futures_util::StreamExt;
+    let f = Fixture::new("http-sse").await;
+    f.upstream.sse_keep_open.store(true, Ordering::SeqCst);
+    *f.upstream.sse_status.lock().unwrap() = Some("in_progress".into());
+    let response = f
+        .request(
+            "POST",
+            "/v1/responses",
+            json!({"model":"test-model","input":"x","stream":true}).to_string(),
+            "application/json",
+        )
+        .await;
+    let mut body = response.into_body().into_data_stream();
+    assert!(body.next().await.unwrap().is_ok());
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(301)).await;
+    assert!(body.next().await.unwrap().is_err());
+    assert!(body.next().await.is_none());
+    let ops = &f.state.operations;
+    assert_eq!(ops.snapshot()["active"], 0);
+    let stats = ops.statistics(Default::default()).unwrap();
+    assert_eq!(stats["records"][0]["errorCode"], "UPSTREAM_TIMEOUT");
+    assert_eq!(
+        f.upstream
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.0.ends_with("/responses"))
+            .count(),
+        1
+    );
+}

@@ -49,7 +49,7 @@ use axum::{
 };
 pub(crate) use body::{JsonBody, decode_bounded as decode_body, read_body};
 pub use request::Request;
-pub(crate) use request::{standard_effort, valid_effort};
+pub(crate) use request::{effort_id, standard_effort, valid_effort};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 pub use storage::Store;
@@ -93,7 +93,7 @@ pub(crate) fn admission_reasoning_effort(
         .and_then(|previous| previous.last_configuration())
         .map_or(input, std::slice::from_ref);
     let effort = request::effective_effort(&value["reasoning"], history, all_turns);
-    let supplied = effort.as_str().map(str::to_owned);
+    let supplied = effort_id(effort).map(|id| id.into_owned());
     if effort.is_null() || effort == "none" {
         (Some(DEFAULT_EFFORT.into()), supplied)
     } else {
@@ -214,6 +214,11 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) fn invalid(message: &str) -> Error {
     Error::new("INVALID_INPUT", message)
+}
+
+/// Standalone tools use the same duplicate-key checks as hosted tool events.
+pub(crate) fn native_tool_arguments(raw: &str) -> Option<Value> {
+    tool_arguments::parse(raw).ok().filter(Value::is_object)
 }
 
 pub(crate) fn native_compaction_requires_transport() -> Error {
@@ -374,7 +379,17 @@ async fn respond(
     context: crate::execution::RequestContext,
 ) -> Response {
     let stream = request.stream;
-    let result = start(state, access, request, context, None).await;
+    // Keep the monotonic deadline out of event JSON until the HTTP response is built.
+    let (advice, mut retry) = tokio::sync::oneshot::channel();
+    let result = start(
+        state,
+        access,
+        request,
+        context,
+        None,
+        (!stream).then_some(advice),
+    )
+    .await;
     let (mut rx, guard, id) = match result {
         Ok(v) => v,
         Err(e) => return crate::client_api::client_error(e),
@@ -394,9 +409,7 @@ async fn respond(
                         v["code"].as_str().unwrap_or("UPSTREAM_INVALID_RESPONSE"),
                         v["message"].as_str().unwrap_or("原生响应失败。"),
                     );
-                    if error.code == "UPSTREAM_RATE_LIMITED" {
-                        error.retry_after = v["retry_after"].as_u64();
-                    }
+                    error.retry_after = retry.try_recv().ok();
                     terminal = Some(crate::client_api::client_error(error));
                     break;
                 }
@@ -429,11 +442,12 @@ async fn start(
     request: Request,
     context: crate::execution::RequestContext,
     cache: Option<Arc<Store>>,
+    advice: Option<tokio::sync::oneshot::Sender<codex_http_client::RetryAfter>>,
 ) -> Result<(mpsc::Receiver<Value>, CancelOnDrop, String)> {
     let original = request.original.clone();
     let id = context.id;
     let websocket = cache.is_some();
-    let result = start_inner(state.clone(), access, request, context, cache).await;
+    let result = start_inner(state.clone(), access, request, context, cache, advice).await;
     if let Err(error) = &result {
         let (status, body) = crate::client_api::client_error_payload(error);
         let mut body = if websocket {
@@ -488,6 +502,7 @@ async fn start_inner(
     mut request: Request,
     context: crate::execution::RequestContext,
     cache: Option<Arc<Store>>,
+    advice: Option<tokio::sync::oneshot::Sender<codex_http_client::RetryAfter>>,
 ) -> Result<(mpsc::Receiver<Value>, CancelOnDrop, String)> {
     request.request_id = Some(context.id);
     // HTTP may carry the review label only in headers. WS has already applied
@@ -748,8 +763,8 @@ async fn start_inner(
         let _registration = registration;
         let execution_cancel = cancel.child_token();
         let (native_tx, mut native_rx) = mpsc::channel::<Value>(16);
-        let compact_sse = request.compact && request.stream && cache.is_none();
-        let mut compact_id = None;
+        let sse = request.stream && cache.is_none();
+        let mut started_id = None;
         let pump = async {
             let mut terminal = None;
             let mut sequence = 0;
@@ -772,8 +787,8 @@ async fn start_inner(
                     event["response"]["object"] = json!("response.compaction");
                 }
                 sequence = event["sequence_number"].as_u64().unwrap_or(sequence) + 1;
-                if compact_sse && compact_id.is_none() {
-                    compact_id = event["response"]["id"].as_str()
+                if sse && started_id.is_none() {
+                    started_id = event["response"]["id"].as_str()
                         .filter(|id| !id.is_empty() && id.len() <= 512).map(str::to_owned);
                 }
                 if matches!(
@@ -880,14 +895,6 @@ async fn start_inner(
             .is_some_and(|e| matches!(e.code.as_str(),"RESPONSE_STORAGE"|"RESPONSE_STORAGE_FULL")) {
             response_error.take()
         } else { None };
-        // Explicit compaction receives HTTP rate-limit headers even though
-        // ordinary native RPC turns do not. Keep backoff on this account only.
-        let mut lease = lease;
-        if let Err(error) = &result.model
-            && error.code == "UPSTREAM_RATE_LIMITED"
-        {
-            lease.retry_after = error.retry_after;
-        }
         let settled = lease.finish_observed(&result, response_error.as_ref(), notice.as_ref(), context.native_execution.get());
         if settled.is_ok() && response_error.is_none() && result.error().is_none() {
             if let Some(digest) = completed_affinity {
@@ -910,14 +917,19 @@ async fn start_inner(
                     json!({"event":"native_tool_scope_rejected","requestId":context.id,"code":e.code,"message":e.message})
                 );
             }
-            // Codex ignores a bare SSE error during remote compaction. Reuse
-            // the started response ID, or identify a pre-stream failure locally.
-            let terminal = terminal.or_else(|| compact_sse.then(|| json!({
+            // Codex parses rate limits and terminal provider codes on response.failed.
+            let failed_sse = sse && (request.compact || matches!(e.code.as_str(),
+                "UPSTREAM_CONTEXT_LENGTH_EXCEEDED" | "UPSTREAM_QUOTA_EXHAUSTED" | "UPSTREAM_RATE_LIMITED" |
+                "UPSTREAM_SCOPED_QUOTA_EXHAUSTED" |
+                "UPSTREAM_CAPACITY" | "UPSTREAM_POLICY_CAPACITY" | "UPSTREAM_WS_EXPIRED" |
+                "UPSTREAM_PREVIOUS_RESPONSE_NOT_FOUND"));
+            let terminal = terminal.or_else(|| failed_sse.then(|| json!({
                 "sequence_number":sequence, "request_id":context.id,
                 "response":{
-                    "id":compact_id.unwrap_or_else(|| format!("resp_{}", context.id.simple())),
+                    "id":started_id.unwrap_or_else(|| format!("resp_{}", context.id.simple())),
                     "object":"response", "created_at":crate::now_ms()/1000,
-                    "model":request.model, "output":[], "usage":null, "store":false
+                    "model":request.model, "output":[], "store":false,
+                    "usage":result.model.as_ref().ok().and_then(|s|s.usage.as_ref()).map(|u|u.responses())
                 }
             })));
             let mut event = failure_event(terminal, &e, context.id, sequence);
@@ -925,11 +937,16 @@ async fn start_inner(
                 if access_denied || request.compact {
                     event["response"]["output"] = json!([]);
                 }
-            } else if !request.stream && cache.is_none()
-                && let Some(seconds) = e.retry_after
-            {
-                // Only nonstream HTTP turns this internal field into a header.
-                event["retry_after"] = seconds.into();
+                if e.code == "UPSTREAM_RATE_LIMITED" {
+                    event["response"]["error"]["code"] = json!("rate_limit_exceeded");
+                }
+                if let Some(seconds) = e.retry_seconds() {
+                    event["response"]["error"]["headers"] = json!({"Retry-After":seconds.to_string()});
+                }
+            } else if let (Some(tx), Some(deadline)) = (advice, e.retry_after) {
+                let _ = tx.send(deadline);
+            } else if let Some(seconds) = e.retry_seconds() {
+                event["headers"] = json!({"Retry-After":seconds.to_string()});
             }
             event
         } else {

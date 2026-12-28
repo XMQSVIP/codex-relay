@@ -274,7 +274,7 @@ pub(super) fn reconcile_background(
         Some("failed") => (
             "failed",
             "failed",
-            Some(super::transport::response_error(axum::http::StatusCode::OK, response).code),
+            Some(super::response_error(axum::http::StatusCode::OK, response).code),
         ),
         Some("incomplete") => ("failed", "failed", Some("UPSTREAM_INCOMPLETE".into())),
         Some("cancelled") => ("cancelled", "cancelled", Some("REQUEST_CANCELLED".into())),

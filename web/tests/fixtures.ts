@@ -347,7 +347,7 @@ function statisticsSummary(records: RequestRecord[]): Statistics['summary'] {
     running: count('running'),
     queued: count('queued'),
     timedOut: count('timed_out'),
-    queueFull: records.filter((r) => r.errorCode === 'QUEUE_FULL').length,
+    queueFull: records.filter((r) => r.errorCode === 'QUEUE_FULL' || r.errorCode === 'RPC_QUEUE_FULL').length,
     averageWaitMs: average(records.map((r) => r.waitMs)),
     averageMs: average(
       records.filter((r) => ['succeeded', 'failed'].includes(r.status)).map((r) => r.durationMs),

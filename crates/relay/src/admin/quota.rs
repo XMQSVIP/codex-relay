@@ -372,13 +372,31 @@ mod tests {
             })
             .unwrap();
         let access = ops.authenticate_api_key(&key.secret).unwrap();
+        // The same 429 for a named meter must leave other requests eligible.
+        let body = br#"{"error":{"type":"usage_limit_reached"}}"#;
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-codex-active-limit", "codex_other".parse().unwrap());
+        let failure = |headers| {
+            crate::upstream::http_failure(
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                Some(body),
+                headers,
+                None,
+            )
+        };
+        let lease = ops.acquire_client(id, &access).await.unwrap();
+        lease
+            .complete::<()>(Err(failure(Some(&headers))))
+            .unwrap_err();
+        assert!(ops.requested_quota_refreshes().is_empty());
+        assert_eq!(ops.quota(id).unwrap()["blocked"], false);
         let lease = ops.acquire_client(id, &access).await.unwrap();
         // Stop the automatic read at the same semaphore used by manual reads.
         let permits = state.quota_refreshes.permits.acquire_many(2).await.unwrap();
         start(&state);
-        lease
-            .complete::<()>(Err(Error::new("UPSTREAM_QUOTA_EXHAUSTED", "fixture")))
-            .unwrap_err();
+        lease.complete::<()>(Err(failure(None))).unwrap_err();
+        assert_eq!(ops.requested_quota_refreshes(), vec![id]);
+        assert_eq!(ops.quota(id).unwrap()["blocked"], true);
         let slot = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
                 if let Some(slot) = state.quota_refreshes.slots.lock().await.get(&id).cloned()

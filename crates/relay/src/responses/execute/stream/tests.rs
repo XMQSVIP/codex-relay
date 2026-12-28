@@ -188,7 +188,10 @@ async fn late_queued_input_is_verified_through_the_interrupt_terminal() {
         let mut raw = items.clone();
         raw[0]["id"] = json!("fco_late");
         raw[1]["id"] = json!("state");
-        let mut expected = responses::reuse::WireStep::new(true);
+        let mut expected = responses::reuse::WireStep::new(crate::rpc::observation::Projection {
+            lite: true,
+            ..Default::default()
+        });
         for item in &raw {
             expected.observe(
                 "rawResponseItem/completed",
@@ -237,7 +240,12 @@ async fn late_queued_input_is_verified_through_the_interrupt_terminal() {
         let mut output = responses::events::Output::new(&request);
         let mut transcript = Transcript {
             safe: true,
-            wire_step: Some(responses::reuse::WireStep::new(true)),
+            wire_step: Some(responses::reuse::WireStep::new(
+                crate::rpc::observation::Projection {
+                    lite: true,
+                    ..Default::default()
+                },
+            )),
             ..Default::default()
         };
         let mut context = responses::reuse::Context::new(None);

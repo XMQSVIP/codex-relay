@@ -17,6 +17,7 @@ fn summary(input: u64, cached: Option<u64>) -> StreamSummary {
         outcome: "completed".into(),
         native_status: Some("completed".into()),
         error_code: None,
+        retry_after: None,
         error_message: None,
         delta_count: 1,
         text_bytes: 3,

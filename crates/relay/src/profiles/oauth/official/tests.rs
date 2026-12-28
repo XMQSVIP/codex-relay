@@ -262,6 +262,15 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
                         "sensitive diagnostic".to_string(),
                     );
                 }
+                5 => return (StatusCode::BAD_REQUEST, [("content-type","application/json")],
+                    json!({"error":{"code":"context_length_exceeded","message":"sensitive diagnostic"}}).to_string()),
+                6 | 7 => {
+                    let event = json!({"type":"response.failed","response":{"id":"failed-local",
+                        "usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10},"error":{
+                        "code":"policy_capacity_unavailable", "message":"sensitive diagnostic",
+                        "headers":{"Retry-After":"17","X-Secret":"private-http"}}}});
+                    return (StatusCode::OK, [("content-type","text/event-stream")],format!("data: {event}\n\n"));
+                }
                 _ => assert_eq!(n, 0, "unexpected model replay"),
             }
             let result = json!({
@@ -341,7 +350,15 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
             handshake["thread_id"].as_str().unwrap()
         );
         assert_eq!(headers["openai-beta"], "responses_websockets=2026-02-06");
-        let n = attempts.fetch_add(1, Ordering::SeqCst);
+        // The HTTP rejection and two SSE capacity cases also decline upgrade.
+        // Keep the fixture's numbered WS scenarios independent of these cases.
+        let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+        let n = match attempt {
+            0..=7 => 0,
+            8..=12 => attempt - 3,
+            // The explicit full-history request after a lost cursor has its own connection.
+            _ => attempt - 4,
+        };
         let seen = seen.clone();
         let barriers = barriers.clone();
         async move {
@@ -521,6 +538,43 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
     let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
     state.start_official_transport();
     let app = crate::admin::router(state.clone(), temp.path().join("web"));
+    let config = |secret: &str, model: &str| {
+        let request = HttpRequest::get(format!("/v1/predictions/config?model={model}"))
+            .header("host", "127.0.0.1:4317")
+            .header(AUTHORIZATION, format!("Bearer {secret}"))
+            .header("thread-id", "local-only")
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(request)
+    };
+    assert_eq!(
+        config("invalid", "test-model").await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        config(&key.secret, "forbidden").await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(super::tests_accounts::PREDICTIONS.load(Ordering::SeqCst), 0);
+    let (first, second) = tokio::join!(
+        config(&key.secret, "test-model"),
+        config(&key.secret, "test-model")
+    );
+    for res in [first.unwrap(), second.unwrap()] {
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["cache-control"], "no-store");
+        let value: Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(value["prompt_version"], "fixture-v1");
+        assert_eq!(value["prediction_reasoning_effort"], "high");
+        assert!(value["prediction_model"].is_null());
+        assert!(value.get("private_field").is_none());
+    }
+    let blocked = config(&key.secret, super::tests_steer::LITE).await.unwrap();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(blocked.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(body, json!({"is_enabled":false}));
+    assert_eq!(super::tests_accounts::PREDICTIONS.load(Ordering::SeqCst), 1);
     let input = json!({"enabled":true, "accountIds":[id], "mode":"auto", "userAgent":(setting != "auto").then_some(&setting), "revision":0});
     let req = HttpRequest::post("/api/settings/transport")
         .header("host", "127.0.0.1:4317")
@@ -531,8 +585,35 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
         .unwrap();
     let response = app.clone().oneshot(req).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    // A transport change must not keep serving A's cached account metadata.
+    assert_eq!(
+        config(&key.secret, "test-model").await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(super::tests_accounts::PREDICTIONS.load(Ordering::SeqCst), 2);
     let limit = Duration::from_secs(5);
     let enhanced = Request::parse(json!({"model":"test-model","input":"test","reasoning":{"effort":"custom_effort"},"service_tier":"ultrafast"})).unwrap();
+    let mut catalog_provider = job.provider.clone();
+    let catalog = account::catalog::parse(&json!({"models":[{"slug":"test-model", "default_reasoning_level":2048,
+        "supported_reasoning_levels":[{"effort":2048},{"reasoning_effort":"custom_effort"},{"effort":-1}]}]}),&mut catalog_provider,Some("test-model")).unwrap();
+    assert_eq!(catalog.models[0]["defaultReasoningEffort"], "2048");
+    assert_eq!(
+        catalog.models[0]["supportedReasoningEfforts"][0]["reasoningEffort"],
+        "2048"
+    );
+    assert_eq!(
+        catalog.models[0]["supportedReasoningEfforts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let numeric =
+        Request::parse(json!({"model":"test-model","input":"test","reasoning":{"effort":2048}}))
+            .unwrap();
+    let unlisted =
+        Request::parse(json!({"model":"test-model","input":"test","reasoning":{"effort":2049}}))
+            .unwrap();
     let choose = || selected(&state.profiles, &job, ops, &audio, &audio.input);
     assert!(matches!(choose().await, Err(e) if e.code == "CAPABILITY_UNAVAILABLE"));
     for (stale, modalities, supported) in [
@@ -546,12 +627,14 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
                 checked_at: crate::now_ms(),
                 provider: crate::operations::runtime::fingerprint(&job.provider),
                 stale,
-                models: vec![json!({"id":"test-model","inputModalities":modalities,"serviceTiers":[{"id":"ultrafast"}],"supportedReasoningEfforts":[{"reasoningEffort":"custom_effort"}]})],
+                models: vec![json!({"id":"test-model","inputModalities":modalities,"serviceTiers":[{"id":"ultrafast"}],"supportedReasoningEfforts":[{"reasoningEffort":"custom_effort"},{"reasoningEffort":2048}]})],
                 ..Default::default()
             },
         )
         .unwrap();
         assert_eq!(matches!(choose().await, Ok(Some(_))), supported);
+        assert_eq!(catalog_allows(ops, &job, &numeric), !stale);
+        assert!(!catalog_allows(ops, &job, &unlisted));
         if !supported {
             assert!(matches!(choose().await, Err(e) if e.code == "CAPABILITY_UNAVAILABLE"));
         }
@@ -571,14 +654,14 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
     assert_eq!(uploaded.status(), StatusCode::OK);
     let file: Value =
         serde_json::from_slice(&to_bytes(uploaded.into_body(), 4096).await.unwrap()).unwrap();
-    for n in 0..4 {
+    for n in 0..7 {
         if n == 3 {
             tokio::time::timeout(limit, websocket_request(state.clone(), &key.secret, false))
                 .await
                 .unwrap();
         }
         let mut payload =
-            json!({"input":"local testing", "model":"test-model", "stream": n==1 || n==2});
+            json!({"input":"local testing", "model":"test-model", "stream": matches!(n,1|2|6)});
         if n == 0 {
             payload = tests_desktop::desktop("http", false);
         }
@@ -610,6 +693,9 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
             .unwrap()
             .unwrap();
         let status = response.status();
+        if n == 5 {
+            assert_eq!(response.headers()["retry-after"], "17");
+        }
         if n == 2 {
             assert_eq!(status, StatusCode::OK);
             tokio::time::timeout(limit, pending.notified())
@@ -651,6 +737,24 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
                 text.contains("response.completed") && text.contains("response.output_text.delta"),
                 "{text}"
             ),
+            4 => {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+                assert!(text.contains("context_length_exceeded"));
+            }
+            5 => {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+                assert!(text.contains("policy_capacity_unavailable"));
+            }
+            6 => {
+                assert_eq!(status, StatusCode::OK, "{text}");
+                assert!(
+                    text.contains("response.failed")
+                        && text.contains("policy_capacity_unavailable"),
+                    "{text}"
+                );
+                assert!(text.contains("Retry-After") && text.contains("17"));
+                assert!(text.contains(r#""total_tokens":10"#));
+            }
             _ => assert_eq!(status, StatusCode::BAD_GATEWAY, "{text}"),
         }
     }
@@ -765,9 +869,9 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
         .unwrap()
         .unwrap();
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(upgrades.load(Ordering::SeqCst), 18 + compact_trials);
-    assert_eq!(frames.load(Ordering::SeqCst), 7);
-    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    assert_eq!(upgrades.load(Ordering::SeqCst), 22 + compact_trials);
+    assert_eq!(frames.load(Ordering::SeqCst), 8);
+    assert_eq!(calls.load(Ordering::SeqCst), 8);
     let now = crate::now_ms();
     let soon = now + 3400_000;
     assert!(
@@ -817,6 +921,26 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
         })
         .unwrap();
     let rows = stats["records"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r["errorCode"] == "UPSTREAM_POLICY_CAPACITY"
+                && r["inputTokens"] == 7
+                && r["outputTokens"] == 3
+                && r["status"] == "failed")
+            .count(),
+        2
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r["errorCode"] == "UPSTREAM_CONTEXT_LENGTH_EXCEEDED")
+    );
+    assert!(!stats.to_string().contains("sensitive diagnostic"));
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r["errorCode"] == "UPSTREAM_PREVIOUS_RESPONSE_NOT_FOUND")
+            .count(),
+        1
+    );
     for action in ["web.search", "images.generations"] {
         assert!(rows.iter().any(|r| r["action"] == action
             && r["upstreamTransport"] == "http"
@@ -859,14 +983,14 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
         rows.iter()
             .filter(|r| r["upstreamTransport"] == "sse" && r["action"] != "images.generations")
             .count(),
-        6
+        9
     );
     assert_eq!(rows.iter().filter(|r| r["outputTokens"] == 1).count(), 8);
     assert_eq!(
         rows.iter()
             .filter(|r| r["upstreamTransport"] == "ws")
             .count(),
-        14 + compact_trials * 2
+        15 + compact_trials * 2
     );
     if compact_trials > 0 {
         let compact: Vec<_> = rows
@@ -951,9 +1075,27 @@ async fn mock_ws(
             5 => {
                 assert_eq!(connection, 8);
                 assert_eq!(body["previous_response_id"], "ws_4");
-                return;
+                socket
+                    .send(Message::Text(
+                        json!({"type":"error","status_code":429,
+                    "error":{"code":"previous_response_not_found","message":"private-cursor",
+                    "headers":{"Retry-After":7,"Authorization":"private-credential"}}})
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                // Keep the transport open. The relay must discard this cursor.
+                continue;
             }
             6 => {
+                assert_eq!(connection, 9);
+                assert!(body.get("previous_response_id").is_none());
+                assert_eq!(input.len(), 7, "the rejected prompt must not enter history");
+                assert_eq!(input[6]["content"][0]["text"], "explicit next request");
+                return; // unknown outcome, no retries
+            }
+            7 => {
                 socket.send(Message::Text(json!({"type":"response.created","response":{"id":"ws_6","status":"in_progress","output":[]}}).to_string().into())).await.unwrap();
                 let Some(Ok(Message::Text(command))) = socket.recv().await else {
                     panic!("missing interrupt");
@@ -1022,7 +1164,7 @@ async fn websocket_request(state: Arc<crate::admin::AdminState>, secret: &str, u
         HeaderValue::from_static("caller-state"),
     );
     let (mut socket, _) = connect_async(req).await.unwrap();
-    for n in 0..if upstream_ws { 4 } else { 1 } {
+    for n in 0..if upstream_ws { 5 } else { 1 } {
         let mut frame = json!({"type":"response.create","model":"test-model","input":[
             {"role":"user","content":[{"type":"input_text","text":"from ws"}]}
         ]});
@@ -1040,6 +1182,10 @@ async fn websocket_request(state: Arc<crate::admin::AdminState>, secret: &str, u
             }
             if n >= 2 {
                 frame["instructions"] = json!("changed");
+            }
+            if n == 4 {
+                frame["previous_response_id"] = json!("ws_4");
+                frame["input"][0]["content"][0]["text"] = json!("explicit next request");
             }
         }
         socket
@@ -1065,7 +1211,14 @@ async fn websocket_request(state: Arc<crate::admin::AdminState>, secret: &str, u
                     break;
                 }
                 "error" | "response.failed" => {
-                    assert_eq!(n, 3, "{event}");
+                    if n == 3 {
+                        assert_eq!(event["status"], 409, "{event}");
+                        assert_eq!(event["error"]["code"], "previous_response_not_found");
+                        assert_eq!(event["headers"]["Retry-After"], "7");
+                    } else {
+                        assert_eq!(n, 4, "{event}");
+                        assert_eq!(event["error"]["code"], "UPSTREAM_CONNECTION_FAILED");
+                    }
                     break;
                 }
                 _ => (),
@@ -1098,7 +1251,7 @@ async fn websocket_request(state: Arc<crate::admin::AdminState>, secret: &str, u
     task.abort();
 }
 
-struct MockSse(&'static str);
+struct MockSse(&'static str, Option<&'static str>);
 impl HttpTransport for MockSse {
     async fn execute(
         &self,
@@ -1115,6 +1268,9 @@ impl HttpTransport for MockSse {
             "content-type",
             HeaderValue::from_static("text/event-stream"),
         );
+        if let Some(meter) = self.1 {
+            headers.insert("x-codex-active-limit", HeaderValue::from_static(meter));
+        }
         let parts = self
             .0
             .as_bytes()
@@ -1128,22 +1284,44 @@ impl HttpTransport for MockSse {
     }
 }
 
+#[tokio::test]
+async fn quota_scope_survives_http_stream_setup_without_exposing_meter_headers() {
+    let request = Request::parse(json!({"model":"test-model","input":"hi"})).unwrap();
+    let payload = "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_test\",\"error\":{\"type\":\"usage_limit_reached\"}}}\n\n";
+    for (meter, expected) in [
+        (Some("codex_other"), "UPSTREAM_SCOPED_QUOTA_EXHAUSTED"),
+        (None, "UPSTREAM_QUOTA_EXHAUSTED"),
+    ] {
+        let (tx, mut rx) = mpsc::channel(1);
+        let req = codex_client::Request::new(Method::POST, ENDPOINT.into());
+        let err = stream(&MockSse(payload, meter), req, &request, &tx, &mut None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, expected);
+        assert!(!err.message.contains("codex_other"));
+        assert!(rx.try_recv().is_err());
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn truncated_stream_fails_and_blocked_terminal_still_records_usage() {
     let req = || codex_client::Request::new(Method::POST, ENDPOINT.into());
     let mut observed = None;
     let (tx, mut rx) = mpsc::channel(1);
     let request = Request::parse(json!({"model":"test-model","input":"hi"})).unwrap();
-    let truncated = MockSse("data: {\"type\":\"response.created\"}\n\n");
+    let truncated = MockSse("data: {\"type\":\"response.created\"}\n\n", None);
     let error = stream(&truncated, req(), &request, &tx, &mut observed)
         .await
         .unwrap_err();
     assert_eq!(error.code, "UPSTREAM_INVALID_RESPONSE");
     assert!(observed.is_none());
-    let terminal = MockSse(concat!(
-        r#"data: {"type":"response.incomplete","response":{"id":"resp_1","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}"#,
-        "\n\n"
-    ));
+    let terminal = MockSse(
+        concat!(
+            r#"data: {"type":"response.incomplete","response":{"id":"resp_1","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}"#,
+            "\n\n"
+        ),
+        None,
+    );
     let error = stream(&terminal, req(), &request, &tx, &mut observed)
         .await
         .unwrap_err();
@@ -1470,4 +1648,150 @@ async fn two_oauth_accounts_can_switch_independently_without_restarting() {
     config.enabled = false;
     profiles.transport_settings(Some(config)).await.unwrap();
     assert!(choose(0).await.unwrap().is_none() && choose(1).await.unwrap().is_none());
+}
+
+struct TimedSse {
+    headers: u64,
+    delay: u64,
+    pieces: &'static [&'static str],
+}
+impl HttpTransport for TimedSse {
+    async fn execute(
+        &self,
+        _: codex_client::Request,
+    ) -> std::result::Result<codex_client::Response, TransportError> {
+        unreachable!()
+    }
+    async fn stream(
+        &self,
+        _: codex_client::Request,
+    ) -> std::result::Result<codex_client::StreamResponse, TransportError> {
+        tokio::time::sleep(Duration::from_secs(self.headers)).await;
+        let delay = self.delay;
+        let bytes = futures_util::stream::iter(self.pieces.iter().copied())
+            .then(move |part| async move {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                Ok(Bytes::from_static(part.as_bytes()))
+            })
+            .chain(futures_util::stream::pending());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "content-type",
+            HeaderValue::from_static("text/event-stream"),
+        );
+        Ok(codex_client::StreamResponse {
+            status: StatusCode::OK,
+            headers,
+            bytes: Box::pin(bytes),
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn submission_deadline_includes_headers_and_ignores_heartbeats_but_allows_long_output() {
+    const DELTA: &str = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\n";
+    const DONE: &str =
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"output\":[]}}\n\n";
+    const META: &str = "data: {\"type\":\"response.metadata\"}\n\n";
+    let request = Request::parse(json!({"model":"test-model","input":"hello"})).unwrap();
+    for (fixture, elapsed) in [
+        (
+            TimedSse {
+                headers: 350,
+                delay: 0,
+                pieces: &[],
+            },
+            300,
+        ),
+        (
+            TimedSse {
+                headers: 240,
+                delay: 90,
+                pieces: &[DONE],
+            },
+            300,
+        ),
+        (
+            TimedSse {
+                headers: 100,
+                delay: 0,
+                pieces: &[],
+            },
+            300,
+        ),
+        (
+            TimedSse {
+                headers: 0,
+                delay: 90,
+                pieces: &[":ping\n\n", META, ":ping\n\n", DONE],
+            },
+            300,
+        ),
+        (
+            TimedSse {
+                headers: 0,
+                delay: 100,
+                pieces: &[DELTA, META, ":ping\n\n"],
+            },
+            400,
+        ),
+        (
+            TimedSse {
+                headers: 0,
+                delay: 180,
+                pieces: &[DELTA, DELTA, DONE],
+            },
+            540,
+        ),
+    ] {
+        let (tx, _rx) = mpsc::channel(8);
+        let mut observed = None;
+        let start = tokio::time::Instant::now();
+        let r = stream(
+            &fixture,
+            codex_client::Request::new(Method::POST, ENDPOINT.into()),
+            &request,
+            &tx,
+            &mut observed,
+        )
+        .await;
+        assert_eq!(start.elapsed().as_secs(), elapsed);
+        if elapsed == 540 {
+            r.unwrap();
+            assert!(observed.is_some());
+        } else {
+            assert_eq!(r.unwrap_err().code, "UPSTREAM_TIMEOUT");
+            assert!(observed.is_none());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn error_frames_extract_advice_before_scrubbing_and_keep_the_http_clock() {
+    let req = Request::parse(json!({"model":"test-model","input":"x"})).unwrap();
+    let mut events = Events::new(&req);
+    let mut event = json!({"type":"error","status_code":429,"headers":{"retry-after":"25","secret":"private"},
+        "error":{"headers":{"retry-after":"4"},"message":"private"}});
+    let error = events.observe(&mut event, &mut None).unwrap_err();
+    assert_eq!(error.retry_seconds(), Some(4));
+    assert!(event["headers"].is_null());
+    assert!(!error.message.contains("private"));
+    events.siwc = true;
+    let mut limited = json!({"type":"response.failed","response":{"error":{
+        "code":"subscription_sharing_usage_limit_exceeded", "headers":{"Retry-After":23}}}});
+    let limit = events.observe(&mut limited, &mut None).unwrap_err();
+    assert_eq!(limit.code, "UPSTREAM_RATE_LIMITED");
+    assert_eq!(limit.retry_seconds(), Some(23));
+    let mut headers = HeaderMap::new();
+    headers.insert("retry-after", HeaderValue::from_static("25"));
+    let deadline = codex_http_client::RetryAfter::from_headers(&headers);
+    tokio::time::advance(Duration::from_secs(18)).await;
+    let failure = upstream_error(TransportError::Http {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        headers: Some(headers),
+        retry_after: deadline,
+        body: Some("private".into()),
+        url: None,
+    });
+    assert_eq!(failure.retry_seconds(), Some(7));
 }

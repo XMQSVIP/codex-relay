@@ -2,12 +2,12 @@
 //! request future, so dropping or cancelling it always discards the in-flight socket.
 use super::*;
 use crate::{app_server_proxy::ResolvedProxy, profiles::warm::digest, responses::Store};
-use dial::WebSocketConnection;
 use std::{
     collections::VecDeque,
     sync::{Mutex, Weak},
 };
 use tokio::time::Instant;
+use websocket::Connection;
 
 const IDLE: Duration = Duration::from_secs(60);
 const LIMIT: usize = 32;
@@ -169,8 +169,23 @@ struct IdleSocket {
     route: Route,
     session: Session,
     cursor: Cursor,
-    socket: WebSocketConnection,
+    socket: Connection,
     since: Instant,
+}
+impl IdleSocket {
+    fn retain(&self) -> bool {
+        let reason = if self.socket.expired() {
+            "lifetime"
+        } else if self.since.elapsed() >= IDLE {
+            "idle_timeout"
+        } else if !self.session.alive() {
+            "owner_closed"
+        } else {
+            return true;
+        };
+        self.socket.discarded(reason);
+        false
+    }
 }
 #[derive(Default)]
 pub(in crate::profiles) struct Pool {
@@ -212,14 +227,12 @@ impl Pool {
         route: &Route,
         session: Option<&Session>,
         previous: Option<&str>,
-    ) -> Option<(WebSocketConnection, Cursor)> {
+    ) -> Option<(Connection, Cursor)> {
         let (session, previous) = (session?, previous?);
         let mut pool = self.sockets.lock().unwrap();
+        pool.retain(IdleSocket::retain);
         let at = pool.iter().position(|s| {
-            s.since.elapsed() < IDLE
-                && s.route == *route
-                && s.session.matches(session)
-                && s.cursor.id == previous
+            s.route == *route && s.session.matches(session) && s.cursor.id == previous
         })?;
         let idle = pool.remove(at)?;
         Some((idle.socket, idle.cursor))
@@ -234,7 +247,7 @@ impl Pool {
         history: &[Value],
         window: &str,
         options: &Value,
-    ) -> Result<Option<(WebSocketConnection, Cursor)>> {
+    ) -> Result<Option<(Connection, Cursor)>> {
         let [prior @ .., trigger] = history else {
             return Ok(None);
         };
@@ -248,12 +261,10 @@ impl Pool {
         }
         let tag = compact_tag(group, request, window, options)?;
         let eligible = |s: &IdleSocket| {
-            s.since.elapsed() < IDLE
-                && s.route == *route
+            s.route == *route
                 && s.session.compact == Some(tag)
                 && s.cursor.end == prior.len()
                 && !s.cursor.id.is_empty()
-                && s.session.alive()
                 && request
                     .previous
                     .as_ref()
@@ -264,7 +275,8 @@ impl Pool {
                 }
         };
         let (split, expected_id) = {
-            let pool = self.sockets.lock().unwrap();
+            let mut pool = self.sockets.lock().unwrap();
+            pool.retain(IdleSocket::retain);
             let mut candidates = pool.iter().filter(|s| eligible(s));
             let Some(first) = candidates.next() else {
                 return Ok(None);
@@ -279,6 +291,7 @@ impl Pool {
         }
         let history = digest(&prior.split_at(split))?;
         let mut pool = self.sockets.lock().unwrap();
+        pool.retain(IdleSocket::retain);
         let mut candidates = pool.iter().enumerate().filter(|(_, s)| eligible(s));
         let Some((at, s)) = candidates.next() else {
             return Ok(None);
@@ -297,13 +310,18 @@ impl Pool {
         route: Route,
         session: Session,
         cursor: Cursor,
-        socket: WebSocketConnection,
+        socket: Connection,
         cancel: &CancellationToken,
     ) {
         let mut pool = self.sockets.lock().unwrap();
         if cancel.is_cancelled() || !session.alive() {
             return;
         }
+        if socket.expired() {
+            socket.discarded("lifetime");
+            return;
+        }
+        pool.retain(IdleSocket::retain);
         if session.owner.is_none() {
             // Keep at most the most recent HTTP sample per thread/window/settings.
             pool.retain(|s| {
@@ -352,7 +370,7 @@ impl Pool {
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {
                         pool.resources.prune();
                         pool.identities.prune();
-                        pool.sockets.lock().unwrap().retain(|s|s.since.elapsed()<IDLE && s.session.alive());
+                        pool.sockets.lock().unwrap().retain(IdleSocket::retain);
                         pool.clients.lock().unwrap().retain(|(_,_,since)|since.elapsed()<IDLE);
                     }
                 }
@@ -446,6 +464,38 @@ mod lifecycle_tests {
         )
     }
     #[tokio::test(start_paused = true)]
+    async fn active_websocket_age_is_not_reset_by_returning_a_cursor() {
+        let pool = Pool::default();
+        let route = fixture();
+        let owner = Arc::new(Store::default());
+        let mut request = Request::parse(json!({"model":"m","input":"hello"})).unwrap();
+        request.official_connection = Arc::downgrade(&owner);
+        let turn = identity::Turn::fresh(Uuid::new_v4());
+        let options = protocol::Options::new(&request);
+        let session = || Session::new(&request, &options, &turn).unwrap().unwrap();
+        let cursor =
+            || Cursor::completed(&request.input, &json!({"id":"r","output":[]}), &turn).unwrap();
+        let (channel, _peer) = tokio::io::duplex(256);
+        let raw = dial::WebSocketConnection::from_raw_socket(
+            codex_ws::MaybeTlsStream::Plain(Box::new(channel)),
+            codex_ws::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        let socket = Connection::new(raw);
+        let cancel = CancellationToken::new();
+        tokio::time::advance(websocket::LIFETIME - Duration::from_secs(2)).await;
+        pool.put(route.clone(), session(), cursor(), socket, &cancel);
+        let (socket, _) = pool.take(&route, Some(&session()), Some("r")).unwrap();
+        assert!(socket.check_submission().is_ok());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        pool.put(route.clone(), session(), cursor(), socket, &cancel);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(pool.take(&route, Some(&session()), Some("r")).is_none());
+        assert!(pool.sockets.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn compact_socket_requires_full_scope_and_expires_or_retires() {
         if !crate::native_cache::enabled() {
             return;
@@ -470,7 +520,7 @@ mod lifecycle_tests {
         let value = serde_json::to_value(&options).unwrap();
         let put = async |cancel: CancellationToken| {
             let (channel, peer) = tokio::io::duplex(128);
-            let socket = WebSocketConnection::from_raw_socket(
+            let socket = dial::WebSocketConnection::from_raw_socket(
                 codex_ws::MaybeTlsStream::Plain(Box::new(channel)),
                 codex_ws::tungstenite::protocol::Role::Client,
                 None,
@@ -485,7 +535,13 @@ mod lifecycle_tests {
                 &turn,
             )
             .unwrap();
-            pool.put(route.clone(), session, cursor, socket, &cancel);
+            pool.put(
+                route.clone(),
+                session,
+                cursor,
+                Connection::new(socket),
+                &cancel,
+            );
             peer
         };
         let take = |route: &Route, group: Uuid, request: &Request, window: &str| {

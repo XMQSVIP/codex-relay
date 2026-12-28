@@ -68,18 +68,16 @@ impl Rpc {
                 message["params"]["turnId"].as_str().unwrap_or_default(),
             ) {
                 let p = &message["params"];
-                if matches!(
-                    p["item"]["type"].as_str(),
-                    Some(
-                        "additional_tools"
-                            | "function_call"
-                            | "function_call_output"
-                            | "message"
-                            | "compaction"
-                    )
-                ) && let Some(thread) = p["threadId"].as_str()
-                    && let Some(channel) = self.inner.thread_events.lock().unwrap().get(thread)
-                {
+                // Never hold the thread registry while fingerprinting an echo.
+                let channel = p["threadId"].as_str().and_then(|thread| {
+                    self.inner
+                        .thread_events
+                        .lock()
+                        .unwrap()
+                        .get(thread)
+                        .cloned()
+                });
+                if let Some(channel) = channel {
                     channel.injected_item(&p["item"], p["turnId"].as_str().unwrap_or_default());
                 }
             } else {

@@ -38,6 +38,10 @@ pub struct QuotaSnapshot {
     pub windows: Vec<QuotaWindow>,
     pub error_code: Option<String>,
     pub blocked: bool,
+    // Workspace restrictions are independent of window percentages. Persist
+    // this distinction across restarts, without exposing it as an API field.
+    #[serde(default)]
+    pub(super) workspace_blocked: bool,
     #[serde(default)]
     pub(super) refresh_requested: bool,
     pub retry_at: Option<u64>,
@@ -56,7 +60,7 @@ impl QuotaSnapshot {
         self.refresh_requested = false;
         self.status = match code {
             "QUOTA_UNSUPPORTED" => "unsupported",
-            "QUOTA_TIMEOUT" | "RPC_TIMEOUT" | "RPC_CLOSED" | "RPC_REMOTE"
+            "QUOTA_TIMEOUT" | "RPC_TIMEOUT" | "RPC_CLOSED" | "RPC_REMOTE" | "RPC_QUEUE_FULL"
                 if !matches!(self.status.as_str(), "retrying" | "error") =>
             {
                 "retrying"
@@ -81,6 +85,10 @@ pub fn identity(account: Uuid, credential: Option<&crate::oauth::Credential>) ->
 }
 
 pub fn normalize(raw: &Value) -> Result<Vec<QuotaWindow>> {
+    normalize_windows(raw).map(|(windows, _)| windows)
+}
+
+fn normalize_windows(raw: &Value) -> Result<(Vec<QuotaWindow>, bool)> {
     let buckets: Vec<(&str, &Value)> = if let Some(map) = raw["rateLimitsByLimitId"].as_object() {
         map.iter().take(32).map(|(k, v)| (k.as_str(), v)).collect()
     } else if raw["rateLimits"].is_object() {
@@ -95,6 +103,7 @@ pub fn normalize(raw: &Value) -> Result<Vec<QuotaWindow>> {
         ));
     };
     let mut windows = vec![];
+    let mut workspace_blocked = false;
     for (bucket, value) in buckets {
         if bucket.len() > 128 {
             continue;
@@ -106,16 +115,27 @@ pub fn normalize(raw: &Value) -> Result<Vec<QuotaWindow>> {
             .or_else(|| value["rateLimitReachedType"]["type"].as_str());
         let credits =
             value["credits"]["hasCredits"] == true || value["credits"]["unlimited"] == true;
-        let reached = bucket == "codex"
-            && reason.is_some_and(|s| {
-                matches!(
-                    s,
-                    "credits_depleted"
-                        | "workspace_limit_reached"
-                        | "usage_limit_reached"
-                        | "spend_control_limit_reached"
-                ) || s == "rate_limit_reached" && !credits
-            });
+        let general =
+            bucket == "codex" && (value["limitId"].is_null() || value["limitId"] == "codex");
+        let workspace = general
+            && (value["spendControlReached"] == true
+                || matches!(
+                    reason,
+                    Some(
+                        "workspace_owner_credits_depleted"
+                            | "workspace_member_credits_depleted"
+                            | "workspace_owner_usage_limit_reached"
+                            | "workspace_member_usage_limit_reached"
+                            | "credits_depleted"
+                            | "workspace_limit_reached"
+                            | "spend_control_limit_reached"
+                    )
+                ));
+        workspace_blocked |= workspace;
+        let reached = workspace
+            || general
+                && (reason == Some("usage_limit_reached")
+                    || reason == Some("rate_limit_reached") && !credits);
         let mut found = false;
         for name in ["primary", "secondary"] {
             let v = &value[name];
@@ -142,7 +162,7 @@ pub fn normalize(raw: &Value) -> Result<Vec<QuotaWindow>> {
             });
         }
     }
-    Ok(windows)
+    Ok((windows, workspace_blocked))
 }
 
 pub(super) fn current<'a>(inner: &'a Inner, account: &AccountPolicy) -> Option<&'a QuotaSnapshot> {
@@ -152,6 +172,31 @@ pub(super) fn current<'a>(inner: &'a Inner, account: &AccountPolicy) -> Option<&
             .as_ref()
             .is_some_and(|p| q.generation == runtime::fingerprint(p))
     })
+}
+
+// A notification can arrive after a newer read. Only an explicit read can
+// move a known reset backwards. Never fill a new period with old usage.
+fn accept_notification(window: &mut QuotaWindow, previous: &[QuotaWindow]) -> bool {
+    let Some(old) = previous
+        .iter()
+        .find(|old| old.bucket == window.bucket && old.window == window.window)
+    else {
+        return true;
+    };
+    if window.resets_at < old.resets_at {
+        // An explicit restriction without a timestamp still applies.
+        if window.resets_at.is_some() || !window.reached {
+            return false;
+        }
+        window.resets_at = old.resets_at;
+    }
+    if window.used_percent.is_none() && !window.reached {
+        return false;
+    }
+    if window.resets_at == old.resets_at {
+        window.duration_mins = window.duration_mins.or(old.duration_mins);
+    }
+    true
 }
 
 fn exhausted_reset(windows: &[QuotaWindow], now: u64) -> Option<u64> {
@@ -557,6 +602,7 @@ impl Operations {
                 .or(unconfirmed.filter(|q| q.blocked))
         {
             q.blocked = true;
+            q.workspace_blocked = other.workspace_blocked;
             q.retry_at = other.retry_at;
             q.probe_at = other.probe_at;
         }
@@ -564,7 +610,6 @@ impl Operations {
         q.verified = true;
         let refresh_satisfied = match result {
             Ok(reading) => {
-                q.attempted_at = now;
                 if reading.complete || reading.credits.is_some() {
                     q.credits = reading.credits;
                 }
@@ -572,9 +617,15 @@ impl Operations {
                     q.reset_credits = reading.reset_credits;
                 }
                 let mut windows = reading.windows;
-                // Merged windows are useful for display and preserving blocks,
-                // but a cached percentage must never confirm a second recovery.
-                let mut fresh_codex = windows.iter().any(|w| w.bucket == "codex");
+                if !reading.complete && !provider.is_siwc() {
+                    windows.retain_mut(|w| accept_notification(w, &q.windows));
+                }
+                // Only incoming evidence can impose a new block or confirm recovery.
+                let reached = windows.iter().any(|w| w.reached);
+                let mut fresh_codex = windows.iter().any(|w| w.bucket == "codex")
+                    && !windows
+                        .iter()
+                        .any(|w| w.bucket == "codex" && w.used_percent.is_none());
                 for old in &q.windows {
                     if old.window.is_empty()
                         && windows
@@ -593,16 +644,26 @@ impl Operations {
                         windows.push(old.clone());
                     }
                 }
-                // A partial notification cannot replace a pending background read.
-                let refresh_satisfied = reading.complete || fresh_codex;
+                // Rolling updates often omit spendControlReached and workspace
+                // reasons. A low percentage alone cannot clear a workspace block.
+                if q.workspace_blocked && !reading.complete {
+                    fresh_codex = false;
+                }
+                // Partial updates must not postpone polling or make cached windows fresh.
+                // SIWC has no independent quota reader.
+                let refresh_satisfied = reading.complete || fresh_codex || provider.is_siwc();
                 if refresh_satisfied {
                     q.refresh_requested = false;
+                    q.attempted_at = now;
+                    q.checked_at = now;
                 }
-                q.status = "supported".into();
-                q.error_code = None;
-                q.checked_at = now;
-                if windows.iter().any(|w| w.reached) {
+                if refresh_satisfied || q.status.is_empty() {
+                    q.status = "supported".into();
+                    q.error_code = None;
+                }
+                if reached {
                     q.blocked = true;
+                    q.workspace_blocked |= reading.workspace_blocked;
                     q.candidate_at = None;
                     q.retry_at = windows
                         .iter()
@@ -624,6 +685,7 @@ impl Operations {
                         .is_some_and(|t| now.saturating_sub(t) >= 30_000)
                     {
                         q.blocked = false;
+                        q.workspace_blocked = false;
                         q.retry_at = None;
                         q.candidate_at = None;
                     } else {
@@ -649,8 +711,14 @@ impl Operations {
                 let mut next = q.clone();
                 next.generation.clone_from(&other.generation);
                 next.verified = other.verified;
-                // An incomplete notification must not transfer a pending refresh.
-                next.refresh_requested = !refresh_satisfied && other.refresh_requested;
+                if !refresh_satisfied {
+                    // Each route keeps its own pending read and retry history.
+                    next.refresh_requested = other.refresh_requested;
+                    next.attempted_at = other.attempted_at;
+                    next.checked_at = other.checked_at;
+                    next.status.clone_from(&other.status);
+                    next.error_code.clone_from(&other.error_code);
+                }
                 changes.push((peer, next));
             }
         }
@@ -671,6 +739,7 @@ impl Operations {
         if let Some(identity) = identity {
             let changes = identity_changes(&inner, &identity, |q| {
                 q.blocked = false;
+                q.workspace_blocked = false;
                 q.refresh_requested = false;
                 q.retry_at = None;
                 q.candidate_at = None;
@@ -926,6 +995,51 @@ mod tests {
     }
 
     #[test]
+    fn workspace_restrictions_survive_sparse_updates_and_require_two_full_reads() {
+        let (dir, ops, id, p) = fixture();
+        let mut blocked = raw(8.0, false);
+        blocked["rateLimits"]["spendControlReached"] = json!(true);
+        blocked["rateLimits"]["credits"] = json!({"unlimited":true});
+        ops.publish_quota_reading(id, &p, "identity".into(), normalize_reading(&blocked, true))
+            .unwrap();
+        assert_eq!(ops.quota(id).unwrap()["blocked"], true);
+        let mut named = blocked.clone();
+        named["rateLimits"]["limitId"] = json!("other");
+        assert!(!normalize(&named).unwrap()[0].reached);
+        drop(ops);
+        let ops = Operations::open(dir.path()).unwrap();
+        let publish = |complete| {
+            let mut update = raw(9.0, false);
+            if complete {
+                update["rateLimits"]["spendControlReached"] = json!(false);
+            }
+            ops.publish_quota_reading(
+                id,
+                &p,
+                "identity".into(),
+                normalize_reading(&update, complete),
+            )
+            .unwrap();
+        };
+        publish(false);
+        assert_eq!(ops.quota_refresh_state(id).unwrap()["confirming"], false);
+        publish(true);
+        assert_eq!(ops.quota_refresh_state(id).unwrap()["confirming"], true);
+        ops.inner
+            .lock()
+            .unwrap()
+            .runtime
+            .quotas
+            .get_mut(&id)
+            .unwrap()
+            .candidate_at = Some(crate::now_ms() - 31_000);
+        publish(false);
+        assert_eq!(ops.quota(id).unwrap()["blocked"], true);
+        publish(true);
+        assert_eq!(ops.quota(id).unwrap()["blocked"], false);
+    }
+
+    #[test]
     fn turn_block_survives_first_identity_read_failure_and_recovers_on_two_fresh_reads() {
         let (dir, ops, id, p) = fixture();
         exhausted(&mut ops.inner.lock().unwrap(), id, &p);
@@ -987,12 +1101,22 @@ mod tests {
         exhausted(&mut ops.inner.lock().unwrap(), peer, &p);
         assert_eq!(ops.requested_quota_refreshes(), vec![id]);
         assert_eq!(ops.quota(peer).unwrap()["blocked"], true);
+        // A stream of unrelated updates must not keep restarting the read cooldown.
+        assert!(ops.quota_read_failed(peer, &p, "RPC_TIMEOUT").unwrap());
+        for (&route, q) in &mut ops.inner.lock().unwrap().runtime.quotas {
+            q.attempted_at = if route == peer { 2 } else { 1 };
+            q.checked_at = 1;
+        }
         for account in [peer, id] {
             let mut partial = raw(20.0, false);
             partial["rateLimits"]["limitId"] = json!("other");
             ops.publish_quota(account, &p, "shared".into(), normalize(&partial))
                 .unwrap();
             assert_eq!(ops.requested_quota_refreshes(), vec![id]);
+            assert_eq!(ops.last_quota_attempt(id), Some(1));
+            assert_eq!(ops.last_quota_attempt(peer), Some(2));
+            assert_eq!(ops.quota_refresh_state(peer).unwrap()["status"], "retrying");
+            assert_eq!(ops.quota(peer).unwrap()["checkedAt"], 1);
         }
         ops.publish_quota(id, &p, "shared".into(), normalize(&reading))
             .unwrap();
@@ -1007,6 +1131,49 @@ mod tests {
             assert_eq!(snapshot["retryAt"], reset * 1000);
             assert_eq!(snapshot["windows"][0]["usedPercent"], 100.0);
         }
+    }
+
+    #[test]
+    fn stale_or_incomplete_notifications_cannot_replace_a_known_window() {
+        let (_dir, ops, id, p) = fixture();
+        let publish = |primary: Value, complete| {
+            ops.publish_quota_reading(
+                id,
+                &p,
+                "identity".into(),
+                normalize_reading(&json!({"rateLimits":{"primary":primary}}), complete),
+            )
+            .unwrap();
+        };
+        let reset = crate::now_ms() / 1000 + 7200;
+        publish(
+            json!({"usedPercent":100,"windowDurationMins":300,"resetsAt":reset}),
+            true,
+        );
+        exhausted(&mut ops.inner.lock().unwrap(), id, &p);
+        for primary in [
+            json!({"usedPercent":3,"resetsAt":reset - 3600}),
+            json!({"usedPercent":4}),
+            json!({"resetsAt":reset}),
+            json!({"resetsAt":reset + 3600}),
+        ] {
+            publish(primary, false);
+            let q = ops.quota(id).unwrap();
+            assert_eq!(q["windows"][0]["resetsAt"], reset * 1000);
+            assert_eq!(q["windows"][0]["usedPercent"], 100.0);
+            assert_eq!(ops.requested_quota_refreshes(), vec![id]);
+            assert_eq!(ops.quota_refresh_state(id).unwrap()["confirming"], false);
+        }
+        publish(json!({"usedPercent":5,"resetsAt":reset}), false);
+        assert_eq!(ops.quota(id).unwrap()["windows"][0]["durationMins"], 300);
+        assert!(ops.requested_quota_refreshes().is_empty());
+        assert_eq!(ops.quota_refresh_state(id).unwrap()["confirming"], true);
+        // An explicit read may correct the previously reported reset boundary.
+        publish(json!({"usedPercent":6,"resetsAt":reset - 60}), true);
+        assert_eq!(
+            ops.quota(id).unwrap()["windows"][0]["resetsAt"],
+            (reset - 60) * 1000
+        );
     }
 
     #[test]
@@ -1209,6 +1376,11 @@ mod tests {
         assert_eq!(ops.quota(id).unwrap()["blocked"], true);
         ops.quota_success(request);
         assert_eq!(ops.quota(second).unwrap()["blocked"], false);
+        // An unrelated notification cannot reapply the pre-probe restriction.
+        let other = json!({"rateLimits":{"limitId":"other","primary":{"usedPercent":3}}});
+        ops.publish_quota(second, &p, "same".into(), normalize(&other))
+            .unwrap();
+        assert_eq!(ops.quota(id).unwrap()["blocked"], false);
     }
     #[test]
     fn credentials_and_unknown_data_cannot_reuse_or_clear_evidence() {

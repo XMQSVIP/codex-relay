@@ -125,14 +125,14 @@ impl Request {
         // it lacks harness provenance. The first turn pins the baseline. Keep
         // later, live updates and never change the effective effort of the turn.
         let is_update = |item: &Cow<'_, Value>| item["type"] == "configuration_update";
+        let live_update = live.iter().rev().find(|item| is_update(item));
         let baseline = injected_effort.filter(|&effort| {
             self.reasoning_context_all_turns
-                && injected.iter().any(is_update)
-                && live
-                    .iter()
-                    .rev()
-                    .find(|item| is_update(item))
-                    .map_or(Some(effort), |item| item["reasoning"]["effort"].as_str())
+                && (injected.iter().any(is_update) || (lite && live_update.is_some()))
+                && self.reasoning["effort"]
+                    .as_str()
+                    .is_some_and(super::standard_effort)
+                && live_update.map_or(Some(effort), |item| item["reasoning"]["effort"].as_str())
                     == self.reasoning["effort"].as_str()
         });
         if let Some(effort) = baseline {
@@ -398,6 +398,31 @@ mod tests {
                 history[4..].iter().map(Cow::Borrowed).collect::<Vec<_>>()
             );
             assert_eq!(history, original);
+        }
+    }
+
+    #[test]
+    fn live_effort_update_keeps_the_first_standard_effort_only_on_the_wire() {
+        for (initial, update, expected) in [
+            (json!("high"), json!("xhigh"), "high"),
+            (json!("xhigh"), json!("xhigh"), "high"),
+            (json!("high"), json!(2048), "2048"),
+        ] {
+            let (request, history, mut options) = resolve(json!({"model":"m",
+                "reasoning":{"context":"all_turns","effort":initial},
+                "input":[{"role":"user","content":"hello"},
+                    {"type":"configuration_update","reasoning":{"effort":update}},
+                    {"type":"compaction_trigger"}]}));
+            let projection = request
+                .compaction_projection(&history, &mut options, true, 1, Some("high"))
+                .unwrap();
+            assert_eq!(options["reasoning"]["effort"], expected);
+            assert_eq!(
+                request.reasoning["effort"],
+                history[1]["reasoning"]["effort"]
+            );
+            assert_eq!(projection.filtered_updates, 0);
+            assert_eq!(projection.input[1].as_ref(), &history[1]);
         }
     }
 

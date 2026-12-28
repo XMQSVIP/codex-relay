@@ -7,9 +7,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 mod bindings;
+mod failure;
+pub(crate) use failure::{QuotaScope, connection_error, event_retry_after, http_failure};
 mod passthrough;
+mod progress;
 mod requirements;
 pub(crate) use bindings::{bind_search, check_native_search, search_account, search_native_mode};
+pub(crate) use progress::Progress;
 pub(crate) mod chat_test;
 pub(crate) mod dispatch;
 mod transport;
@@ -219,6 +223,7 @@ pub(crate) fn summary(value: &Value, first: Option<u64>) -> crate::streaming::St
         outcome: "completed".into(),
         native_status: None,
         error_code: None,
+        retry_after: None,
         error_message: None,
         delta_count: 0,
         text_bytes: 0,

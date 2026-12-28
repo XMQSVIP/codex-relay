@@ -383,7 +383,7 @@ async fn skipped_warning_does_not_mask_cooldown_of_the_only_eligible_account() {
         .err()
         .unwrap();
     assert_eq!(error.code, "ACCOUNT_COOLDOWN");
-    assert_eq!(error.retry_after, Some(30));
+    assert_eq!(error.retry_seconds(), Some(30));
     assert_eq!(ops.snapshot()["queued"], 0);
     assert_eq!(ops.snapshot()["active"], 0);
 }

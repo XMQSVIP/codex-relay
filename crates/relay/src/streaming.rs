@@ -138,6 +138,9 @@ pub struct StreamSummary {
     /// Relay-generated diagnostic for delivery; never persist it with usage metadata.
     #[serde(skip)]
     pub error_message: Option<String>,
+    /// A failed follow-up can retain both confirmed usage and upstream retry advice.
+    #[serde(skip)]
+    pub retry_after: Option<codex_http_client::RetryAfter>,
     pub delta_count: u32,
     pub text_bytes: usize,
     pub first_delta_at: Option<u64>,
@@ -146,6 +149,17 @@ pub struct StreamSummary {
     pub cleanup_confirmed: bool,
 }
 impl StreamSummary {
+    pub(crate) fn failure(&self) -> Error {
+        let mut error = Error::new(
+            self.error_code
+                .as_deref()
+                .unwrap_or("UPSTREAM_REQUEST_FAILED"),
+            self.error_message.as_deref().unwrap_or("原生请求未完成。"),
+        );
+        error.retry_after = self.retry_after;
+        error
+    }
+
     pub(crate) fn model_first_response_ms(&self) -> Option<i64> {
         self.first_model_activity_at
             .or(self.first_delta_at)

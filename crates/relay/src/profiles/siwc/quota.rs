@@ -104,8 +104,9 @@ mod tests {
             "UPSTREAM_UNAVAILABLE"
         );
         let mut e = crate::upstream::status_error(reqwest::StatusCode::TOO_MANY_REQUESTS);
-        e.retry_after = Some(45);
-        assert_eq!(request_error(e).retry_after, Some(45));
+        e.retry_after =
+            codex_http_client::RetryAfter::from_delay(std::time::Duration::from_secs(45));
+        assert_eq!(request_error(e).retry_seconds(), Some(45));
     }
     #[test]
     fn siwc_quota_does_not_infer_plan_from_throttling_or_invalid_numbers() {

@@ -1,6 +1,7 @@
 //! The shared RPC reader must never wait for a slow client. Only active
 //! subscribers allocate backlog space, and each has its own loss counter.
 use super::item_ids::{InjectionStamps, ItemId, MAX_IDS};
+use super::observation::{Observation, Projection};
 use crate::error::Error;
 use serde_json::Value;
 use std::{
@@ -25,6 +26,7 @@ struct Backlog {
     // injection echoes never wake a receiver or displace real notifications.
     injected_ids: Option<Vec<ItemId>>,
     injection_stamps: Option<InjectionStamps>,
+    injection_observations: Option<(Projection, Vec<Observation>)>,
     entries: VecDeque<(Arc<Value>, usize)>,
     bytes: usize,
     lost: u64,
@@ -38,7 +40,7 @@ struct Subscriber {
 
 type Subscribers = Mutex<Vec<Subscriber>>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Sender(Arc<Subscribers>);
 
 pub(crate) struct Receiver {
@@ -49,11 +51,15 @@ pub(crate) struct Receiver {
 
 impl Sender {
     pub(super) fn injected_item(&self, item: &Value, turn: &str) {
-        for subscriber in self.0.lock().unwrap().iter() {
-            let Some(backlog) = subscriber.backlog.upgrade() else {
-                continue;
-            };
-            let mut backlog = backlog.lock().unwrap();
+        let subscribers: Vec<_> = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s.backlog.upgrade())
+            .collect();
+        for queue in subscribers {
+            let mut backlog = queue.lock().unwrap();
             if matches!(item["type"].as_str(), Some("message" | "compaction")) {
                 if let Some(stamps) = &mut backlog.injection_stamps {
                     stamps.observe(item, turn);
@@ -63,6 +69,18 @@ impl Sender {
                 && let Some(id) = ItemId::read(item)
             {
                 ids.push(id);
+            }
+            if let Some((projection, seen)) = &backlog.injection_observations
+                && seen.len() < MAX_IDS
+            {
+                let projection = *projection;
+                drop(backlog);
+                if let Some(observation) = Observation::from_rpc(item, projection)
+                    && let Some((_, seen)) = &mut queue.lock().unwrap().injection_observations
+                    && seen.len() < MAX_IDS
+                {
+                    seen.push(observation);
+                }
             }
         }
     }
@@ -118,6 +136,19 @@ impl Receiver {
 
     pub(crate) fn capture_injected_ids(&mut self) {
         self.backlog.lock().unwrap().injected_ids = Some(Vec::new());
+    }
+
+    pub(crate) fn capture_injection_observations(&mut self, projection: Projection) {
+        self.backlog.lock().unwrap().injection_observations = Some((projection, Vec::new()));
+    }
+
+    pub(crate) fn take_injection_observations(&mut self) -> Option<Vec<Observation>> {
+        self.backlog
+            .lock()
+            .unwrap()
+            .injection_observations
+            .take()
+            .map(|(_, seen)| seen)
     }
 
     pub(crate) fn capture_injection_stamps(&mut self, stamps: InjectionStamps) {

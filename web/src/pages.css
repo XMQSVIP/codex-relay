@@ -1409,6 +1409,8 @@
   white-space: nowrap;
 }
 .records-table .record-effort-value {
+  color: var(--ink);
+  font-size: 13px;
   display: inline-flex;
   flex-direction: column;
   align-items: center;
@@ -1602,8 +1604,24 @@ main#main.requests-page {
 .records-heading-actions .pagination select {
   width: auto;
 }
-.records-heading-actions .pagination > span {
+.request-page-jump {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.request-page-jump input {
+  width: 46px;
+  padding-inline: 3px;
+  text-align: center;
+  color: var(--ink);
+  appearance: textfield;
+}
+.request-page-jump input::-webkit-inner-spin-button,
+.request-page-jump input::-webkit-outer-spin-button {
+  appearance: none;
+  margin: 0;
 }
 
 .request-filter-controls {

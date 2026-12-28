@@ -133,6 +133,71 @@ fn model_switch_rechecks_the_source_of_thread_instructions_and_summary_defaults(
 }
 
 #[test]
+fn numeric_effort_has_one_native_identifier_and_is_checked_before_dispatch() {
+    let store = super::super::Store::default();
+    let owner = access();
+    for (effort, expected) in [
+        (json!(0), "0"),
+        (json!(2048), "2048"),
+        (json!("2048"), "2048"),
+        (json!(u64::MAX), "18446744073709551615"),
+    ] {
+        for body in [
+            json!({"model":"m","input":"x","reasoning":{"effort":effort}}),
+            json!({"model":"m","input":[{"role":"user","content":"x"},{"type":"configuration_update","reasoning":{"effort":effort}}],"reasoning":{"context":"all_turns","effort":"high"}}),
+        ] {
+            assert_eq!(
+                super::super::admission_reasoning_effort(&store, &owner, &body)
+                    .0
+                    .as_deref(),
+                Some(expected)
+            );
+            let mut request = Request::parse(body).unwrap();
+            let mut history = std::mem::take(&mut request.input);
+            request.resolve_client_history(&mut history).unwrap();
+            let mut turn = json!({});
+            request.apply_turn(&mut turn);
+            assert_eq!(turn["effort"], expected);
+        }
+    }
+    for bad in [
+        json!(-1),
+        json!(1.5),
+        json!(1.0),
+        json!(true),
+        json!([]),
+        json!("18446744073709551616"),
+        serde_json::from_str("18446744073709551616").unwrap(),
+    ] {
+        for body in [
+            json!({"model":"m","input":"hi","reasoning":{"effort":bad}}),
+            json!({"model":"m","input":[{"type":"configuration_update","reasoning":{"effort":bad}}]}),
+        ] {
+            assert_eq!(Request::parse(body).err().unwrap().code, "INVALID_INPUT");
+        }
+    }
+}
+
+#[test]
+fn compaction_uses_the_authorized_effort_even_when_the_original_was_numeric() {
+    for (initial, update, expected) in [
+        (json!(4096), json!("low"), "low"),
+        (json!("high"), json!(2048), "2048"),
+    ] {
+        let body = json!({"model":"m","reasoning":{"context":"all_turns","effort":initial,"summary":"detailed"},
+            "input":[{"role":"user","content":"test"},{"type":"configuration_update","reasoning":{"effort":update}}]});
+        let mut request = Request::parse(body.clone()).unwrap();
+        request.compaction_body = Some(super::super::request::compaction_options(&body));
+        let mut history = std::mem::take(&mut request.input);
+        request.resolve_client_history(&mut history).unwrap();
+        assert_eq!(request.reasoning["effort"], expected);
+        let options = request.compaction_body.unwrap();
+        assert_eq!(options["reasoning"]["effort"], expected);
+        assert_eq!(options["reasoning"]["summary"], "detailed");
+    }
+}
+
+#[test]
 fn responses_effort_is_normalized_after_resolving_client_history() {
     let owner = access();
     let store = super::super::Store::default();

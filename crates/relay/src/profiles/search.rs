@@ -101,13 +101,19 @@ impl Profiles {
         } else if existing == Some(false) {
             Err("沿用搜索会话已绑定的直连路径")
         } else {
-            super::native_tools::Request::search(request)
+            match super::native_tools::Request::search(request) {
+                Ok(plan) => match plan.direct_search_reason(existing == Some(true))? {
+                    Some(reason) => Err(reason),
+                    None => Ok(plan),
+                },
+                Err(reason) => Err(reason),
+            }
         };
         let reason = match plan {
-            Err(_) if existing == Some(true) => {
+            Err(reason) if existing == Some(true) => {
                 return Err(Error::new(
                     "INVALID_INPUT",
-                    "此搜索会话已使用官方工具；新增参数不受支持，请用新的 id 选择直连。",
+                    &format!("此搜索会话已使用官方工具。{reason}，请用新的 id 选择直连。"),
                 ));
             }
             Err(reason) => reason,

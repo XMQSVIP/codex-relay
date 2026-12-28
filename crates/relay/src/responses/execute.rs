@@ -184,10 +184,9 @@ pub(crate) async fn run_with_history(
         && request.client_session.is_some()
         && request.isolated_tools()
     {
-        let lite = reuse
+        collected.transcript.wire_step = reuse
             .as_ref()
-            .is_some_and(|r| r.defaults.use_responses_lite);
-        collected.transcript.wire_step = Some(reuse::WireStep::new(lite));
+            .map(|r| reuse::WireStep::new((&r.defaults).into()));
     }
     let work = stream::collect(
         rpc,
@@ -415,6 +414,9 @@ pub(crate) async fn run_with_history(
             {
                 let events = turn_guard.events.as_mut().unwrap();
                 let injected = events.take_injected_ids();
+                if let Some(seen) = events.take_injection_observations() {
+                    wire_prefix.observe_injection(seen);
+                }
                 if let Some(stamps) = events.take_injection_stamps() {
                     wire_prefix.injection_stamps = Some(std::sync::Arc::new(stamps));
                 }

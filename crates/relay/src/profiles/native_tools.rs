@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 mod events;
 mod request;
+mod search_commands;
 mod search_refs;
 pub(super) use request::Request;
 use search_refs::References;
@@ -20,6 +21,57 @@ pub(super) struct Session {
     thread: String,
     context: Value,
     references: References,
+}
+
+enum ThreadPlan {
+    Start,
+    Continue(String),
+    Replace(String),
+}
+
+impl Session {
+    fn select(sessions: &[Self], request: &Request) -> Result<(ThreadPlan, References)> {
+        // There may be no search at all for one or more Desktop turns. Without
+        // an overlap we cannot order the windows, so don't evict a live one.
+        let mut continuing = sessions
+            .iter()
+            .filter(|s| request::context_continues(&s.context, &request.context));
+        if let Some(s) = continuing.next() {
+            if continuing.next().is_some() {
+                return Err(expired());
+            }
+            return Ok((ThreadPlan::Continue(s.thread.clone()), s.references.clone()));
+        }
+        let mut sliding = sessions
+            .iter()
+            .filter(|s| request::context_slid(&s.context, &request.context));
+        let plan = if let Some(s) = sliding.next() {
+            if sliding.next().is_some() {
+                return Err(expired());
+            }
+            ThreadPlan::Replace(s.thread.clone())
+        } else if matches!(sessions, [s] if request::separate_window(&s.context, &request.context))
+        {
+            ThreadPlan::Start
+        } else {
+            return Err(expired());
+        };
+        // Validate independence before unsubscribing or touching either thread.
+        Ok((plan, References::start(request, true)?))
+    }
+
+    async fn close(backend: &Backend, thread: &str) -> Result<()> {
+        backend.rpc.close_idle_thread(thread).await?;
+        backend
+            .response_worker
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .tool_sessions
+            .retain(|s| s.thread != thread);
+        Ok(())
+    }
 }
 
 struct Cleanup {
@@ -42,6 +94,18 @@ fn expired() -> Error {
         "SEARCH_SESSION_EXPIRED",
         "官方搜索会话已过期或上下文变化，请重新提交独立查询，不能继续使用旧引用。",
     )
+}
+
+// The worker key already binds the provider and login generation. A normal
+// token renewal changes exp, but not the authenticated workspace or user.
+fn tool_config_digest(
+    config: &Value,
+    identity: Option<&crate::oauth::Identity>,
+) -> Result<[u8; 32]> {
+    warm::digest(&(
+        warm::inference_config_digest(config)?,
+        identity.map(|id| (&id.account_id, &id.subject)),
+    ))
 }
 
 impl Profiles {
@@ -112,34 +176,31 @@ impl Profiles {
             _=cancel.cancelled()=>return Err(cancelled()),
             selected=self.shared_response_slot(job.account,ops.account_concurrency(job.account)?,&key,bytes,None,&installation,|backend| {
                 let state = backend.response_worker.lock().unwrap();
-                let Some(session) = state.as_ref().and_then(|s| s.tool_session.as_ref()) else {
-                    return Ok(false);
-                };
-                if !request::context_continues(&session.context, &request.context) {
-                    return Err(expired());
-                }
-                Ok(true)
+                Ok(state.as_ref().is_some_and(|s| !s.tool_sessions.is_empty()))
             })=>selected?,
         };
         let previous = worker.as_ref().and_then(|backend| {
             let state = backend.response_worker.lock().unwrap();
             let state = state.as_ref().filter(|s| s.accepts(&key, bytes))?;
-            Some(state.tool_session.as_ref()?.references.clone())
+            (!state.tool_sessions.is_empty())
+                .then(|| Session::select(&state.tool_sessions, request))
         });
-        let reuse = previous.is_some() && worker.as_ref().unwrap().alive().await;
+        let reuse_worker = previous.is_some() && worker.as_ref().unwrap().alive().await;
         crate::installation::check_worker(
             &installation,
-            worker.as_ref().filter(|_| reuse).map(|b| &b.installation),
+            worker
+                .as_ref()
+                .filter(|_| reuse_worker)
+                .map(|b| &b.installation),
         )?;
         // Check references before replacing a slot or arming cleanup. A stale
         // reference must not close a still usable replacement session.
-        let references = if reuse {
-            previous.ok_or_else(expired)?
-        } else {
-            References::start(request, bound_native)?
+        let (plan, references) = match previous.filter(|_| reuse_worker) {
+            Some(plan) => plan?,
+            None => (ThreadPlan::Start, References::start(request, bound_native)?),
         };
-        let input = references.input(request)?;
-        if !reuse {
+        let (input, commands) = references.prepare(request)?;
+        if !reuse_worker {
             if let Some(old) = worker.as_ref() {
                 crate::installation::check_replacement(&installation).await?;
                 old.stop().await?;
@@ -184,6 +245,7 @@ impl Profiles {
             .directory
             .path()
             .to_owned();
+        let mut retained_sibling = false;
         let work = async {
             if !backend.alive().await {
                 return Err(expired());
@@ -239,9 +301,7 @@ impl Profiles {
                     options,
                 )?;
             }
-            let digest = warm::digest(
-                &json!({"config":warm::inference_config_digest(&config)?,"credential":credential.as_ref().map(|c|&c.identity)}),
-            )?;
+            let digest = tool_config_digest(&config, credential.as_ref().map(|c| &c.identity))?;
             {
                 let mut state = backend.response_worker.lock().unwrap();
                 let state = state.as_mut().unwrap();
@@ -253,15 +313,15 @@ impl Profiles {
                 state.threads += 1;
             }
             provider.model = model.clone();
-            let saved = backend
-                .response_worker
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .tool_session
-                .as_ref()
-                .map(|s| s.thread.clone());
+            let saved = match plan {
+                ThreadPlan::Start => None,
+                ThreadPlan::Continue(thread) => Some(thread),
+                ThreadPlan::Replace(thread) => {
+                    // The slot stays exclusive through close, start and turn.
+                    Session::close(&backend, &thread).await?;
+                    None
+                }
+            };
             let thread = match saved {
                 Some(thread) => thread,
                 None => {
@@ -315,12 +375,12 @@ impl Profiles {
                 .as_str()
                 .ok_or_else(|| Error::new("NATIVE_TOOL_PROTOCOL", "官方工具轮次没有 ID。"))?
                 .to_owned();
-            let mut result = {
+            let output = {
                 let work = events::collect(
                     &backend.rpc,
                     &thread,
                     &turn,
-                    request.image,
+                    (!request.image).then_some(commands.as_ref()),
                     &mut notifications,
                     cancel.clone(),
                     usage,
@@ -342,7 +402,22 @@ impl Profiles {
                         }
                     }
                 }
-            };
+            }?;
+            let mut result = output.finish(request.image);
+            if result.is_err() && !request.image {
+                let has_sibling = backend
+                    .response_worker
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .tool_sessions
+                    .iter()
+                    .any(|s| s.thread != thread);
+                // An incomplete turn or an unconfirmed close still retires the
+                // entire process. Never allow a failed thread back into the pool.
+                retained_sibling = has_sibling && Session::close(&backend, &thread).await.is_ok();
+            }
             if let Ok(value) = &mut result
                 && !request.image
             {
@@ -357,7 +432,8 @@ impl Profiles {
                 let mut state = backend.response_worker.lock().unwrap();
                 let state = state.as_mut().unwrap();
                 state.context_bytes = state.context_bytes.saturating_add(output_bytes);
-                state.tool_session = Some(Session {
+                state.tool_sessions.retain(|s| s.thread != thread);
+                state.tool_sessions.push(Session {
                     thread,
                     context: request.context.clone(),
                     references,
@@ -380,7 +456,7 @@ impl Profiles {
                 value=&mut work=>value,
             }
         };
-        if result.is_ok() && !request.image && !cancel.is_cancelled() {
+        if (result.is_ok() || retained_sibling) && !request.image && !cancel.is_cancelled() {
             let arm = backend
                 .response_worker
                 .lock()
@@ -399,5 +475,36 @@ impl Profiles {
         }
         *cleanup_confirmed = true;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renewal_keeps_the_search_session_but_identity_or_config_changes_do_not() {
+        let config = json!({"web_search":"live"});
+        let mut id = crate::oauth::Identity {
+            account_id: "workspace".into(),
+            subject: Some("user".into()),
+            expires_at: Some(100),
+        };
+        let digest = |id: &crate::oauth::Identity| tool_config_digest(&config, Some(id)).unwrap();
+        let before = digest(&id);
+        id.expires_at = Some(3600);
+        assert_eq!(digest(&id), before);
+        assert_ne!(tool_config_digest(&config, None).unwrap(), before);
+        assert_ne!(
+            tool_config_digest(&json!({"web_search":"cached"}), Some(&id)).unwrap(),
+            before
+        );
+        id.subject = None;
+        assert_ne!(digest(&id), before);
+        id.subject = Some("other".into());
+        assert_ne!(digest(&id), before);
+        id.subject = Some("user".into());
+        id.account_id = "another".into();
+        assert_ne!(digest(&id), before);
     }
 }

@@ -37,6 +37,7 @@ const reasons: Record<string, string> = {
   PROVIDER_CONFIG: '上游接入配置有误',
   QUEUE_FULL: '等待队列已满',
   QUEUE_TIMEOUT: '等待分配账户超时',
+  REASONING_EFFORT_UNAVAILABLE: '模型目录未确认所选推理强度',
   RELAY_LOOP: '上游地址指回当前中转服务',
   REQUEST_CANCELLED: '请求已取消',
   REQUEST_INTERRUPTED: '请求执行已中断',
@@ -52,6 +53,7 @@ const reasons: Record<string, string> = {
   ROUTE_DISABLED: '账户或分组已暂停',
   RPC_CLOSED: '原生服务连接已关闭',
   RPC_CONNECT: '无法连接原生服务',
+  RPC_QUEUE_FULL: '原生程序接收队列已满',
   RPC_REMOTE: '原生服务拒绝了操作',
   RPC_TIMEOUT: '原生服务响应超时',
   SEARCH_SESSION_EXPIRED: '搜索会话已过期',
@@ -76,7 +78,10 @@ const reasons: Record<string, string> = {
   UPSTREAM_INCOMPLETE: '上游响应未完成',
   UPSTREAM_INVALID_JSON_SCHEMA: '上游拒绝了输出 JSON Schema',
   UPSTREAM_INVALID_RESPONSE: '上游响应格式有误',
+  UPSTREAM_POLICY_CAPACITY: '当前服务策略下的可用容量不足',
+  UPSTREAM_PREVIOUS_RESPONSE_NOT_FOUND: '上游找不到上一条响应，请携带完整历史重新请求',
   UPSTREAM_QUOTA_EXHAUSTED: '上游额度已用尽',
+  UPSTREAM_SCOPED_QUOTA_EXHAUSTED: '上游专项额度或消费上限已用尽',
   UPSTREAM_RATE_LIMITED: '请求被上游限流',
   UPSTREAM_REQUEST_FAILED: '上游请求失败',
   UPSTREAM_REQUEST_REJECTED: '上游拒绝了请求',
@@ -84,6 +89,7 @@ const reasons: Record<string, string> = {
   UPSTREAM_TIMEOUT: '上游响应超时',
   UPSTREAM_TOOL_FAILED: '上游工具执行失败',
   UPSTREAM_UNAVAILABLE: '上游服务暂不可用',
+  UPSTREAM_WS_EXPIRED: '上游 WebSocket 连接已到使用时限',
 };
 
 export function requestErrorReason(code: string): string | undefined {

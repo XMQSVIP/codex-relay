@@ -433,9 +433,12 @@ impl Operations {
                         .as_array()
                         .is_some_and(|a| a.iter().any(|v| v["id"] == "ultrafast")))
                     && effort.is_none_or(|e| {
-                        m["supportedReasoningEfforts"]
-                            .as_array()
-                            .is_some_and(|a| a.iter().any(|v| v["reasoningEffort"] == e))
+                        m["supportedReasoningEfforts"].as_array().is_some_and(|a| {
+                            a.iter().any(|v| {
+                                crate::responses::effort_id(&v["reasoningEffort"]).as_deref()
+                                    == Some(e)
+                            })
+                        })
                     })
             })
     }

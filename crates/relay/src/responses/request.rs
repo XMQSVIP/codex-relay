@@ -339,17 +339,14 @@ impl Request {
         let tools = super::tool_catalog::resolve(&top_level_tools, &input)?;
         let video_ids =
             super::video::sources(&input, &tools, v["previous_response_id"].is_string())?;
-        let reasoning = if v["reasoning"].is_null() {
+        let mut reasoning = if v["reasoning"].is_null() {
             json!({})
         } else {
             v["reasoning"].clone()
         };
         keys(&reasoning, &["effort", "summary"])?;
-        if optional_string(&reasoning, "effort")?
-            .as_deref()
-            .is_some_and(|effort| !valid_effort(effort))
-        {
-            return Err(invalid("reasoning.effort 无效。"));
+        if !reasoning["effort"].is_null() {
+            normalize_effort(&mut reasoning)?;
         }
         if let Some(s) = optional_string(&reasoning, "summary")? {
             if !["auto", "concise", "detailed", "none"].contains(&s.as_str()) {
@@ -508,8 +505,17 @@ impl Request {
         if self.effort_defaulted || self.reasoning["effort"] == "none" {
             self.reasoning["effort"] = json!(super::DEFAULT_EFFORT);
         }
+        // An all_turns request can carry the window's initial standard effort
+        // at the top level and the effective effort in configuration_update.
+        // Never retain a superseded numeric/custom value across validation.
         if let Some(body) = &mut self.compaction_body
-            && (body["reasoning"]["effort"].is_null() || body["reasoning"]["effort"] == "none")
+            && !(self.reasoning_context_all_turns
+                && body["reasoning"]["effort"]
+                    .as_str()
+                    .is_some_and(|e| e != "none" && standard_effort(e))
+                && self.reasoning["effort"]
+                    .as_str()
+                    .is_some_and(standard_effort))
         {
             body["reasoning"]["effort"] = self.reasoning["effort"].clone();
         }
@@ -702,6 +708,29 @@ pub(crate) fn valid_effort(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 
+/// Native RPC uses string identifiers. Keep the same canonical identifier for
+/// catalog authorization, history matching and request accounting.
+pub(crate) fn effort_id(value: &Value) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    if let Some(n) = value.as_u64() {
+        return Some(Cow::Owned(n.to_string()));
+    }
+    let s = value.as_str().filter(|s| valid_effort(s))?;
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(Cow::Owned(s.parse::<u64>().ok()?.to_string()));
+    }
+    Some(Cow::Borrowed(s))
+}
+
+fn normalize_effort(reasoning: &mut Value) -> Result<()> {
+    let effort = effort_id(&reasoning["effort"])
+        .ok_or_else(|| invalid("reasoning.effort 须为有效的强度名称或无符号 64 位整数。"))?;
+    if let std::borrow::Cow::Owned(value) = effort {
+        reasoning["effort"] = Value::String(value);
+    }
+    Ok(())
+}
+
 pub(crate) fn standard_effort(value: &str) -> bool {
     matches!(
         value,
@@ -772,6 +801,7 @@ pub(super) fn normalize_input(input: Value) -> Result<Vec<Value>> {
             "context_compaction"=>{keys(&v,&["type","id","encrypted_content"])?;optional_string(&v,"encrypted_content")?;},
             "compaction_trigger"=>{keys(&v,&["type"])?;},
             "configuration_update"=>{
+                normalize_effort(&mut v["reasoning"])?;
                 configuration_effort(&v)?;
             },
             "agent_message"=>{

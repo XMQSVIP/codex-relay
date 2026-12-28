@@ -222,7 +222,10 @@ impl Summary {
             self.duration.add(row.get(16)?);
         }
         self.wait.add(row.get(17)?);
-        self.full += u64::from(row.get_ref(18)?.as_str_or_null()? == Some("QUEUE_FULL"));
+        self.full += u64::from(matches!(
+            row.get_ref(18)?.as_str_or_null()?,
+            Some("QUEUE_FULL" | "RPC_QUEUE_FULL")
+        ));
         if sample.inference {
             self.inference += 1;
             self.inference_ok += u64::from(

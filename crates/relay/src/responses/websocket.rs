@@ -254,6 +254,9 @@ pub(super) fn error_event(error: Error) -> Value {
     event["type"] = json!("error");
     event["status"] = json!(status.as_u16());
     event["code"] = event["error"]["code"].clone();
+    if let Some(seconds) = error.retry_seconds() {
+        event["headers"] = json!({"Retry-After":seconds.to_string()});
+    }
     event["message"] = Value::String(error.message);
     event
 }
@@ -634,7 +637,7 @@ async fn execute_inner(
     };
     let (mut events, guard, _) = tokio::select! {
         _=cancel.cancelled()=>return Ok(()),
-        result=super::start(state,access,request,context,Some(cache.clone()))=>result?,
+        result=super::start(state,access,request,context,Some(cache.clone()),None)=>result?,
     };
     let _guard = guard;
     loop {

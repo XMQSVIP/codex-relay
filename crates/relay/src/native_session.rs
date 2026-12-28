@@ -614,6 +614,7 @@ pub(crate) async fn run_with_turn_check(
         .into(),
         native_status: None,
         error_code: error.as_ref().map(|e| e.code.clone()),
+        retry_after: None,
         error_message: error.map(|e| e.message),
         delta_count: 0,
         text_bytes: 0,

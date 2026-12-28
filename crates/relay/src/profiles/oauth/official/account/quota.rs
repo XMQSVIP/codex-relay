@@ -14,16 +14,8 @@ fn reading(raw: &Value, expected: &str) -> Result<QuotaReading> {
     if raw["account_id"].as_str().is_some_and(|v| v != expected) {
         return Err(changed());
     }
-    if !raw["rate_limit"].is_object()
-        && !raw["credits"].is_object()
-        && !raw["rate_limit_reset_credits"].is_object()
-    {
-        return Err(Error::new(
-            "QUOTA_UNSUPPORTED",
-            "未获取到可识别的额度数据。",
-        ));
-    }
     let mut main = bucket(&raw["rate_limit"]);
+    main["spendControlReached"] = raw["spend_control"]["reached"].clone();
     main["planType"] = raw["plan_type"].clone();
     main["rateLimitReachedType"] = raw["rate_limit_reached_type"]["type"]
         .as_str()
@@ -59,10 +51,21 @@ fn reading(raw: &Value, expected: &str) -> Result<QuotaReading> {
         let expires=c["expires_at"].as_str().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d|d.timestamp());
         json!({"id":c["id"],"status":c["status"],"resetType":c["reset_type"],"expiresAt":expires})
     }).collect::<Vec<_>>());
-    quota::normalize_reading(
+    let reading = quota::normalize_reading(
         &json!({"rateLimitsByLimitId":buckets,"rateLimitResetCredits":{"availableCount":reset["available_count"],"credits":credits}}),
         true,
-    )
+    )?;
+    if !raw["rate_limit"].is_object()
+        && !raw["credits"].is_object()
+        && !reset.is_object()
+        && !reading.windows.iter().any(|w| w.reached)
+    {
+        return Err(Error::new(
+            "QUOTA_UNSUPPORTED",
+            "未获取到可识别的额度数据。",
+        ));
+    }
+    Ok(reading)
 }
 fn unknown_reset() -> Error {
     Error::new("RESET_UNCERTAIN", "无法确认重置结果，请使用原请求核验。")
@@ -180,5 +183,57 @@ impl Profiles {
             return Err(changed());
         }
         ops.finish_subscription(id, expected, &identity, attempt, result)
+    }
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_reasons_match_native_and_direct_despite_remaining_credits() {
+        use codex_protocol::protocol::RateLimitReachedType::*;
+        for reason in [
+            WorkspaceOwnerCreditsDepleted,
+            WorkspaceMemberCreditsDepleted,
+            WorkspaceOwnerUsageLimitReached,
+            WorkspaceMemberUsageLimitReached,
+        ] {
+            let native = json!({"rateLimits":{"limitId":"codex","primary":{"usedPercent":8},
+                "rateLimitReachedType":reason,"credits":{"hasCredits":true}}});
+            assert!(quota::normalize(&native).unwrap()[0].reached, "{reason:?}");
+            let mut direct = json!({"rate_limit_reached_type":{"type":reason},
+                "credits":{"has_credits":true},"rate_limit":{"allowed":false,"limit_reached":true,"primary_window":{"used_percent":8}}});
+            assert!(
+                reading(&direct, "test").unwrap().windows[0].reached,
+                "{reason:?}"
+            );
+            direct["rate_limit"] = Value::Null;
+            direct["credits"] = Value::Null;
+            assert!(reading(&direct, "test").unwrap().windows[0].reached);
+            let other = json!({"rateLimitsByLimitId":{"other":native["rateLimits"]}});
+            assert!(!quota::normalize(&other).unwrap()[0].reached);
+        }
+    }
+
+    #[test]
+    fn spend_control_is_account_bound_and_needs_explicit_evidence() {
+        let mut raw = json!({"account_id":"test","spend_control":{"reached":true}});
+        let result = reading(&raw, "test").unwrap();
+        assert!(result.windows[0].reached);
+        assert!(reading(&raw, "other").is_err());
+        raw["rate_limit"] = json!({"primary_window":{"used_percent":8}});
+        assert!(reading(&raw, "test").unwrap().windows[0].reached);
+        for reached in [Value::Null, json!(false), json!("true")] {
+            raw["spend_control"]["reached"] = reached;
+            assert!(!reading(&raw, "test").unwrap().windows[0].reached);
+        }
+        assert!(
+            reading(
+                &json!({"rate_limit_reached_type":{"type":"unknown"}}),
+                "test"
+            )
+            .is_err()
+        );
     }
 }

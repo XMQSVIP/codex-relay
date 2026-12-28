@@ -513,6 +513,23 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
                 comparison = event["rpcComparison"]
                 assert comparison["checked"] > 0 and comparison["different"] == 0, comparison
                 assert comparison["differentByKind"] == {}
+                # Compare the diagnostic boundary to the input received by the
+                # simulated model, independently of the relay's session count.
+                prefix = comparison["prefix"]
+                previous = model_wire[3 + 2 * index]["body"]["input"]
+                assert comparison["effortMatchesFirstTurn"] is True, comparison
+                assert prefix["items"] == len(previous), comparison
+                assert prefix["checked"] + prefix["unchecked"] == len(previous)
+                assert prefix["different"] == 0 and prefix["matchingFromStart"] <= prefix["checked"]
+                assert comparison["injectedChecked"] > 0
+                assert comparison["checked"] + comparison["unchecked"] == event["wireItems"] - 1
+                if interrupted is not None:
+                    assert comparison["injectionLimitReached"] and not comparison["liveLimitReached"]
+                    assert comparison["injectedChecked"] == prefix["firstUnchecked"] == 1024
+                    assert prefix["checked"] > 1024 and prefix["uncheckedBlocks"][0] == 32
+                elif compact_effort == "rebuild" or index == 1:
+                    assert prefix["matchingFromStart"] == len(previous), comparison
+                    assert prefix["firstUnchecked"] is None
             if interrupted is not None:
                 assert len(interrupted) == 1
                 assert events[0]["initialInjectedItems"] >= len(prior)

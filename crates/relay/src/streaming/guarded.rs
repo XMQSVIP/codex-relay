@@ -535,6 +535,7 @@ async fn guarded_stream_inner(
         }
         .into(),
         native_status: state.status,
+        retry_after: None,
         error_message: error.as_ref().map(|e| e.message.clone()),
         error_code: error.map(|e| e.code),
         delta_count: metrics.as_ref().map_or(state.delta_count, |m| m.delta_count),

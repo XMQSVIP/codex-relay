@@ -31,13 +31,13 @@ impl Lease {
         let model_error = outcome.model.as_ref().err().cloned().or_else(|| {
             summary
                 .filter(|s| !matches!(s.outcome.as_str(), "completed" | "queued" | "in_progress"))
-                .map(|s| {
-                    Error::new(
-                        s.error_code.as_deref().unwrap_or("UPSTREAM_REQUEST_FAILED"),
-                        s.error_message.as_deref().unwrap_or("原生请求未完成。"),
-                    )
-                })
+                .map(|s| s.failure())
         });
+        if let Some(error) = &model_error
+            && error.code == "UPSTREAM_RATE_LIMITED"
+        {
+            self.retry_after = error.retry_after.or(self.retry_after);
+        }
         let completed = summary.is_some_and(|s| s.outcome == "completed");
         let error = model_error
             .as_ref()

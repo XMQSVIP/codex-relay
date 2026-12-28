@@ -275,7 +275,10 @@ impl Rpc {
         self.inner.pending.lock().unwrap().remove(&id);
         match result {
             Ok(Ok(value)) => value.map_err(|mut error| {
-                if matches!(error.code.as_str(), "RPC_REMOTE" | "RPC_METHOD_UNSUPPORTED") {
+                if matches!(
+                    error.code.as_str(),
+                    "RPC_REMOTE" | "RPC_METHOD_UNSUPPORTED" | "RPC_QUEUE_FULL"
+                ) {
                     error.message = format!("原生后端拒绝了 {method} 请求。{}", error.message);
                 }
                 error

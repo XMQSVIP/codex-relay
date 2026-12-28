@@ -116,8 +116,10 @@ pub(super) fn finished(
             limit = (limit / 2).max(1);
         }
         let fallback = (30u64 << failures.saturating_sub(1).min(4)).min(300);
-        let seconds = lease.retry_after.unwrap_or(fallback).clamp(1, 3600);
-        let until = (now + Duration::from_secs(seconds))
+        let until = lease
+            .retry_after
+            .map(|advice| advice.deadline().min(now + Duration::from_secs(3600)))
+            .unwrap_or_else(|| now + Duration::from_secs(fallback))
             .max(previous.and_then(Cooldown::until).unwrap_or(now));
         inner.runtime.rate_limits.insert(
             account,

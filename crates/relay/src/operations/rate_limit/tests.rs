@@ -163,7 +163,8 @@ async fn api_credentials_receive_account_local_cooldown_and_recover() {
     ] {
         let f = Fixture::new(execution, auth);
         let mut lease = f.acquire(f.a).await;
-        lease.retry_after = Some(7);
+        lease.retry_after =
+            codex_http_client::RetryAfter::from_delay(std::time::Duration::from_secs(7));
         limited(lease);
         assert_eq!(f.health()["state"], "cooling");
         let other = f.ops.acquire_inference(&f.access, request()).await.unwrap();
@@ -352,7 +353,7 @@ async fn siwc_native_usage_limit_cools_down_only_the_reporting_route() {
     ));
     assert_eq!(error.code, "UPSTREAM_RATE_LIMITED");
     assert!(error.message.contains("应用"));
-    assert_eq!(error.retry_after, None);
+    assert_eq!(error.retry_seconds(), None);
     f.acquire(f.a)
         .await
         .finish_execution(&ExecutionOutcome::failed(error), None)
@@ -540,7 +541,7 @@ async fn cooldown_rejection_uses_earliest_eligible_deadline_and_preserves_bindin
             .err()
             .unwrap();
         assert_eq!(error.code, "ACCOUNT_COOLDOWN");
-        assert_eq!(error.retry_after, Some(seconds));
+        assert_eq!(error.retry_seconds(), Some(seconds));
         assert_eq!(Instant::now(), start);
         let inner = f.ops.inner.lock().unwrap();
         let row: (String, String, i64) = inner
@@ -619,7 +620,7 @@ async fn backup_group_cooldown_wakes_a_waiter_queued_under_the_primary() {
     limited(second);
     let error = waiting.await.err().unwrap();
     assert_eq!(error.code, "ACCOUNT_COOLDOWN");
-    assert_eq!(error.retry_after, Some(30));
+    assert_eq!(error.retry_seconds(), Some(30));
     assert_eq!(ops.snapshot()["queued"], 0);
     assert_eq!(ops.snapshot()["active"], 0);
 }
@@ -647,7 +648,7 @@ async fn busy_sibling_keeps_queue_eligible_until_it_also_cools() {
     limited(one);
     let error = pending.await.err().unwrap();
     assert_eq!(error.code, "ACCOUNT_COOLDOWN");
-    assert_eq!(error.retry_after, Some(28));
+    assert_eq!(error.retry_seconds(), Some(28));
     assert_eq!(f.ops.snapshot()["queued"], 0);
     assert_eq!(
         f.ops
@@ -688,7 +689,7 @@ async fn credential_isolation_preserves_binding_and_excludes_stale_success() {
         .err()
         .unwrap();
     assert_eq!(error.code, "ACCOUNT_ISOLATED");
-    assert_eq!(error.retry_after, Some(300));
+    assert_eq!(error.retry_seconds(), Some(300));
     let other = f.ops.acquire_inference(&f.access, request()).await.unwrap();
     assert_eq!(other.account_id, Some(f.b));
     other.complete(Ok(())).unwrap();
@@ -791,4 +792,48 @@ async fn late_results_from_a_previous_proxy_cannot_reisolate_the_account() {
     assert_eq!(f.ops.snapshot()["active"], 0);
     fail(&f, "UPSTREAM_AUTH_FAILED").await;
     assert_eq!(f.health()["state"], "cooling");
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_settlement_keeps_the_original_deadline_even_after_a_completed_sample() {
+    let f = Fixture::new(Execution::Native, "native-chatgpt:fixture");
+    for code in ["server_is_overloaded", "policy_capacity_unavailable"] {
+        let error = crate::upstream::response_error(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            &json!({"error":{"code":code, "headers":{"Retry-After":90}}}),
+        );
+        f.acquire(f.a)
+            .await
+            .finish_execution(&ExecutionOutcome::failed(error), None)
+            .unwrap();
+        assert_eq!(f.health()["state"], "available");
+    }
+    let lease = f.acquire(f.a).await;
+    let error = crate::upstream::response_error(
+        axum::http::StatusCode::OK,
+        &json!({
+            "type":"response.failed", "response":{"error":{"code":"slow_down","headers":{"Retry-After":10}}}
+        }),
+    );
+    let mut summary = crate::upstream::summary(
+        &json!({"status":"failed","usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}),
+        None,
+    );
+    summary.outcome = "failed".into();
+    summary.error_code = Some(error.code);
+    summary.retry_after = error.retry_after;
+    tokio::time::advance(Duration::from_secs(6)).await;
+    let result = ExecutionOutcome {
+        model: Ok(summary),
+        cleanup_error: None,
+    };
+    assert_eq!(result.error().unwrap().retry_seconds(), Some(4));
+    lease.finish_execution(&result, None).unwrap();
+    assert_eq!(f.health()["state"], "cooling");
+    let other = f.ops.acquire_inference(&f.access, request()).await.unwrap();
+    assert_eq!(other.account_id, Some(f.b));
+    other.complete(Ok(())).unwrap();
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert_eq!(f.health()["state"], "halfOpen");
+    assert_eq!(f.ops.snapshot()["active"], 0);
 }

@@ -254,6 +254,7 @@ impl Profiles {
                         "RPC_BACKPRESSURE"
                             | "RPC_PENDING_LIMIT"
                             | "RPC_REMOTE"
+                            | "RPC_QUEUE_FULL"
                             | "RPC_METHOD_UNSUPPORTED"
                     ) =>
                 {
