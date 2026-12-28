@@ -23,7 +23,10 @@ pub(crate) struct ResponseCatalog {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ResponseDefaults {
     pub use_responses_lite: bool,
+    pub openai_item_metadata: bool,
     pub summary: Option<String>,
+    pub context_window: Option<u64>,
+    pub remote_compaction: bool,
 }
 
 impl ResponseDefaults {
@@ -37,6 +40,11 @@ impl ResponseDefaults {
     fn from_model(model: &Value) -> Self {
         Self {
             use_responses_lite: model["use_responses_lite"] == true,
+            openai_item_metadata: false,
+            context_window: model["context_window"]
+                .as_u64()
+                .or_else(|| model["max_context_window"].as_u64()),
+            remote_compaction: false,
             // The native ReasoningSummary enum defaults to Auto only when the
             // catalog omits this field. An unknown value cannot be restored.
             summary: match model.get("default_reasoning_summary") {
@@ -47,6 +55,21 @@ impl ResponseDefaults {
     }
 
     pub fn with_config(mut self, config: &Value) -> Self {
+        if !config["model_context_window"].is_null() {
+            self.context_window = config["model_context_window"].as_u64();
+        }
+        let provider = config["model_provider"].as_str().unwrap_or("openai");
+        // Codex gates per-item attribution on the resolved provider name,
+        // independently of the URL, credentials and compaction capability.
+        self.openai_item_metadata = config["model_providers"][provider]["name"]
+            .as_str()
+            .map_or(provider == "openai", |name| name == "OpenAI");
+        self.remote_compaction =
+            match config["model_providers"][provider]["capabilities"]["remote_compaction"].as_str()
+            {
+                Some(version) => version == "v2",
+                None => provider == "openai",
+            };
         if !config["model_reasoning_summary"].is_null() {
             self.summary = Self::summary(&config["model_reasoning_summary"]);
         }
@@ -169,6 +192,36 @@ pub(crate) async fn bundled(installation: &Installation) -> crate::error::Result
     })
 }
 
+// Only isolated OAuth accounts pass a home here. Local providers and SIWC
+// must keep their own defaults, even when they use the same model names.
+async fn uses_official_catalog(home: &Path) -> bool {
+    match tokio::fs::read_to_string(home.join("config.toml")).await {
+        // As with cache refresh, even a commented custom catalog opts out.
+        Ok(config) => !config.contains("model_catalog_json") && !config.contains("openai_base_url"),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+// Change only the worker's per-model defaults. A thread-wide override would
+// follow the first model across switches and could override a lower setting.
+fn use_max_context_windows(catalog: &mut Value) {
+    let Some(models) = catalog.get_mut("models").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for model in models {
+        if let (Some(window), Some(max)) = (
+            model["context_window"].as_i64(),
+            model["max_context_window"].as_i64(),
+        ) && window > 0
+            && max > window
+            // Codex computes its default auto-compact limit as window * 9 / 10.
+            && max.checked_mul(9).is_some()
+        {
+            model["context_window"] = json!(max);
+        }
+    }
+}
+
 pub(crate) async fn response_snapshot(
     installation: &Installation,
     home: Option<&Path>,
@@ -176,11 +229,13 @@ pub(crate) async fn response_snapshot(
     model: &str,
     proxy: &crate::app_server_proxy::ProxyConfig,
 ) -> crate::error::Result<ResponseCatalog> {
-    let cached = match home {
-        Some(home) => snapshot(installation, home, cwd, model).await,
-        None => None,
+    let (cached, official) = match home {
+        Some(home) if uses_official_catalog(home).await => {
+            (snapshot(installation, home, cwd, model).await, true)
+        }
+        _ => (None, false),
     };
-    let catalog: Value = if let Some(path) = &cached {
+    let mut catalog: Value = if let Some(path) = &cached {
         serde_json::from_slice(&tokio::fs::read(path).await?)?
     } else {
         // 由同一个原生程序解析用户模型目录（包括自定义目录），避免内置默认值
@@ -194,8 +249,12 @@ pub(crate) async fn response_snapshot(
         proxy.apply(&mut command).await?;
         read_models(command).await?
     };
+    if official {
+        use_max_context_windows(&mut catalog);
+    }
     write_snapshot(catalog, cwd, model).await
 }
+
 pub(crate) async fn write_snapshot(
     mut catalog: Value,
     cwd: &Path,
@@ -285,20 +344,12 @@ fn catalog(cache: Value, installation: &Installation, model: &str, now: i64) -> 
         .then_some(catalog)
 }
 
-pub(crate) async fn snapshot(
+async fn snapshot(
     installation: &Installation,
     home: &Path,
     cwd: &Path,
     model: &str,
 ) -> Option<PathBuf> {
-    // Preserve a deliberately configured native catalog. Even a commented key
-    // makes this conservative optimization opt out, without parsing TOML here.
-    if tokio::fs::read_to_string(home.join("config.toml"))
-        .await
-        .is_ok_and(|config| config.contains("model_catalog_json"))
-    {
-        return None;
-    }
     let cache = read_cache(home).await?;
     let catalog = catalog(cache, installation, model, chrono::Utc::now().timestamp())?;
     let path = cwd.join("native-model-catalog.json");
@@ -311,6 +362,34 @@ pub(crate) async fn snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebuild_uses_worker_window_and_remote_capability() {
+        let model = ResponseDefaults::from_model(
+            &json!({"context_window":272000,"max_context_window":872000}),
+        );
+        assert_eq!(model.context_window, Some(272000));
+        let local = model
+            .clone()
+            .with_config(&json!({"model_provider":"synthetic"}));
+        assert!(!local.remote_compaction);
+        let explicit = model.clone().with_config(
+            &json!({"model_context_window":372000,"model_provider":"synthetic",
+            "model_providers":{"synthetic":{"capabilities":{"remote_compaction":"v2"}}}}),
+        );
+        assert!(explicit.remote_compaction);
+        assert!(!explicit.openai_item_metadata);
+        assert!(
+            model
+                .clone()
+                .with_config(&json!({"model_provider":"synthetic",
+            "model_providers":{"synthetic":{"name":"OpenAI"}}}))
+                .openai_item_metadata
+        );
+        assert!(model.clone().with_config(&json!({})).openai_item_metadata);
+        assert_eq!(explicit.context_window, Some(372000));
+        assert!(model.with_config(&json!({})).remote_compaction);
+    }
 
     #[test]
     fn response_defaults_follow_the_worker_catalog_and_explicit_config() {
@@ -379,6 +458,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn missing_or_invalid_windows_are_not_promoted() {
+        let mut catalog = json!({"models":[
+            {"context_window":100}, {"max_context_window":200},
+            {"context_window":0,"max_context_window":200},
+            {"context_window":100,"max_context_window":null},
+            {"context_window":100,"max_context_window":"200"},
+            {"context_window":100,"max_context_window":-1},
+            {"context_window":100,"max_context_window":90},
+            {"context_window":100,"max_context_window":100},
+            {"context_window":100,"max_context_window":i64::MAX}
+        ]});
+        let original = catalog.clone();
+        use_max_context_windows(&mut catalog);
+        assert_eq!(catalog, original);
+    }
+
     fn installation() -> Installation {
         serde_json::from_value(json!({
             "format":1,"preparedAt":0,"desktopExecutable":"desktop",
@@ -431,8 +527,12 @@ mod tests {
         tokio::fs::create_dir(&cwd).await.unwrap();
         let mut cache = cache();
         cache["fetched_at"] = json!(chrono::Utc::now().to_rfc3339());
+        cache["models"][0]["context_window"] = json!(272000);
+        cache["models"][0]["max_context_window"] = json!(872000);
         cache["models"].as_array_mut().unwrap().push(json!({
             "slug":"second-model","tool_mode":"code_mode_only",
+            "context_window":123000,"max_context_window":456000,
+            "auto_compact_token_limit":90000,"effective_context_window_percent":92,
             "use_responses_lite":true,"default_reasoning_summary":"none",
             "multi_agent_version":"v2","experimental_supported_tools":["shell"]
         }));
@@ -458,6 +558,10 @@ mod tests {
         assert!(!snapshot.models.contains_key("unknown-model"));
         let saved: Value =
             serde_json::from_slice(&tokio::fs::read(snapshot.path).await.unwrap()).unwrap();
+        assert_eq!(saved["models"][0]["context_window"], 872000);
+        assert_eq!(saved["models"][1]["context_window"], 456000);
+        assert_eq!(saved["models"][1]["auto_compact_token_limit"], 90000);
+        assert_eq!(saved["models"][1]["effective_context_window_percent"], 92);
         for model in saved["models"].as_array().unwrap() {
             assert_eq!(model["tool_mode"], "direct");
             assert_eq!(model["multi_agent_version"], "disabled");
@@ -469,6 +573,64 @@ mod tests {
                 .unwrap(),
             bytes
         );
+        let raw: Value = serde_json::from_slice(
+            &tokio::fs::read(cwd.join("native-model-catalog.json"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(raw["models"], cache["models"]);
+        // SIWC supplies its own catalog directly to the shared writer.
+        let siwc = write_snapshot(raw, &cwd, "test-model").await.unwrap();
+        let saved: Value =
+            serde_json::from_slice(&tokio::fs::read(siwc.path).await.unwrap()).unwrap();
+        assert_eq!(saved["models"][0]["context_window"], 272000);
+        assert_eq!(saved["models"][1]["context_window"], 123000);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exported_catalog_uses_max_windows_only_for_default_oauth_workers() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut installation = installation();
+        let exe = home.path().join("mock-codex");
+        std::fs::write(
+            &exe,
+            r#"#!/bin/sh
+test "$*" = "debug models" || exit 1
+echo '{"models":[{"slug":"example","context_window":10000,"max_context_window":30000}]}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        installation.app_server_executable = exe;
+        for (account, config, expected) in [
+            (Some(home.path()), "[features]\napps=false", 30000),
+            (None, "", 10000),
+            (Some(home.path()), "model_catalog_json='custom.json'", 10000),
+            (
+                Some(home.path()),
+                "openai_base_url='https://example.test'",
+                10000,
+            ),
+        ] {
+            std::fs::write(home.path().join("config.toml"), config).unwrap();
+            let worker = response_snapshot(
+                &installation,
+                account,
+                cwd.path(),
+                "example",
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+            let saved: Value =
+                serde_json::from_slice(&std::fs::read(worker.path).unwrap()).unwrap();
+            assert_eq!(saved["models"][0]["context_window"], expected);
+            assert_eq!(saved["models"][0]["tool_mode"], "direct");
+        }
     }
 
     #[tokio::test]
@@ -507,10 +669,6 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(
-            snapshot(&installation(), &home, &cwd, "test-model")
-                .await
-                .is_none()
-        );
+        assert!(!uses_official_catalog(&home).await);
     }
 }

@@ -8,6 +8,75 @@ import urllib.parse
 from pathlib import Path
 
 
+def guardian_reply(handler, body, item):
+    format_ = body["text"]["format"]
+    schema = format_["schema"]
+    if format_.get("strict") and set(schema["required"]) != set(schema["properties"]):
+        error = {"type": "error", "status": 400, "error": {"type": "invalid_request_error",
+                 "param": "text.format.schema", "code": "invalid_json_schema", "message": "PRIVATE_FIXTURE"}}
+        handler.send_response(400)
+        handler.send_header("Content-Type", "application/json")
+        handler.end_headers()
+        handler.wfile.write(json.dumps(error).encode())
+        return False
+    response = {"risk_level": None, "user_authorization": None, "rationale": None}
+    if "GUARDIAN_FIXTURE_DENY" in str(body["input"]):
+        response.update(outcome="deny", risk_level="high", user_authorization="unknown", rationale="Blocked")
+    elif "GUARDIAN_FIXTURE_ALLOW" in str(body["input"]):
+        response["outcome"] = "allow"
+    item["content"][0]["text"] = json.dumps(response)
+    return True
+
+
+def check_guardian(base, key, admin, wire):
+    schema = {"type": "object", "additionalProperties": False, "required": ["outcome"], "properties": {
+        "risk_level": {"type": "string", "enum": ["low", "medium", "high", "critical"]},
+        "user_authorization": {"type": "string", "enum": ["unknown", "low", "medium", "high"]},
+        "outcome": {"type": "string", "enum": ["allow", "deny"]}, "rationale": {"type": "string"}}}
+    format_ = {"type": "json_schema", "strict": False, "name": "codex_output_schema", "schema": schema}
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for case in ["ALLOW", "DENY", "MISSING", "ORDINARY"]:
+        start = len(wire)
+        body = {"model": "gpt-6.1-sol", "input": "concurrency-desktop GUARDIAN_FIXTURE_" + case,
+                "stream": case != "ORDINARY", "text": {"format": format_}}
+        headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
+        if case == "ALLOW":
+            headers["x-openai-subagent"] = "guardian"
+        elif case != "ORDINARY":
+            body["client_metadata"] = {"x-codex-turn-metadata": json.dumps({"subagent_kind": "guardian"})}
+        req = urllib.request.Request(base + "/v1/responses", data=json.dumps(body).encode(), headers=headers)
+        try:
+            with opener.open(req, timeout=45) as response:
+                data = response.read().decode()
+        except urllib.error.HTTPError as error:
+            assert case == "ORDINARY" and error.code == 400, (case, error.code)
+            data = error.read().decode()
+        assert len(wire) == start + 1, case
+        actual = wire[-1]["body"]["text"]["format"]
+        assert actual["strict"] is True
+        record = admin("/api/statistics")["records"][0]
+        if case == "ORDINARY":
+            assert actual["schema"] == schema
+            assert record["errorCode"] == "UPSTREAM_INVALID_JSON_SCHEMA"
+            assert "PRIVATE_FIXTURE" not in data and "invalid_json_schema" in data
+            continue
+        assert record["subagentKind"] == "guardian"
+        assert set(actual["schema"]["required"]) == set(schema["properties"])
+        assert actual["schema"]["properties"]["outcome"] == schema["properties"]["outcome"]
+        events = [json.loads(line[6:]) for line in data.splitlines() if line.startswith("data: {")]
+        if case == "MISSING":
+            assert record["errorCode"] == "UPSTREAM_INVALID_RESPONSE"
+            assert not any(e["type"] in ("response.output_text.delta", "response.completed") for e in events)
+            continue
+        result = next(e["response"] for e in events if e["type"] == "response.completed")
+        assert result["text"]["format"] == format_
+        text = result["output"][-1]["content"][0]["text"]
+        assert text == ''.join(e["delta"] for e in events if e["type"] == "response.output_text.delta")
+        expected = ({"outcome": "allow"} if case == "ALLOW" else {"outcome": "deny", "risk_level": "high",
+                    "user_authorization": "unknown", "rationale": "Blocked"})
+        assert json.loads(text) == expected
+
+
 def client_local_compaction(work, base, key, wire):
     from probe_native_output_limit import INSTALL, Native
     from probe_native_context_management import finish_turn
@@ -37,6 +106,9 @@ def client_local_compaction(work, base, key, wire):
                 {"type":"text","text":"concurrency-desktop","text_elements":[]}]})
             finish_turn(native, thread)
             assert len(wire) == before + 2
+            resumed = wire[-1]["body"]["input"]
+            assert "concurrency-desktop-answer" in json.dumps(resumed), "Missing local summary on continuation"
+            assert not any(item["type"] == "compaction" for item in resumed)
         finally:
             native.close()
 
@@ -119,8 +191,9 @@ def check(work, base, key, admin, wire):
     assert wire[12]["body"]["reasoning"] == wire[7]["body"]["reasoning"]
     assert wire[12]["body"].get("service_tier") is None
     client_local_compaction(work, base, key, wire)
+    check_guardian(base, key, admin, wire)
     return {"schema_summary_and_default_reset": "passed", "appended_instructions": "passed",
-
+            "guardian_strict_schema_and_invalid_response": "passed",
             "official_client_local_compaction_and_continuation": "passed",
             "live_tool_turn_settings": "passed", "live_default_reset": "passed",
             "model_requests": len(wire), "real_model_calls": 0}

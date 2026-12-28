@@ -8,6 +8,7 @@ use std::{
 };
 
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const CACHED_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 // Legacy and exclusive-tool hosts retain their cumulative limits.
 pub(crate) const MAX_THREADS: usize = 32;
 pub(crate) const MAX_CONTEXT_BYTES: usize = 64 * 1024 * 1024;
@@ -45,6 +46,12 @@ pub(super) fn inference_config_digest(config: &serde_json::Value) -> Result<[u8;
     digest(&effective)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum CloseReason {
+    Interrupted,
+    Timeout,
+}
+
 pub(crate) struct Worker {
     pub key: [u8; 32],
     pub config: Option<[u8; 32]>,
@@ -61,6 +68,8 @@ pub(crate) struct Worker {
     pub standby: bool,
     pub retired: bool,
     pub retained: std::collections::HashMap<uuid::Uuid, tokio_util::sync::CancellationToken>,
+    // Diagnostic only. Never expose an identity or use this to select a session.
+    closed: std::collections::VecDeque<([u8; 32], Instant, CloseReason)>,
     idle_since: Instant,
     reaper_started: bool,
 }
@@ -83,8 +92,45 @@ impl Worker {
             standby: false,
             retired: false,
             retained: Default::default(),
+            closed: Default::default(),
             idle_since: Instant::now(),
             reaper_started: false,
+        }
+    }
+    pub(super) fn record_close(&mut self, identity: [u8; 32], reason: CloseReason) {
+        self.closed.retain(|(id, ..)| *id != identity);
+        self.closed.push_front((identity, Instant::now(), reason));
+        self.closed.truncate(self.resources.limits.threads);
+    }
+
+    // Consume even when a surviving session or a more specific mismatch wins.
+    // A stale close must not be attributed to a later, unrelated rebuild.
+    pub(super) fn take_close_reason(
+        &mut self,
+        identity: [u8; 32],
+        has_previous: bool,
+        matched_reason: &'static str,
+    ) -> &'static str {
+        let Some(index) = self.closed.iter().position(|(id, ..)| *id == identity) else {
+            return matched_reason;
+        };
+        let (_, at, reason) = self.closed.remove(index).unwrap();
+        if has_previous || at.elapsed() >= CACHED_IDLE_TIMEOUT || matched_reason != "no_candidate" {
+            return matched_reason;
+        }
+        match reason {
+            CloseReason::Interrupted => "interrupted_thread_closed",
+            CloseReason::Timeout => "timeout_thread_closed",
+        }
+    }
+
+    // Pinning moves between hosts. Give completed conversations on the last
+    // host a bounded chance to resume; an empty host or spare gets no extension.
+    fn idle_timeout(&self) -> Duration {
+        if self.managed_contexts && !self.sessions.is_empty() && crate::native_cache::enabled() {
+            CACHED_IDLE_TIMEOUT
+        } else {
+            IDLE_TIMEOUT
         }
     }
     pub fn matches(&self, key: &[u8; 32]) -> bool {
@@ -92,7 +138,7 @@ impl Worker {
             && !self.retired
             && (self.standby
                 || !self.retained.is_empty()
-                || self.idle_since.elapsed() < IDLE_TIMEOUT)
+                || self.idle_since.elapsed() < self.idle_timeout())
     }
     pub fn accepts(&self, key: &[u8; 32], bytes: usize) -> bool {
         if crate::native_cache::enabled() && self.managed_contexts {
@@ -177,7 +223,7 @@ pub(super) fn recycle_after_activity(slot: &Slot, backend: &Arc<Backend>) {
 pub(crate) struct Activity {
     pub backend: Arc<Backend>,
     pub slot: Slot,
-    pub _guard: tokio::sync::OwnedRwLockReadGuard<()>,
+    pub _guard: crate::backend::ActivityLease,
 }
 impl Activity {
     pub fn retire(&self) {
@@ -211,7 +257,9 @@ pub(super) fn reap_when_idle(slot: &Slot, backend: &Arc<Backend>) {
                     remaining = IDLE_TIMEOUT;
                     continue;
                 }
-                IDLE_TIMEOUT.saturating_sub(state.idle_since.elapsed())
+                state
+                    .idle_timeout()
+                    .saturating_sub(state.idle_since.elapsed())
             };
             if remaining.is_zero() {
                 if backend.response_activity.try_write().is_err() {
@@ -243,6 +291,48 @@ pub(super) fn reap_when_idle(slot: &Slot, backend: &Arc<Backend>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn close_hints_are_scoped_bounded_and_consumed_once() {
+        let mut worker = Worker::new([0; 32], tempfile::tempdir().unwrap());
+        worker.resources.limits.threads = 2;
+        for id in [1, 2, 3] {
+            worker.record_close([id; 32], CloseReason::Interrupted);
+        }
+        worker.record_close([2; 32], CloseReason::Timeout);
+        let take =
+            |worker: &mut Worker, id| worker.take_close_reason([id; 32], false, "no_candidate");
+        assert_eq!(take(&mut worker, 1), "no_candidate");
+        assert_eq!(take(&mut worker, 4), "no_candidate");
+        assert_eq!(take(&mut worker, 2), "timeout_thread_closed");
+        assert_eq!(take(&mut worker, 2), "no_candidate");
+        assert_eq!(take(&mut worker, 3), "interrupted_thread_closed");
+        worker.record_close([3; 32], CloseReason::Timeout);
+        worker.closed[0].1 -= CACHED_IDLE_TIMEOUT;
+        assert_eq!(take(&mut worker, 3), "no_candidate");
+    }
+
+    #[test]
+    fn timeout_hint_only_replaces_a_generic_miss_without_a_live_session() {
+        let mut worker = Worker::new([0; 32], tempfile::tempdir().unwrap());
+        for (previous, reason, expected) in [
+            (false, "no_candidate", "timeout_thread_closed"),
+            (false, "settings_changed", "settings_changed"),
+            (true, "no_candidate", "no_candidate"),
+            (false, "history_changed", "history_changed"),
+            (false, "tool_results_mismatch", "tool_results_mismatch"),
+        ] {
+            worker.record_close([2; 32], CloseReason::Timeout);
+            assert_eq!(
+                worker.take_close_reason([2; 32], previous, reason),
+                expected
+            );
+            assert_eq!(
+                worker.take_close_reason([2; 32], false, "no_candidate"),
+                "no_candidate"
+            );
+        }
+    }
+
     #[test]
     fn default_model_changes_keep_inference_hosts_but_other_defaults_do_not() {
         use serde_json::json;
@@ -358,6 +448,45 @@ mod tests {
             worker.accepts(&[1; 32], 1),
             "a healthy standby has no fixed maximum age"
         );
+    }
+
+    #[test]
+    fn extra_host_keeps_completed_sessions_for_a_bounded_grace_period() {
+        let mut worker = Worker::new([1; 32], tempfile::tempdir().unwrap());
+        worker.shared = true;
+        worker.managed_contexts = true;
+        worker.idle_since = Instant::now() - Duration::from_secs(157);
+        assert!(!worker.matches(&[1; 32]));
+        let access = crate::operations::ClientAccess {
+            key_id: uuid::Uuid::new_v4(),
+            group_id: uuid::Uuid::new_v4(),
+            models: vec![],
+            group_models: vec![],
+            alternatives: vec![],
+            denied_models: vec![],
+            fast_mode: false,
+        };
+        let request =
+            crate::responses::Request::parse(serde_json::json!({"model":"m","input":"hello"}))
+                .unwrap();
+        worker.sessions.push(
+            Session::new(
+                "thread".into(),
+                worker.directory.path().into(),
+                &access,
+                &request,
+                &request.input,
+                &[],
+            )
+            .unwrap(),
+        );
+        assert_eq!(worker.matches(&[1; 32]), crate::native_cache::enabled());
+        assert!(!worker.matches(&[2; 32]));
+        worker.managed_contexts = false;
+        assert!(!worker.matches(&[1; 32]));
+        worker.managed_contexts = true;
+        worker.idle_since = Instant::now() - CACHED_IDLE_TIMEOUT;
+        assert!(!worker.matches(&[1; 32]));
     }
 
     #[test]

@@ -39,6 +39,7 @@ class Images(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         raw = self.rfile.read(int(self.headers["Content-Length"]))
+        assert b"PRIVATE_CALLER" not in raw and "PRIVATE_CALLER" not in str(self.headers)
         assert self.headers["Authorization"] == "Bearer SYNTHETIC_IMAGE_PROVIDER"
         assert self.headers["Originator"] == "Codex Desktop"
         assert self.headers["User-Agent"].startswith("Codex Desktop/")
@@ -59,12 +60,12 @@ class Images(http.server.BaseHTTPRequestHandler):
                 assert "x-codex-image-turn-id" not in self.headers
         if self.path == "/v1/alpha/search":
             body = json.loads(raw)
-            assert body["model"] == "gpt-6.1-sol" and body["id"] == "native-search-fixture"
+            assert body["model"] == "gpt-6.1-sol" and body["id"]
             assert body["future_field"] == {"kept": True}
-            seen.append({"path": self.path, "prompt": "SEARCH"})
+            seen.append({"path": self.path, "prompt": "SEARCH", "id": body["id"]})
             failed = body["commands"].get("test_failure", False)
             value = ({"error": {"code": "search_fixture_rejected", "message": "Synthetic search rejected"}}
-                     if failed else {"output": "Synthetic search result", "encrypted_output": "OPAQUE_SEARCH",
+                     if failed else {"id": body["id"], "output": "Synthetic search result", "encrypted_output": "OPAQUE_SEARCH",
                                      "results": [{"ref_id": "turn0search0", "url": "https://example.test", "future_field": True}]})
             data = gzip.compress(json.dumps(value).encode())
             self.send_response(400 if failed else 200)
@@ -156,6 +157,7 @@ class Images(http.server.BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--relay-binary", type=Path, default=ROOT / "target/debug/codex-relay.exe")
+    parser.add_argument("--installation", type=Path, default=ROOT / ".cache/launch-config.json")
     parser.add_argument("--real-upstream", action="store_true")
     parser.add_argument("--output", type=Path, default=ROOT / ".cache/images-real-puppy.png")
     args = parser.parse_args()
@@ -171,7 +173,7 @@ def main():
         (root / ".cache").mkdir()
         (root / "web").mkdir()
         (root / "web/index.html").write_text("Isolated Images integration", encoding="utf-8")
-        shutil.copyfile(ROOT / ".cache/launch-config.json", root / ".cache/launch-config.json")
+        shutil.copyfile(args.installation, root / ".cache/launch-config.json")
         shutil.copy2(args.relay_binary, root / "codex-relay.exe")
         env = {key:value for key,value in os.environ.items() if not key.upper().startswith(
             ("CODEX_", "OPENAI_", "CHATGPT_", "ANTHROPIC_", "AZURE_OPENAI_"))}
@@ -215,12 +217,15 @@ X-Image-Fixture="native-config-header"
                 account = post("/api/accounts", {"name":"Image fixture", "nativeConfig":True})
                 revision = admin.get("/api/operations").json()["revision"]
                 post(f"/api/accounts/{account['id']}/route", {"revision":revision, "enabled":True})
-                key = post("/api/api-keys", {"name":"Image caller", "groupId":"00000000-0000-0000-0000-000000000000"})
+                key = post("/api/api-keys", {"name":"Image caller", "groupIds":["00000000-0000-0000-0000-000000000000"]})
                 headers = {"Authorization":"Bearer " + key["secret"]}
                 if model:
                     headers.update({"x-codex-image-turn-id": "untrusted", "x-codex-turn-metadata": '{"turn_id":"untrusted"}'})
                 body = {"model":"gpt-image-2", "prompt":"A cute small golden puppy sitting on grass, soft natural light, no text.",
                         "background":"transparent", "quality":"auto", "size":"auto"}
+                if model:
+                    headers.update({"X-Forwarded-For": "PRIVATE_CALLER", "X-Codex-Installation-Id": "PRIVATE_CALLER"})
+                    body.update(user="PRIVATE_CALLER", metadata={"email": "PRIVATE_CALLER"}, deviceId="PRIVATE_CALLER")
                 response = admin.post("/v1/images/generations", json=body, headers=headers)
                 assert response.status_code == 200, (response.status_code, response.text[:1000])
                 result = response.json()
@@ -243,8 +248,10 @@ X-Image-Fixture="native-config-header"
                     assert content["response"]["statusCode"] == 400
                     assert content["response"]["body"] == failed.json()
                     assert "SYNTHETIC_IMAGE_PROVIDER" not in json.dumps(content)
-                    edited = admin.post("/v1/images/edits", data={"model":"gpt-image-2","prompt":"EDIT"},
-                                        files=[("image[]",("puppy.png",PNG,"image/png")),("mask",("mask.png",PNG,"image/png"))], headers=headers)
+                    edited = admin.post("/v1/images/edits", data={"model":"gpt-image-2","prompt":"EDIT",
+                                        "metadata[user_id]":"PRIVATE_CALLER", "user":"PRIVATE_CALLER"},
+                                        files=[("image[]",("PRIVATE_CALLER.png",PNG,"image/png",{"X-Tag":"PRIVATE_CALLER"})),
+                                               ("mask",("PRIVATE_CALLER.png",PNG,"image/png"))], headers=headers)
                     assert edited.status_code == 200, edited.text[:1000]
                     assert base64.b64decode(edited.json()["data"][0]["b64_json"]) == PNG
                     edit_id = edited.headers["x-request-id"]
@@ -260,7 +267,7 @@ X-Image-Fixture="native-config-header"
                     invalid = admin.post("/v1/images/generations",json={"prompt":"PRIVATE_PROMPT"},headers=headers)
                     assert invalid.status_code == 400
                     assert admin.get(f"/api/requests/{invalid.headers['x-request-id']}/content").status_code == 200
-                    restricted = post("/api/api-keys", {"name":"No images", "models":["text-only"], "groupId":"00000000-0000-0000-0000-000000000000"})
+                    restricted = post("/api/api-keys", {"name":"No images", "models":["text-only"], "groupIds":["00000000-0000-0000-0000-000000000000"]})
                     denied = admin.post("/v1/images/generations",json=body,headers={"Authorization":"Bearer "+restricted["secret"]})
                     assert denied.status_code == 403
                     assert admin.get(f"/api/requests/{denied.headers['x-request-id']}/content").status_code == 200
@@ -274,20 +281,27 @@ X-Image-Fixture="native-config-header"
                     assert records[generation_id]["inputTokens"] == 7 and records[generation_id]["outputTokens"] == 11
                     assert records[edit_id]["action"] == "images.edits"
                     assert records[failure_id]["status"] == "failed"
-                    search_body = {"id": "native-search-fixture", "model": "gpt-6.1-sol", "future_field": {"kept": True},
+                    search_body = {"id": "PRIVATE_CALLER", "model": "gpt-6.1-sol", "future_field": {"kept": True},
+                                   "settings":{"user_id":"PRIVATE_CALLER"}, "client_metadata":{"tag":"PRIVATE_CALLER"},
                                    "commands": {"search_query": [{"q": "SYNTHETIC_PRIVATE_SEARCH"}]}}
                     for commands in [search_body["commands"], {"open": [{"ref_id": "turn0search0"}]}]:
                         searched = admin.post("/v1/alpha/search", json={**search_body, "commands": commands}, headers=headers)
                         assert searched.status_code == 200, (searched.status_code, searched.text[:1000])
                         assert searched.json()["encrypted_output"] == "OPAQUE_SEARCH"
+                        assert searched.json()["id"] == search_body["id"]
                         assert searched.json()["results"][0]["ref_id"] == "turn0search0"
+                    assert seen[-1]["id"] == seen[-2]["id"]
+                    other = post("/api/api-keys", {"name":"Other search caller", "groupIds":["00000000-0000-0000-0000-000000000000"]})
+                    second = admin.post("/v1/alpha/search", json=search_body, headers={"Authorization":"Bearer " + other["secret"]})
+                    assert second.status_code == 200 and second.json()["id"] == search_body["id"]
+                    assert seen[-1]["id"] != seen[-2]["id"]
                     failed_search = admin.post("/v1/alpha/search", json={**search_body, "commands": {"test_failure": True}}, headers=headers)
                     assert failed_search.status_code == 400
                     search_content = admin.get(f"/api/requests/{failed_search.headers['x-request-id']}/content").json()
                     assert search_content["response"]["statusCode"] == 400
                     assert "SYNTHETIC_PRIVATE_SEARCH" not in json.dumps(search_content)
                     print("PASS: native-auth standalone search, reference continuation and failure journal", flush=True)
-                    installation = json.loads((ROOT / ".cache/launch-config.json").read_text(encoding="utf-8-sig"))
+                    installation = json.loads(args.installation.read_text(encoding="utf-8-sig"))
                     native_image_turn(root, installation, str(admin.base_url).rstrip('/') + "/v1", key["secret"], PNG)
                     assert any(request["prompt"] == "DESKTOP_IMAGE" for request in seen)
                     print("Official desktop app-server image_gen -> relay Images API -> provider -> saved image passed", flush=True)

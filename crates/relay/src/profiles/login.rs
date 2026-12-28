@@ -11,12 +11,13 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 mod callback;
+mod official;
 mod session;
 pub(crate) use session::Logins;
 use session::{Session, Sessions, TTL_MS};
 
 impl Profiles {
-    pub(super) fn forget_siwc_login(&self, id: Uuid) {
+    pub(super) fn forget_login(&self, id: Uuid) {
         self.logins.sessions.lock().unwrap().remove(&id);
     }
     pub(super) fn has_active_login(&self) -> bool {
@@ -25,7 +26,7 @@ impl Profiles {
             .lock()
             .unwrap()
             .values()
-            .any(Session::active)
+            .any(|session| session.active() && session.rpc.is_some())
     }
 
     pub(crate) fn require_no_login(&self, id: Uuid) -> Result<()> {
@@ -88,6 +89,9 @@ impl Profiles {
         let _start = self.logins.starts.lock().await;
         self.check_login_start(id, kind).await?;
         self.stop(id).await?;
+        if let Some(settings) = self.official_settings(id) {
+            return official::start(self, id, kind, &settings).await;
+        }
         self.reset_binding_for_login(id).await?;
         self.start(id).await?;
         let slot = self.slot(id).await?;
@@ -229,6 +233,14 @@ impl Profiles {
                 .get_mut(&id)
                 .filter(|s| s.matches(login_id))
                 .ok_or_else(session::expired)?;
+            if s.view["type"] != "siwc"
+                && s.rpc.is_none()
+                && s.active()
+                && s.view["status"] == "completing"
+                && s.callback.is_none()
+            {
+                return Err(Error::new("BUSY", "登录结果正在保存。"));
+            }
             let rpc = s.rpc.clone();
             let backend = s.backend.clone();
             s.finish("cancelled", None);
@@ -268,6 +280,11 @@ impl Profiles {
                 "令牌或工作区账户 ID 格式无效。",
             ));
         }
+        if self.official_settings(id).is_some() {
+            self.import_credentials(id, json!({"access_token":token,"account_id":account_id}))
+                .await?;
+            return Ok(());
+        }
         self.start(id).await?;
         let slot = self.slot(id).await?;
         let worker = slot.lock().await;
@@ -279,6 +296,9 @@ impl Profiles {
     }
 }
 fn prepare_session(result: &Value, kind: &str, rpc: Rpc) -> Result<Session> {
+    login_session(result, kind, Some(rpc))
+}
+fn login_session(result: &Value, kind: &str, rpc: Option<Rpc>) -> Result<Session> {
     let invalid = || Error::new("LOGIN_START_FAILED", "原生登录响应不完整，请重新发起。");
     let login_id = result["loginId"]
         .as_str()
@@ -317,7 +337,7 @@ fn prepare_session(result: &Value, kind: &str, rpc: Rpc) -> Result<Session> {
     Ok(Session {
         backend: None,
         view,
-        rpc: Some(rpc),
+        rpc,
         callback,
         cancel: CancellationToken::new(),
         submitted: false,

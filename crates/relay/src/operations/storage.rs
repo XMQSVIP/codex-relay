@@ -1,8 +1,8 @@
 //! Current database initialization and interrupted-request recovery.
 
-use super::{Inner, Operations, Settings, runtime, schema};
+use super::{AccountPolicy, Inner, Operations, Settings, runtime, schema};
 use crate::error::{Error, Result};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use std::{
     collections::{HashMap, VecDeque},
     path::Path,
@@ -110,25 +110,26 @@ impl Operations {
         let db = Connection::open(root.join("operations.sqlite3")).map_err(storage)?;
         db.busy_timeout(BUSY_TIMEOUT).map_err(storage)?;
         schema::initialize(&db)?;
+        let document: String = db
+            .query_row("SELECT document FROM settings WHERE id=1", [], |r| r.get(0))
+            .map_err(storage)?;
+        let settings: Settings = serde_json::from_str(&document)?;
+        if settings
+            .accounts
+            .iter()
+            .any(|account| !AccountPolicy::valid_concurrency(account.max_concurrency))
+        {
+            return Err(Error::new(
+                "INVALID_INPUT",
+                "保存的账户并发上限必须为 1–30。",
+            ));
+        }
         schema::initialize_debug_storage(&db)?;
         schema::initialize_history_view(&db)?;
         db.execute("UPDATE requests SET request_content=NULL,response_content=NULL WHERE json_extract(request_content,'$.debug')=1 OR json_extract(response_content,'$.debug')=1", []).map_err(storage)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
             .map_err(storage)?;
         let runtime = runtime::load(&db)?;
-        let document: Option<String> = db
-            .query_row("SELECT document FROM settings WHERE id=1", [], |r| r.get(0))
-            .optional()
-            .map_err(storage)?;
-        let settings = match document {
-            Some(s) => serde_json::from_str(&s)?,
-            None => Settings::default(),
-        };
-        db.execute(
-            "INSERT OR IGNORE INTO settings VALUES(1,?1)",
-            [serde_json::to_string(&settings)?],
-        )
-        .map_err(storage)?;
         // A previous process cannot still own leases because the data-directory lock is held.
         db.execute("UPDATE requests SET status='interrupted', finished_at=?1,error_code='SERVICE_RESTARTED' WHERE status IN ('running','queued')",[crate::now_ms() as i64]).map_err(storage)?;
         super::retention::prune(&db, settings.retention_days)?;
@@ -158,6 +159,7 @@ impl Operations {
                 storage_healthy: true,
                 pending: VecDeque::new(),
                 changed: changed.clone(),
+                route_changes: tokio::sync::broadcast::channel(32).0,
                 draining: false,
                 direct_during_switch: None,
             }),

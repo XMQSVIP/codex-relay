@@ -44,18 +44,9 @@ export function UsageScheduling({ operations }: { operations: HistoryOperations 
           </div>
         </dl>
         <dl className="usage-scheduling-mode">
-          <div>
-            <dt>上限模式</dt>
-            <dd>{operations.globalLimitAuto ? '随账户容量调整' : '手动设置'}</dd>
-          </div>
-          <div>
-            <dt>账户总容量</dt>
-            <dd>{number.format(operations.accountCapacity)}</dd>
-          </div>
+          <dt>上限模式</dt>
+          <dd>{operations.globalLimitAuto ? '随账户容量调整' : '手动设置'}</dd>
         </dl>
-        <p className="usage-scheduling-note">
-          全局实时值，不受日期与筛选条件影响。空闲并发不代表当前分组一定有可用账户。
-        </p>
       </div>
       <a className="usage-scheduling-link" href="?view=accounts">
         管理账户与并发 <ArrowUpRight size={14} aria-hidden="true" />

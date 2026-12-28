@@ -10,7 +10,7 @@ const dialogs = [
   { name: 'use key', view: 'keys', trigger: '使用密钥：开发客户端', close: '关闭使用密钥窗口' },
   { name: 'request details', view: 'requests', trigger: '查看请求详情 40000000', close: '关闭请求详情' },
   { name: 'delete account', view: 'accounts', trigger: /^删除账户 独立测试账户/, close: '关闭删除账户窗口', confirmation: true },
-  { name: 'clear records', view: 'requests', trigger: '清空所有记录', close: '关闭清空记录窗口', confirmation: true },
+  { name: 'clear records', view: 'requests', trigger: '清空历史记录', close: '关闭清空记录窗口', confirmation: true },
   { name: 'stop service', view: 'groups', trigger: '停止中转站', close: '关闭停止服务窗口', confirmation: true },
 ] as const;
 
@@ -83,7 +83,7 @@ test('a long account name leaves the close button visible in a short viewport', 
 
 for (const scenario of [
   { view: 'accounts', trigger: /^删除账户 独立测试账户/, close: '关闭删除账户窗口', confirm: '确认删除', cancel: '取消', path: `/accounts/${oauthId}` },
-  { view: 'requests', trigger: '清空所有记录', close: '关闭清空记录窗口', confirm: '确认清空全部记录', cancel: '取消', path: '/requests' },
+  { view: 'requests', trigger: '清空历史记录', close: '关闭清空记录窗口', confirm: '确认清空历史记录', cancel: '取消', path: '/requests' },
   { view: 'groups', trigger: '停止中转站', close: '关闭停止服务窗口', confirm: '确认停止', cancel: '继续运行', path: '/service/stop' },
 ] as const) {
   test(`${scenario.close} stays disabled while confirmation is pending`, async ({ page }) => {

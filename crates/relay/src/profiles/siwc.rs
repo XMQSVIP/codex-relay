@@ -1,5 +1,5 @@
 //! Sign in with ChatGPT uses a separate registration, not Codex auth.json.
-use super::Profiles;
+use super::{Profiles, RemoteLogout};
 use crate::{
     app_server_proxy::ProxyConfig,
     error::{Error, Result},
@@ -295,6 +295,19 @@ impl Profiles {
             .and_then(|r| r.session)
             .is_some_and(|s| !s.refreshing))
     }
+    pub(crate) async fn require_siwc_session(&self, id: Uuid) -> Result<()> {
+        if load(&self.siwc_path(id))
+            .await?
+            .is_some_and(|r| r.session.is_some())
+        {
+            Ok(())
+        } else {
+            Err(Error::new(
+                "INVALID_INPUT",
+                "此账户没有可退出的 SIWC 会话。",
+            ))
+        }
+    }
     // Account setup and the process-wide login-start lock serialize host creation.
     pub(super) async fn siwc_host(&self) -> Result<String> {
         let path = self.root.join("siwc-host.json");
@@ -352,10 +365,10 @@ impl Profiles {
         access.models(&self.account_proxy(id)).await?;
         Ok(json!({"accountId":id,"pid":null,"credentialsLoaded":true,"inferenceDispatched":false}))
     }
-    pub(crate) async fn siwc_logout(&self, id: Uuid) -> Result<()> {
+    pub(crate) async fn siwc_logout(&self, id: Uuid) -> Result<RemoteLogout> {
         self.require_source(id, "siwc").await?;
-        self.stop(id).await?;
-        self.forget_siwc_login(id);
+        let _stopping = self.stop_for_maintenance(id).await?;
+        self.forget_login(id);
         let _guard = self.siwc_guard(id).await;
         let path = self.siwc_path(id);
         if let Some(mut record) = load(&path).await?
@@ -368,14 +381,16 @@ impl Profiles {
             )
             .await;
             oauth::save(&path, &serde_json::to_value(record)?).await?;
-            if remote.is_err() {
-                return Err(Error::new(
-                    "SIWC_REVOKE",
-                    "本地已退出，远程撤销未确认。请在 ChatGPT 设置中断开应用。",
-                ));
-            }
+            return Ok(if remote.is_ok() {
+                RemoteLogout::SiwcRevoked
+            } else {
+                RemoteLogout::SiwcUnconfirmed
+            });
         }
-        Ok(())
+        Err(Error::new(
+            "INVALID_INPUT",
+            "此账户没有可退出的 SIWC 会话。",
+        ))
     }
 }
 

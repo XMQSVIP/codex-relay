@@ -1,4 +1,5 @@
 import type { AccountBackup, Group } from './api';
+import { validAccountConcurrency } from '../contracts/accountConcurrency';
 
 export const accountBackupMaxBytes = 4 * 1024 * 1024;
 export type ImportAccount = {
@@ -67,12 +68,7 @@ export function parseAccountBackup(text: string): BackupPreview {
       throw invalid();
     if (item.source !== 'isolated' && item.source !== 'native-config' && item.source !== 'api-key')
       throw invalid();
-    if (
-      !Number.isInteger(item.maxConcurrency) ||
-      Number(item.maxConcurrency) < 1 ||
-      Number(item.maxConcurrency) > 256
-    )
-      throw invalid();
+    if (!validAccountConcurrency(item.maxConcurrency)) throw invalid();
     if ('groupId' in item) throw invalid();
     const groupIds = item.groupIds;
     if (
@@ -123,7 +119,7 @@ export function parseAccountBackup(text: string): BackupPreview {
       email: item.email as string | null,
       autoName: item.autoName,
       source: item.source,
-      maxConcurrency: Number(item.maxConcurrency),
+      maxConcurrency: item.maxConcurrency,
       groupIds: [...new Set(groupIds as string[])],
       ...(object(document) ? { document } : {}),
       ...(upstream ? { upstream } : {}),

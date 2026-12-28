@@ -29,6 +29,13 @@ pub(crate) fn is_type(content_type: &str, expected: &str) -> bool {
         .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case(expected))
 }
 
+pub(crate) fn is_event_stream(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| is_type(v, "text/event-stream"))
+}
+
 pub(crate) fn is_json(content_type: &str) -> bool {
     content_type.split(';').next().is_some_and(|media_type| {
         let media_type = media_type.trim().to_ascii_lowercase();

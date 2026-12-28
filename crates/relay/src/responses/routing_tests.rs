@@ -116,6 +116,54 @@ fn default_model_changes_preserve_live_and_persisted_response_bindings() {
 }
 
 #[test]
+fn native_output_schema_error_requires_a_structured_400_and_redacts_the_raw_frame() {
+    let frame = json!({"type":"error","status":400,"error":{"type":"invalid_request_error",
+        "code":"invalid_json_schema","param":"text.format.schema","message":"PRIVATE_VALUE"}});
+    let failure = |value: &Value| {
+        crate::execution::native_failure(&json!({
+            "codexErrorInfo":"other","message":value.to_string()
+        }))
+    };
+    let error = failure(&frame);
+    assert_eq!(error.code, "UPSTREAM_INVALID_JSON_SCHEMA");
+    assert!(!error.message.contains("PRIVATE_VALUE"));
+    let (status, body) = crate::client_api::client_error_payload(&error);
+    assert_eq!(status, 400);
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(body["error"]["param"], "text.format.schema");
+    assert_eq!(body["error"]["code"], "invalid_json_schema");
+    let mut early = failure_event(None, &error, Uuid::new_v4(), 0);
+    websocket::normalize_error_event(&mut early);
+    assert_eq!(early["status"], 400);
+    assert_eq!(
+        early["error"],
+        json!({"type":"invalid_request_error","code":"invalid_json_schema",
+        "param":"text.format.schema","message":early["message"]})
+    );
+    let event = failure_event(Some(json!({"response":{}})), &error, Uuid::new_v4(), 1);
+    assert_eq!(event["response"]["error"]["code"], "invalid_json_schema");
+    for path in [
+        "/status",
+        "/type",
+        "/error/type",
+        "/error/code",
+        "/error/param",
+    ] {
+        let mut other = frame.clone();
+        *other.pointer_mut(path).unwrap() = Value::Null;
+        assert_eq!(failure(&other).code, "UPSTREAM_REQUEST_FAILED");
+    }
+    assert_eq!(
+        failure(&json!("invalid_json_schema")).code,
+        "UPSTREAM_REQUEST_FAILED"
+    );
+    let rate = crate::execution::native_failure(
+        &json!({"codexErrorInfo":"rateLimitExceeded","message":frame.to_string()}),
+    );
+    assert_eq!(rate.code, "UPSTREAM_RATE_LIMITED");
+}
+
+#[test]
 fn native_context_overflow_is_terminal_for_responses_clients() {
     let error =
         crate::execution::native_failure(&json!({"codexErrorInfo":"contextWindowExceeded"}));
@@ -210,7 +258,7 @@ fn replay_fixture(
     }
     let key = ops
         .create_api_key(
-            serde_json::from_value(json!({"name":"owner","groupId":DEFAULT_GROUP})).unwrap(),
+            serde_json::from_value(json!({"name":"owner","groupIds":[DEFAULT_GROUP]})).unwrap(),
         )
         .unwrap();
     let access = ops.authenticate_api_key(&key.secret).unwrap();
@@ -651,6 +699,46 @@ fn native_projection_keeps_the_full_transcript_for_matching_and_respects_hard_bi
                 store.binding_for_history(&access, "m", &[item]).unwrap(),
                 Some(owner)
             );
+        }
+    }
+}
+
+#[test]
+fn local_summary_needs_text_even_when_compaction_metadata_is_present() {
+    for trigger in ["manual", "auto"] {
+        let marker = |implementation: &str| {
+            json!({"request_kind":"compaction",
+            "compaction":{"trigger":trigger,"implementation":implementation}})
+            .to_string()
+        };
+        let local = marker("responses");
+        let remote = marker("responses_compaction_v2");
+        for (header, body, compact) in [
+            (Some(&local), None, false),
+            (None, Some(&local), false),
+            (Some(&local), Some(&local), false),
+            (Some(&remote), Some(&local), false),
+            (Some(&local), Some(&remote), false),
+            (Some(&remote), Some(&remote), true),
+            (None, Some(&remote), true),
+        ] {
+            let mut headers = axum::http::HeaderMap::new();
+            if let Some(raw) = header {
+                headers.insert("x-codex-turn-metadata", raw.parse().unwrap());
+            }
+            let headers = affinity::identity::Headers::parse(&headers);
+            let mut value = json!({"model":"m", "input":[{"role":"user","content":"summarize"}]});
+            if let Some(raw) = body {
+                value["client_metadata"] = json!({"x-codex-turn-metadata":raw});
+            }
+            let request = Request::parse_with_headers(value.clone(), headers).unwrap();
+            assert_eq!(request.compact, compact);
+            assert_eq!(request.compaction_body.is_some(), compact);
+            value["input"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type":"compaction_trigger"}));
+            assert!(Request::parse_with_headers(value, headers).unwrap().compact);
         }
     }
 }

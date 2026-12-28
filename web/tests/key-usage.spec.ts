@@ -54,10 +54,12 @@ test('relay-only startup defaults on, can be disabled and resets independently o
   expect(section).toBeGreaterThan(0);
   expect(enabled.slice(0, section)).toContain('\ncli_auth_credentials_store = "ephemeral"\n');
   expect(enabled.match(/cli_auth_credentials_store/g)).toHaveLength(1);
+  expect(enabled).not.toMatch(/^\s*model_(context_window|auto_compact_token_limit(_scope)?|post_turn_compact_threshold_percent)\s*=/m);
   await fast.uncheck();
   await expect(fast).toHaveAccessibleDescription(/还原.*cli_auth_credentials_store/);
   const disabled = await config(page).inputValue();
   expect(disabled).not.toContain('cli_auth_credentials_store');
+  expect(disabled).not.toMatch(/^\s*model_(context_window|auto_compact_token_limit(_scope)?|post_turn_compact_threshold_percent)\s*=/m);
   expect(enabled.slice(section)).toBe(disabled.slice(disabled.indexOf('[model_providers.OpenAI]')));
   await ws.check();
   await expect(config(page)).toHaveValue(disabled.replace('supports_websockets = false', 'supports_websockets = true'));
@@ -246,13 +248,13 @@ for (const width of [390, 1440]) {
   });
 }
 
-test('key list only renders masked previews but copies full current and legacy credentials', async ({ page }) => {
+test('key list only renders masked previews but copies full credentials', async ({ page }) => {
   await clipboard(page);
   const state = await mockConsole(page);
   const key = state.keys[0];
   key.secret = 'cr_' + 'a'.repeat(39) + 'xYz0';
   key.prefix = 'cr_aaaaaaaa…xYz0';
-  state.keys.push({ ...key, id: 'old-key', name: '旧客户端', secret: 'cr_live_' + 'b'.repeat(60) + 'abcd', prefix: 'cr_live_bbbbbbbb…abcd' });
+  state.keys.push({ ...key, id: 'second-key', name: '第二个客户端', secret: 'cr_' + 'b'.repeat(39) + 'abcA', prefix: 'cr_bbbbbbbb…abcA' });
   await page.goto('/?view=keys');
   for (const item of state.keys) {
     const row = page.locator('.key-table tbody tr').filter({ hasText: item.name });

@@ -26,6 +26,9 @@ class PackageLayoutTests(unittest.TestCase):
             # A source-only handoff must also work without Git or installed tools.
             files = (
                 'Cargo.toml', 'Cargo.lock', 'package.json', 'pnpm-lock.yaml',
+                'experiments/official-transport/upgrade.mjs',
+                'experiments/official-transport/upstream.json', 'crates/relay/build.rs',
+                'crates/relay/src/profiles/oauth/official/original_models.rs',
                 'pnpm-workspace.yaml', 'crates/relay/src/platform.rs',
                 'crates/relay/src/platform/macos.rs', 'web/src/App.tsx',
                 'scripts/Start-Relay.ps1', '启动中转站.cmd',
@@ -248,7 +251,7 @@ class PackageLayoutTests(unittest.TestCase):
             self.assertEqual(list(destination.iterdir()), [previous])
             self.assertEqual(previous.read_bytes(), b'previous release')
 
-    def test_cleanup_removes_only_archives_and_sidecars_for_same_platform(self):
+    def test_cleanup_removes_only_current_format_archives_for_same_platform(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.make_root(root)
@@ -262,17 +265,18 @@ class PackageLayoutTests(unittest.TestCase):
             database.write_bytes(b'active database')
             unpacked = destination / 'CodexRelay-0.1.0-windows-x64-20260101T000000123456Z'
             unpacked.mkdir()
-            for suffix in ('.zip', '.zip.sha256', '.zip.validation.json'):
-                (destination / (stem + suffix)).write_bytes(b'old')
-            preserved = ('CodexRelay-0.1.0-macos-arm64-20260101T000000Z.zip',
+            archive = destination / (unpacked.name + '.zip')
+            archive.write_bytes(b'old')
+            preserved = (stem + '.zip', stem + '.zip.sha256', stem + '.zip.validation.json',
+                         archive.name + '.sha256', archive.name + '.validation.json',
+                         'CodexRelay-0.1.0-macos-arm64-20260101T000000123456Z.zip',
                          'CodexRelay-source.zip', 'notes.txt')
             for name in preserved:
                 (destination / name).write_bytes(b'keep')
             self.run_package(root)
             self.assertEqual(database.read_bytes(), b'active database')
             self.assertTrue(unpacked.is_dir())
-            for suffix in ('.zip', '.zip.sha256', '.zip.validation.json'):
-                self.assertFalse((destination / (stem + suffix)).exists())
+            self.assertFalse(archive.exists())
             self.assertEqual(len(list(destination.iterdir())), len(preserved) + 3)
             for name in preserved:
                 self.assertEqual((destination / name).read_bytes(), b'keep')

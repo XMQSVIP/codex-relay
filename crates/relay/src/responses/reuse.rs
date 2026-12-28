@@ -4,21 +4,35 @@ use crate::{error::Result, operations::ClientAccess};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+const BLOCK: usize = 32;
 mod context;
 mod matcher;
+mod observed;
 mod transcript;
+mod window;
+mod wire;
 pub(super) use context::Context;
-pub(crate) use matcher::Matcher;
+pub(crate) use matcher::{History, Matcher};
+pub(super) use wire::{WirePrefix, WireStep};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Recovery {
+    Interrupted,
+    InitialTimeout,
+}
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Session {
     pub thread: String,
     pub directory: std::path::PathBuf,
     owner: Uuid,
+    // Diagnostic scope only. Authorization and all reuse digests are still required.
+    client_session: Option<[u8; 32]>,
     // Only used to scope a direct HTTP compaction hint. Ordinary continuation
     // still checks the key's current permissions independently of its old group.
     compaction_group: Uuid,
     compaction_branch: Option<super::affinity::CompactionBranch>,
+    pub(super) wire: WirePrefix,
     pub(super) use_responses_lite: bool,
     settings: [u8; 32],
     thread_settings: [u8; 32],
@@ -31,8 +45,10 @@ pub(crate) struct Session {
     pub(super) default_summary: Option<String>,
     pub(super) default_service_tier: Option<Option<String>>,
     prefix: [u8; 32],
+    window: window::Window,
+    checkpoints: std::sync::Arc<[[u8; 16]]>,
     plain_reply: Option<[u8; 32]>,
-    strict_continuation: bool,
+    recovery: Option<Recovery>,
     count: usize,
     // The client transcript is an append-only verification ledger, not a copy
     // of native's current prompt. This checkpoint pairs that ledger with the
@@ -43,9 +59,24 @@ pub(crate) struct Session {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CompactionHint {
+    wire: WirePrefix,
+    pub matched_items: usize,
     pub thread: Uuid,
     pub use_responses_lite: bool,
     pub inherited_effort: Option<String>,
+}
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CompactionCheck {
+    pub reason: &'static str,
+    // Zero-based, half-open interval, only if a single same-scope ledger was compared.
+    history_difference: Option<(usize, usize)>,
+}
+impl CompactionCheck {
+    pub(crate) fn record(&mut self, reason: &'static str) {
+        self.reason = reason;
+        self.history_difference = None;
+    }
 }
 pub(crate) struct Reuse<'a> {
     pub access: &'a ClientAccess,
@@ -63,11 +94,12 @@ pub(super) fn provider_digest(provider: &crate::provider::Provider) -> Result<[u
 fn settings_value(request: &Request) -> Value {
     let mut settings = json!({"isolatedDynamicTools":request.isolated_tools(),"model":request.model,"instructions":request.instructions,
         "toolChoice":request.tool_choice,"parallelToolCalls":request.parallel_tool_calls,"reasoning":request.reasoning,
-        "text":request.text,"serviceTier":request.service_tier,"cyberAccessProgram":request.cyber_access_program,"clientMetadata":request.client_metadata,"clientSession":request.client_session});
+        "text":request.text,"serviceTier":request.service_tier,"cyberAccessProgram":request.cyber_access_program,"clientSession":request.client_session});
+    // An otherwise identical unlabelled request uses a different output schema.
+    if request.guardian_contract().is_some() {
+        settings["guardianOutput"] = json!(true);
+    }
     if crate::native_cache::enabled() {
-        // Per-response tracing, including root_turn_id, changes on every desktop
-        // turn. apply_turn still forwards it; it is not a stable context setting.
-        settings.as_object_mut().unwrap().remove("clientMetadata");
         // Match the parameters actually applied to the native thread/turn.
         // Null effort/summary/verbosity inherit configuration, just like omission.
         // Do not normalize nested schemas, tool definitions or explicit defaults.
@@ -85,6 +117,9 @@ fn settings_value(request: &Request) -> Value {
         if request.service_tier.as_deref() == Some("auto") {
             settings["serviceTier"] = Value::Null;
         }
+    } else {
+        // Only rollback mode includes per-response tracing in its local match.
+        settings["clientMetadata"] = json!(request.client_metadata);
     }
     settings
 }
@@ -169,6 +204,7 @@ fn appended_user_turn(history: &[Value], request: &Request) -> bool {
             Some("message") if item["role"] == "user" => has_user = true,
             Some("message")
                 if enabled && matches!(item["role"].as_str(), Some("system" | "developer")) => {}
+            Some("agent_message") if enabled => {}
             Some("configuration_update") if enabled => {}
             // Only validated fixed catalogs may skip a repeated namespace.
             Some("additional_tools") if enabled && request.repeated_catalog(item) => {}
@@ -209,18 +245,25 @@ pub(super) fn has_replay_identity(request: &Request, output: &[Value]) -> bool {
 
 impl Session {
     pub(crate) fn require_exact_continuation(&mut self) {
-        self.strict_continuation = true;
+        self.recovery.get_or_insert(Recovery::Interrupted);
+        self.plain_reply = None;
+    }
+
+    pub(super) fn allow_timeout_retry(&mut self) {
+        self.recovery = Some(Recovery::InitialTimeout);
         self.plain_reply = None;
     }
 
     /// Return the wire identity and layout only, never a claim on a thread.
     /// Compare the whole pre-compaction transcript, with no relaxed ID matching.
-    pub(crate) fn compaction_hint(
-        sessions: &[Self],
+    pub(crate) fn compaction_hint<'a>(
+        sessions: impl IntoIterator<Item = &'a Self>,
         access: &ClientAccess,
         request: &Request,
         history: &[Value],
+        check: &mut CompactionCheck,
     ) -> Result<Option<CompactionHint>> {
+        check.record("ineligible");
         if !crate::native_cache::enabled() || !request.native_compaction_candidate() {
             return Ok(None);
         }
@@ -229,23 +272,29 @@ impl Session {
             other => other,
         };
         let mut candidates = sessions
-            .iter()
+            .into_iter()
             .filter(|s| {
                 s.owner == access.key_id
                     && s.compaction_group == access.group_id
                     && s.compaction_branch == request.compaction_branch
                     && s.reusable
-                    && !s.strict_continuation
-                    && s.calls.is_empty()
+                    && s.recovery.is_none()
                     && s.native_checkpoint.is_none()
-                    && s.count == history.len()
                     && !s.model_changed(request)
+                    && if s.calls.is_empty() {
+                        s.count == history.len()
+                    } else {
+                        request.isolated_tools() && s.count + s.calls.len() <= history.len()
+                    }
             })
             .peekable();
+        check.record("no_eligible_ledger");
         if candidates.peek().is_none() {
             return Ok(None);
         }
-        let prefix = transcript::fingerprint(history, &[], false)?.exact;
+        check.record("settings");
+        let mut ledgers = std::collections::HashMap::new();
+        let mut compared = 0;
         // Only a missing effort (no explicit value or history update) may
         // inherit. The pending digest omits effort, summary and tier, so
         // compare the latter two separately. Never prefer a default-low match
@@ -256,30 +305,81 @@ impl Session {
         } else {
             settings(request)?
         };
-        let mut matches = candidates.filter(|s| {
-            s.prefix == prefix
-                && if inherit {
-                    s.pending_settings == expected
-                        && s.summary.as_deref() == request.reasoning["summary"].as_str()
-                        && s.service_tier.as_deref() == requested_tier(request)
-                } else {
-                    s.settings == expected
-                }
-        });
-        Ok(match (matches.next(), matches.next()) {
-            (Some(s), None)
-                if !inherit || s.effort.as_deref().is_some_and(super::standard_effort) =>
+        let mut matched = None;
+        for s in candidates.filter(|s| {
+            if inherit {
+                s.pending_settings == expected
+                    && s.summary.as_deref() == request.reasoning["summary"].as_str()
+                    && s.service_tier.as_deref() == requested_tier(request)
+            } else {
+                s.settings == expected
+            }
+        }) {
+            // The parked transcript ends at the calls. Only a complete result
+            // batch may follow it; do not accept unrelated appended messages.
+            if !s.calls.is_empty()
+                && super::continuation::replies(request, s, history, s.count)
+                    .is_none_or(|batch| !batch.trailing.is_empty())
             {
+                if compared == 0 {
+                    check.record("pending_results");
+                }
+                continue;
+            }
+            compared += 1;
+            let ledger =
+                match ledgers.entry(s.count) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => e.insert(
+                        transcript::fingerprint(&history[..s.count], &[], false, true)?,
+                    ),
+                };
+            if s.prefix != ledger.exact {
+                check.record("history");
+                if compared == 1 {
+                    let equal = s
+                        .checkpoints
+                        .iter()
+                        .zip(&ledger.checkpoints)
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    let start = equal * BLOCK;
+                    let end = if equal < s.checkpoints.len().min(ledger.checkpoints.len()) {
+                        start + BLOCK
+                    } else {
+                        s.count
+                    };
+                    check.history_difference = Some((start, end));
+                }
+                continue;
+            }
+            if matched.replace(s).is_some() {
+                check.record("ambiguous");
+                return Ok(None);
+            }
+        }
+        let hint = match matched {
+            Some(s) if !inherit || s.effort.as_deref().is_some_and(super::standard_effort) => {
                 Uuid::try_parse(&s.thread)
                     .ok()
                     .map(|thread| CompactionHint {
+                        wire: s.wire.clone(),
+                        matched_items: s.count,
                         thread,
                         use_responses_lite: s.use_responses_lite,
                         inherited_effort: if inherit { s.effort.clone() } else { None },
                     })
             }
             _ => None,
-        })
+        };
+        if matched.is_some() {
+            check.record(if hint.is_some() {
+                "matched"
+            } else {
+                "unsupported_identity_or_effort"
+            });
+        }
+        Ok(hint)
     }
 
     pub(super) fn model_changed(&self, request: &Request) -> bool {
@@ -310,11 +410,32 @@ impl Session {
         if crate::native_cache::enabled() && (!request.reuse_allowed || !self.reusable) {
             return false;
         }
-        if self.strict_continuation {
-            return crate::native_cache::enabled()
-                && !request.scoped_fork
-                && request.client_session.is_some()
-                && self.settings == settings;
+        let explicit_effort = !request.effort_defaulted && request.reasoning["effort"].is_string();
+        if self.recovery.is_some() {
+            if !crate::native_cache::enabled()
+                || request.scoped_fork
+                || request.client_session.is_none()
+                || !self.calls.is_empty()
+            {
+                return false;
+            }
+            if self.settings == settings {
+                return true;
+            }
+            // Only the next turn's explicit effort may differ. The thread digest
+            // alone also ignores model, summary, tier and schema, so recheck the
+            // full settings with the previous effort before matching history.
+            if !explicit_effort || self.thread_settings != thread_settings {
+                return false;
+            }
+            let mut prior = settings_value(request);
+            let reasoning = prior["reasoning"].as_object_mut().unwrap();
+            if let Some(effort) = &self.effort {
+                reasoning.insert("effort".into(), json!(effort));
+            } else {
+                reasoning.remove("effort");
+            }
+            return digest_settings(request, prior).is_ok_and(|digest| digest == self.settings);
         }
         if !crate::native_cache::enabled() {
             return self.settings == settings;
@@ -328,7 +449,6 @@ impl Session {
                         || self.default_service_tier.is_some()));
         }
         // A relay fallback does not count as an explicit model-switch override.
-        let explicit_effort = !request.effort_defaulted && request.reasoning["effort"].is_string();
         self.thread_settings == thread_settings
             && (!self.model_changed(request) || explicit_effort)
             && self.can_restore_defaults(request)
@@ -399,19 +519,31 @@ impl Session {
         history: impl IntoIterator<Item = &'a Value>,
         output: &'a [Value],
     ) -> Result<Self> {
+        let mut window = window::Builder::default();
+        let observe = crate::native_cache::enabled()
+            && request.client_session.is_some()
+            && !request.scoped_fork;
         let fingerprint = transcript::fingerprint(
-            history,
+            history.into_iter().inspect(|item| {
+                if observe {
+                    window.observe(item);
+                }
+            }),
             output,
             !request.scoped_fork
                 && request.client_session.is_some()
                 && request.declared_tools().is_empty(),
+            request.client_session.is_some()
+                && crate::service_log::enabled(crate::service_log::Level::Info),
         )?;
         Ok(Self {
             thread,
             directory,
             owner: access.key_id,
+            client_session: request.client_session,
             compaction_group: access.group_id,
             compaction_branch: request.compaction_branch,
+            wire: WirePrefix::default(),
             use_responses_lite: false,
             settings: settings(request)?,
             thread_settings: thread_settings(request)?,
@@ -424,8 +556,10 @@ impl Session {
             default_summary: None,
             default_service_tier: None,
             prefix: fingerprint.exact,
+            window: window.finish(),
+            checkpoints: fingerprint.checkpoints.into(),
             plain_reply: fingerprint.plain_reply,
-            strict_continuation: false,
+            recovery: None,
             count: fingerprint.count,
             native_checkpoint: None,
             calls: vec![],
@@ -438,9 +572,7 @@ impl Session {
         request: &Request,
         history: &[Value],
     ) -> Result<Option<usize>> {
-        Ok(Matcher::new(access, request, history)
-            .accepts(self)?
-            .then_some(self.count))
+        Matcher::new(access, request, history).continuation(self)
     }
 }
 

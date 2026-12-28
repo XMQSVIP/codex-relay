@@ -166,7 +166,7 @@ async fn public_access_is_independent_of_password_and_gates_both_routers_immedia
         .operations
         .create_api_key(
             serde_json::from_value::<ApiKeyCreate>(
-                json!({"name":"public test","groupId":DEFAULT_GROUP}),
+                json!({"name":"public test","groupIds":[DEFAULT_GROUP]}),
             )
             .unwrap(),
         )

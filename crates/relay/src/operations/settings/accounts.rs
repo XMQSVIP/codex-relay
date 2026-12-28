@@ -1,12 +1,47 @@
 //! Account policies, local connection and pending deletion.
 use super::{
     AccountInput, AccountPolicy, DEFAULT_ACCOUNT_CONCURRENCY, DEFAULT_GROUP, DESKTOP_ACCOUNT,
-    Inner, Operations, storage, valid_limit,
+    Inner, Operations, storage,
 };
 use crate::error::{Error, Result};
 use uuid::Uuid;
 
 impl Operations {
+    pub(crate) fn set_account_order(&self, revision: u64, ids: &[Uuid]) -> Result<u64> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.draining {
+            return Err(Error::new("SERVICE_DRAINING", "服务正在退出。"));
+        }
+        if revision != inner.settings.revision {
+            return Err(Error::new(
+                "CONFIG_CONFLICT",
+                "账户配置已更新，请核对最新顺序后重试。",
+            ));
+        }
+        let mut remaining: std::collections::HashSet<_> = inner
+            .settings
+            .accounts
+            .iter()
+            .map(|a| a.id)
+            .filter(|id| *id != DESKTOP_ACCOUNT)
+            .collect();
+        if ids.is_empty()
+            || ids.len() != remaining.len()
+            || !ids.iter().all(|id| remaining.remove(id))
+        {
+            return Err(Error::new(
+                "INVALID_INPUT",
+                "排序必须包含全部账户，每个账户只能出现一次。",
+            ));
+        }
+        if ids != inner.settings.account_order {
+            let mut next = inner.settings.clone();
+            next.account_order = ids.to_vec();
+            Self::save(&mut inner, next, revision)?;
+        }
+        Ok(inner.settings.revision)
+    }
+
     pub(crate) fn account_policy(&self, id: Uuid) -> Result<AccountPolicy> {
         self.inner
             .lock()
@@ -216,8 +251,13 @@ impl Operations {
             return Err(Error::new("BUSY", "账户尚未进入删除状态。"));
         }
         next.accounts.retain(|a| a.id != id);
+        next.account_order.retain(|&account| account != id);
         let revision = next.revision;
         Self::save_with_cleanup(&mut inner, next, revision, |db| {
+            db.execute(
+                "DELETE FROM response_history WHERE route IN (SELECT id FROM response_routes WHERE account=?1)",
+                [id.to_string()],
+            ).map_err(storage)?;
             db.execute(
                 "DELETE FROM response_affinities WHERE account=?1",
                 [id.to_string()],
@@ -254,8 +294,8 @@ impl Operations {
         input: AccountInput,
         mut groups: Vec<Uuid>,
     ) -> Result<()> {
-        if !valid_limit(input.max_concurrency) {
-            return Err(Error::new("INVALID_INPUT", "并发上限应为 1–256。"));
+        if !AccountPolicy::valid_concurrency(input.max_concurrency) {
+            return Err(Error::new("INVALID_INPUT", "账户并发上限无效。"));
         }
         let mut inner = self.inner.lock().unwrap();
         let mut next = inner.settings.clone();

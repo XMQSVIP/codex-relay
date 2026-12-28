@@ -56,6 +56,7 @@ struct Upstream {
     cut_after_terminal: AtomicBool,
     sse_status: Mutex<Option<String>>,
     ws_handshake: Mutex<Option<Arc<HandshakeGate>>>,
+    http_headers: Mutex<Option<Arc<HandshakeGate>>>,
     sockets: AtomicUsize,
     closed_sockets: AtomicUsize,
     idle_pong: tokio::sync::Notify,
@@ -154,6 +155,11 @@ async fn http(State(state): State<Arc<Upstream>>, request: Request) -> Response 
         return Json(json!({"data":[{"id":"test-model"}]})).into_response();
     }
     let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let headers = state.http_headers.lock().unwrap().clone();
+    if let Some(gate) = headers {
+        gate.entered.notify_one();
+        gate.resume.notified().await;
+    }
     let barrier = state.image_barrier.lock().unwrap().clone();
     if let Some(barrier) = barrier {
         assert_eq!(value["input"][0]["content"].as_array().unwrap().len(), 10);
@@ -172,6 +178,20 @@ async fn http(State(state): State<Arc<Upstream>>, request: Request) -> Response 
             .into_response();
     }
     if path.ends_with("/alpha/search") {
+        if let Some(mode @ ("usage" | "usage-error" | "usage-invalid")) =
+            value["commands"]["test_mode"].as_str()
+        {
+            let usage = json!({"input_tokens":12,"output_tokens":4,"input_tokens_details":{"cached_tokens":3}});
+            return match mode {
+                "usage-error" => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":{"code":"bad_search"},"usage":usage})),
+                )
+                    .into_response(),
+                "usage-invalid" => Json(json!({"usage":usage})).into_response(),
+                _ => Json(json!({"output":"search result","usage":usage})).into_response(),
+            };
+        }
         if value["commands"]["test_mode"] == "malformed" {
             return (StatusCode::OK, "not json").into_response();
         }
@@ -373,7 +393,7 @@ impl Fixture {
             .operations
             .create_api_key(
                 serde_json::from_value::<ApiKeyCreate>(
-                    json!({"name":"caller","groupId":DEFAULT_GROUP}),
+                    json!({"name":"caller","groupIds":[DEFAULT_GROUP]}),
                 )
                 .unwrap(),
             )

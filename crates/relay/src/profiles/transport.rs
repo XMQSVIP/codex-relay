@@ -148,8 +148,12 @@ impl Profiles {
     pub(crate) async fn transport_settings(&self, update: Option<Settings>) -> Result<Value> {
         let eligible = stream::iter(self.metadata().await)
             .map(|(id, name)| async move {
-                let mode = self.credential_source(id).await.ok().flatten()?;
-                matches!(mode.as_str(), "managed" | "external").then_some((id, name))
+                // A fresh isolated account can opt in before its first OAuth login.
+                if !matches!(self.source(id).await.ok()?.as_str(), "isolated" | "siwc") {
+                    return None;
+                }
+                (self.credential_source(id).await.ok()?.as_deref() != Some("desktop"))
+                    .then_some((id, name))
             })
             .buffered(8)
             .filter_map(std::future::ready)
@@ -168,6 +172,14 @@ impl Profiles {
                     "INVALID_INPUT",
                     "账户已变化或不支持 B 方案，请重新加载。",
                 ));
+            }
+            let previous = self.transport.settings.borrow().clone();
+            for id in previous.account_ids.iter().chain(&input.account_ids) {
+                if (previous.enabled && previous.account_ids.contains(id))
+                    != (input.enabled && input.account_ids.contains(id))
+                {
+                    self.require_no_login(*id)?;
+                }
             }
             self.transport.save(input).await?;
         }

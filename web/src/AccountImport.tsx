@@ -172,12 +172,14 @@ export function AccountImport({
         导入账户备份
       </button>
       {open ? (
-        <Modal title="导入账户备份" busy={pending} close={close} trapFocus>
+        <Modal
+          title="导入账户备份"
+          help="恢复列表中“导出账户备份”生成的 JSON，每批 1–32 项，最大 4 MiB。保留名称、分组和并发；新账户保持停用。独立凭据按身份去重，逐项导入，失败不会撤销已成功的账户。"
+          busy={pending}
+          close={close}
+          trapFocus
+        >
           <div className="account-transfer-form" aria-busy={pending}>
-            <p className="helper">
-              恢复列表中“导出账户备份”生成的 JSON，每批 1–32 项，最大 4
-              MiB。保留名称、分组和并发；新账户保持停用。独立凭据按身份去重，逐项导入，失败不会撤销已成功的账户。
-            </p>
             {error ? (
               <p ref={errorBox} tabIndex={-1} className="field-error" role="alert">
                 {error}

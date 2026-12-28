@@ -152,10 +152,29 @@ pub(crate) fn request_snapshot(value: &Value) -> Value {
 
 impl Operations {
     pub(crate) fn record_upstream_transport(&self, id: Uuid, transport: &str) -> Result<()> {
+        self.record_transport(id, transport, None)
+    }
+
+    pub(crate) fn record_direct_transport(
+        &self,
+        id: Uuid,
+        transport: &str,
+        reason: &'static str,
+    ) -> Result<()> {
+        self.record_transport(id, transport, Some(reason))
+    }
+
+    fn record_transport(
+        &self,
+        id: Uuid,
+        transport: &str,
+        reason: Option<&'static str>,
+    ) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
-        let result = inner.db.execute(
-            "UPDATE requests SET upstream_transport=?1 WHERE id=?2",
-            params![transport, id.to_string()],
+        let result = inner.write_request(
+            "UPDATE requests SET upstream_transport=?1,
+             scheduling=CASE WHEN ?3 IS NULL THEN scheduling ELSE json_set(COALESCE(scheduling,'{}'),'$.directReason',?3) END WHERE id=?2",
+            params![transport, id.to_string(), reason],
         );
         if result.is_err() {
             inner.storage_healthy = false;

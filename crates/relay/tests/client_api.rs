@@ -32,10 +32,15 @@ async fn call(
         .await
         .unwrap();
     assert_eq!(response.headers()["cache-control"], "no-store");
-    (
-        response.status(),
-        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap(),
-    )
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+    let body = if status == StatusCode::UNPROCESSABLE_ENTITY {
+        // Axum returns JSON extraction errors as plain text.
+        Value::String(String::from_utf8(bytes.to_vec()).unwrap())
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, body)
 }
 
 #[tokio::test]
@@ -47,12 +52,22 @@ async fn key_editor_updates_name_group_and_limit_atomically_without_replacing_th
         .await
         .unwrap();
     let app = router(state.clone(), temp.path().join("web"));
+    for invalid in [
+        json!({"name":"invalid","groupId":DEFAULT_GROUP}),
+        json!({"name":"invalid","groupIds":DEFAULT_GROUP}),
+    ] {
+        assert_eq!(
+            call(&app, "POST", "/api/api-keys", &token, invalid).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    assert!(state.operations.list_api_keys().unwrap().is_empty());
     let (status, created) = call(
         &app,
         "POST",
         "/api/api-keys",
         &token,
-        json!({"name":"original","groupId":DEFAULT_GROUP,"models":["model-a"],"maxConcurrency":2}),
+        json!({"name":"original","groupIds":[DEFAULT_GROUP],"models":["model-a"],"maxConcurrency":2}),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -70,16 +85,25 @@ async fn key_editor_updates_name_group_and_limit_atomically_without_replacing_th
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let group_id = &group["id"];
-    let edit = json!({"revision":1,"name":"renamed","groupId":group_id,"maxConcurrency":5});
+    for invalid in [
+        json!({"revision":1,"groupId":group_id}),
+        json!({"revision":1,"groupIds":group_id}),
+    ] {
+        assert_eq!(
+            call(&app, "POST", &path, &token, invalid).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    let edit = json!({"revision":1,"name":"renamed","groupIds":[group_id],"maxConcurrency":5});
     assert_eq!(
         call(&app, "POST", &path, secret, edit.clone()).await.0,
         StatusCode::FORBIDDEN
     );
     for invalid in [
-        json!({"revision":1,"name":"renamed","groupId":uuid::Uuid::new_v4(),"maxConcurrency":5}),
-        json!({"revision":1,"name":"  ","groupId":group_id,"maxConcurrency":5}),
-        json!({"revision":1,"name":"renamed","groupId":group_id,"maxConcurrency":257}),
-        json!({"revision":1,"name":"renamed","groupId":group_id,"models":["bad*"]}),
+        json!({"revision":1,"name":"renamed","groupIds":[uuid::Uuid::new_v4()],"maxConcurrency":5}),
+        json!({"revision":1,"name":"  ","groupIds":[group_id],"maxConcurrency":5}),
+        json!({"revision":1,"name":"renamed","groupIds":[group_id],"maxConcurrency":257}),
+        json!({"revision":1,"name":"renamed","groupIds":[group_id],"models":["bad*"]}),
     ] {
         assert_eq!(
             call(&app, "POST", &path, &token, invalid).await.0,
@@ -150,7 +174,7 @@ async fn desktop_debug_route_does_not_advertise_client_models_or_readiness() {
         "POST",
         "/api/api-keys",
         &admin,
-        json!({"name":"client","groupId":DEFAULT_GROUP}),
+        json!({"name":"client","groupIds":[DEFAULT_GROUP]}),
     )
     .await;
     let key = created["secret"].as_str().unwrap();
@@ -236,7 +260,7 @@ async fn omitted_scope_and_expiry_create_a_permanent_group_scoped_key() {
         "POST",
         "/api/api-keys",
         &admin,
-        json!({"name":"optional","groupId":DEFAULT_GROUP}),
+        json!({"name":"optional","groupIds":[DEFAULT_GROUP]}),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -306,8 +330,7 @@ async fn management_and_client_keys_are_separate_and_enforce_scopes_before_gate(
         .await
         .unwrap();
     let app = router(state.clone(), temp.path().join("web"));
-    let payload =
-        json!({"name":"验收客户端","groupId":DEFAULT_GROUP,"models":["model-a"],"expiresInDays":7});
+    let payload = json!({"name":"验收客户端","groupIds":[DEFAULT_GROUP],"models":["model-a"],"expiresInDays":7});
     assert_eq!(
         call(&app, "POST", "/api/api-keys", "", payload.clone())
             .await
@@ -526,7 +549,7 @@ async fn key_concurrency_endpoint_requires_admin_and_rejects_stale_edits() {
         .await
         .unwrap();
     let app = router(state, temp.path().join("web"));
-    let (status, created) = call(&app,"POST","/api/api-keys",&admin,json!({"name":"concurrency","groupId":DEFAULT_GROUP,"models":["a"],"expiresInDays":1,"maxConcurrency":2})).await;
+    let (status, created) = call(&app,"POST","/api/api-keys",&admin,json!({"name":"concurrency","groupIds":[DEFAULT_GROUP],"models":["a"],"expiresInDays":1,"maxConcurrency":2})).await;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(created["key"]["maxConcurrency"], 2);
     let path = format!(
@@ -585,7 +608,7 @@ async fn key_group_and_delete_endpoints_require_admin_and_preserve_revision_chec
         "POST",
         "/api/api-keys",
         &admin,
-        json!({"name":"move","groupId":DEFAULT_GROUP}),
+        json!({"name":"move","groupIds":[DEFAULT_GROUP]}),
     )
     .await;
     let key = created["secret"].as_str().unwrap();

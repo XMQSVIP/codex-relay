@@ -497,7 +497,7 @@ async fn native_config_reuses_each_auth_mode_through_the_client_api() {
 
         let key: Value = client
             .post(format!("{base}/api/api-keys"))
-            .json(&json!({"name":"synthetic","groupId":codex_relay::operations::DEFAULT_GROUP}))
+            .json(&json!({"name":"synthetic","groupIds":[codex_relay::operations::DEFAULT_GROUP]}))
             .send()
             .await
             .unwrap()
@@ -596,7 +596,9 @@ async fn native_config_reuses_each_auth_mode_through_the_client_api() {
         // A new request from a different caller must not inherit that thread's history.
         let other_key: Value = client
             .post(format!("{base}/api/api-keys"))
-            .json(&json!({"name":"other caller","groupId":codex_relay::operations::DEFAULT_GROUP}))
+            .json(
+                &json!({"name":"other caller","groupIds":[codex_relay::operations::DEFAULT_GROUP]}),
+            )
             .send()
             .await
             .unwrap()

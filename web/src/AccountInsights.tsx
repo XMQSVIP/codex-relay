@@ -163,7 +163,7 @@ export function AccountInsights({
             </dd>
           </div>
           <div>
-            <dt>模型平均首字耗时</dt>
+            <dt>平均模型首响</dt>
             <dd>
               {recent?.averageModelFirstResponseMs == null
                 ? '—'

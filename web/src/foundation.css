@@ -250,7 +250,9 @@ main:focus:not(:focus-visible) {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 0 6px 30px;
+  padding: 0 6px 22px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 7px;
   font-size: 17px;
   font-weight: 650;
   white-space: nowrap;
@@ -323,12 +325,13 @@ main:focus:not(:focus-visible) {
   margin-left: auto;
 }
 .workspace {
+  --topbar-height: 48px;
   min-width: 0;
 }
 .topbar {
   position: sticky;
   top: 0;
-  height: 66px;
+  height: var(--topbar-height);
   padding: 0 28px;
   display: flex;
   align-items: center;

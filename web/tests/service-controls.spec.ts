@@ -30,13 +30,18 @@ for (const width of [390, 1440]) test(`sidebar shutdown confirms and preserves k
   await expect(trigger).toHaveAttribute('title', '停止中转站');
   await sidebar.screenshot({ path: testInfo.outputPath('sidebar-service-control.png') });
   await trigger.click();
-  const dialog = page.getByRole('dialog', { name: '停止整个中转站？', exact: true });
+  const dialog = page.getByRole('dialog', { name: '停止或重启中转站？', exact: true });
   const cancel = dialog.getByRole('button', { name: '继续运行', exact: true });
   const confirm = dialog.getByRole('button', { name: '确认停止', exact: true });
   await expect(dialog).toBeVisible();
   await expect(cancel).toBeFocused();
   await page.keyboard.press('Tab');
+  const restart = dialog.getByRole('button', { name: '确认重启' });
+  await expect(restart).toBeFocused();
+  await page.keyboard.press('Tab');
   await expect(confirm).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await expect(restart).toBeFocused();
   await page.keyboard.press('Shift+Tab');
   await expect(cancel).toBeFocused();
   await dialog.screenshot({ path: testInfo.outputPath('shutdown-confirmation.png') });
@@ -52,4 +57,18 @@ for (const width of [390, 1440]) test(`sidebar shutdown confirms and preserves k
   await confirm.click();
   await expect(page.getByRole('heading', { name: '中转站正在停止', exact: true })).toBeVisible();
   expect(state.writes.filter(item => item.path === '/service/stop')).toHaveLength(1);
+});
+
+test('restart waits for a fresh session and returns to the same view', async ({ page }) => {
+  const state = await mockConsole(page);
+  await page.goto('/?view=groups');
+  await page.getByRole('button', { name: '停止中转站' }).click();
+  let probes = 0;
+  await page.route('**/api/session', route => ++probes === 1 ? route.fulfill({ status: 503, json: {} }) : route.fallback());
+  await page.getByRole('button', { name: '确认重启' }).click();
+  await expect(page.getByRole('heading', { name: '中转站正在重启' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '停止中转站' })).toBeEnabled();
+  expect(probes).toBeGreaterThanOrEqual(3);
+  await expect(page).toHaveURL(/view=groups/);
+  expect(state.writes.filter(item => item.path.startsWith('/service/')).map(item => item.path)).toEqual(['/service/restart']);
 });

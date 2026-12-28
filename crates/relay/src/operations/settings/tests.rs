@@ -147,6 +147,7 @@ fn connection_edits_validate_and_commit_with_retention_as_one_revision() {
     let edit = || json!({"revision":1,"queueLimit":12,"queueTimeoutSeconds":4,"retentionDays":7,"requestBodyLimitMiB":0});
     let save = |body| ops.set_connection(serde_json::from_value(body).unwrap());
     let initial = ops.console_snapshot(ConsoleView::Connection, None);
+    let mut routes = ops.inner.lock().unwrap().route_changes.subscribe();
     assert_eq!(save(edit()).unwrap_err().code, "OPERATIONS_STORAGE");
     db.execute_batch("DROP TRIGGER fail_settings;").unwrap();
     for invalid in [
@@ -182,6 +183,10 @@ fn connection_edits_validate_and_commit_with_retention_as_one_revision() {
     assert_eq!(ops.console_snapshot(ConsoleView::Connection, None), initial);
     assert_eq!(count(), 1);
     save(edit()).unwrap();
+    assert!(matches!(
+        routes.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
     assert_eq!(count(), 0);
     assert_eq!(save(edit()).unwrap_err().code, "CONFIG_CONFLICT");
     drop(ops);
@@ -193,4 +198,29 @@ fn connection_edits_validate_and_commit_with_retention_as_one_revision() {
     assert_eq!(saved["retentionDays"], 7);
     assert_eq!(saved["requestBodyLimitMiB"], 0);
     assert_eq!(saved["modelTrace"], initial["modelTrace"]);
+}
+
+#[test]
+fn stored_settings_require_current_fields() {
+    let current = serde_json::to_value(super::Settings::default()).unwrap();
+    for field in [
+        "nativeAffinityWaitSeconds",
+        "requestBodyLimitMiB",
+        "modelTrace",
+        "modelTraceAutoUpdate",
+        "modelTraceSkipDegraded",
+    ] {
+        let mut settings = current.clone();
+        settings.as_object_mut().unwrap().remove(field).unwrap();
+        assert!(serde_json::from_value::<super::Settings>(settings).is_err());
+    }
+    for field in ["models", "deniedModels"] {
+        let mut settings = current.clone();
+        settings["groups"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove(field)
+            .unwrap();
+        assert!(serde_json::from_value::<super::Settings>(settings).is_err());
+    }
 }

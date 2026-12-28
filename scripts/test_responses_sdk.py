@@ -147,6 +147,24 @@ class Model(http.server.BaseHTTPRequestHandler):
             pass  # Expected when native cancellation closes an in-flight model request.
 
 
+def check_native_metadata(sdk):
+    local = {"user_id": "NOT_FOR_UPSTREAM"}
+    turn = {"custom_tag": "sdk-test", "session_id": "spoofed"}
+    response = sdk.responses.create(
+        model="gpt-6.1-sol", input="Metadata mapping", store=False, metadata=local,
+        extra_body={"access_programs": {"cyber": "daybreak_blue"},
+                    "client_metadata": {"ignored_secret": "NOT_FOR_UPSTREAM",
+                                        "x-codex-turn-metadata": json.dumps(turn)}},
+    )
+    assert response.output_text == "SDK verified" and response.metadata == local
+    # This fixture uses a custom provider, so native omits OpenAI access programs.
+    assert "access_programs" not in seen[-1]
+    outbound = json.loads(seen[-1]["client_metadata"]["x-codex-turn-metadata"])
+    assert "custom_tag" not in outbound and outbound.get("session_id") != "spoofed"
+    assert "NOT_FOR_UPSTREAM" not in json.dumps(seen[-1])
+    print("SDK metadata echo and native outbound filtering passed", flush=True)
+
+
 def check_native_instructions(sdk):
     fixed = "固定规则 01\nUse the current snapshot only."
     snapshots = [f"{INSTRUCTION_SNAPSHOT}{i}" for i in (1, 2)]
@@ -252,6 +270,7 @@ def main():
     parser.add_argument("--codex-path", type=Path, help="prepare this app-server in the isolated fixture")
     checks = parser.add_mutually_exclusive_group()
     checks.add_argument("--compact-only", action="store_true", help="verify SDK explicit compaction with synthetic upstream")
+    checks.add_argument("--metadata-only", action="store_true", help="verify SDK metadata echo and native filtering")
     checks.add_argument("--instructions-only", action="store_true", help="verify native fixed instructions on independent requests")
     checks.add_argument("--steering-only", action="store_true", help="compare explicit WS steer with desktop cancellation and resubmission")
     args = parser.parse_args()
@@ -319,7 +338,7 @@ remote_compaction="v2"
                 account = post("/api/accounts", {"name": "SDK fixture", "nativeConfig": True})
                 revision = admin.get("/api/operations").json()["revision"]
                 post(f"/api/accounts/{account['id']}/route", {"revision": revision, "enabled": True})
-                key = post("/api/api-keys", {"name": "SDK caller", "groupId": "00000000-0000-0000-0000-000000000000"})["secret"]
+                key = post("/api/api-keys", {"name": "SDK caller", "groupIds": ["00000000-0000-0000-0000-000000000000"]})["secret"]
                 sdk = OpenAI(base_url=base + "/v1", api_key=key, max_retries=0, timeout=90, http_client=httpx.Client(trust_env=False))
                 if args.steering_only:
                     check_native_steering(root, base, key, admin)
@@ -338,8 +357,11 @@ remote_compaction="v2"
                     model.server_close()
                     print("PASS: official SDK compact returns real item; 1 synthetic request; admission released", flush=True)
                     return
-                check_native_instructions(sdk)
-                if args.instructions_only:
+                if args.metadata_only:
+                    check_native_metadata(sdk)
+                else:
+                    check_native_instructions(sdk)
+                if args.instructions_only or args.metadata_only:
                     sdk.close()
                     model.shutdown()
                     model.server_close()
@@ -364,17 +386,7 @@ remote_compaction="v2"
                 assert final.max_output_tokens is None and final.usage.output_tokens == 2
                 assert "max_output_tokens" not in seen[-1]
                 print("SDK JSON/SSE ignore max_output_tokens without truncation or upstream forwarding", flush=True)
-                metadata=sdk.responses.create(model="gpt-6.1-sol",input="Metadata mapping",store=False,extra_body={
-                    "access_programs":{"cyber":"daybreak_blue"},
-                    "client_metadata":{"ignored_secret":"NOT_FOR_UPSTREAM","x-codex-turn-metadata":json.dumps({"custom_tag":"sdk-test","session_id":"spoofed"})}})
-                assert metadata.output_text=="SDK verified"
-                # Official native policy only sends cyber programs for its
-                # OpenAI provider; this fixture deliberately uses another ID.
-                assert "access_programs" not in seen[-1]
-                turn_metadata=json.loads(seen[-1]["client_metadata"]["x-codex-turn-metadata"])
-                assert turn_metadata["custom_tag"]=="sdk-test" and turn_metadata.get("session_id")!="spoofed"
-                assert "NOT_FOR_UPSTREAM" not in str(seen[-1])
-                print("Native provider-specific access program policy and allowed turn metadata passed",flush=True)
+                check_native_metadata(sdk)
 
                 original_tools = [{"type":"namespace", "name":"functions", "description":"Caller system tools", "tools":[{"type":"function", "name":"client_echo", "parameters":{"type":"object"}}]}]
                 for streaming in [False, True]:
@@ -735,7 +747,7 @@ remote_compaction="v2"
                 finally:
                     native_config.write_text(original_config,encoding="utf-8")
                 print("Explicit compaction is independent of native RPC capability toggle",flush=True)
-                revoked=post("/api/api-keys",{"name":"Revocation fixture","groupId":"00000000-0000-0000-0000-000000000000"})
+                revoked=post("/api/api-keys",{"name":"Revocation fixture","groupIds":["00000000-0000-0000-0000-000000000000"]})
                 with closing(connect(revoked["secret"])) as ws:
                     ws.settimeout(15)
                     ws.send(json.dumps({"type":"response.create","model":"gpt-6.1-sol","input":"REVOKE_HOLD","store":False}))

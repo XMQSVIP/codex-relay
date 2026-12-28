@@ -15,6 +15,7 @@ pub(crate) fn response_error_code(code: &str) -> &str {
     match code {
         // Codex uses this Responses code to stop retrying the same history.
         "UPSTREAM_CONTEXT_LENGTH_EXCEEDED" => "context_length_exceeded",
+        "UPSTREAM_INVALID_JSON_SCHEMA" => "invalid_json_schema",
         _ => code,
     }
 }
@@ -27,6 +28,7 @@ pub(crate) fn client_error_payload(error: &Error) -> (StatusCode, Value) {
         | "USER_AGENT_REJECTED"
         | "ORIGIN_REJECTED" => (StatusCode::FORBIDDEN, "permission_error"),
         "INVALID_INPUT"
+        | "UPSTREAM_INVALID_JSON_SCHEMA"
         | "SERVICE_TIER_UNAVAILABLE"
         | "REASONING_EFFORT_UNAVAILABLE"
         | "UPSTREAM_CONTEXT_LENGTH_EXCEEDED" => (StatusCode::BAD_REQUEST, "invalid_request_error"),
@@ -35,9 +37,10 @@ pub(crate) fn client_error_payload(error: &Error) -> (StatusCode, Value) {
         }
         "METHOD_NOT_ALLOWED" => (StatusCode::METHOD_NOT_ALLOWED, "invalid_request_error"),
         "UNSUPPORTED_MEDIA_TYPE" => (StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request_error"),
-        "RESPONSE_CHAIN_MISMATCH" | "RESPONSE_NOT_ACTIVE" | "RESPONSE_CONTINUATION_BUSY" => {
-            (StatusCode::CONFLICT, "invalid_request_error")
-        }
+        "RESPONSE_CHAIN_MISMATCH"
+        | "RESPONSE_NOT_ACTIVE"
+        | "RESPONSE_CONTINUATION_BUSY"
+        | "SEARCH_SESSION_EXPIRED" => (StatusCode::CONFLICT, "invalid_request_error"),
         "REQUEST_MEMORY_PRESSURE" => (StatusCode::SERVICE_UNAVAILABLE, "server_error"),
         "PAYLOAD_TOO_LARGE" => (StatusCode::PAYLOAD_TOO_LARGE, "invalid_request_error"),
         "RESPONSE_NOT_FOUND" => (StatusCode::NOT_FOUND, "invalid_request_error"),
@@ -57,9 +60,16 @@ pub(crate) fn client_error_payload(error: &Error) -> (StatusCode, Value) {
         "REQUEST_CANCELLED" => (StatusCode::CONFLICT, "server_error"),
         _ => (StatusCode::SERVICE_UNAVAILABLE, "server_error"),
     };
+    let (status, kind, param) = match error.invalid_request {
+        Some((status, param)) => (status, "invalid_request_error", param),
+        None if error.code == "UPSTREAM_INVALID_JSON_SCHEMA" => {
+            (status, kind, Some("text.format.schema"))
+        }
+        None => (status, kind, None),
+    };
     (
         status,
-        json!({"error":{"message":error.message,"type":kind,"param":Value::Null,"code":response_error_code(&error.code)}}),
+        json!({"error":{"message":error.message,"type":kind,"param":param,"code":response_error_code(&error.code)}}),
     )
 }
 pub(crate) fn client_error(error: Error) -> Response {
@@ -179,7 +189,9 @@ async fn authorize(
                 | "/alpha/search"
         ) | (&Method::GET, "/responses" | "/native")
     );
-    if model_request && let Err(error) = state.access.check_user_agent(client_user_agent(headers)) {
+    if (model_request || crate::profiles::cloud::endpoint(request.uri().path()))
+        && let Err(error) = state.access.check_user_agent(client_user_agent(headers))
+    {
         return client_error(error);
     }
     if *request.method() == Method::POST
@@ -277,6 +289,7 @@ pub(crate) fn router_with_policy(
         .route("/images/generations", post(crate::images::generate))
         .route("/images/edits", post(crate::images::edit))
         .route("/alpha/search", post(crate::search::create))
+        .merge(crate::profiles::cloud::routes())
         .route("/native", get(crate::native_session::endpoint))
         .route(
             "/responses",

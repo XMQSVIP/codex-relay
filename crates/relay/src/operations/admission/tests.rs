@@ -1,6 +1,257 @@
 use super::*;
 use crate::operations::StatsQuery;
 
+#[tokio::test(start_paused = true)]
+async fn only_relevant_waiters_wake_on_key_edits_and_capacity_changes() {
+    use crate::operations::{AccountInput, ApiKeyUpdate, DEFAULT_GROUP};
+    let dir = tempfile::tempdir().unwrap();
+    let ops = Operations::open(dir.path()).unwrap();
+    let id = Uuid::new_v4();
+    ops.register_accounts(&[(id, "shared".into())]).unwrap();
+    let revision = || ops.snapshot()["revision"].as_u64().unwrap();
+    ops.set_account(
+        id,
+        AccountInput {
+            revision: revision(),
+            enabled: true,
+            max_concurrency: 2,
+            group_id: DEFAULT_GROUP,
+        },
+    )
+    .unwrap();
+    ops.set_global(revision(), 1).unwrap();
+    let client = |name| {
+        let key = ops
+            .create_api_key(
+                serde_json::from_value(serde_json::json!({"name":name,"groupIds":[DEFAULT_GROUP]}))
+                    .unwrap(),
+            )
+            .unwrap();
+        ops.authenticate_api_key(&key.secret).unwrap()
+    };
+    let a = client("a");
+    let b = client("b");
+    let active = ops.acquire_client(id, &b).await.unwrap();
+    let queue = |access: &ClientAccess| {
+        let Entry::Waiting(w) = ops
+            .enter(
+                Some(id),
+                Some(DEFAULT_GROUP),
+                "inference",
+                "responses",
+                (true, true, false),
+                Some(access.clone()),
+                None,
+            )
+            .unwrap()
+        else {
+            panic!("global capacity must be full")
+        };
+        w
+    };
+    let first = queue(&a);
+    let second = queue(&b);
+    let changed = ops.changed.notified();
+    tokio::pin!(changed);
+    assert!(futures_util::poll!(&mut changed).is_pending());
+    ops.update_api_key(
+        a.key_id,
+        ApiKeyUpdate {
+            revision: 1,
+            name: Some("renamed".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    ops.set_retention(revision(), 7).unwrap();
+    ops.set_request_body_limit(revision(), 64).unwrap();
+    assert!(futures_util::poll!(&mut changed).is_pending());
+    use futures_util::FutureExt;
+    assert!(first.wake.notified().now_or_never().is_none());
+    ops.update_api_key(
+        a.key_id,
+        ApiKeyUpdate {
+            revision: 2,
+            state: Some("paused".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(first.wake.notified().now_or_never().is_some());
+    assert!(second.wake.notified().now_or_never().is_none());
+    assert!(futures_util::poll!(&mut changed).is_pending());
+    assert_eq!(first.wait().await.err().unwrap().code, "INVALID_API_KEY");
+    ops.set_global(revision(), 2).unwrap();
+    assert!(futures_util::poll!(&mut changed).is_ready());
+    second.wait().await.unwrap().complete(Ok(())).unwrap();
+    active.complete(Ok(())).unwrap();
+    assert_eq!(ops.snapshot()["queued"], 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_deadline_belongs_to_the_blocked_route_only() {
+    use crate::operations::{AccountInput, DEFAULT_GROUP};
+    let dir = tempfile::tempdir().unwrap();
+    let ops = Operations::open(dir.path()).unwrap();
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    ops.register_accounts(&[(a, "a".into()), (b, "b".into())])
+        .unwrap();
+    for account in [a, b] {
+        ops.set_account(
+            account,
+            AccountInput {
+                revision: ops.snapshot()["revision"].as_u64().unwrap(),
+                enabled: true,
+                max_concurrency: 1,
+                group_id: DEFAULT_GROUP,
+            },
+        )
+        .unwrap();
+    }
+    let key = ops
+        .create_api_key(
+            serde_json::from_value(
+                serde_json::json!({"name":"recovery","groupIds":[DEFAULT_GROUP]}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let access = ops.authenticate_api_key(&key.secret).unwrap();
+    let active = ops.acquire_client(b, &access).await.unwrap();
+    for _ in 0..3 {
+        ops.record_native_health(a, &Err(Error::new("RPC_TIMEOUT", "fixture")));
+    }
+    let select = |id| {
+        Operations::select(
+            &ops.inner.lock().unwrap(),
+            Some(id),
+            Some(DEFAULT_GROUP),
+            true,
+            Some(&access),
+            None,
+            Slot::Shared,
+        )
+        .unwrap()
+    };
+    let until = tokio::time::Instant::now() + Duration::from_secs(30);
+    assert_eq!(select(a).recovery_at, Some(until));
+    let other = select(b);
+    assert!(other.rejection.is_some());
+    assert_eq!(other.recovery_at, None);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    let recovered = select(a);
+    assert_eq!(recovered.recovery_at, None);
+    assert!(recovered.rejection.is_none());
+    active.complete(Ok(())).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_chat_bypasses_full_capacity_and_still_excludes_maintenance() {
+    use crate::operations::{AccountInput, DEFAULT_GROUP};
+    let dir = tempfile::tempdir().unwrap();
+    let ops = Operations::open(dir.path()).unwrap();
+    let id = Uuid::new_v4();
+    ops.register_accounts(&[(id, "shared".into())]).unwrap();
+    let revision = || ops.snapshot()["revision"].as_u64().unwrap();
+    ops.set_account(
+        id,
+        AccountInput {
+            revision: revision(),
+            enabled: true,
+            max_concurrency: 1,
+            group_id: DEFAULT_GROUP,
+        },
+    )
+    .unwrap();
+    ops.set_global(revision(), 1).unwrap();
+    let key = ops
+        .create_api_key(
+            serde_json::from_value(serde_json::json!({"name":"client","groupIds":[DEFAULT_GROUP]}))
+                .unwrap(),
+        )
+        .unwrap();
+    let access = ops.authenticate_api_key(&key.secret).unwrap();
+    let chat = || ops.acquire(Some(id), None, "diagnostic", "chat_test");
+    let client = ops.acquire_client(id, &access).await.unwrap();
+    let mut waiting = Box::pin(ops.acquire_client(id, &access));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    let first = chat().await.unwrap();
+    let second = chat().await.unwrap();
+    assert_eq!(ops.snapshot()["active"], 1);
+    assert_eq!(ops.snapshot()["queued"], 1);
+    client.complete(Ok(())).unwrap();
+    waiting.await.unwrap().complete(Ok(())).unwrap();
+    assert_eq!(ops.snapshot()["active"], 0);
+    assert!(ops.require_account_idle(id).is_err());
+    let mut check = Box::pin(ops.acquire(Some(id), None, "diagnostic", "verify_feature"));
+    assert!(futures_util::poll!(&mut check).is_pending());
+    first.complete(Ok(())).unwrap();
+    assert!(futures_util::poll!(&mut check).is_pending());
+    drop(second);
+    let exclusive = check.await.unwrap();
+    let mut cancelled = Box::pin(chat());
+    assert!(futures_util::poll!(&mut cancelled).is_pending());
+    drop(cancelled);
+    assert_eq!(ops.snapshot()["queued"], 0);
+    let mut queued = Box::pin(chat());
+    assert!(futures_util::poll!(&mut queued).is_pending());
+    exclusive.complete(Ok(())).unwrap();
+    let resumed = queued.await.unwrap();
+    assert_eq!(ops.snapshot()["active"], 0);
+    ops.acquire_client(id, &access)
+        .await
+        .unwrap()
+        .complete(Ok(()))
+        .unwrap();
+    resumed.complete(Ok(())).unwrap();
+    ops.require_account_idle(id).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_chat_resumes_after_maintenance_even_when_global_capacity_is_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let ops = Operations::open(dir.path()).unwrap();
+    let id = Uuid::new_v4();
+    ops.register_accounts(&[(id, "chat".into())]).unwrap();
+    let revision = || ops.snapshot()["revision"].as_u64().unwrap();
+    ops.set_global(revision(), 2).unwrap();
+    let other = ops.begin(None, None, "diagnostic", "check", true).unwrap();
+    let maintenance = ops
+        .begin_account_maintenance(id, "management", "restart")
+        .unwrap();
+    let mut waiting = Box::pin(ops.acquire(Some(id), None, "diagnostic", "chat_test"));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    ops.set_global(revision(), 1).unwrap();
+    maintenance.complete(Ok(())).unwrap();
+    waiting.await.unwrap().complete(Ok(())).unwrap();
+    ops.set_account_activation(id, revision(), false, None)
+        .unwrap();
+    let paused = ops
+        .begin_account_maintenance(id, "diagnostic", "chat_test")
+        .unwrap();
+    assert_eq!(ops.snapshot()["active"], 1);
+    other.complete(Ok(())).unwrap();
+    ops.set_account(
+        id,
+        crate::operations::AccountInput {
+            revision: revision(),
+            group_id: crate::operations::DEFAULT_GROUP,
+            enabled: true,
+            max_concurrency: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        ops.begin(Some(id), None, "diagnostic", "chat_test", true)
+            .err()
+            .unwrap()
+            .code,
+        "CONCURRENCY_LIMIT"
+    );
+    paused.complete(Ok(())).unwrap();
+    assert_eq!(ops.snapshot()["active"], 0);
+}
+
 #[test]
 fn independent_quota_refresh_preserves_running_inference() {
     let temp = tempfile::tempdir().unwrap();
@@ -16,7 +267,7 @@ fn independent_quota_refresh_preserves_running_inference() {
             .begin(Some(account), None, "management", "quota_refresh", false)
             .unwrap();
         assert_eq!(ops.snapshot()["active"], 1);
-        assert_eq!(ops.clear_request_history().unwrap_err().code, "BUSY");
+        assert_eq!(ops.clear_request_history().unwrap(), 0);
         match outcome {
             "success" => refresh.complete(Ok(())).unwrap(),
             "failure" => assert_eq!(
@@ -88,7 +339,7 @@ fn subscription_reads_share_busy_accounts_and_release_only_their_own_lease() {
         }
         assert_eq!(ops.snapshot()["active"], 1);
         assert_eq!(ops.inner.lock().unwrap().active.len(), 1);
-        assert_eq!(ops.clear_request_history().unwrap_err().code, "BUSY");
+        assert_eq!(ops.clear_request_history().unwrap(), 2);
         next.complete(Ok(())).unwrap();
         assert!(ops.inner.lock().unwrap().active.is_empty());
         assert_eq!(ops.snapshot()["storageHealthy"], true);
@@ -127,7 +378,7 @@ fn quota_refresh_reserves_capacity_without_request_history() {
             ops.statistics(StatsQuery::default()).unwrap()["summary"]["total"],
             0
         );
-        assert_eq!(ops.clear_request_history().unwrap_err().code, "BUSY");
+        assert_eq!(ops.clear_request_history().unwrap(), 0);
         assert_eq!(
             ops.begin_account_maintenance(account, "management", "quota_refresh")
                 .err()
@@ -153,7 +404,7 @@ fn quota_refresh_reserves_capacity_without_request_history() {
 
     for (kind, action) in [
         ("management", "quota_reset"),
-        ("diagnostic", "connection_test"),
+        ("diagnostic", "verify_feature"),
         ("inference", "responses"),
     ] {
         ops.begin(Some(account), None, kind, action, true)

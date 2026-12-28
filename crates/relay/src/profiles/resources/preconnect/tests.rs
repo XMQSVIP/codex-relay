@@ -136,12 +136,6 @@ async fn hundred_keys_do_not_fan_out_and_only_the_owner_can_claim_once() {
     assert!(ledger.spare.is_none());
     assert_eq!(ledger.bytes(), 120);
     assert_eq!(ledger.directories, 1);
-    let permits: Vec<_> = (0..100)
-        .filter_map(|_| Permit::try_new(Uuid::new_v4()))
-        .collect();
-    assert_eq!(permits.len(), MAX_SPARES);
-    assert!(Permit::try_new(account).is_none());
-    drop(permits);
     assert!(Permit::try_new(account).is_some());
     let mut retry = Ledger::new(Limits::default());
     assert!(retry.stage(account, &owner).is_none());
@@ -152,6 +146,24 @@ async fn hundred_keys_do_not_fan_out_and_only_the_owner_can_claim_once() {
     assert!(retry.stage(account, &owner).is_some());
     retry.discard_unstarted(pending);
     assert_eq!(retry.entries.len(), 1);
+}
+
+#[tokio::test]
+async fn spare_count_follows_distinct_active_accounts_and_releases_capacity() {
+    let _guard = PERMIT_TEST.lock().await;
+    for active in [1, 5, 10, 20, 32, 33, 50, 100] {
+        let mut permits = Vec::new();
+        for _ in 0..active {
+            let id = Uuid::new_v4();
+            if let Some(permit) = Permit::try_new(id) {
+                permits.push(permit);
+            }
+            assert!(Permit::try_new(id).is_none());
+        }
+        assert_eq!(permits.len(), active.min(32));
+        drop(permits.pop());
+        assert!(Permit::try_new(Uuid::new_v4()).is_some());
+    }
 }
 
 #[test]
@@ -199,17 +211,36 @@ async fn unclaimed_threads_expire_without_a_turn_and_stop_cancels_pending_start(
     worker.resources = Ledger::new(Limits::default());
     *backend.response_worker.lock().unwrap() = Some(worker);
     let (access, provider, params) = fixture();
-    let start = || {
-        profiles.preconnect(
+    let start = |available: fn() -> Option<u64>| {
+        profiles.preconnect_with_memory(
             account,
             &slot,
             &backend,
             Template::new(&access, &provider, &params).unwrap(),
+            available,
         )
     };
     tokio::time::pause();
-    start();
-    start();
+    start(|| panic!("first request should not sample memory"));
+    let unavailable: [fn() -> Option<u64>; 2] = [|| None, || Some(MIN_AVAILABLE_BYTES - 1)];
+    for sample in unavailable {
+        start(sample);
+        assert!(Permit::try_new(account).is_none());
+        let _idle = tokio::time::timeout(Duration::from_secs(1), backend.response_activity.write())
+            .await
+            .unwrap();
+        let state = backend.response_worker.lock().unwrap();
+        let worker = state.as_ref().unwrap();
+        assert!(worker.resources.entries.is_empty());
+        assert!(worker.resources.spare.is_none());
+        assert_eq!(worker.resources.bytes(), 0);
+        assert_eq!(
+            std::fs::read_dir(worker.directory.path()).unwrap().count(),
+            0
+        );
+        assert!(Permit::try_new(account).is_some());
+    }
+    start(|| Some(MIN_AVAILABLE_BYTES));
     let frame: Value = serde_json::from_str(&frames.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(frame["method"], "thread/start");
     assert!(frame["params"].get("input").is_none());
@@ -252,7 +283,7 @@ async fn unclaimed_threads_expire_without_a_turn_and_stop_cancels_pending_start(
             .is_empty()
     );
     assert!(path.exists());
-    start();
+    start(|| Some(MIN_AVAILABLE_BYTES));
     let pending: Value = serde_json::from_str(&frames.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(pending["method"], "thread/start");
     assert_ne!(pending["params"]["cwd"], frame["params"]["cwd"]);

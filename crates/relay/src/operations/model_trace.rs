@@ -38,14 +38,12 @@ impl Schedule {
         )
     }
 
-    // Only normalize stored settings. Reject unsupported levels on new edits
-    // and keep historical reports as originally recorded.
     pub(super) fn stored<'de, D: serde::Deserializer<'de>>(
         d: D,
     ) -> std::result::Result<Self, D::Error> {
-        let mut schedule = Self::deserialize(d)?;
+        let schedule = Self::deserialize(d)?;
         if !schedule.valid_effort() {
-            schedule.reasoning_effort = default_effort();
+            return Err(serde::de::Error::custom("无效的检测推理等级。"));
         }
         Ok(schedule)
     }
@@ -115,7 +113,7 @@ enum Startup {
 pub(super) struct State {
     startup: HashMap<Uuid, Startup>,
     wake: Arc<Notify>,
-    pub(super) waiting_for_capacity: bool,
+    pub(super) waiting_for_maintenance: bool,
     updates: updates::State,
     running: HashMap<Uuid, Running>,
     reports: HashMap<Uuid, Evidence>,
@@ -142,8 +140,8 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn capacity_changed(&self) {
-        if self.waiting_for_capacity {
+    pub(super) fn wake_after_maintenance(&self) {
+        if self.waiting_for_maintenance {
             self.wake.notify_one();
         }
     }
@@ -192,8 +190,6 @@ impl State {
             .collect()
     }
     pub(super) fn invalidate(&mut self, old: &Settings, next: &Settings, removed: Vec<Uuid>) {
-        // A settings change can raise the account or global limit.
-        self.capacity_changed();
         for id in removed {
             self.reports.remove(&id);
         }
@@ -290,7 +286,7 @@ pub(super) struct Probe {
     pub automatic: bool,
 }
 
-// Recheck the target for each probe under the same lock as shared-slot admission.
+// Recheck the target for each probe under the same lock as maintenance exclusion.
 pub(super) fn admission(inner: &Inner, id: Option<Uuid>) -> Result<Probe> {
     let a = inner
         .settings
@@ -375,7 +371,7 @@ impl Operations {
     }
     pub(crate) fn trace_due(&self) -> Vec<(Uuid, String)> {
         let mut inner = self.inner.lock().unwrap();
-        inner.runtime.model_trace.waiting_for_capacity = false;
+        inner.runtime.model_trace.waiting_for_maintenance = false;
         let config = &inner.settings.model_trace;
         if !config.enabled
             || inner.draining
@@ -390,29 +386,17 @@ impl Operations {
         {
             return vec![];
         }
-        let mut candidates = inner
-            .settings
-            .accounts
-            .iter()
-            .filter(|a| due(&inner, a))
-            .peekable();
-        if candidates.peek().is_none() {
-            return vec![];
-        }
-        if Self::global_full(&inner) || Self::first_eligible(&inner).is_some() {
-            inner.runtime.model_trace.waiting_for_capacity = true;
-            return vec![];
-        }
+        let candidates = inner.settings.accounts.iter().filter(|a| due(&inner, a));
         let mut ready = Vec::new();
         let mut deferred = false;
         for a in candidates {
-            if Self::shared_account_slot_available(&inner, a) {
+            if Self::diagnostic_available(&inner, a) {
                 ready.push((a.id, config.model.clone()));
             } else {
                 deferred = true;
             }
         }
-        inner.runtime.model_trace.waiting_for_capacity = deferred;
+        inner.runtime.model_trace.waiting_for_maintenance = deferred;
         ready
     }
     pub(crate) fn trace_start(
@@ -520,7 +504,7 @@ impl Run {
         let lease = self
             .ops
             .begin(Some(self.id), None, "diagnostic", "model_trace", true)?;
-        // Leave the startup request pending if capacity was lost before admission.
+        // Leave the startup request pending if maintenance began before admission.
         // A manual probe for this target also satisfies the startup request.
         if round == 1 {
             let mut inner = self.ops.inner.lock().unwrap();
@@ -533,8 +517,7 @@ impl Run {
         }
         Ok(lease)
     }
-    // Between probes, clients may have taken the released slot. Wait only for
-    // admission of the next unsent question, never retry a submitted request.
+    // Wait for maintenance only before an unsent question. Never replay a submitted request.
     pub(crate) async fn next_lease(&self, round: usize) -> Result<Lease> {
         if !self.automatic {
             return self.lease(round);
@@ -558,7 +541,7 @@ impl Run {
             tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => return Err(Error::new("REQUEST_CANCELLED", "检测已取消。")),
-                _ = &mut deadline => return Err(Error::new("QUEUE_TIMEOUT", "等待检测并发名额超时。")),
+                _ = &mut deadline => return Err(Error::new("QUEUE_TIMEOUT", "等待账户维护完成超时。")),
                 _ = idle => (),
                 _ = changed => (),
             }

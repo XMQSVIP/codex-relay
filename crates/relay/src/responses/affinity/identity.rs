@@ -1,4 +1,5 @@
 //! Caller identity is local routing/isolation data, never an upstream identity override.
+use crate::operations::CompactionTrigger;
 use axum::http::HeaderMap;
 use serde_json::Value;
 
@@ -32,6 +33,10 @@ impl Field {
 struct Fields {
     session: Field,
     thread: Field,
+    turn: Field,
+    window: Field,
+    window_context: Field,
+    window_number: Field,
     parent: Field,
     parent_name: Option<&'static str>,
     child: bool,
@@ -52,12 +57,21 @@ impl Fields {
         for (field, names) in [
             (&mut self.session, &["session_id", "conversation_id"][..]),
             (&mut self.thread, &["thread_id"][..]),
+            (&mut self.turn, &["turn_id"][..]),
+            (&mut self.window, &["window_id", "x-codex-window-id"][..]),
+            (&mut self.window_context, &["context_window_id"][..]),
         ] {
             for name in names {
                 if let Some(value) = value[*name].as_str() {
                     field.add(value);
                 }
             }
+        }
+        if let Some(number) = value["window_number"]
+            .as_u64()
+            .filter(|n| *n <= u32::MAX as u64)
+        {
+            self.window_number.add(&number.to_string());
         }
         for name in [
             "parent_thread_id",
@@ -91,10 +105,95 @@ impl Fields {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Headers {
     pub(crate) compaction: Option<bool>,
+    trigger: Option<CompactionTrigger>,
+    details: CompactionFields,
     metadata: Fields,
     plain: Fields,
 }
+
+// Keep only protocol constants, never the raw header or a client identifier.
+const COMPACTION_FIELDS: [(&str, &[&str]); 4] = [
+    ("trigger", &["manual", "auto"]),
+    (
+        "reason",
+        &["user_requested", "context_limit", "context_window_exceeded"],
+    ),
+    (
+        "phase",
+        &["standalone_turn", "pre_turn", "mid_turn", "post_turn"],
+    ),
+    ("strategy", &["memento"]),
+];
+
+type CompactionFields = [Option<&'static str>; COMPACTION_FIELDS.len()];
+
+fn compaction_fields(turn: &Value) -> CompactionFields {
+    COMPACTION_FIELDS.map(|(key, allowed)| {
+        let value = turn["compaction"][key].as_str()?;
+        allowed.iter().copied().find(|v| *v == value)
+    })
+}
+
+fn trigger(turn: &Value) -> Option<CompactionTrigger> {
+    use CompactionTrigger::*;
+    let details = &turn["compaction"];
+    match (details["trigger"].as_str(), details["reason"].as_str()) {
+        (Some("auto"), Some("user_requested"))
+        | (Some("manual"), Some("context_limit" | "context_window_exceeded")) => Some(Unknown),
+        (Some("auto"), _) | (None, Some("context_limit" | "context_window_exceeded")) => Some(Auto),
+        (Some("manual"), _) | (None, Some("user_requested")) => Some(Manual),
+        (Some(_), _) => Some(Unknown),
+        _ => None,
+    }
+}
+
 impl Headers {
+    // HTTP can supply details in the header, the body, or both. Conflicting
+    // declarations cannot establish a trigger; do not forward a guess.
+    pub(crate) fn compaction_metadata(&self, body: &Value) -> (Option<u64>, Value) {
+        let mut details = serde_json::json!({});
+        let turn = crate::responses::compaction_turn(body);
+        let number = turn
+            .as_ref()
+            .and_then(|t| t["window_number"].as_u64())
+            .filter(|n| *n <= u32::MAX as u64);
+        if self.resolved_trigger(body, turn.as_ref()) == Some(CompactionTrigger::Unknown) {
+            return (number, details);
+        }
+        let fields = turn.as_ref().map(compaction_fields).unwrap_or_default();
+        for (i, (key, _)) in COMPACTION_FIELDS.into_iter().enumerate() {
+            let (header, field) = (self.details[i], fields[i]);
+            if let (Some(a), Some(b)) = (header, field)
+                && a != b
+            {
+                continue;
+            }
+            if let Some(value) = field.or(header) {
+                details[key] = value.into();
+            }
+        }
+        (number, details)
+    }
+
+    fn resolved_trigger(&self, body: &Value, turn: Option<&Value>) -> Option<CompactionTrigger> {
+        let metadata = &body["client_metadata"]["x-codex-turn-metadata"];
+        if self.compaction == Some(false) || (!metadata.is_null() && turn.is_none()) {
+            return Some(CompactionTrigger::Unknown);
+        }
+        match (self.trigger, turn.and_then(trigger)) {
+            (Some(a), Some(b)) if a != b => Some(CompactionTrigger::Unknown),
+            (a, b) => a.or(b),
+        }
+    }
+
+    // Only used for an already identified compaction. Never promote a turn
+    // to a compaction from the trigger or reason alone.
+    pub(crate) fn compaction_trigger(&self, body: &Value) -> CompactionTrigger {
+        let turn = crate::responses::compaction_turn(body);
+        self.resolved_trigger(body, turn.as_ref())
+            .unwrap_or(CompactionTrigger::Unknown)
+    }
+
     pub(crate) fn parse(headers: &HeaderMap) -> Self {
         let mut result = Self::default();
         for raw in headers.get_all("x-codex-turn-metadata") {
@@ -105,10 +204,18 @@ impl Headers {
             // A connection upgrade is not a turn. Never carry a one-shot
             // compaction header to every future WebSocket frame.
             if !headers.contains_key("upgrade") {
+                result.trigger = turn.as_ref().and_then(trigger);
                 result.compaction = Some(
                     result.compaction.is_none()
-                        && turn.is_some_and(|v| v["request_kind"] == "compaction"),
+                        && turn
+                            .as_ref()
+                            .is_some_and(crate::responses::remote_compaction_marker),
                 );
+                if result.compaction == Some(true)
+                    && let Some(turn) = &turn
+                {
+                    result.details = compaction_fields(turn);
+                }
             }
         }
         for (field, names) in [
@@ -128,6 +235,11 @@ impl Headers {
             }
         }
         result.plain.declared_identity |= headers.contains_key("x-codex-window-id");
+        for raw in headers.get_all("x-codex-window-id") {
+            if let Ok(window) = raw.to_str() {
+                result.plain.window.add(window);
+            }
+        }
         for raw in headers.get_all("x-codex-parent-thread-id") {
             if let Ok(raw) = raw.to_str() {
                 result.plain.add_parent("x-codex-parent-thread-id", raw);
@@ -199,6 +311,15 @@ impl Body {
         result
     }
 
+    pub(crate) fn resolve_for_transport(self, mut headers: Headers, websocket: bool) -> Identity {
+        // A handshake turn cannot be a default for subsequent WebSocket frames.
+        // HTTP headers, in contrast, are specific to a single request.
+        if websocket {
+            headers.metadata.turn = Field::default();
+        }
+        self.resolve(headers)
+    }
+
     pub(crate) fn resolve(self, headers: Headers) -> Identity {
         let levels = [
             self.explicit,
@@ -242,6 +363,11 @@ impl Body {
         if let Some(Ok(scope)) = fork {
             return Identity {
                 own: Some(scope),
+                session: None,
+                turn: None,
+                window: None,
+                window_context: None,
+                window_number: None,
                 parent: parent.value,
                 thread_cache_root: None,
                 reusable: true,
@@ -296,8 +422,17 @@ impl Body {
                 fork_rejection: fork.and_then(Result::err),
             }
         });
+        let hint = |get: fn(Fields) -> Field| {
+            let field = select(get, count);
+            field.value.filter(|_| !field.conflict)
+        };
         Identity {
             own: if conflict { None } else { own },
+            session: session.value,
+            turn: hint(|f| f.turn),
+            window: hint(|f| f.window),
+            window_context: hint(|f| f.window_context),
+            window_number: hint(|f| f.window_number),
             parent: if conflict || !distinct_child {
                 None
             } else {
@@ -320,6 +455,11 @@ impl Body {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Identity {
     pub own: Option<Digest>,
+    pub session: Option<Digest>,
+    pub turn: Option<Digest>,
+    pub window: Option<Digest>,
+    pub window_context: Option<Digest>,
+    pub window_number: Option<Digest>,
     pub parent: Option<Digest>,
     pub(super) thread_cache_root: Option<Digest>,
     pub reusable: bool,

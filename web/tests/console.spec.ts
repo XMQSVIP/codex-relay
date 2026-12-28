@@ -99,22 +99,22 @@ test('native credentials and access have separate controls and one detection ses
   expect(state.writes.filter(item => item.path === '/local-connection/inspect')).toHaveLength(detections);
 });
 
-test('detail tab changes retain credential, model and scheduling drafts', async ({ page }) => {
+test('detail tab changes retain credential, proxy and scheduling drafts', async ({ page }) => {
   await mockConsole(page);
   await page.goto(`/?view=accounts&account=${oauthId}&section=login`);
   await page.getByLabel('或粘贴 JSON / Access Token').fill('unsaved-credential');
   await page.getByRole('link', { name: '接入与调度', exact: true }).click();
   await expect(page.getByRole('button', { name: '导入到独立实例', exact: true })).toHaveCount(0);
-  await page.getByText('测试连接（可选）', { exact: true }).click();
-  await expect(page.getByLabel('测试模型（选填）')).toBeVisible();
-  await page.getByLabel('测试模型（选填）').fill('unsaved-model');
+  await expect(page.getByText('测试连接（可选）', { exact: true })).toHaveCount(0);
+  await page.getByLabel('连接方式', { exact: true }).selectOption('custom');
+  await page.getByLabel('代理地址', { exact: true }).fill('http://127.0.0.1:7897');
   await page.getByRole('checkbox', { name: '开发测试', exact: true }).check();
   await page.getByRole('checkbox', { name: '默认分组', exact: true }).uncheck();
   await page.getByRole('link', { name: '登录与凭据', exact: true }).click();
   await expect(page.getByLabel('或粘贴 JSON / Access Token')).toHaveValue('unsaved-credential');
   await expect(page.getByRole('button', { name: '停用接入', exact: true })).toHaveCount(0);
   await page.getByRole('link', { name: '接入与调度', exact: true }).click();
-  await expect(page.getByLabel('测试模型（选填）')).toHaveValue('unsaved-model');
+  await expect(page.getByLabel('代理地址', { exact: true })).toHaveValue('http://127.0.0.1:7897');
   await expect(page.getByRole('checkbox', { name: '开发测试', exact: true })).toBeChecked();
   await expect(page.getByRole('checkbox', { name: '默认分组', exact: true })).not.toBeChecked();
 });
@@ -274,7 +274,7 @@ test('queue cancellation and request detail focus', async ({ page }) => {
   await expect(page.locator('.record-latency').first()).toContainText('模型首响200 ms');
   await detail.click();
   await expect(page.getByRole('dialog')).toBeVisible();
-  await expect(page.getByRole('dialog')).toContainText('模型首响');
+  await expect(page.getByRole('dialog')).toContainText('模型首响从提交模型请求到首次观察到模型输出活动');
   await page.keyboard.press('Escape');
   await expect(detail).toBeFocused();
 });
@@ -326,7 +326,12 @@ test.describe('calendar dates and refresh intervals', () => {
       await page.goto(`/?view=${view}`);
       const refresh = page.getByRole('button', { name: view === 'statistics' ? '刷新用量统计' : '刷新请求记录', exact: true });
       await expect(refresh).toBeEnabled();
-      await expect(page.locator('.statistics-update > p')).toContainText(`每 ${seconds} 秒更新`);
+      if (view === 'requests') {
+        await expect(refresh).toHaveAttribute('title', `刷新请求记录（每 ${seconds} 秒更新）`);
+        await expect(refresh.locator('.update-indicator')).toBeVisible();
+      } else {
+        await expect(page.locator('.statistics-update > p')).toContainText(`每 ${seconds} 秒更新`);
+      }
       await expect(page.getByRole('combobox', { name: '更新方式' })).toHaveCount(0);
       const count = state.statisticsQueries.length;
       await page.clock.fastForward((seconds - 1) * 1000);
@@ -477,6 +482,7 @@ for (const width of [375, 768, 1024, 1440, 2560]) for (const theme of ['light', 
     for (const route of routes) {
       await page.goto(`/?view=${route}`);
       await expect(page.locator('main#main')).toBeVisible();
+      await expect(page.locator('.topbar')).toHaveCSS('height', '48px');
       await expect(page.locator('main#main')).toHaveCSS('padding-top', route.split('&')[0] === 'requests' ? '0px' : width <= 760 ? '12px' : '16px');
       await expect(page.getByText('正在读取账户与运行状态…', { exact: true })).toHaveCount(0);
       await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth), { message: route }).toBeLessThanOrEqual(1);

@@ -4,15 +4,46 @@ import json
 import uuid
 
 CASES = (
+    "desktop_context", "split_catalog", "partial_tool_catalog", "exec_options",
     "text", "long_text", "repeated_catalog", "repeated_tool_catalog", "message_null_cipher", "message_empty_metadata", "message_parts", "compact_replay",
     "reasoning_missing", "reasoning_null", "reasoning_empty", "reasoning_summary",
     "reasoning_plain", "reasoning_text", "message_cipher", "function", "parallel", "serial_violation",
-    "namespace", "image_result", "error_result", "custom", "settings_null", "settings_auto",
+    "namespace", "image_result", "error_result", "custom", "command_sessions", "settings_null", "settings_auto",
+    "tool_agent_mail", "turn_agent_mail", "tool_output_defaults",
     "turn_effort", "turn_tier", "turn_model", "settings_reset", "tool_turn_settings", "tool_settings_changed",
     "identity_header_rotation", "identity_thread_change", "identity_conflict", "identity_anonymous_child", "scoped_fork",
 )
-FALLBACK_CASES = {"message_cipher", "identity_thread_change"}
-TOOL_CASES = {"repeated_tool_catalog", "function", "compact_replay", "parallel", "serial_violation", "namespace", "image_result", "media", "error_result", "custom", "tool_turn_settings", "tool_settings_changed"}
+FALLBACK_CASES = {"message_cipher", "identity_thread_change", "exec_options"}
+CODE_MODE_CASES = {"custom", "command_sessions", "exec_options"}
+TOOL_CASES = CODE_MODE_CASES | {
+    "partial_tool_catalog",
+    "repeated_tool_catalog", "function", "compact_replay", "parallel", "serial_violation", "namespace",
+    "image_result", "media", "error_result", "tool_turn_settings", "tool_settings_changed",
+    "tool_agent_mail", "tool_output_defaults",
+}
+
+
+def compact_response_items(case, call_index, message, model_body, phase):
+    if phase == "mid_turn" and call_index == 4:
+        call, = response_items(case, 1, message, model_body)
+        call["call_id"] = "audit-mid"
+        return [call]
+    if call_index != 1:
+        return [message]
+
+    call, = response_items(case, 1, message, model_body)
+    note = copy.deepcopy(message)
+    note["phase"] = "commentary"
+    note["internal_chat_message_metadata_passthrough"]["content_item_kinds"] = ["synthetic"]
+    note["content"] = [{"type": "output_text", "text": "Synthetic note", "logprobs": []}]
+    if case == "custom":
+        note["content"] = [{"type": "output_text", "text": "Synthetic "},
+                           {"type": "output_text", "text": "说明", "annotations": [], "logprobs": []}]
+        call.pop("namespace", None)
+        call["arguments"] = json.dumps(json.loads(call["arguments"]), indent=2)
+    reasoning = {"type": "reasoning", "id": "rs_" + uuid.uuid4().hex, "summary": [],
+                 "content": [], "encrypted_content": "synthetic-reasoning-state"}
+    return [note, reasoning, call]
 
 
 def response_items(case, call_index, message, model_body):
@@ -55,11 +86,13 @@ def response_items(case, call_index, message, model_body):
                 found.extend((tool["name"], member) for member in tool["tools"])
             else:
                 found.append((None, tool))
-        tool_name = {"custom": "exec", "namespace": "audit_ns__unused_fixture_tool"}.get(case, "unused_fixture_tool")
+        tool_name = "exec" if case in CODE_MODE_CASES else ("audit_ns__unused_fixture_tool" if case == "namespace" else "unused_fixture_tool")
         namespace, tool = next((namespace, tool) for namespace, tool in found
                                if tool.get("name") == tool_name)
-        arguments = {"case": case} if case != "custom" else {
+        arguments = {"case": case} if case not in CODE_MODE_CASES else {
             "input": 'text(await tools.unused_fixture_tool({case:"custom"}));'}
+        if case == "exec_options":
+            arguments.update(yield_time_ms=10000, max_output_tokens=1000)
         call = {"type": "function_call", "id": "fc_" + uuid.uuid4().hex,
                 "call_id": "audit-call", "name": tool["name"], "arguments": json.dumps(arguments),
                 "status": "completed", "encrypted_content": None}

@@ -1,6 +1,6 @@
 # Linux 服务器部署
 
-Linux 使用无桌面模式：API Key 账户直接连接上游；本机配置和 ChatGPT/OAuth 账户通过独立 Codex 的 `app-server` 运行。不需要图形桌面，桌面自动检测、桌面调试和共享桌面连接不适用于 Linux。
+Linux 无需图形桌面。本机配置和 A 方案使用独立 Codex 的 `app-server`。B 方案和 API Key 直连无需安装 Codex。Linux 不支持桌面自动检测、桌面调试和共享桌面连接。
 
 ## 运行要求
 
@@ -42,9 +42,7 @@ ssh -N -L 4317:127.0.0.1:4317 用户@服务器地址
 
 ## 配置原生账户
 
-仅使用 API Key 账户时，直接在管理台添加上游，无需安装或检测 Codex。
-
-使用 ChatGPT/OAuth 或本机配置账户时，可在「系统设置 → 环境与诊断 → 原生运行环境」选择「托管安装」：
+仅使用 API Key 直连或 B 方案时可跳过本节。本机配置和 A 方案可在「系统设置 → 环境与诊断 → 原生运行环境」选择「托管安装」：
 
 - 启动后检查官方稳定版，此后每天检查一次；检查失败一小时后重试。首次安装需点击「安装并启用 Codex」。默认手动升级，点击「下载并启用新版」即可。开启「自动升级」后，后台检查发现更高的稳定版时会自动下载、校验并在空闲时启用。仅在使用托管版时生效，手动检查只查询版本。
 - 优先从 GitHub Releases 查询最新稳定版。GitHub 接口不可用时改查官方 npm。优先下载官方 GitHub Releases 中当前架构的单文件压缩包并校验 SHA-256。下载源不可用时改用同版本的官方 npm 平台包并校验 SHA-512，校验失败立即停止。页面按系统和架构显示 GitHub 单文件压缩包或备用 npm 平台包的下载链接。安装只提取后端可执行文件，并校验架构、实际版本和隔离启动协议。
@@ -67,17 +65,21 @@ ssh -N -L 4317:127.0.0.1:4317 用户@服务器地址
 
 ## 按账户启用 B 方案
 
-在 **系统设置 → 上游传输** 打开 **启用 B 方案（实验）**，只勾选要试用的独立 OAuth 账户，再点 **保存更改**。例如只勾选乙，甲继续使用 app-server，乙的文本、图片、音频和客户端工具请求可使用内置官方网络库。两者共用同一个中转站地址。账户仍按现有分组与调度规则选取。B 支持客户端按需回传视频片段、独立生图和编辑。可以转发蒙版和流式参数，实际效果取决于上游。B 可发送 Responses 托管搜索与生图声明、独立搜索和远程压缩请求。音频能力未确认、桌面凭据复用、API Key 直连、自定义 MCP 服务器和已匹配的原生工具回调等保留原路径。
+独立 OAuth 账户无需安装 Codex 即可使用 B 方案。新建时在 **账户管理 → 添加账户 → 登录其他 ChatGPT 账户** 选择 **仅创建，稍后登录**。在 **系统设置 → 上游传输** 打开 **启用 B 方案（实验）**，勾选账户并点击 **保存更改**。回到账户详情登录或导入凭据，再启用账户。仅有 Access Token 的凭据需手动更新。
+
+已有独立账户切换前请先完成或取消登录，结束待答的原生工具调用。保存后对新请求生效，无需重启或重新登录。客户端地址、分组和调度规则不变。B 支持客户端工具、按需回传视频片段、搜索、生图、图片编辑和远程压缩。遇到自定义 MCP 服务器、原生工具回调或其他不支持的请求时，B 直接报错，不会转交 A。
 
 B 还提供实验性的原视频上传、Sound 和 Live 接口，需客户端显式调用，普通视频输入不会自动上传原文件。使用前请核对 Key 的分组、模型权限与上游费用。临时文件、任务和通话的云端绑定保存在内存中一小时，停服前请取回结果并挂断通话。详见源码中的 `experiments/official-transport/MEDIA.md`。
 
 便携版的 `/v1/files` 可上传 PDF、DOCX 和 XLSX，用 `input_file` 引用提取的文字。转换在账户选路前完成，A 和 B 均可使用。单文件最多 16 MiB，提取文本最多 2 MiB，扫描件请先转图片。
 
-上游协议和 UA 由所有 B 账户共用。自动 UA 每 24 小时检查一次桌面版本，失败保留缓存，也可直接填写完整 UA。B 从配置的 UA 开头提取客户端名称，用于 HTTP 和 WebSocket 的 `originator` 请求头与正文元数据。管理台会预览识别结果。无法识别时会显示警告，仍可保存。B 会按原值发送 UA，省略该字段。保存只影响后续请求。取消勾选可单独切回，关闭总开关并保存可全部切回并保留选择。
+B 方案的上游协议和 UA 设置仅适用于独立 Codex OAuth 账户。自动 UA 每 24 小时检查一次桌面版本，失败保留缓存，也可直接填写完整 UA。B 从配置的 UA 开头提取客户端名称，用于 HTTP 和 WebSocket 的 `originator` 请求头与正文元数据。管理台会预览识别结果。无法识别时会显示警告，仍可保存。B 会按原值发送 UA，省略该字段。保存只影响后续请求。取消勾选可单独切回，关闭总开关并保存可全部切回并保留选择。
 
 B 方案支持桌面客户端随消息声明的命名空间工具。它不会直接转发下游的设备、窗口和会话标识字段。B 为每个独立账户保存自己的安装标识，升级时保留 `data/` 即可沿用。线程和上下文窗口映射仅保存在内存中，重启后重新建立。
 
 **消息正文不会自动脱敏**，包括客户端加入的工作目录、开发者指令、工具参数和结果。涉及敏感项目时，请先在客户端检查共享的上下文。
+
+SIWC 套餐账户仅限个人自托管，需关闭公网访问和额外监听器。完成授权后可在上游传输中勾选该账户。SIWC 固定通过公共 API 使用 HTTP/SSE，不使用桌面 UA，也不支持独立搜索、生图和云端媒体。
 
 B 核心随便携包更新，自动 UA 和原生 Codex 更新都不会更换它。升级前停止服务，备份并保留 `data/`、`.cache/` 和本地配置，同时更新程序与 `web/`。账户选择和 UA 缓存在 `data/accounts/` 中。无需另外编译或下载插件。
 
@@ -97,7 +99,7 @@ sudo systemctl enable --now codex-relay
 sudo journalctl -u codex-relay -n 30 --no-pager
 ```
 
-用户已存在时跳过 `useradd`。模板自动重启异常退出的服务，手动停止不会重启。服务日志在 journal，管理令牌每次启动重新生成，从 journal 找到本次启动的“管理登录链接文件”路径，再用 sudo cat 读取该文件。文件位于 data 目录，权限为 0600，正常退出时删除。请勿分享文件内容。`systemctl stop codex-relay` 先向主进程发送 SIGTERM，等待请求和原生进程清理；超过 90 秒由 systemd 回收剩余进程。
+用户已存在时跳过 `useradd`。模板自动重启异常退出的服务，手动停止不会重启。模板设置 `BRIDGE_SYSTEMD_RESTART=1`，管理台确认重启后由 systemd 在主进程清理成功并以状态码 75 退出后按 `ExecStart` 重新启动。清理失败或清理耗时超过 60 秒时返回 76，模板禁止自动重启。已有部署请同步更新服务文件并执行 `sudo systemctl daemon-reload` 和 `sudo systemctl restart codex-relay`。服务日志在 journal，管理令牌每次启动重新生成，从 journal 找到本次启动的“管理登录链接文件”路径，再用 sudo cat 读取该文件。文件位于 data 目录，权限为 0600，正常退出时删除。请勿分享文件内容。`systemctl stop codex-relay` 先向主进程发送 SIGTERM，等待请求和原生进程清理；超过 90 秒由 systemd 回收剩余进程。
 
 原生账户仍可从浏览器配置；命令行配置需在 `/opt/codex-relay` 执行 `sudo -u codex-relay env HOME=/opt/codex-relay ./codex-relay prepare --codex-path /绝对路径/codex`。程序及父目录应允许该用户读取和执行。
 
@@ -105,7 +107,7 @@ sudo journalctl -u codex-relay -n 30 --no-pager
 
 ## 源码构建和检查
 
-需要 Node.js 24、项目指定的 pnpm、稳定 Rust 和 C 编译器。构建 release 还需要 Git、curl、tar、Perl、Make 和 CMake。Alibaba Cloud Linux 4 可用 `sudo dnf install -y gcc gcc-c++ make` 准备 C 工具链，再安装 Node.js 24、Rust 和 pnpm。普通源码构建使用本机 GNU target，无需 musl：
+需要 Node.js 24、项目指定的 pnpm、稳定 Rust、Git、CMake 和 C/C++ 编译工具链。构建 release 还需要 curl、tar、Perl 和 Make。Alibaba Cloud Linux 4 可用 `sudo dnf install -y gcc gcc-c++ make` 准备 C 工具链，再安装 Node.js 24、Rust 和 pnpm。普通源码构建使用本机 GNU target，无需 musl：
 
 ```sh
 pnpm install --frozen-lockfile

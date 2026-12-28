@@ -1,5 +1,6 @@
 //! Responses/native session execution, warm-worker reuse.
 
+use super::oauth::official;
 use super::{Profiles, warm};
 use crate::{backend::Backend, error::Error, installation};
 use serde_json::{Value, json};
@@ -38,6 +39,16 @@ impl Profiles {
             ));
         }
         if !request.compact {
+            match official::selected(self, job, ops, request, history).await {
+                Ok(Some(settings)) => {
+                    return official::execute(
+                        self, job, ops, request, history, outgoing, cancel, settings,
+                    )
+                    .await;
+                }
+                Err(error) => return crate::execution::ExecutionOutcome::failed(error),
+                Ok(None) => {}
+            }
             return self
                 .shared_response(job, ops, request, history, outgoing, cancel, context)
                 .await;
@@ -65,6 +76,12 @@ impl Profiles {
         outgoing: tokio::sync::mpsc::Sender<Value>,
         cancel: CancellationToken,
     ) -> crate::execution::ExecutionOutcome {
+        if self.official_settings(job.account).is_some() {
+            return crate::execution::ExecutionOutcome::failed(Error::new(
+                "ENDPOINT_NOT_SUPPORTED",
+                "B 方案不提供原生 RPC 会话，请使用 /v1/responses。",
+            ));
+        }
         self.execute_direct(
             job,
             ops,
@@ -97,7 +114,7 @@ impl Profiles {
             } = input
             {
                 return self
-                    .compaction_request(job, ops, request, history, outgoing, cancel)
+                    .compaction_request(job, ops, request, history, outgoing, cancel, context)
                     .await;
             }
         }
@@ -223,7 +240,8 @@ impl Profiles {
                         ).await,
                     }};
                     tokio::pin!(work);
-                    let mut checks = tokio::time::interval(std::time::Duration::from_secs(1));
+                    let revoked = ops.active_route_lost(job, None);
+                    tokio::pin!(revoked);
                     loop { tokio::select! {
                         result = &mut work => break result,
                         event = quota_events.recv(), if quota_events_open => {
@@ -235,7 +253,7 @@ impl Profiles {
                                 _=>{},
                             }
                         },
-                        _ = checks.tick() => { if job.revalidate(ops).is_err() {cancel.cancel();} }
+                        _ = &mut revoked, if !http && !cancel.is_cancelled() => cancel.cancel(),
                     }}
                 };
                 let work = tokio::select! {

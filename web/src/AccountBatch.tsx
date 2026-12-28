@@ -1,4 +1,5 @@
 import { GroupChoices } from './AccountGroups';
+import { accountConcurrencyRange, validAccountConcurrency } from '../contracts/accountConcurrency';
 import { useEffect, useId, useRef, useState } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { api } from './api';
@@ -127,6 +128,7 @@ export function AccountBatch({
   const [enabled, setEnabled] = useState('preserve'),
     [groupIds, setGroupIds] = useState<string[] | null>(null),
     [limit, setLimit] = useState('');
+  const validLimit = !limit || validAccountConcurrency(Number(limit));
   const open = (next: Action) => {
     setConfirmation({ action: next, ids: [...selected], revision: operations.revision });
     if (next === 'configure') {
@@ -257,9 +259,10 @@ export function AccountBatch({
           )}
           {dialog === 'configure' ? (
             <form
+              noValidate
               onSubmit={(event) => {
                 event.preventDefault();
-                void submit('configure');
+                if (event.currentTarget.checkValidity()) void submit('configure');
               }}
             >
               <p>选中 {ids.length} 个账号；保持原值的字段不会修改。</p>
@@ -299,18 +302,27 @@ export function AccountBatch({
                 账户并发上限
                 <input
                   type="number"
-                  min={1}
-                  max={256}
+                  {...accountConcurrencyRange}
+                  aria-invalid={!validLimit}
                   value={limit}
                   placeholder="保持原值"
                   onChange={(e) => setLimit(e.target.value)}
                 />
               </label>
+              {!validLimit && (
+                <p className="field-error" role="alert">
+                  并发上限无效
+                </p>
+              )}
               <p className="helper">停用与降低并发不会打断现有请求。</p>
               <button
                 className="button primary"
                 disabled={
-                  pending || stale || !ids.length || (enabled === 'preserve' && !groupIds && !limit)
+                  pending ||
+                  stale ||
+                  !ids.length ||
+                  !validLimit ||
+                  (enabled === 'preserve' && !groupIds && !limit)
                 }
               >
                 提交配置
@@ -327,7 +339,7 @@ export function AccountBatch({
               <p>
                 {dialog === 'delete'
                   ? '删除空闲账号的本地文件、登录信息与路由，保留历史统计。正在执行或排队的账号将跳过。'
-                  : '下载的账户备份包含名称、分组、并发配置、独立账户凭据和 API Key 账户的上游密钥，可通过“导入账户备份”完整恢复，请妥善保管。本机配置和桌面绑定只导出配置，导入后需要重新连接。忙碌账号请稍后导出。'}
+                  : '有请求正在执行或排队时也可导出，不会中断请求。备份包含名称、分组、并发配置、独立账户凭据和 API Key 账户的上游密钥，请妥善保管。可通过“导入账户备份”恢复。本机配置和桌面绑定只导出配置，导入后需要重新连接。'}
               </p>
               <button
                 className={`button ${dialog === 'delete' ? 'danger' : 'primary'}`}

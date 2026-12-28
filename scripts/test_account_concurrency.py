@@ -32,10 +32,18 @@ def main():
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/codex-relay.exe")
     parser.add_argument("--check-standby", action="store_true", help="also verify prewarming, 125s idle reuse and disabled-account cleanup")
     parser.add_argument("--capacity", action="store_true", help="also exercise 10 native accounts with 100 simultaneous synthetic requests")
-    parser.add_argument("--check-cache-expiry", action="store_true", help="wait the real five-minute tool TTL and verify full-history rebuilding")
+    tool_wait = parser.add_mutually_exclusive_group()
+    tool_wait.add_argument("--check-cache-expiry", action="store_true", help="verify full-history rebuilding with a short tool wait limit")
+    tool_wait.add_argument("--check-long-tool-wait", action="store_true", help="verify the default preserves a live callback after five minutes")
     parser.add_argument("--upgrade-only", action="store_true", help="POSIX same-path replacement with active and parked turns")
     parser.add_argument("--native-session-only", action="store_true", help="test native controls and key-scoped media with local synthetic accounts")
     parser.add_argument("--desktop-cache-only", action="store_true", help="check turns from an installed native client through the relay")
+    parser.add_argument("--desktop-auto-compact", nargs="?", const="pre_turn", choices=("pre_turn", "mid_turn"),
+                        help="compare automatic compaction prefixes for desktop custom or function tools")
+    parser.add_argument("--desktop-compact-effort", choices=("live", "rebuild"),
+                        help="change effort and compare two compacted windows, optionally rebuilding the first thread")
+    parser.add_argument("--desktop-compact-interrupt", action="store_true",
+                        help="drop SSE after a tool result, resume and compare the complete automatic compaction prefix")
     parser.add_argument("--client-startup-only", action="store_true", help="verify generated client login settings on HTTP and WebSocket")
     parser.add_argument("--mapped-media-only", action="store_true", help="verify native model aliases, media capabilities and key permissions")
     parser.add_argument("--video-read-only", action="store_true", help="exercise client video_read through the installed app-server")
@@ -51,9 +59,18 @@ def main():
     parser.add_argument("--default-model-change-only", action="store_true", help="check native default model changes preserve explicit requests and route checks")
     parser.add_argument("--group-continuation-only", action="store_true", help="check authorized group moves preserve HTTP and WebSocket native continuations")
     parser.add_argument("--desktop-first-reasoning", action="store_true", help="include a reasoning item only in the first desktop reply")
-    from native_cache_audit_cases import CASES, response_items
+    from native_cache_audit_cases import CASES, compact_response_items, response_items
     parser.add_argument("--desktop-case", choices=(*CASES, "persistent", "media"), default="text", help="installed client response roundtrip variant; persistent and media require GPT-6.3 Astra in the native catalog")
     args = parser.parse_args()
+    if (args.check_cache_expiry or args.check_long_tool_wait) and os.environ.get("BRIDGE_NATIVE_CACHE_REUSE") == "0":
+        parser.error("tool wait checks require native cache reuse")
+    if args.desktop_auto_compact and (not args.desktop_cache_only or args.desktop_case not in ("function", "custom")):
+        parser.error("--desktop-auto-compact requires --desktop-cache-only --desktop-case function or custom")
+    if args.desktop_compact_effort and args.desktop_auto_compact != "mid_turn":
+        parser.error("--desktop-compact-effort requires --desktop-auto-compact mid_turn")
+    if args.desktop_compact_interrupt and (args.desktop_auto_compact != "mid_turn"
+            or args.desktop_case != "custom" or args.desktop_compact_effort):
+        parser.error("--desktop-compact-interrupt requires --desktop-case custom --desktop-auto-compact mid_turn without effort changes")
     binary = args.binary.resolve()
     assert binary.is_file()
     cache = Path(os.environ.get("BRIDGE_NATIVE_TEST_CACHE", ROOT / ".cache"))
@@ -74,6 +91,7 @@ def main():
     lock = threading.Lock()
     calls = []
     tool_wire = []
+    interrupted = [] if args.desktop_compact_interrupt else None
 
     class Model(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -99,7 +117,11 @@ def main():
             if args.interrupt_only:
                 from test_native_interrupt import respond
                 return respond(self, body, tool_wire, lock)
-            if args.explicit_compact_only or (args.turn_settings_only and any(item.get("type")=="compaction_trigger" for item in body.get("input", []))):
+            if interrupted is not None and body["input"][-1].get("call_id") == "call_stop":
+                from test_native_interrupt import respond
+                return respond(self, body, interrupted, lock)
+            if args.explicit_compact_only or ((args.turn_settings_only or args.desktop_auto_compact)
+                                              and any(item.get("type")=="compaction_trigger" for item in body.get("input", []))):
                 from test_native_explicit_compaction import respond
                 return respond(self, body, tool_wire, lock)
             if args.compaction_only:
@@ -135,6 +157,10 @@ def main():
                     "content": [{"type": "output_text", "text": marker + "-answer", "annotations": []}]}
             if args.turn_settings_only or args.default_model_change_only:
                 item["content"][0]["text"] = json.dumps({"value": marker + "-answer"})
+            if args.turn_settings_only and "GUARDIAN_FIXTURE_" in str(body["input"]):
+                from test_native_turn_settings import guardian_reply
+                if not guardian_reply(self, body, item):
+                    return
             if marker == "concurrency-desktop":
                 item["phase"] = "final_answer"
                 item["internal_chat_message_metadata_passthrough"] = {"turn_id": str(uuid.uuid4())}
@@ -159,7 +185,17 @@ def main():
                                   "name":"get_data","arguments":"{}"}]
                         break
             if marker == "concurrency-desktop" and args.desktop_case != "text":
-                items = response_items(args.desktop_case, calls.count(marker), item, body)
+                if args.desktop_auto_compact:
+                    items = compact_response_items(args.desktop_case, calls.count(marker), item, body, args.desktop_auto_compact)
+                    if interrupted is not None and calls.count(marker) == 1:
+                        from test_native_interrupt import PNG
+                        call = items[-1]
+                        call["call_id"] = "call_stop"
+                        arguments = json.loads(call["arguments"])
+                        arguments["input"] += f'image({json.dumps(PNG)}); text("after image");'
+                        call["arguments"] = json.dumps(arguments, indent=2)
+                else:
+                    items = response_items(args.desktop_case, calls.count(marker), item, body)
             if args.video_read_only and len(outputs) < 2:
                 arguments = {"video_id": "clip"}
                 if outputs:
@@ -173,8 +209,11 @@ def main():
                     "summary": [], "encrypted_content": "synthetic-reasoning-state"})
             events = [{"type": "response.output_item.done", "output_index": index, "item": value}
                       for index, value in enumerate(items)]
+            # The fourth generation ends with either a final answer or a second tool call.
+            compact_at = (4, 5) if args.desktop_compact_effort else (4,)
+            tokens = 335128 if args.desktop_auto_compact and calls.count(marker) in compact_at else 10
             events.append({"type": "response.completed", "response": {"id": "resp_" + uuid.uuid4().hex,
-                       "status": "completed", "output": items, "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12,
+                       "status": "completed", "output": items, "usage": {"input_tokens": tokens, "output_tokens": 2, "total_tokens": tokens+2,
                        "input_tokens_details": {"cached_tokens": 8 if outputs else 0, "cache_write_tokens": 1}}}})
             try:
                 self.send_response(200)
@@ -199,17 +238,21 @@ def main():
         login_config = (f'chatgpt_base_url="http://127.0.0.1:{model_port}"\n'
                         'cli_auth_credentials_store="file"\nanalytics.enabled=false\n')
         auth_config = 'requires_openai_auth=true\nsupports_websockets=false\nrequest_max_retries=0\nstream_max_retries=0\n'
+    # Native per-item metadata is gated by provider name. The address and key remain synthetic.
+    provider_name = "OpenAI" if args.desktop_auto_compact else "Synthetic"
     (home / "config.toml").write_text(
+        ('model_context_window=1000000\nmodel_auto_compact_token_limit=900000\n' if args.desktop_auto_compact else '') +
         login_config + 'model="gpt-6.1-sol"\nmodel_provider="synthetic"\n'
-        + (f'model_auto_compact_token_limit=1000\nmodel_auto_compact_token_limit_scope="total"\n'
+        + ('model_context_window=128000\n' if args.compaction_only else '')
+        + (f'model_auto_compact_token_limit={32000 if args.interrupt_only else 1000}\nmodel_auto_compact_token_limit_scope="total"\n'
            f'model_post_turn_compact_threshold_percent={0 if args.compaction_position == "before" else 100}\n'
-           if args.compaction_only else '')
+           if args.compaction_only or args.interrupt_only else '')
         + ('model_reasoning_effort="medium"\nservice_tier="priority"\n' if args.desktop_case == "settings_reset" else '') +
         ('model_reasoning_effort="low"\nmodel_reasoning_summary="concise"\nmodel_supports_reasoning_summaries=true\n' if args.turn_settings_only else '') +
-        f'[model_providers.synthetic]\nname="Synthetic"\nbase_url="http://127.0.0.1:{model_port}/v1"\n'
+        f'[model_providers.synthetic]\nname="{provider_name}"\nbase_url="http://127.0.0.1:{model_port}/v1"\n'
         'wire_api="responses"\n' + auth_config
         + ('capabilities.remote_compaction="v2"\nrequest_max_retries=0\nstream_max_retries=0\n'
-           if args.compaction_only else '') +
+           if args.compaction_only or args.interrupt_only else '') +
         ('capabilities.reasoning_summaries=true\n' if args.turn_settings_only else '') +
         '[features]\nenable_request_compression=false\n'
         + ('remote_models=false\nsecret_auth_storage=false\n' if args.device_metadata_only else ''), encoding="utf-8")
@@ -219,6 +262,10 @@ def main():
     base = f"http://127.0.0.1:{port}"
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("CODEX_", "OPENAI_", "CHATGPT_"))}
     env.update(CODEX_HOME=str(home), SYNTHETIC_RELAY_KEY="SYNTHETIC_CONCURRENCY_ONLY", NO_PROXY="127.0.0.1,localhost")
+    if args.check_cache_expiry:
+        env["BRIDGE_NATIVE_TOOL_WAIT_SECS"] = "15"
+    elif args.check_long_tool_wait:
+        env.pop("BRIDGE_NATIVE_TOOL_WAIT_SECS", None)
     if args.thread_reclamation_only:
         env.update(BRIDGE_NATIVE_MAX_THREADS="3", BRIDGE_NATIVE_CONTEXT_BUDGET_MIB="32")
     if args.upgrade_only:
@@ -283,8 +330,8 @@ def main():
         ops = request("/api/operations")
         request(f"/api/accounts/{account_id}/policy", {"revision": ops["revision"], "enabled": True,
                 "groupIds": [GROUP], "maxConcurrency": 2})
-        a = request("/api/api-keys", {"name": "user-a", "groupId": GROUP})["secret"]
-        b = request("/api/api-keys", {"name": "user-b", "groupId": GROUP})["secret"]
+        a = request("/api/api-keys", {"name": "user-a", "groupIds": [GROUP]})["secret"]
+        b = request("/api/api-keys", {"name": "user-b", "groupIds": [GROUP]})["secret"]
         if args.device_metadata_only:
             from test_native_device_metadata import check
             report["device_metadata"] = check(work, base, account_id, a, b, request, unblock, tool_wire)
@@ -452,7 +499,7 @@ def main():
             return
         if args.native_session_only:
             unblock("concurrency-desktop")
-            limited = request("/api/api-keys", {"name":"limited", "groupId":GROUP, "models":["gpt-6.3-astra"]})["secret"]
+            limited = request("/api/api-keys", {"name":"limited", "groupIds":[GROUP], "models":["gpt-6.3-astra"]})["secret"]
             subprocess.run(["node", str(ROOT / "scripts/test_native_session_features.mjs")],
                            input=json.dumps([base, a, b, limited]), text=True, check=True, timeout=90)
             wait(lambda: request("/api/operations")["active"] == 0)
@@ -529,8 +576,11 @@ def main():
             from test_native_cache_desktop import check_desktop
             unblock("concurrency-desktop")
             report["desktop_cache"] = check_desktop(work, base, a, request, tool_wire,
-                                                  first_reasoning=args.desktop_first_reasoning, case=args.desktop_case)
-            report["synthetic_upstream_requests"] = len(calls)
+                                                  first_reasoning=args.desktop_first_reasoning, case=args.desktop_case,
+                                                  auto_compact=args.desktop_auto_compact,
+                                                  compact_effort=args.desktop_compact_effort, second_key=b,
+                                                  interrupted=interrupted)
+            report["synthetic_upstream_requests"] = len(tool_wire) + len(interrupted or []) if args.desktop_auto_compact else len(calls)
             print(json.dumps(report, ensure_ascii=False))
             return
         standby_pid = None
@@ -727,9 +777,10 @@ def main():
             assert latest[-1]["body"]["prompt_cache_key"] == wire[0]["body"]["prompt_cache_key"]
             report["completed_tool_chain_accepts_next_user_on_same_thread"] = "passed"
 
-        if args.check_cache_expiry:
-            print("checking actual five-minute tool expiry and full-history rebuilding", flush=True)
-            time.sleep(302)
+        if args.check_cache_expiry or args.check_long_tool_wait:
+            delay = 17 if args.check_cache_expiry else 302
+            print(f"checking tool continuation after {delay}s", flush=True)
+            time.sleep(delay)
             wait(lambda: request("/api/operations")["active"] == 0)
             b_history = [{"role": "user", "content": "concurrency-tool-B"}, *first_tool_b["output"],
                          {"type": "function_call_output", "call_id": "concurrency-tool-B", "output": "late result"}]
@@ -737,8 +788,26 @@ def main():
             with lock:
                 b_wire = [r for r in tool_wire if r["marker"] == "concurrency-tool-B"]
             assert len(b_wire) == 2
-            assert b_wire[0]["body"]["prompt_cache_key"] != b_wire[1]["body"]["prompt_cache_key"]
-            report["expired_tool_wait_rebuilds_once_from_complete_history"] = "passed"
+            before, after = b_wire
+            # No other requests use B between the parked call and its result.
+            records = [row for row in request("/api/statistics")["records"]
+                       if row.get("keyName") == "user-b" and row["action"] == "responses"]
+            pair = sorted(records, key=lambda row: row["startedAt"])[-2:]
+            assert len(pair) == 2
+            for field in ("nativeThreadId", "nativeTurnId"):
+                assert all(row.get(field) for row in pair)
+                assert (pair[0][field] == pair[1][field]) == args.check_long_tool_wait, field
+            if args.check_cache_expiry:
+                assert pair[1]["nativeExecution"]["reason"] == "tool_wait_expired", pair[1]["nativeExecution"]
+                assert before["body"]["prompt_cache_key"] != after["body"]["prompt_cache_key"]
+                report["expired_tool_wait_rebuilds_once_from_complete_history"] = "passed"
+            else:
+                assert before["session"] and before["session"] == after["session"]
+                assert before["body"]["prompt_cache_key"] == after["body"]["prompt_cache_key"]
+                prefix = before["body"]["input"]
+                assert after["body"]["input"][:len(prefix)] == prefix
+                assert "aborted" not in json.dumps(after)
+                report["long_tool_wait_keeps_native_callback"] = "passed"
 
         unblock("concurrency-tool-C")
         subprocess.run(["node", str(ROOT / "scripts/test_native_cache_websocket.mjs"), base, a], cwd=ROOT,
@@ -757,7 +826,7 @@ def main():
         report["responses_websocket_previous_response_tool_chain"] = "passed"
         report["responses_websocket_next_turn_parameters"] = "passed"
 
-        revoked = request("/api/api-keys", {"name": "tool-wait-revocation", "groupId": GROUP})
+        revoked = request("/api/api-keys", {"name": "tool-wait-revocation", "groupIds": [GROUP]})
         unblock("concurrency-tool-D")
         revoked_first = tool_request("concurrency-tool-D", revoked["secret"])
         request(f"/api/api-keys/{revoked['key']['id']}", {"revision": revoked["key"]["revision"], "state": "revoked"})

@@ -52,7 +52,23 @@ async fn model(
     let value: Value = serde_json::from_slice(&body).unwrap();
     let n = s.count.fetch_add(1, Ordering::SeqCst);
     s.results.lock().unwrap().push(value.clone());
-    let item = if n == 15 {
+    let item = if matches!(n, 24 | 26 | 28) {
+        let arguments = match n {
+            24 => r#"{"unknown_field":"NEVER_DELIVER_THIS"}"#,
+            26 => r#"{"input":"NEVER_DELIVER_THIS","yield_time_ms":10000}"#,
+            _ => {
+                r#"{"input":"NEVER_DELIVER_THIS_FIRST","extra":"private","input":"NEVER_DELIVER_THIS_LAST"}"#
+            }
+        };
+        json!({"type":"function_call","id":"fc_invalid","call_id":"invalid_exec",
+            "name":"exec","arguments":arguments})
+    } else if matches!(n, 25 | 27 | 29) {
+        json!({"type":"function_call","id":"fc_corrected","call_id":"corrected_exec",
+            "name":"exec","arguments":json!({"input":"text(42)"}).to_string()})
+    } else if n == 22 {
+        json!({"type":"function_call","id":"fc_desktop","call_id":"desktop_call",
+            "name":"exec","arguments":json!({"code":"text('client only');\n"}).to_string()})
+    } else if n == 15 {
         json!({"type":"function_call","id":"fc_feedback","call_id":"feedback_call","name":"content_feedback","arguments":"{}"})
     } else if n == 11 {
         use sha2::{Digest, Sha256};
@@ -79,6 +95,12 @@ async fn model(
         assert_eq!(
             group["tools"][0]["parameters"]["required"],
             json!(["input"])
+        );
+        assert!(
+            group["tools"][0]["parameters"]["properties"]["input"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("only argument")
         );
         let namespace = group["name"].clone();
         if n == 13 {
@@ -227,6 +249,7 @@ async fn responses_preserve_native_transport_and_stateless_tool_history() {
         );
         for (i, e) in events.iter().enumerate() {
             assert_eq!(e["sequence_number"], i);
+            assert!(!e.to_string().contains("NEVER_DELIVER_THIS"));
         }
         assert_eq!(events[0]["type"], "response.created");
         assert_eq!(events.last().unwrap()["type"], "response.completed");
@@ -469,6 +492,98 @@ async fn responses_preserve_native_transport_and_stateless_tool_history() {
             }
         }
     }
+    // A noncanonical arguments object is still valid JSON to app-server. It
+    // must reach the client once, without answering the native callback here.
+    let desktop = one(&backend, &provider, &cwd, &custom_request).await;
+    let call = &desktop["output"][0];
+    assert_eq!(call["type"], "custom_tool_call");
+    assert_eq!(call["namespace"], "functions");
+    assert_eq!(call["name"], "exec");
+    assert_eq!(call["input"], "text('client only');\n");
+    assert_eq!(call["call_id"], "desktop_call");
+    assert_eq!(fixture.count.load(Ordering::SeqCst), 23);
+    let mut history = custom_request.input.clone();
+    history.push(call.clone());
+    history.push(json!({"type":"custom_tool_call_output","call_id":"desktop_call","output":"DESKTOP_RESULT"}));
+    let next = responses::Request::parse(json!({"model":"gpt-6.1-sol","input":history})).unwrap();
+    assert_eq!(
+        one(&backend, &provider, &cwd, &next).await["status"],
+        "completed"
+    );
+    let captured = fixture.results.lock().unwrap()[23].clone();
+    let link: Vec<_> = captured["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["call_id"] == "desktop_call")
+        .collect();
+    assert_eq!(link.len(), 2);
+    assert_eq!(link[0]["type"], "function_call");
+    assert_eq!(
+        link[0]["arguments"],
+        json!({"input":call["input"]}).to_string()
+    );
+    assert_eq!(link[1]["type"], "function_call_output");
+    assert_eq!(link[1]["output"], "DESKTOP_RESULT");
+    // A rejected wrapper must receive a real validation failure on its own
+    // callback. Only a fresh call from the same turn can reach the client.
+    let mut desktop_input = custom_request.input.clone();
+    let exec = &mut desktop_input[0]["tools"][0]["tools"][0];
+    exec["description"] = json!(format!(
+        "Run JavaScript\n- Accepts raw JavaScript source text, not JSON, quoted strings, or markdown code fences.\n- // @exec: {{\"yield_time_ms\": 10000, \"max_output_tokens\": 1000}}\n{}CATALOG_END",
+        "Nested tool instructions.\n".repeat(800)
+    ));
+    exec["format"] =
+        json!({"type":"grammar","syntax":"lark","definition":r#"start: /\/\/ @exec:.+/"#});
+    let desktop_request = responses::Request::parse(
+        json!({"model":"gpt-6.1-sol","input":desktop_input,"store":false}),
+    )
+    .unwrap();
+    for (followup_index, request) in [
+        (25, &custom_request),
+        (27, &desktop_request),
+        (29, &desktop_request),
+    ] {
+        let corrected = one(&backend, &provider, &cwd, request).await;
+        assert_eq!(corrected["usage"]["total_tokens"], 24);
+        assert_eq!(corrected["output"].as_array().unwrap().len(), 1);
+        assert_eq!(corrected["output"][0]["type"], "custom_tool_call");
+        assert_eq!(corrected["output"][0]["call_id"], "corrected_exec");
+        assert_eq!(corrected["output"][0]["input"], "text(42)");
+        assert_eq!(fixture.count.load(Ordering::SeqCst), followup_index + 1);
+        let followup = fixture.results.lock().unwrap()[followup_index].clone();
+        let feedback = followup["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| {
+                item["type"] == "function_call_output" && item["call_id"] == "invalid_exec"
+            })
+            .expect("validation failure missing from native history");
+        let message = feedback["output"].as_str().unwrap();
+        assert!(message.contains("not executed") && message.contains("input key only once"));
+        assert!(!message.contains("NEVER_DELIVER_THIS"));
+    }
+    // Check the model-facing declaration after app-server has serialized it.
+    let captured = fixture.results.lock().unwrap()[26].clone();
+    let catalogs: Vec<_> = captured["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "additional_tools")
+        .collect();
+    assert_eq!(catalogs.len(), 1);
+    let exec = &catalogs[0]["tools"][0]["tools"][0];
+    assert_eq!(exec["type"], "function");
+    assert_eq!(exec["name"], "exec");
+    assert_eq!(exec["parameters"]["required"], json!(["input"]));
+    assert_eq!(exec["parameters"]["additionalProperties"], false);
+    let description = exec["description"].as_str().unwrap();
+    let (header, _) = description.split_once("Nested tool instructions.").unwrap();
+    assert!(header.contains(r#"{"input":"// @exec:"#));
+    assert!(header.contains("input key only once"));
+    assert!(!header.contains("not JSON"));
+    assert!(description.contains("CATALOG_END"));
     // Older installations may have no audio-capable model in the local catalog.
     let audio_model = std::env::var("BRIDGE_NATIVE_AUDIO_MODEL").ok();
     let audio =
@@ -522,7 +637,7 @@ async fn responses_preserve_native_transport_and_stateless_tool_history() {
         );
     }
     server.abort();
-    let expected = 22 + usize::from(audio_model.is_some());
+    let expected = 30 + usize::from(audio_model.is_some());
     assert_eq!(fixture.count.load(Ordering::SeqCst), expected);
     assert_eq!(fixture.verified.load(Ordering::SeqCst), expected);
     let seen = fixture.results.lock().unwrap();

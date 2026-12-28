@@ -72,7 +72,7 @@ def main():
                 group = next(group["id"] for group in ops["groups"] if group["enabled"])
                 post(f"/api/accounts/{account['id']}/policy", {"revision": ops["revision"], "enabled": True,
                      "groupIds": [group], "maxConcurrency": 1})
-                key = post("/api/api-keys", {"name":"Isolated diagnostic", "groupId":group,
+                key = post("/api/api-keys", {"name":"Isolated diagnostic", "groupIds":[group],
                            "models":[args.model], "maxConcurrency":1, "expiresInDays":1})["secret"]
                 headers = {"Authorization": f"Bearer {key}"}
                 marker = "BRIDGE_TOOL_ID_" + uuid.uuid4().hex

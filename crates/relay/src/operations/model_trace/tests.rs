@@ -151,8 +151,8 @@ fn automatic_scan_obeys_policy_and_releases_reservations() {
     assert!(ops.trace_due().is_empty());
     assert_eq!(reserve().err().unwrap().code, "BUSY");
     let lease = job.lease(1).unwrap();
-    assert_eq!(ops.snapshot()["active"], 1);
-    assert!(!ops.inner.lock().unwrap().active[&lease.request_id()].exclusive);
+    assert_eq!(ops.snapshot()["active"], 0);
+    assert!(ops.require_account_idle(id).is_err());
     ops.set_model_trace(revision(&ops), disabled(), true)
         .unwrap();
     assert!(job.cancel.is_cancelled());
@@ -181,6 +181,45 @@ fn automatic_scan_obeys_policy_and_releases_reservations() {
         ops.trace_start(id, model, false, CancellationToken::new())
             .is_err()
     );
+}
+
+#[test]
+fn console_warning_tracks_enabled_accounts_across_views() {
+    use crate::operations::ConsoleView;
+
+    let (_dir, ops, id) = fixture();
+    let other = Uuid::new_v4();
+    ops.register_accounts(&[(other, "other".into())]).unwrap();
+    let assert_warning = |expected: bool| {
+        for (view, selected) in [
+            (ConsoleView::Accounts, None),
+            (ConsoleView::Accounts, Some(other)),
+            (ConsoleView::Security, None),
+        ] {
+            assert_eq!(
+                ops.console_snapshot(view, selected)["hasEnabledDegradedAccount"],
+                expected
+            );
+        }
+    };
+    let model = Schedule::default().model;
+    let check = |accepted: &str| {
+        ops.trace_start(id, model.clone(), false, CancellationToken::new())
+            .unwrap()
+            .finish(Ok(verdict(Some(accepted))))
+            .unwrap();
+    };
+    assert_warning(false);
+    check("gpt-5.4");
+    assert_warning(true);
+    ops.set_account_activation(id, revision(&ops), false, None)
+        .unwrap();
+    assert_warning(false);
+    ops.set_account_activation(id, revision(&ops), true, None)
+        .unwrap();
+    assert_warning(true);
+    check(&model);
+    assert_warning(false);
 }
 
 #[test]
@@ -598,7 +637,7 @@ async fn each_ready_account_checks_once_even_with_recent_evidence_and_busy_capac
         .trace_start(id, expected[0].1.clone(), true, CancellationToken::new())
         .unwrap();
     let probe = run.lease(1).unwrap();
-    assert_eq!(ops.snapshot()["active"], 2);
+    assert_eq!(ops.snapshot()["active"], 1);
     probe.complete(Ok(())).unwrap();
     active.complete(Ok(())).unwrap();
 }
@@ -607,7 +646,7 @@ fn caller(ops: &Operations, limit: u32) -> crate::operations::ClientAccess {
     let key = ops
         .create_api_key(
             serde_json::from_value(json!({
-                "name":"caller", "groupId": DEFAULT_GROUP, "maxConcurrency":limit
+                "name":"caller", "groupIds": [DEFAULT_GROUP], "maxConcurrency":limit
             }))
             .unwrap(),
         )
@@ -616,7 +655,7 @@ fn caller(ops: &Operations, limit: u32) -> crate::operations::ClientAccess {
 }
 
 #[tokio::test(start_paused = true)]
-async fn probes_share_capacity_and_yield_to_runnable_clients_between_questions() {
+async fn manual_and_automatic_probes_bypass_full_limits_and_runnable_waiters() {
     let (_dir, ops, id) = fixture();
     let model = Schedule::default().model;
     ops.set_account(
@@ -624,42 +663,79 @@ async fn probes_share_capacity_and_yield_to_runnable_clients_between_questions()
         crate::operations::AccountInput {
             revision: revision(&ops),
             enabled: true,
-            max_concurrency: 2,
+            max_concurrency: 1,
             group_id: DEFAULT_GROUP,
         },
     )
     .unwrap();
-    ops.set_global(revision(&ops), 4).unwrap();
-    let access = caller(&ops, 0);
+    ops.set_global(revision(&ops), 1).unwrap();
+    let access = caller(&ops, 1);
+    let active = ops.acquire_client(id, &access).await.unwrap();
+    let mut waiting = Box::pin(ops.acquire_client(id, &access));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    assert_eq!(ops.trace_due(), vec![(id, model.clone())]);
+    let run = ops
+        .trace_start(id, model.clone(), true, CancellationToken::new())
+        .unwrap();
+    let first = run.lease(1).unwrap();
+    assert_eq!(ops.snapshot()["active"], 1);
+    assert_eq!(ops.snapshot()["queued"], 1);
+    first.complete(Ok(())).unwrap();
+    active.complete(Ok(())).unwrap();
+    // The queued client is now runnable. Neither request needs to yield to the other.
+    let second = run.next_lease(2).await.unwrap();
+    let client = waiting.await.unwrap();
+    second.complete(Ok(())).unwrap();
+    run.next_lease(3).await.unwrap().complete(Ok(())).unwrap();
+    drop(run);
+    let manual = ops
+        .trace_start(id, model, false, CancellationToken::new())
+        .unwrap();
+    manual.lease(1).unwrap().complete(Ok(())).unwrap();
+    client.complete(Ok(())).unwrap();
+    assert_eq!(ops.snapshot()["active"], 0);
+    assert_eq!(ops.snapshot()["queued"], 0);
+    ops.require_account_idle(id).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_probes_wait_for_exclusive_maintenance_and_honor_timeout_and_cancel() {
+    let (_dir, ops, id) = fixture();
+    let model = Schedule::default().model;
     let wake = ops.trace_signal();
     wake.notified().await;
-    let active = ops.acquire_client(id, &access).await.unwrap();
-    let reserve = || {
-        ops.trace_start(id, model.clone(), true, CancellationToken::new())
+    let maintenance = || {
+        ops.begin_account_maintenance(id, "management", "auto_start")
             .unwrap()
     };
-    let run = reserve();
-    let second = ops.acquire_client(id, &access).await.unwrap();
+    let run = ops
+        .trace_start(id, model.clone(), true, CancellationToken::new())
+        .unwrap();
+    let busy = maintenance();
     assert_eq!(run.lease(1).err().unwrap().code, "CONCURRENCY_LIMIT");
     drop(run);
     assert!(ops.trace_due().is_empty());
-    drop(second);
+    drop(busy);
     tokio::time::timeout(std::time::Duration::from_secs(1), wake.notified())
         .await
         .unwrap();
     assert_eq!(ops.trace_due(), vec![(id, model.clone())]);
-    let run = reserve();
-    let first = run.lease(1).unwrap();
-    let mut waiting = Box::pin(ops.acquire_client(id, &access));
-    assert!(futures_util::poll!(&mut waiting).is_pending());
-    first.complete(Ok(())).unwrap();
+    let run = ops
+        .trace_start(id, model, true, CancellationToken::new())
+        .unwrap();
+    run.lease(1).unwrap().complete(Ok(())).unwrap();
+    let busy = maintenance();
     let mut next = Box::pin(run.next_lease(2));
     assert!(futures_util::poll!(&mut next).is_pending());
-    let client = waiting.await.unwrap();
-    assert!(futures_util::poll!(&mut next).is_pending());
-    drop(client);
+    drop(busy);
     next.await.unwrap().complete(Ok(())).unwrap();
-    assert_eq!(ops.snapshot()["active"], 1);
+    let busy = maintenance();
+    assert_eq!(run.next_lease(3).await.err().unwrap().code, "QUEUE_TIMEOUT");
+    let mut last = Box::pin(run.next_lease(3));
+    assert!(futures_util::poll!(&mut last).is_pending());
+    ops.cancel_trace(id).unwrap();
+    assert_eq!(last.await.err().unwrap().code, "REQUEST_CANCELLED");
+    drop(busy);
     let count: u32 = ops
         .inner
         .lock()
@@ -672,40 +748,11 @@ async fn probes_share_capacity_and_yield_to_runnable_clients_between_questions()
         )
         .unwrap();
     assert_eq!(count, 2);
-    ops.set_global(revision(&ops), 1).unwrap();
-    let mut last = Box::pin(run.next_lease(3));
-    assert!(futures_util::poll!(&mut last).is_pending());
-    ops.cancel_trace(id).unwrap();
-    assert_eq!(last.await.err().unwrap().code, "REQUEST_CANCELLED");
-    active.complete(Ok(())).unwrap();
-    assert_eq!(ops.snapshot()["active"], 0);
-}
-
-#[tokio::test(start_paused = true)]
-async fn key_blocked_queue_does_not_block_probe_but_global_limit_does() {
-    let (_dir, ops, id) = fixture();
-    let model = Schedule::default().model;
-    let access = caller(&ops, 1);
-    let active = ops.acquire_client(id, &access).await.unwrap();
-    let mut blocked = Box::pin(ops.acquire_client(id, &access));
-    assert!(futures_util::poll!(&mut blocked).is_pending());
-    ops.set_global(revision(&ops), 1).unwrap();
-    assert!(ops.trace_due().is_empty());
-    ops.set_global(revision(&ops), 2).unwrap();
-    assert_eq!(ops.trace_due(), vec![(id, model.clone())]);
-    let run = ops
-        .trace_start(id, model, true, CancellationToken::new())
-        .unwrap();
-    run.lease(1).unwrap().complete(Ok(())).unwrap();
-    ops.set_global(revision(&ops), 1).unwrap();
-    assert_eq!(run.next_lease(2).await.err().unwrap().code, "QUEUE_TIMEOUT");
-    drop(blocked);
-    drop(active);
-    assert_eq!(ops.snapshot()["active"], 0);
+    ops.require_account_idle(id).unwrap();
 }
 
 #[test]
-fn trace_efforts_default_to_low_and_reject_removed_levels_on_save() {
+fn trace_efforts_default_to_low_and_reject_removed_levels_on_save_and_load() {
     let (_dir, ops, _) = fixture();
     let base = revision(&ops);
     let mut schedule = json!({"enabled":true,"intervalHours":24,"model":Schedule::default().model});
@@ -720,11 +767,7 @@ fn trace_efforts_default_to_low_and_reject_removed_levels_on_save() {
         );
         let mut stored = serde_json::to_value(Settings::default()).unwrap();
         stored["modelTrace"] = schedule.clone();
-        let settings: Settings = serde_json::from_value(stored).unwrap();
-        assert_eq!(
-            settings.model_trace.reasoning_effort.as_deref(),
-            Some("low")
-        );
+        assert!(serde_json::from_value::<Settings>(stored).is_err());
     }
     for effort in [
         None,

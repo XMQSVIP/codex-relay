@@ -103,7 +103,10 @@ fn usage(db: &Connection, account: Uuid, window: &QuotaWindow, now: u64) -> Opti
         return None;
     }
     db.query_row(
-        "SELECT COUNT(*), COUNT(input_tokens + output_tokens), SUM(input_tokens + output_tokens) FROM retained_requests WHERE account_id=?1 AND kind='inference' AND action NOT IN ('images.generations','images.edits') AND started_at>=?2 AND started_at<=?3",
+        "SELECT COUNT(*), COUNT(input_tokens + output_tokens), SUM(input_tokens + output_tokens)
+         FROM retained_requests WHERE account_id=?1 AND kind='inference'
+         AND status NOT IN ('queued','running') AND COALESCE(model_outcome,'') NOT IN ('queued','in_progress')
+         AND action NOT IN ('images.generations','images.edits') AND started_at>=?2 AND started_at<=?3",
         rusqlite::params![account.to_string(), start as i64, now as i64],
         |row| {
             let count: i64 = row.get(0)?;
@@ -238,14 +241,43 @@ fn cache_respects_settlement_window_changes_and_clear() {
     assert_eq!(read(end)["requestCount"], 0);
     db.execute("INSERT INTO requests(id,account_id,kind,action,status,started_at) VALUES('a',?1,'inference','responses','running',?2)",
         rusqlite::params![id.to_string(),now as i64-15_000]).unwrap();
-    assert_eq!(read(end)["requestCount"], 1);
-    assert!(read(end)["totalTokens"].is_null());
+    assert_eq!(read(end)["requestCount"], 0);
+    assert_eq!(read(end)["totalTokens"], 0);
     db.execute(
         "UPDATE requests SET status='succeeded',input_tokens=10,output_tokens=3",
         [],
     )
     .unwrap();
     assert_eq!(read(end)["totalTokens"], 13);
+    db.execute("INSERT INTO requests(id,account_id,kind,action,status,started_at) VALUES('b',?1,'inference','web.search','queued',?2)",
+        rusqlite::params![id.to_string(),now as i64-15_000]).unwrap();
+    for (status, outcome) in [
+        ("queued", None),
+        ("running", None),
+        ("succeeded", Some("queued")),
+        ("succeeded", Some("in_progress")),
+    ] {
+        db.execute(
+            "UPDATE requests SET status=?1,model_outcome=?2 WHERE id='b'",
+            rusqlite::params![status, outcome],
+        )
+        .unwrap();
+        let current = read(end);
+        assert_eq!(current["requestCount"], 1);
+        assert_eq!(current["usageKnownRequests"], 1);
+        assert_eq!(current["totalTokens"], 13);
+    }
+    db.execute(
+        "UPDATE requests SET model_outcome='completed' WHERE id='b'",
+        [],
+    )
+    .unwrap();
+    let partial = read(end);
+    assert_eq!(partial["requestCount"], 2);
+    assert_eq!(partial["usageKnownRequests"], 1);
+    assert_eq!(partial["totalTokens"], 13);
+    db.execute("UPDATE requests SET status='cancelled',model_outcome='cancelled',input_tokens=5,output_tokens=2 WHERE id='b'", []).unwrap();
+    assert_eq!(read(end)["totalTokens"], 20);
     assert_eq!(read(now + 55_000)["requestCount"], 0);
     assert!(read(now).is_null());
     ops.clear_request_history().unwrap();

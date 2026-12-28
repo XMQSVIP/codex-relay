@@ -1,6 +1,6 @@
 [package]
 name = "codex-relay"
-version = "0.2.21"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85"
 
@@ -20,9 +20,19 @@ name = "streaming"
 required-features = ["guard-diagnostics"]
 
 [dependencies]
+codex-api.workspace = true
+codex-attachment-store.workspace = true
+codex-utils-audio.workspace = true
+codex-utils-image.workspace = true
+codex-client.workspace = true
+codex-protocol.workspace = true
+codex-http-client.workspace = true
+tokio-rustls = "0.26"
+tracing = "0.1"
 axum = { version = "0.8", features = ["ws", "json"] }
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# The full pinned CLI enables this rustls default through its provider crates.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "prefer-post-quantum"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["codec", "io-util", "rt"] }
 tokio-stream = "0.1"
@@ -33,6 +43,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 futures-util = { version = "0.3", features = ["sink"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+indexmap = { version = "2", features = ["serde"] }
 regex = "1"
 rquickjs = "0.11.0"
 jsonschema = { version = "0.66.1", default-features = false }
@@ -75,3 +86,24 @@ libc = "0.2"
 tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+
+[dependencies.zip]
+version = "9.9"
+default-features = false
+features = ["deflate-flate2-zlib-rs"]
+
+[dependencies.pdf-extract]
+version = "0.12.1"
+
+[dependencies.calamine]
+version = "0.41"
+
+[dependencies.codex-ws]
+package = "tokio-tungstenite"
+version = "=0.28.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+native-tls = { version = "0.2", features = ["vendored"] }
+
+[build-dependencies]
+serde_json = "1"

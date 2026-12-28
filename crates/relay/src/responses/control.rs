@@ -26,9 +26,18 @@ pub(super) enum CacheHistory {
     Uncertain,
 }
 
+pub(crate) struct SteerCommand {
+    pub items: Vec<Value>,
+    pub limit: super::RequestLimit,
+    pub reply: tokio::sync::oneshot::Sender<Result<()>>,
+}
+
 #[derive(Default)]
 pub(super) struct Control {
+    steering: Mutex<Option<tokio::sync::mpsc::Sender<SteerCommand>>>,
+    output_prefix: std::sync::atomic::AtomicUsize,
     active: Mutex<Option<(Rpc, String, String)>>,
+    upstream: Mutex<Option<tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<Result<()>>>>>,
     history: Mutex<Option<Additions>>,
     interrupt_requested: AtomicBool,
     interrupt_accepted: AtomicBool,
@@ -67,7 +76,39 @@ impl Control {
         self.history.lock().unwrap().get_or_insert_default();
         *self.active.lock().unwrap() = Some((rpc.clone(), thread.into(), turn.into()));
     }
+    pub(super) fn interrupt_channel(
+        &self,
+        sender: tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<Result<()>>>,
+    ) {
+        *self.upstream.lock().unwrap() = Some(sender);
+    }
+    pub(super) fn steering_channel(&self) -> tokio::sync::mpsc::Receiver<SteerCommand> {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        *self.steering.lock().unwrap() = Some(tx);
+        rx
+    }
+    pub(super) fn commit_step(
+        &self,
+        output: &[Value],
+        items: Vec<Value>,
+        limits: Vec<super::RequestLimit>,
+    ) {
+        // The connection ledger must replay output *before* the user message that followed it.
+        let mut history = self.history.lock().unwrap();
+        let h = history.get_or_insert_default();
+        let all = Arc::make_mut(&mut h.items);
+        all.extend_from_slice(output);
+        all.extend(items);
+        h.limits.extend(limits);
+        self.output_prefix
+            .fetch_add(output.len(), Ordering::Relaxed);
+    }
+    pub(super) fn output_prefix(&self) -> usize {
+        self.output_prefix.load(Ordering::Relaxed)
+    }
     pub fn finish(&self) {
+        self.steering.lock().unwrap().take();
+        self.upstream.lock().unwrap().take();
         self.active.lock().unwrap().take();
     }
     pub fn take_additions(&self) -> (Vec<Value>, Vec<super::RequestLimit>) {
@@ -131,6 +172,28 @@ impl Control {
         if self.interrupt_accepted.load(Ordering::SeqCst) {
             return Ok(());
         }
+        let direct = self.upstream.lock().unwrap().clone();
+        if let Some(tx) = direct {
+            self.check_authorization()?;
+            let (ack, rx) = tokio::sync::oneshot::channel();
+            let inactive = || Error::new("RESPONSE_NOT_ACTIVE", "上游响应已结束或无法中断。");
+            tx.try_send(ack).map_err(|_| inactive())?;
+            self.interrupt_requested.store(true, Ordering::SeqCst);
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), rx)
+                .await
+                .map_err(|_| inactive())
+                .and_then(|r| r.map_err(|_| inactive()))
+                .and_then(|r| r);
+            self.interrupt_accepted
+                .store(result.is_ok(), Ordering::SeqCst);
+            if result
+                .as_ref()
+                .is_err_and(|e| e.code == "INTERRUPT_REJECTED")
+            {
+                self.interrupt_requested.store(false, Ordering::SeqCst);
+            }
+            return result;
+        }
         let (rpc, thread, turn) = self
             .active
             .lock()
@@ -161,6 +224,22 @@ impl Control {
             ));
         }
         let items = super::request::normalize_input(input)?;
+        let direct = self.steering.lock().unwrap().clone();
+        if let Some(tx) = direct {
+            self.check_authorization()?;
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            let inactive = || Error::new("RESPONSE_NOT_ACTIVE", "响应已结束或不能再追加输入。");
+            tx.try_send(SteerCommand {
+                items,
+                limit,
+                reply,
+            })
+            .map_err(|_| inactive())?;
+            return tokio::time::timeout(std::time::Duration::from_secs(10), rx)
+                .await
+                .map_err(|_| inactive())?
+                .map_err(|_| inactive())?;
+        }
         let mut native = vec![];
         let mut features = vec![];
         use crate::operations::Feature;
@@ -315,7 +394,7 @@ mod tests {
         let ops = crate::operations::Operations::open(root.path()).unwrap();
         let key = ops
             .create_api_key(
-                serde_json::from_value(json!({"name":"steer owner","groupId":DEFAULT_GROUP}))
+                serde_json::from_value(json!({"name":"steer owner","groupIds":[DEFAULT_GROUP]}))
                     .unwrap(),
             )
             .unwrap();

@@ -3,7 +3,7 @@ import { ArrowDown, ArrowUpDown } from 'lucide-react';
 import type { UsageRanking } from './api';
 import { useQueryState } from './navigation';
 import { TokenCount } from './TokenCount';
-import { formatDuration } from './RequestRecords';
+import { formatDuration, modelFirstResponseHint } from './RequestRecords';
 import { cacheRate } from './UsageTrend';
 
 const number = new Intl.NumberFormat('zh-CN');
@@ -159,7 +159,7 @@ export function UsageRankings({
                         `未知${entity}`
                       )}
                     </strong>
-                    {!byModel ? (
+                    {byAccount ? (
                       <small title={row.id}>
                         {row.id.slice(0, 8)}…{row.id.slice(-4)}
                       </small>
@@ -193,7 +193,7 @@ export function UsageRankings({
                     <span title="包含排队时间">
                       首响 {formatDuration(row.averageFirstResponseMs)}
                     </span>
-                    <small title="从提交模型请求到首个有效输出，不含本地排队和提交前准备">
+                    <small title={modelFirstResponseHint}>
                       模型首响 {formatDuration(row.averageModelFirstResponseMs)}
                     </small>
                     <small>总耗时 {formatDuration(row.averageTotalMs)}</small>

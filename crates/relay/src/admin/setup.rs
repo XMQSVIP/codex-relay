@@ -18,6 +18,11 @@ impl Setup {
     pub(super) async fn lock(&self) -> impl Send + '_ {
         self.barrier.write().await
     }
+    // Backups read saved files only. Exclude edits and bulk changes, but let
+    // isolated quota and subscription inspections continue in parallel.
+    pub(super) async fn backup(&self) -> impl Send + '_ {
+        (self.barrier.read().await, self.edits.lock().await)
+    }
     async fn scoped(&self, id: Uuid) -> impl Send + '_ {
         let slot = {
             let mut accounts = self.accounts.lock().unwrap();
@@ -58,6 +63,10 @@ async fn isolated_inspection_excludes_same_home_and_bulk_changes() {
     let setup = Setup::default();
     let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
     let read = setup.scoped(a).await;
+    let backup = setup.backup().now_or_never().unwrap();
+    assert!(setup.edit(b).now_or_never().is_none());
+    assert!(setup.lock().now_or_never().is_none());
+    drop(backup);
     assert!(setup.edit(a).now_or_never().is_none());
     assert!(setup.lock().now_or_never().is_none());
     let edit = setup.edit(b).now_or_never().unwrap();

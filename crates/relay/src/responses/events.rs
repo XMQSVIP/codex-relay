@@ -5,6 +5,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use tokio::time::Instant;
 
 mod calls;
 mod images;
@@ -18,6 +19,7 @@ use native::Tool;
 
 pub(super) struct Output {
     pub(super) model_started_at: Option<u64>,
+    pub(super) last_progress_at: Instant,
     response_model: Option<String>,
     response: Value,
     sequence: u64,
@@ -25,16 +27,21 @@ pub(super) struct Output {
     positions: HashMap<String, usize>,
     finished: std::collections::HashSet<String>,
     call_ids: std::collections::HashSet<String>,
+    // Only a fully parsed, registered exec envelope can be reported back to
+    // its own native callback. Never retain the rejected payload here.
+    pub(super) rejected_exec: Option<(String, [u8; 32])>,
     native_calls: HashMap<String, native::Call>,
     usage: Option<Usage>,
     usage_by_response: HashMap<String, Usage>,
     client_usage: usage::ClientUsage,
     calls: bool,
-    raw_custom_call: bool,
+    custom_requires_history: bool,
     bytes: usize,
     deltas: u32,
     first: Option<u64>,
+    first_model_activity: Option<u64>,
     json_object: bool,
+    guardian: Option<&'static super::guardian::Contract>,
     incomplete: bool,
     interrupted: bool,
 }
@@ -56,8 +63,10 @@ pub(super) fn opaque_fields(raw: &Value, item: &mut Value) {
 }
 impl Output {
     pub fn new(r: &Request) -> Self {
+        let guardian = r.guardian_contract();
         Self {
             model_started_at: None,
+            last_progress_at: Instant::now(),
             response_model: None,
             response: json!({"id":format!("resp_{}",uuid::Uuid::new_v4().simple()),"object":"response","created_at":crate::now_ms()/1000,"completed_at":null,"status":"in_progress","error":null,"incomplete_details":null,"model":r.model,"output":[],"instructions":r.instructions,"tools":r.declared_tools(),"tool_choice":r.tool_choice,"parallel_tool_calls":r.parallel_tool_calls.unwrap_or(true),"previous_response_id":r.previous,"store":r.store,"reasoning":r.reasoning,"text":r.text,"metadata":r.metadata,"usage":null,"background":false,"max_output_tokens":null,"temperature":null,"top_p":null,"truncation":"disabled"}),
             sequence: 0,
@@ -65,18 +74,72 @@ impl Output {
             positions: HashMap::new(),
             finished: Default::default(),
             call_ids: Default::default(),
+            rejected_exec: None,
             native_calls: Default::default(),
             usage: None,
             usage_by_response: HashMap::new(),
             client_usage: usage::ClientUsage::new(r),
             calls: false,
-            raw_custom_call: false,
+            custom_requires_history: false,
             bytes: 0,
             deltas: 0,
             first: None,
-            json_object: r.json_object(),
+            first_model_activity: None,
+            json_object: r.json_object() || guardian.is_some(),
+            guardian,
             incomplete: false,
             interrupted: false,
+        }
+    }
+    // The first visible output is also the fallback when app-server sends
+    // no earlier activity. Only visible output advances the idle deadline.
+    fn record_output(&mut self) {
+        self.first.get_or_insert_with(crate::now_ms);
+        self.last_progress_at = Instant::now();
+    }
+    pub(super) fn record_model_activity(&mut self) {
+        if self.first.is_none() {
+            self.first_model_activity.get_or_insert_with(crate::now_ms);
+        }
+    }
+    // The collector already excludes foreign threads/turns. Timing-only
+    // events still need an explicit turn and must never emit client data.
+    fn observe_activity(&mut self, method: &str, p: &Value, request: &Request) {
+        if self.first.is_some()
+            || self.first_model_activity.is_some()
+            || p["turnId"].as_str().is_none_or(str::is_empty)
+        {
+            return;
+        }
+        let item = &p["item"];
+        let active = match method {
+            "item/started" if item["id"].as_str().is_some_and(|id| !id.is_empty()) => {
+                match item["type"].as_str() {
+                    Some("reasoning" | "agentMessage") => true,
+                    Some("webSearch" | "imageGeneration") => {
+                        let kind = if item["type"] == "webSearch" {
+                            "web_search"
+                        } else {
+                            "image_generation"
+                        };
+                        request.tool_choice != "none"
+                            && request.tools.iter().any(|t| t["type"] == kind)
+                    }
+                    // Dynamic callbacks and raw tool items are counted only
+                    // after the normal registration and payload checks.
+                    _ => false,
+                }
+            }
+            // Reasoning text is private, and JSON output is buffered pending validation.
+            "item/reasoning/textDelta" | "item/agentMessage/delta" => {
+                (method == "item/reasoning/textDelta" || self.json_object)
+                    && p["itemId"].as_str().is_some_and(|id| !id.is_empty())
+                    && p["delta"].as_str().is_some_and(|text| !text.is_empty())
+            }
+            _ => false,
+        };
+        if active {
+            self.record_model_activity();
         }
     }
     fn event(&mut self, mut v: Value) -> Value {
@@ -88,13 +151,12 @@ impl Output {
         let id = raw["call_id"]
             .as_str()
             .filter(|id| !id.is_empty() && id.len() <= 256)
-            .ok_or_else(protocol)?;
-        if self.response["parallel_tool_calls"] == false && !self.call_ids.is_empty() {
-            return Err(Error::new(
-                "UPSTREAM_INVALID_RESPONSE",
-                "parallel_tool_calls=false 时模型返回多个客户端调用，已阻止额外调用。",
-            ));
-        }
+            .ok_or_else(|| {
+                Error::new(
+                    "UPSTREAM_INVALID_RESPONSE",
+                    "原生工具调用的 call_id 缺失或无效。",
+                )
+            })?;
         if !self.call_ids.insert(id.to_owned()) {
             return Err(Error::new(
                 "UPSTREAM_INVALID_RESPONSE",
@@ -103,21 +165,50 @@ impl Output {
         }
         Ok(id)
     }
+    fn client_call_id<'a>(&mut self, raw: &'a Value) -> Result<&'a str> {
+        // Hosted tools share the ID space but do not need a client reply.
+        if self.response["parallel_tool_calls"] == false && self.calls {
+            return Err(Error::new(
+                "UPSTREAM_INVALID_RESPONSE",
+                "parallel_tool_calls=false 时模型返回多个客户端调用，已阻止额外调用。",
+            ));
+        }
+        self.call_id(raw)
+    }
+    pub(super) fn record_prefix_usage(&mut self, usage: Option<Usage>) {
+        self.usage = usage;
+        self.native_compaction();
+    }
+    pub(super) fn native_compaction(&mut self) {
+        self.client_usage.native_compaction();
+    }
     pub fn created(&mut self) -> Vec<Value> {
         vec![
             self.event(json!({"type":"response.created","response":self.response})),
             self.event(json!({"type":"response.in_progress","response":self.response})),
         ]
     }
+    // A queued input and a model output share the raw item ID namespace.
+    pub(super) fn register_finished(&mut self, raw: &Value) -> Result<String> {
+        let id = raw["id"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("item_{}", uuid::Uuid::new_v4().simple()));
+        if id.is_empty() || id.len() > 256 || !self.finished.insert(id.clone()) {
+            return Err(protocol());
+        }
+        Ok(id)
+    }
     pub fn consume(&mut self, e: &Value, r: &Request) -> Result<Vec<Value>> {
         let p = &e["params"];
         let mut out = vec![];
         let method = e["method"].as_str().unwrap_or("");
+        self.observe_activity(method, p, r);
         match method {
             "item/started" | "item/completed" if p["item"]["type"] == "contextCompaction" => {
-                self.client_usage.compaction(method, p);
+                self.native_compaction();
             }
-            "thread/tokenUsage/updated" => self.client_usage.snapshot(p),
+            "thread/compacted" => self.native_compaction(),
             "turn/completed"
                 if p["turn"]["status"] == "completed" && self.has_pending_native_tools() =>
             {
@@ -147,17 +238,22 @@ impl Output {
             "rawResponseItem/completed" => {
                 let raw = &p["item"];
                 let kind = raw["type"].as_str().ok_or_else(protocol)?;
+                if matches!(
+                    kind,
+                    "function_call"
+                        | "custom_tool_call"
+                        | "tool_search_call"
+                        | "tool_search_output"
+                ) && !raw["status"].is_null()
+                    && !matches!(raw["status"].as_str(), Some("completed" | "incomplete"))
+                {
+                    return Err(Error::new(
+                        "UPSTREAM_INVALID_RESPONSE",
+                        &format!("原生 {kind} 的 status 无效或未完成，未交付执行。"),
+                    ));
+                }
                 self.incomplete |= raw["status"] == "incomplete";
-                let id = raw["id"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("item_{}", uuid::Uuid::new_v4().simple()));
-                if id.is_empty() || id.len() > 256 {
-                    return Err(protocol());
-                }
-                if !self.finished.insert(id.clone()) {
-                    return Err(protocol());
-                }
+                let id = self.register_finished(raw)?;
                 // A distinct model output starts a new accounting interval.
                 // Some compatible upstreams reuse the response ID after a
                 // hosted tool executes. Its local result alone is not a step.
@@ -181,21 +277,12 @@ impl Output {
                     "additional_tools" | "configuration_update" => return Ok(out),
                     "compaction" | "context_compaction" | "agent_message" | "tool_search_call"
                     | "tool_search_output" => {
-                        if kind.starts_with("tool_search")
-                            && (r.tool_choice == "none"
-                                || !r.tools.iter().any(|t| t["type"] == "tool_search"))
-                        {
-                            return Err(super::tool_catalog::scope_error(
-                                "原生返回了未注册的工具搜索调用。",
-                                None,
-                                kind,
-                            ));
-                        }
-                        if kind == "tool_search_call" && raw["execution"] == "client" {
-                            self.call_id(raw)?;
-                        }
+                        let mut item = if kind.starts_with("tool_search") {
+                            self.search_item(raw, kind, r)?
+                        } else {
+                            raw.clone()
+                        };
                         let i = self.items.len();
-                        let mut item = raw.clone();
                         item["id"] = json!(id);
                         self.bytes += crate::media::json_size(&item)?;
                         self.calls |= kind == "tool_search_call" && raw["execution"] == "client";
@@ -216,7 +303,7 @@ impl Output {
                         if kind == "function_call"
                             && let Some(tool) = Tool::requested(raw, r)
                         {
-                            self.native_started(tool, raw, &mut out)?;
+                            self.native_started(tool, raw, r, &mut out)?;
                             return Ok(out);
                         }
                         self.client_call(raw, kind, id, r, &mut out)?;
@@ -283,7 +370,7 @@ impl Output {
                         | "web_search_call"
                         | "image_generation_call"
                 ) {
-                    self.first.get_or_insert(crate::now_ms());
+                    self.record_output();
                 }
             }
             "model/rerouted" => {
@@ -327,10 +414,9 @@ impl Output {
         self.calls
     }
     pub fn can_retain_tools(&self) -> bool {
-        // app-server registers JSON functions only. A raw freeform call
-        // has no matching RPC callback. Yield at the first response boundary
-        // instead of waiting for a callback while native continues generating.
-        !self.raw_custom_call
+        // A raw custom call has no function callback. A normalized one has a
+        // different argument digest. Neither can safely park a live callback.
+        !self.custom_requires_history
             && !self.incomplete
             && !self.has_pending_native_tools()
             && super::continuation::eligible(&self.items)
@@ -421,6 +507,7 @@ impl Output {
     pub fn summary(&self, thread: &str, turn: &str) -> Result<StreamSummary> {
         Ok(StreamSummary {
             model_started_at: self.model_started_at,
+            first_model_activity_at: self.first_model_activity,
             response_model: self.response_model.clone(),
             response_service_tier: None,
             thread_id: thread.into(),

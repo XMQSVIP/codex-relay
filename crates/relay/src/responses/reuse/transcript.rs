@@ -9,6 +9,7 @@ pub(super) struct Fingerprint {
     pub exact: [u8; 32],
     pub plain_reply: Option<[u8; 32]>,
     pub count: usize,
+    pub checkpoints: Vec<[u8; 16]>,
 }
 
 fn remove_empty_array(value: &mut Value, field: &str) {
@@ -60,6 +61,16 @@ fn canonical(item: &mut Value) {
                     )))
         });
     }
+    // Tool results can acquire explicit null optional fields on SDK replay.
+    // Keep every real ID, name, namespace, output and opaque field exact.
+    if matches!(
+        item["type"].as_str(),
+        Some("function_call_output" | "custom_tool_call_output")
+    ) {
+        item.as_object_mut()
+            .unwrap()
+            .retain(|k, v| !v.is_null() || !matches!(k.as_str(), "id" | "name" | "namespace"));
+    }
     if item["type"] == "message" && item["role"] == "assistant" {
         for part in item["content"].as_array_mut().unwrap() {
             if part["type"] == "output_text" {
@@ -88,11 +99,19 @@ fn plain_message(item: &Value) -> bool {
         })
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static FINGERPRINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn fingerprint<'a>(
     history: impl IntoIterator<Item = &'a Value>,
     output: &'a [Value],
     allow_plain: bool,
+    diagnose: bool,
 ) -> Result<Fingerprint> {
+    #[cfg(test)]
+    FINGERPRINTS.set(FINGERPRINTS.get() + 1);
     let enabled = crate::native_cache::enabled();
     let history = history.into_iter();
     let mut items = Vec::with_capacity(history.size_hint().0 + output.len());
@@ -125,6 +144,7 @@ pub(super) fn fingerprint<'a>(
         return Ok(Fingerprint {
             exact: super::digest(&items)?,
             plain_reply: None,
+            checkpoints: vec![],
             count: items.len(),
         });
     }
@@ -132,8 +152,25 @@ pub(super) fn fingerprint<'a>(
     // role/content, all preceding items (including their IDs) must still match.
     let mut sha = Sha256::new();
     let mut plain_reply = None;
+    let mut checkpoints = vec![];
     if let Some((last, prior)) = items.split_last_mut() {
-        serde_json::to_writer(&mut sha, prior)?;
+        if diagnose && prior.len() >= super::BLOCK {
+            // Identical byte stream to serializing the prior slice. Clone the running
+            // state only at complete block boundaries. The final item remains exact.
+            sha.update(b"[");
+            for (i, item) in prior.iter().enumerate() {
+                if i > 0 {
+                    sha.update(b",");
+                }
+                serde_json::to_writer(&mut sha, item)?;
+                if (i + 1) % super::BLOCK == 0 && checkpoints.len() < 64 {
+                    checkpoints.push(sha.clone().finalize()[..16].try_into().unwrap());
+                }
+            }
+            sha.update(b"]");
+        } else {
+            serde_json::to_writer(&mut sha, prior)?;
+        }
         if allow_plain
             && output.len() == 1
             && last["role"] == "assistant"
@@ -153,6 +190,7 @@ pub(super) fn fingerprint<'a>(
     }
     Ok(Fingerprint {
         exact: sha.finalize().into(),
+        checkpoints,
         plain_reply,
         count: items.len(),
     })

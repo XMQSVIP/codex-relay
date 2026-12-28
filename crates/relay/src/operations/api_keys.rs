@@ -12,15 +12,11 @@ mod transfer;
 pub use transfer::{ApiKeyBackup, ApiKeyImport, ApiKeyImportResult};
 
 const PREFIX: &str = "cr_";
-const LEGACY_PREFIX: &str = "cr_live_";
 const KEY_BYTES: usize = 32;
 const DAY: u64 = 86_400_000;
 // Permanent keys use a sentinel in storage and null in the public API.
 const NEVER_EXPIRES: u64 = i64::MAX as u64;
-// Older rows store only the head and ellipsis. Complete their preview in SQLite
-// without returning the credential to callers of the scoped list.
-const COLUMNS: &str = "id,name,
-    CASE WHEN substr(prefix,-1)='…' THEN prefix || substr(secret,-4) ELSE prefix END AS prefix,
+const COLUMNS: &str = "id,name,prefix,
     group_id,models,state,created_at,expires_at,last_authenticated_at,revision,max_concurrency,fast_mode,
     (SELECT json_group_array(group_id ORDER BY priority) FROM api_key_fallbacks WHERE key_id=api_keys.id)";
 
@@ -57,19 +53,6 @@ fn write_fallbacks(
     Ok(())
 }
 
-fn group_list<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<Uuid>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Groups {
-        One(Uuid),
-        Many(Vec<Uuid>),
-    }
-    Ok(match Groups::deserialize(d)? {
-        Groups::One(id) => vec![id],
-        Groups::Many(ids) => ids,
-    })
-}
-
 pub(super) fn references_group(db: &Connection, id: Uuid) -> Result<bool> {
     db.query_row("SELECT EXISTS(SELECT 1 FROM api_keys WHERE (group_id=?1 OR id IN (SELECT key_id FROM api_key_fallbacks WHERE group_id=?1)) AND state!='revoked' AND expires_at>?2)",
         params![id.to_string(), crate::now_ms() as i64], |r| r.get(0)).map_err(storage)
@@ -78,7 +61,6 @@ pub(super) fn references_group(db: &Connection, id: Uuid) -> Result<bool> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApiKeyCreate {
     pub name: String,
-    #[serde(alias = "groupId", deserialize_with = "group_list")]
     pub group_ids: Vec<Uuid>,
     #[serde(default)]
     pub models: Vec<String>,
@@ -109,7 +91,6 @@ pub struct ApiKeyUpdate {
     pub revision: u64,
     pub state: Option<String>,
     pub name: Option<String>,
-    pub group_id: Option<Uuid>,
     pub group_ids: Option<Vec<Uuid>>,
     pub models: Option<Vec<String>>,
     pub denied_models: Option<Vec<String>>,
@@ -274,32 +255,24 @@ fn generate_secret() -> Result<String> {
 }
 
 fn valid_secret(secret: &str) -> bool {
-    // Length distinguishes a legacy key from a new payload starting with "live_".
-    if secret.len() == LEGACY_PREFIX.len() + 64 {
-        return secret.strip_prefix(LEGACY_PREFIX).is_some_and(|value| {
-            value
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        });
+    if !(16..=512).contains(&secret.len()) {
+        return false;
     }
-    secret.strip_prefix(PREFIX).is_some_and(|value| {
-        value.len() == 43
-            && URL_SAFE_NO_PAD.decode_slice(value, &mut [0; KEY_BYTES]) == Ok(KEY_BYTES)
-    })
+    // Validate Bearer syntax without removing padding from the stored credential.
+    let token = secret.trim_end_matches('=');
+    !token.is_empty()
+        && token.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+        })
 }
 
 // Only called for generated or validated ASCII credentials.
 fn key_preview(secret: &str) -> String {
-    let head = if secret.len() == LEGACY_PREFIX.len() + 64 {
-        LEGACY_PREFIX
-    } else {
-        PREFIX
-    };
-    format!(
-        "{}…{}",
-        &secret[..head.len() + 8],
-        &secret[secret.len() - 4..]
-    )
+    let head = if secret.len() < 32 { 4 } else { 11 };
+    format!("{}…{}", &secret[..head], &secret[secret.len() - 4..])
+}
+pub(super) fn valid_stored_key(secret: &str, prefix: &str) -> bool {
+    valid_secret(secret) && key_preview(secret) == prefix
 }
 fn valid_model_list(models: &[String]) -> bool {
     models.len() <= 32 && models.iter().all(|model| valid_model_id(model))
@@ -387,9 +360,26 @@ fn access_for(inner: &super::Inner, key: ApiKeyView) -> Result<ClientAccess> {
 }
 // Only parked turns use a fresh authorization snapshot. Queued and running
 // requests must still reject changes to the access under which they were admitted.
-pub(super) fn current_access(inner: &super::Inner, id: Uuid) -> Result<ClientAccess> {
-    access_for(inner, active_key(inner, id)?)
+pub(super) fn current_access(
+    inner: &super::Inner,
+    id: Uuid,
+) -> Result<(ClientAccess, Option<u64>)> {
+    let key = active_key(inner, id)?;
+    let expiry = key.expires_at;
+    Ok((access_for(inner, key)?, expiry))
 }
+fn wake_key_waiters(inner: &super::Inner, id: Uuid) {
+    for pending in &inner.pending {
+        if pending
+            .client
+            .as_ref()
+            .is_some_and(|access| access.key_id == id)
+        {
+            pending.wake.notify_one();
+        }
+    }
+}
+
 impl Operations {
     pub fn revalidate_api_key(&self, access: &ClientAccess) -> Result<()> {
         validate_access(&self.inner.lock().unwrap(), access).map(|_| ())
@@ -521,7 +511,6 @@ impl Operations {
         let models = input.models.map(normalize_models).transpose()?;
         let denied_models = input.denied_models.map(normalize_models).transpose()?;
         let settings_changed = input.name.is_some()
-            || input.group_id.is_some()
             || input.group_ids.is_some()
             || models.is_some()
             || denied_models.is_some()
@@ -560,14 +549,7 @@ impl Operations {
                 "已失效的密钥不能编辑或重新启用，请创建新密钥。",
             ));
         }
-        let group_ids = match (input.group_ids, input.group_id) {
-            (Some(_), Some(_)) => {
-                return Err(Error::new("INVALID_INPUT", "请只提供一种分组授权方式。"));
-            }
-            (Some(ids), None) => ids,
-            (None, Some(id)) => vec![id],
-            (None, None) => key.group_ids.clone(),
-        };
+        let group_ids = input.group_ids.unwrap_or_else(|| key.group_ids.clone());
         let groups_changed = group_ids != key.group_ids;
         if groups_changed {
             validate_groups(&inner.settings.groups, &group_ids, &key.group_ids)?;
@@ -616,6 +598,12 @@ impl Operations {
                     [id.to_string()],
                 )?;
                 write_fallbacks(&tx, id, &group_ids)?;
+                tx.execute(
+                    "DELETE FROM response_history WHERE scope IN (SELECT id FROM response_scopes
+                     WHERE owner=?1 AND group_id!=?2 AND group_id NOT IN
+                     (SELECT group_id FROM api_key_fallbacks WHERE key_id=?1))",
+                    params![id.to_string(), group_id.to_string()],
+                )?;
                 // Reordering grants must not orphan existing responses on retained groups.
                 tx.execute(
                     "DELETE FROM response_affinities WHERE owner=?1 AND group_id!=?2
@@ -633,6 +621,17 @@ impl Operations {
         if state == "revoked" {
             inner.runtime.scheduling.invalidate_key(id);
         }
+        let grants_changed = groups_changed
+            || key.state != state
+            || key.models != models
+            || key.denied_models != denied_models;
+        if grants_changed {
+            inner.runtime.scheduling.cancel_key_changes(id);
+            let _ = inner.route_changes.send(super::RouteChange::Key(id));
+        }
+        if grants_changed || key.max_concurrency != max_concurrency {
+            wake_key_waiters(&inner, id);
+        }
         key.name = name;
         key.state = state;
         key.group_id = group_id;
@@ -642,7 +641,6 @@ impl Operations {
         key.max_concurrency = max_concurrency;
         key.fast_mode = fast_mode;
         key.revision += 1;
-        inner.changed.notify_waiters();
         Ok(key)
     }
     pub fn set_api_key_group(&self, id: Uuid, input: ApiKeyGroup) -> Result<ApiKeyView> {
@@ -650,7 +648,7 @@ impl Operations {
             id,
             ApiKeyUpdate {
                 revision: input.revision,
-                group_id: Some(input.group_id),
+                group_ids: Some(vec![input.group_id]),
                 ..Default::default()
             },
         )
@@ -681,7 +679,8 @@ impl Operations {
             inner.changed.notify_waiters();
             return Err(storage(error));
         }
-        inner.changed.notify_waiters();
+        let _ = inner.route_changes.send(super::RouteChange::Key(id));
+        wake_key_waiters(&inner, id);
         Ok(())
     }
     pub fn set_api_key_concurrency(
@@ -721,9 +720,11 @@ impl Operations {
             inner.changed.notify_waiters();
             return Err(storage(error));
         }
+        if key.max_concurrency != input.max_concurrency {
+            wake_key_waiters(&inner, id);
+        }
         key.max_concurrency = input.max_concurrency;
         key.revision += 1;
-        inner.changed.notify_waiters();
         Ok(key)
     }
     /// No credential cache: revocation, expiry and group pauses affect the next request.
@@ -829,7 +830,8 @@ mod group_copy_tests {
         let group = super::super::DEFAULT_GROUP;
         let created = ops
             .create_api_key(
-                serde_json::from_value(serde_json::json!({"name":"test","groupId":group})).unwrap(),
+                serde_json::from_value(serde_json::json!({"name":"test","groupIds":[group]}))
+                    .unwrap(),
             )
             .unwrap();
         let id = created.key.id;

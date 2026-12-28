@@ -12,7 +12,7 @@ impl Lease {
         outcome: &ExecutionOutcome,
         response_error: Option<&Error>,
     ) -> Result<()> {
-        self.finish_observed(outcome, response_error, None)
+        self.finish_observed(outcome, response_error, None, None)
     }
 
     // Ancillary failures remain visible in the journal without overriding
@@ -22,6 +22,7 @@ impl Lease {
         outcome: &ExecutionOutcome,
         response_error: Option<&Error>,
         notice: Option<&Error>,
+        native: Option<&crate::execution::NativeExecution>,
     ) -> Result<()> {
         let summary = outcome.model.as_ref().ok();
         if summary.is_some_and(|s| s.outcome == "completed") {
@@ -61,6 +62,7 @@ impl Lease {
         // An early disconnect may precede the first native summary. A confirmed
         // model terminal still takes precedence over a later delivery error.
         let model_outcome = summary.map_or(status, |s| s.outcome.as_str());
+        let native = native.map(|n| json!(n).to_string());
         let mut inner = self.owner.inner.lock().unwrap();
         super::runtime::finished(
             &mut inner,
@@ -68,6 +70,25 @@ impl Lease {
             summary.is_some_and(|s| s.outcome == "completed"),
             model_error.as_ref().map(|e| e.code.as_str()),
         );
+        let reasoning = summary
+            .and_then(|s| s.usage.as_ref())
+            .and_then(|u| u.reasoning_output_tokens)
+            .map(|n| n as i64);
+        let result=inner.write_request("UPDATE requests SET status=?1,finished_at=?2,duration_ms=?3,error_code=?4,input_tokens=?5,output_tokens=?6,native_thread_id=?7,native_turn_id=?8,model_outcome=?9,failure_stage=?10,cleanup_error_code=?11,first_response_ms=CASE WHEN ?12 IS NULL THEN NULL ELSE MAX(0,?12-started_at) END,first_delta_ms=?18,delivery_status=?13,cached_input_tokens=?15,response_model=?16,response_service_tier=?17,reasoning_output_tokens=?19,
+            scheduling=CASE WHEN ?20 IS NULL THEN scheduling ELSE json_set(COALESCE(scheduling,'{}'),'$.nativeExecution',json(?20)) END WHERE id=?14 AND status='running'",
+            params![status,crate::now_ms() as i64,self.started.elapsed().as_millis().min(i64::MAX as u128) as i64,code,
+                summary.and_then(|s|s.usage.as_ref()).map(|u|u.input_tokens as i64),summary.and_then(|s|s.usage.as_ref()).map(|u|u.output_tokens as i64),
+                summary.map(|s|s.thread_id.as_str()),summary.map(|s|s.turn_id.as_str()),model_outcome,
+                if model_error.is_some(){code.map(failure_stage)}else if let Some(e)=response_error{Some(failure_stage(&e.code))}else if outcome.cleanup_error.is_some(){Some("cleanup")}else{notice.map(|e|failure_stage(&e.code))},
+                outcome.cleanup_error.as_ref().map(|e|e.code.as_str()),summary.and_then(|s|s.first_delta_at).map(|at|at as i64),
+                if response_error.is_some(){"failed"}else{"terminal_pending"},self.id.to_string(),summary.and_then(|s|s.usage.as_ref()).and_then(|u|u.cached_input_tokens).map(|n|n as i64),summary.and_then(|s|s.response_model.as_deref()),summary.and_then(|s|s.response_service_tier.as_deref()),summary.and_then(|s|s.model_first_response_ms()),reasoning,native]);
+        if result.is_err()
+            || response_error.is_some()
+            || outcome.cleanup_error.is_some()
+            || notice.is_some()
+        {
+            inner.runtime.scheduling.cancel_home_change(self.id);
+        }
         super::scheduler::finished(
             &mut inner,
             self.id,
@@ -75,17 +96,6 @@ impl Lease {
             model_error.as_ref().map(|e| e.code.as_str()),
             summary.and_then(|s| s.first_delta_at),
         );
-        let reasoning = summary
-            .and_then(|s| s.usage.as_ref())
-            .and_then(|u| u.reasoning_output_tokens)
-            .map(|n| n as i64);
-        let result=inner.write_request("UPDATE requests SET status=?1,finished_at=?2,duration_ms=?3,error_code=?4,input_tokens=?5,output_tokens=?6,native_thread_id=?7,native_turn_id=?8,model_outcome=?9,failure_stage=?10,cleanup_error_code=?11,first_response_ms=CASE WHEN ?12 IS NULL THEN NULL ELSE MAX(0,?12-started_at) END,first_delta_ms=?18,delivery_status=?13,cached_input_tokens=?15,response_model=?16,response_service_tier=?17,reasoning_output_tokens=?19 WHERE id=?14 AND status='running'",
-            params![status,crate::now_ms() as i64,self.started.elapsed().as_millis().min(i64::MAX as u128) as i64,code,
-                summary.and_then(|s|s.usage.as_ref()).map(|u|u.input_tokens as i64),summary.and_then(|s|s.usage.as_ref()).map(|u|u.output_tokens as i64),
-                summary.map(|s|s.thread_id.as_str()),summary.map(|s|s.turn_id.as_str()),model_outcome,
-                if model_error.is_some(){code.map(failure_stage)}else if let Some(e)=response_error{Some(failure_stage(&e.code))}else if outcome.cleanup_error.is_some(){Some("cleanup")}else{notice.map(|e|failure_stage(&e.code))},
-                outcome.cleanup_error.as_ref().map(|e|e.code.as_str()),summary.and_then(|s|s.first_delta_at).map(|at|at as i64),
-                if response_error.is_some(){"failed"}else{"terminal_pending"},self.id.to_string(),summary.and_then(|s|s.usage.as_ref()).and_then(|u|u.cached_input_tokens).map(|n|n as i64),summary.and_then(|s|s.response_model.as_deref()),summary.and_then(|s|s.response_service_tier.as_deref()),summary.and_then(|s|s.model_first_response_ms()),reasoning]);
         if result.is_err() {
             inner.storage_healthy = false;
             // Best effort when the full update was rejected. Never leave a
@@ -191,6 +201,48 @@ impl Operations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_request_keeps_native_facts_separate_from_routing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = Operations::open(dir.path()).unwrap();
+        let lease = ops
+            .begin(None, None, "inference", "responses", true)
+            .unwrap();
+        ops.inner
+            .lock()
+            .unwrap()
+            .write_request(
+                "UPDATE requests SET scheduling=?1 WHERE id=?2",
+                params![
+                    json!({"originalModel":"alias","mode":"balanced"}).to_string(),
+                    lease.request_id().to_string()
+                ],
+            )
+            .unwrap();
+        let native = crate::execution::NativeExecution {
+            thread: "rebuilt",
+            reason: "history_changed",
+            auto_compaction: false,
+            compaction_unfinished: true,
+            rebuild: Some(crate::execution::Rebuild {
+                history_items: 8,
+                injected_items: 7,
+                has_audio: true,
+                has_images: false,
+            }),
+        };
+        let outcome = ExecutionOutcome::failed(Error::new("REQUEST_CANCELLED", "fixture"));
+        lease
+            .finish_observed(&outcome, None, None, Some(&native))
+            .unwrap();
+        let stats = ops.statistics(Default::default()).unwrap();
+        let row = &stats["records"][0];
+        assert_eq!(row["originalModel"], "alias");
+        assert_eq!(row["scheduling"], json!({"mode":"balanced"}));
+        assert_eq!(row["nativeExecution"], json!(native));
+        assert_eq!(row["status"], "cancelled");
+    }
 
     #[test]
     fn missing_summary_distinguishes_early_disconnect_from_failure() {

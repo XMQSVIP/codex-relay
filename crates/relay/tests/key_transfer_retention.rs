@@ -32,7 +32,7 @@ fn import(value: Value) -> ApiKeyImport {
 }
 
 #[test]
-fn compact_and_legacy_keys_roundtrip_without_replacing_credentials() {
+fn generated_and_custom_keys_roundtrip_across_restart() {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     let dir = tempfile::tempdir().unwrap();
     let ops = Operations::open(dir.path()).unwrap();
@@ -44,40 +44,42 @@ fn compact_and_legacy_keys_roundtrip_without_replacing_credentials() {
         new.key.prefix,
         format!("{}…{}", &new.secret[..11], &new.secret[42..])
     );
-    let mut legacy = backup(&ops)["keys"][0].clone();
-    let old = format!("cr_live_{}beef", "a".repeat(60));
-    legacy["secret"] = json!(old);
-    legacy["name"] = json!("legacy");
-    let mut overlap = legacy.clone();
-    let compact = format!("cr_live_{}", "A".repeat(38));
-    overlap["name"] = json!("overlap");
-    overlap["secret"] = json!(compact);
-    let batch = json!({"version":1,"keys":[legacy,overlap]});
-    assert_eq!(ops.import_api_keys(import(batch)).unwrap().imported, 2);
-    // Simulate an existing database where the prefix was stored without the tail.
-    Connection::open(dir.path().join("operations.sqlite3"))
-        .unwrap()
-        .execute(
-            "UPDATE api_keys SET prefix='cr_live_aaaaaaaa…' WHERE name='legacy'",
-            [],
-        )
-        .unwrap();
+    let custom = [
+        "0123456789abcdef".to_string(),
+        format!("sk-{}", "X".repeat(509)),
+        format!("cr_live_{}beef", "a".repeat(60)),
+    ];
+    let template = backup(&ops)["keys"][0].clone();
+    let rows: Vec<_> = custom
+        .iter()
+        .enumerate()
+        .map(|(i, secret)| {
+            let mut row = template.clone();
+            row["name"] = json!(format!("custom-{i}"));
+            row["secret"] = json!(secret);
+            row
+        })
+        .collect();
+    let batch = json!({"version":1,"keys":rows});
+    assert_eq!(ops.import_api_keys(import(batch)).unwrap().imported, 3);
     drop(ops);
     let ops = Operations::open(dir.path()).unwrap();
     let dest_dir = tempfile::tempdir().unwrap();
     let dest = Operations::open(dest_dir.path()).unwrap();
     assert_eq!(
         dest.import_api_keys(import(backup(&ops))).unwrap().imported,
-        3
+        4
     );
     for service in [&ops, &dest] {
-        for secret in [&new.secret, &old, &compact] {
-            assert!(service.authenticate_api_key(secret).is_ok());
+        for secret in custom.iter().chain([&new.secret]) {
+            let access = service.authenticate_api_key(secret).unwrap();
+            assert!(access.allows("test-model"));
+            assert!(!access.allows("other"));
         }
         let keys = service.list_api_keys().unwrap();
         assert_eq!(
-            keys.iter().find(|k| k.name == "legacy").unwrap().prefix,
-            "cr_live_aaaaaaaa…beef"
+            keys.iter().find(|k| k.name == "custom-0").unwrap().prefix,
+            "0123…cdef"
         );
         assert_eq!(
             keys.iter().find(|k| k.name == "compact").unwrap().prefix,
@@ -196,10 +198,13 @@ fn imports_roll_back_missing_groups_and_invalid_rows_and_can_remap_groups() {
     let original = backup(&ops);
     for (field, value) in [
         ("secret", json!("bad-secret")),
-        ("secret", json!(format!("cr_{}=", "A".repeat(42)))),
-        ("secret", json!(format!("cr_{}+", "A".repeat(42)))),
-        ("secret", json!(format!("cr_{}B", "A".repeat(42)))),
-        ("secret", json!(format!("cr_live_{}", "Z".repeat(64)))),
+        ("secret", json!("a".repeat(15))),
+        ("secret", json!("a".repeat(513))),
+        ("secret", json!("=".repeat(16))),
+        ("secret", json!("abc=defghijklmnop")),
+        ("secret", json!("abc defghijklmnop")),
+        ("secret", json!("abc中文defghijklmnop")),
+        ("secret", json!("abcdefghijklmnop\n")),
         ("name", json!("\n")),
         ("maxConcurrency", json!(257)),
         ("models", json!(["invalid model"])),
@@ -244,7 +249,7 @@ fn import_capacity_failure_rolls_back_all_new_keys() {
     let keys: Vec<_> = (0..999)
         .map(|i| {
             let mut key = template.clone();
-            key["secret"] = json!(format!("cr_live_{i:064x}"));
+            key["secret"] = json!(format!("cr_{i:042x}A"));
             key
         })
         .collect();
@@ -402,6 +407,40 @@ async fn call(
         status,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
+}
+
+#[tokio::test]
+async fn imported_bearer_key_preserves_padding_and_case() {
+    let temp = tempfile::tempdir().unwrap();
+    let admin = "a".repeat(64);
+    let state = AdminState::new(4317, temp.path().join("accounts"), admin.clone())
+        .await
+        .unwrap();
+    create(&state.operations, "template");
+    let mut data = backup(&state.operations);
+    let secret = "sk-Custom.Key_~+/0123456789==";
+    data["keys"][0]["secret"] = json!(secret);
+    let app = router(state, temp.path().join("web"));
+    let body = json!({"backup":data});
+    for expected in [
+        json!({"imported":1,"skipped":0}),
+        json!({"imported":0,"skipped":1}),
+    ] {
+        let (status, result) =
+            call(&app, &admin, "POST", "/api/api-keys/import", body.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result, expected);
+    }
+    assert_eq!(
+        call(&app, secret, "GET", "/v1/models", Value::Null).await.0,
+        StatusCode::OK
+    );
+    for wrong in [secret.trim_end_matches('='), &secret.to_ascii_lowercase()] {
+        assert_eq!(
+            call(&app, wrong, "GET", "/v1/models", Value::Null).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
 }
 
 #[tokio::test]

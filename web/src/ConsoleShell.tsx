@@ -8,6 +8,7 @@ import {
   Menu,
   RefreshCw,
   Settings2,
+  TriangleAlert,
   Users,
   X,
 } from 'lucide-react';
@@ -37,6 +38,7 @@ export function ConsoleShell({
   reload,
   logout,
   accountCount,
+  hasEnabledDegradedAccount,
   version,
   serviceControl,
   children,
@@ -49,6 +51,7 @@ export function ConsoleShell({
   reload: () => void;
   logout?: () => void;
   accountCount: number;
+  hasEnabledDegradedAccount: boolean;
   version?: string;
   serviceControl: ReactNode;
   children: ReactNode;
@@ -148,7 +151,19 @@ export function ConsoleShell({
                   <item.icon size={18} aria-hidden="true" />
                   {pageTitles[item.key]}
                   {item.key === 'accounts' ? (
-                    <span className="nav-count">{accountCount}</span>
+                    <>
+                      {hasEnabledDegradedAccount && (
+                        <span
+                          className="nav-account-warning"
+                          role="img"
+                          aria-label="有已启用的账户疑似降智"
+                          title="有已启用的账户疑似降智"
+                        >
+                          <TriangleAlert size={16} aria-hidden="true" />
+                        </span>
+                      )}
+                      <span className="nav-count">{accountCount}</span>
+                    </>
                   ) : null}
                 </a>
               </div>

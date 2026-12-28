@@ -53,7 +53,7 @@ fn missing() -> Error {
 fn invalid() -> Error {
     Error::new(
         "INVALID_INPUT",
-        "请以 multipart/form-data 上传受支持的图片、音频或 UTF-8 文本文件。",
+        "请以 multipart/form-data 上传受支持的图片、音频、UTF-8 文本、PDF、DOCX 或 XLSX 文件。",
     )
 }
 fn owner(a: &ClientAccess) -> (Uuid, Uuid) {
@@ -185,6 +185,18 @@ async fn store(state: &AdminState, access: &ClientAccess, request: Request) -> R
     let (name, mime, bytes, purpose) = read_upload(request).await?;
     let size = bytes.len();
     let filename = name.clone();
+    let (mime, bytes) = if let Some(format) = crate::documents::format(&name, &mime) {
+        if purpose != "user_data" {
+            return Err(invalid());
+        }
+        let text = tokio::select! {
+            _ = state.shutdown.cancelled() => return Err(invalid()),
+            result = crate::documents::convert(format, &bytes) => result?,
+        };
+        ("text/plain".to_owned(), text)
+    } else {
+        (mime, bytes)
+    };
     let (kind, content, encoded_len) = tokio::task::spawn_blocking(move || {
         let (kind, value) = content(&name, &mime, &bytes)?;
         let encoded_len = if kind == Kind::Text {

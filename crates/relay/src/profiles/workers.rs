@@ -42,17 +42,21 @@ impl Profiles {
     }
 
     pub(crate) async fn direct_accounts(&self) -> Arc<HashSet<Uuid>> {
-        Arc::new(
-            self.records
-                .lock()
-                .await
-                .iter()
-                .filter(|p| p.source == "api-key")
-                .map(|p| p.id)
-                // The desktop debugger owns no managed account worker either.
-                .chain(std::iter::once(crate::operations::DESKTOP_ACCOUNT))
-                .collect(),
-        )
+        let accounts: Vec<_> = self
+            .records
+            .lock()
+            .await
+            .iter()
+            .map(|p| (p.id, p.source == "api-key"))
+            .collect();
+        let mut direct = HashSet::from([crate::operations::DESKTOP_ACCOUNT]);
+        for (id, api_key) in accounts {
+            // A native turn admitted before switching to B may still own its process.
+            if api_key || (self.official_settings(id).is_some() && !self.has_worker(id).await) {
+                direct.insert(id);
+            }
+        }
+        Arc::new(direct)
     }
 
     /// Close registration before cancelling. An already admitted request must
@@ -205,7 +209,7 @@ impl Profiles {
         }
     }
 
-    pub(crate) async fn has_worker(&self, id: uuid::Uuid) -> bool {
+    async fn worker_slots(&self, id: Uuid) -> Vec<Slot> {
         let mut slots = self
             .response_slots
             .lock()
@@ -216,7 +220,33 @@ impl Profiles {
         if let Some(slot) = self.slots.lock().await.get(&id).cloned() {
             slots.push(slot);
         }
-        for slot in slots {
+        slots
+    }
+
+    // Do not stop the account: its new B requests and any already leased A
+    // turns must be left alone. Standby maintenance retries busy slots.
+    pub(crate) async fn retire_idle_native_for_b(&self, id: Uuid) {
+        for slot in self.worker_slots(id).await {
+            let Ok(mut worker) = slot.try_lock() else {
+                continue;
+            };
+            let Some(backend) = worker.as_ref() else {
+                continue;
+            };
+            if self.official_settings(id).is_none()
+                || self.require_no_login(id).is_err()
+                || backend.response_activity.try_write().is_err()
+            {
+                continue;
+            }
+            if let Err(error) = super::warm::stop_owned(&mut worker).await {
+                crate::service_log::event!("transport_worker_cleanup_failed: {id} {}", error.code);
+            }
+        }
+    }
+
+    pub(crate) async fn has_worker(&self, id: uuid::Uuid) -> bool {
+        for slot in self.worker_slots(id).await {
             match slot.try_lock() {
                 Ok(worker) if worker.is_none() => {}
                 _ => return true,
@@ -241,6 +271,14 @@ impl Profiles {
     }
     // Report whether this call actually started an instance while holding its slot.
     pub(crate) async fn start_if_needed(&self, id: uuid::Uuid) -> Result<bool> {
+        if self.official_settings(id).is_some() {
+            if self.is_siwc(id).await? {
+                self.siwc_access(id).await?;
+            } else {
+                super::oauth::official::account::credential(self, id, None).await?;
+            }
+            return Ok(false);
+        }
         if self.is_api_key(id).await? {
             return Err(Error::new(
                 "INVALID_INPUT",
@@ -296,9 +334,13 @@ impl Profiles {
         Ok(true)
     }
     pub async fn stop(&self, id: uuid::Uuid) -> Result<()> {
+        self.stop_for_maintenance(id).await.map(drop)
+    }
+    // Credential removal must keep registration closed until the last write.
+    pub(super) async fn stop_for_maintenance(&self, id: Uuid) -> Result<super::pool::Stopping> {
         self.cancel_active_login(id).await;
         let primary = self.slot(id).await?;
-        let _stopping = self.begin_stop(id)?;
+        let stopping = self.begin_stop(id)?;
         self.catalog_refresh.stop(id).await;
         let mut slots = self
             .response_slots
@@ -322,11 +364,17 @@ impl Profiles {
             }
             *worker = None;
         }
-        failure.map_or(Ok(()), Err)
+        failure.map_or(Ok(stopping), Err)
     }
     pub async fn check_native_account(&self, id: uuid::Uuid) -> Result<Value> {
         if self.is_siwc(id).await? {
             return self.check_siwc(id).await;
+        }
+        if self.official_settings(id).is_some() {
+            super::oauth::official::account::credential(self, id, None).await?;
+            return Ok(
+                json!({"accountId":id,"pid":null,"credentialsLoaded":true,"inferenceDispatched":false}),
+            );
         }
         self.start(id).await?;
         let slot = self.slot(id).await?;
@@ -407,9 +455,11 @@ impl Profiles {
                 let clients = self.current_clients(profile.id).await;
                 let mut view=ProfileView{profile,state:"stopped".into(),pid:None,account:None,credential_source:None,plan_type:None,subscription:None,clients,upstream:None};
                 if view.profile.source == "api-key" {
-                    view.upstream=self.upstream(view.profile.id).await.ok().map(|c|c.view());
-                    view.credential_source=Some("api-key".into());
-                    view.state=if active {"generating"} else {"ready"}.into();
+                    if let Ok(config) = self.upstream(view.profile.id).await {
+                        view.credential_source=config.has_api_key().then(|| "api-key".into());
+                        view.upstream=Some(config.view());
+                    }
+                    view.state=if active {"generating"} else if view.credential_source.is_some() {"ready"} else {"stopped"}.into();
                     return view;
                 }
                 view.credential_source=self.credential_source(view.profile.id).await.ok().flatten();
@@ -420,6 +470,12 @@ impl Profiles {
                     None => self.credential_plan_type(view.profile.id).await.ok().flatten(),
                 };
                 if active {view.state="generating".into();return view;}
+                if self.official_settings(view.profile.id).is_some() {
+                    if matches!(view.credential_source.as_deref(), Some("managed" | "external" | "native-login")) {
+                        view.state = "ready".into();
+                    }
+                    return view;
+                }
                 if let Some(slot)=slot{
                     let Ok(worker)=slot.try_lock() else{view.state="starting".into();return view;};
                     if let Some(backend)=worker.as_ref(){view.pid=Some(backend.pid);if !backend.alive().await{view.state="disconnected".into();return view;}
@@ -435,12 +491,20 @@ impl Profiles {
         (total, views)
     }
     pub async fn shutdown(&self) {
+        let _ = self.shutdown_checked().await;
+    }
+
+    pub(crate) async fn shutdown_checked(&self) -> Result<()> {
         self.cancel_inference();
+        let mut failure = None;
         let ids: Vec<_> = self.records.lock().await.iter().map(|p| p.id).collect();
         for id in ids {
-            let _ = self.stop(id).await;
+            if let Err(error) = self.stop(id).await {
+                failure.get_or_insert(error);
+            }
         }
         self.catalog_refresh.shutdown().await;
+        failure.map_or(Ok(()), Err)
     }
     pub fn cancel_inference(&self) {
         let registry = self.inference.lock().unwrap();
@@ -521,6 +585,27 @@ mod tests {
 
     #[cfg(any(unix, windows))]
     #[tokio::test]
+    async fn moving_to_b_drains_only_after_the_last_native_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = Profiles::open(dir.path().join("accounts")).await.unwrap();
+        let id = profiles.create("switch").await.unwrap().id;
+        let slot = profiles.slot(id).await.unwrap();
+        let backend = Arc::new(Backend::test_backend());
+        *slot.lock().await = Some(backend.clone());
+        let active = backend.response_activity.read().await;
+        let mut settings = (**profiles.transport.settings.borrow()).clone();
+        settings.enabled = true;
+        settings.account_ids = vec![id];
+        profiles.transport_settings(Some(settings)).await.unwrap();
+        profiles.retire_idle_native_for_b(id).await;
+        assert!(backend.alive().await && !profiles.direct_accounts().await.contains(&id));
+        drop(active);
+        profiles.retire_idle_native_for_b(id).await;
+        assert!(!backend.alive().await && profiles.direct_accounts().await.contains(&id));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
     async fn rejected_installation_reaps_standby_after_last_lease_and_retries_failed_stop() {
         use std::sync::atomic::Ordering;
         let dir = tempfile::tempdir().unwrap();
@@ -563,6 +648,28 @@ mod tests {
         profiles.drain_rejected(rejected).await;
         assert!(!backend.alive().await && !path.exists());
         assert!(slot.lock().await.is_none());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn shutdown_reports_failed_cleanup_and_continues_with_other_accounts() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = Profiles::open(dir.path().join("accounts")).await.unwrap();
+        let first = profiles.create("first").await.unwrap().id;
+        let second = profiles.create("second").await.unwrap().id;
+        let blocked = Arc::new(Backend::test_backend());
+        let other = Arc::new(Backend::test_backend());
+        blocked.stop_failure.store(true, Ordering::SeqCst);
+        *profiles.slot(first).await.unwrap().lock().await = Some(blocked.clone());
+        *profiles.slot(second).await.unwrap().lock().await = Some(other.clone());
+        assert_eq!(
+            profiles.shutdown_checked().await.unwrap_err().code,
+            "BACKEND_STOP"
+        );
+        assert!(!other.alive().await);
+        blocked.stop_failure.store(false, Ordering::SeqCst);
+        profiles.shutdown_checked().await.unwrap();
     }
 
     #[cfg(any(unix, windows))]

@@ -18,26 +18,91 @@ use std::{sync::Arc, time::Duration};
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(300);
 
-/// A webSearch completion can lack a status even on failure. The native
-/// transport then returns a plain HTTP error in the matching function output.
-/// Never scan search snippets or expose the provider's diagnostic body.
-pub(crate) fn native_output_failed(item: &Value) -> bool {
-    if item["success"] == false || !item["error"].is_null() || item["status"] == "failed" {
-        return true;
-    }
-    let Some(text) = item["output"].as_str() else {
-        return false;
-    };
+// Only a standalone string can be the native HTTP failure envelope. Array
+// entries are search snippets, even if their text starts with an HTTP status.
+fn native_http_failure(item: &Value) -> Option<(StatusCode, &str)> {
+    let text = item["output"].as_str()?;
     let mut fields = text.split_ascii_whitespace();
-    fields
-        .next()
-        .is_some_and(|s| s.eq_ignore_ascii_case("http"))
-        && fields.next().is_some_and(|code| {
-            matches!(
-                code.trim_end_matches(':').as_bytes(),
-                [b'4' | b'5', b'0'..=b'9', b'0'..=b'9']
-            )
-        })
+    if !fields.next()?.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let status = StatusCode::from_bytes(fields.next()?.trim_end_matches(':').as_bytes()).ok()?;
+    (status.is_client_error() || status.is_server_error()).then_some((status, text))
+}
+
+fn explicit_failure(item: &Value) -> bool {
+    item["success"] == false || !item["error"].is_null() || item["status"] == "failed"
+}
+
+pub(crate) fn native_output_failed(item: &Value) -> bool {
+    explicit_failure(item) || native_http_failure(item).is_some()
+}
+
+// The app-server renders the HTTP body as Some("<escaped JSON>"). Only
+// recognize known field names. Never forward messages, values or arbitrary paths.
+fn rejected_search_param(text: &str) -> Option<&'static str> {
+    const FIELDS: &[&str] = &[
+        "model",
+        "id",
+        "commands",
+        "input",
+        "max_output_tokens",
+        "reasoning",
+        "settings",
+        "settings.filters",
+        "settings.filters.allowed_domains",
+        "settings.filters.blocked_domains",
+        "settings.search_context_size",
+        "settings.external_web_access",
+        "settings.allowed_callers",
+        "settings.user_location",
+        "settings.user_location.type",
+        "settings.user_location.country",
+        "settings.user_location.region",
+        "settings.user_location.city",
+        "settings.user_location.timezone",
+        "settings.image_settings",
+        "commands.search_query",
+        "commands.image_query",
+        "commands.literature_search_query",
+        "commands.open",
+        "commands.find",
+        "commands.click",
+        "commands.screenshot",
+    ];
+    if text.len() > 16 * 1024 {
+        return None;
+    }
+    let body = text.split_once(':')?.1.trim();
+    let unescaped;
+    let body = if let Some(quoted) = body.strip_prefix("Some(").and_then(|s| s.strip_suffix(')')) {
+        unescaped = serde_json::from_str::<String>(quoted).ok()?;
+        &unescaped
+    } else {
+        body
+    };
+    let value: Value = serde_json::from_str(body).ok()?;
+    let param = value["error"]["param"].as_str()?;
+    FIELDS.iter().copied().find(|&field| field == param)
+}
+
+pub(crate) fn native_output_error(item: &Value) -> Option<Error> {
+    if let Some((status, text)) = native_http_failure(item) {
+        let mut error = crate::upstream::status_error(status);
+        if matches!(
+            status,
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+        ) {
+            let param = rejected_search_param(text);
+            error.invalid_request = Some((status, param));
+            if let Some(param) = param {
+                error.message.push_str(&format!("请检查搜索参数 {param}。"));
+            }
+        }
+        return Some(error);
+    }
+    explicit_failure(item)
+        .then(|| Error::new("UPSTREAM_TOOL_FAILED", "官方搜索工具执行失败，未重发请求。"))
 }
 
 pub(crate) struct SearchRequest {
@@ -178,12 +243,6 @@ pub(crate) async fn read_response(
             })?
     };
     let value: Value = serde_json::from_slice(&data).unwrap_or_else(|_|json!({"error":{"code":"SEARCH_UPSTREAM_HTTP","message":format!("上游搜索返回 HTTP {}，响应不是 JSON。",status.as_u16())}}));
-    if status.is_success() && (!value["output"].is_string() || !value["error"].is_null()) {
-        return Err(Error::new(
-            "UPSTREAM_INVALID_RESPONSE",
-            "上游搜索未返回有效的 output 结果。",
-        ));
-    }
     // 不解析或重写 results / encrypted_output，未来字段与引用 ID 原样保留。
     Ok(SearchResponse {
         status,
@@ -275,10 +334,26 @@ pub(crate) async fn create(
             // 账户和传输模式在发送前绑定。失败/超时不会切换账号或模式重放。
             state.profiles.search_request(&job, &state.operations, &request, cancel, &mut native_usage, &mut native_cleanup_confirmed).await
         }.await;
+        let summary = result.as_ref().ok().map(|response| search_summary(&response.value));
+        let result = result.and_then(|response| {
+            if response.status.is_success()
+                && (!response.value["output"].is_string() || !response.value["error"].is_null())
+            {
+                return Err(Error::new(
+                    "UPSTREAM_INVALID_RESPONSE",
+                    "上游搜索未返回有效的 output 结果。",
+                ));
+            }
+            Ok(response)
+        });
         let error = result.as_ref().err().cloned().or_else(|| result.as_ref().ok().and_then(SearchResponse::error));
         let outcome = match &error {
-            Some(error) => failed_execution(error.clone(), native_usage, native_cleanup_confirmed),
-            None => ExecutionOutcome { model: Ok(crate::upstream::summary(&result.as_ref().unwrap().value, None)), cleanup_error: None },
+            Some(error) => failed_execution(
+                error.clone(),
+                native_usage.or_else(|| summary.and_then(|s| s.usage)),
+                native_cleanup_confirmed,
+            ),
+            None => ExecutionOutcome { model: Ok(summary.expect("successful search has a response")), cleanup_error: None },
         };
         let mut lease = lease;
         lease.retry_after = result.as_ref().ok().and_then(|response|crate::upstream::retry_after(&response.headers));
@@ -304,6 +379,29 @@ pub(crate) async fn create(
     });
     drop(guard);
     response
+}
+
+fn search_summary(value: &Value) -> crate::streaming::StreamSummary {
+    let mut summary = crate::upstream::summary(value, None);
+    let usage = &value["usage"];
+    // Only the top-level response describes this request. Never add tool results,
+    // thread snapshots or native_usage to a second copy of the same counts.
+    if usage.is_null() && value["native_usage"].is_object() {
+        summary.usage = crate::streaming::Usage::parse(&value["native_usage"]).ok();
+    } else if usage["total_tokens"].is_null()
+        && let Some(input) = usage["input_tokens"].as_u64()
+        && let Some(output) = usage["output_tokens"].as_u64()
+        && let Some(total) = input.checked_add(output)
+    {
+        summary.usage = crate::streaming::Usage::parse(&json!({
+            "inputTokens": input, "outputTokens": output, "totalTokens": total,
+            "cachedInputTokens": usage["input_tokens_details"]["cached_tokens"],
+            "cacheWriteInputTokens": usage["input_tokens_details"]["cache_write_tokens"],
+            "reasoningOutputTokens": usage["output_tokens_details"]["reasoning_tokens"],
+        }))
+        .ok();
+    }
+    summary
 }
 
 fn failed_execution(
@@ -350,6 +448,53 @@ fn reject(
 mod tests {
     use super::*;
 
+    #[test]
+    fn native_search_rejection_preserves_status_and_only_known_parameters() {
+        let body = json!({"error":{"param":"settings.filters.allowed_domains","message":"PRIVATE","code":"PRIVATE"}}).to_string();
+        for output in [
+            format!("http 400 Bad Request: Some({body:?})"),
+            format!("HTTP 400: {body}"),
+        ] {
+            let error = native_output_error(&json!({"output":output})).unwrap();
+            let (status, body) = crate::client_api::client_error_payload(&error);
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body["error"]["code"], "UPSTREAM_REQUEST_REJECTED");
+            assert_eq!(body["error"]["param"], "settings.filters.allowed_domains");
+            assert_eq!(body["error"]["type"], "invalid_request_error");
+            assert!(!body.to_string().contains("PRIVATE"));
+        }
+        for raw in [
+            "PRIVATE".to_owned(),
+            json!({"error":{"param":"commands.PRIVATE"}}).to_string(),
+            "PRIVATE".repeat(4000),
+        ] {
+            let error =
+                native_output_error(&json!({"output":format!("http 400 Bad Request: {raw}")}))
+                    .unwrap();
+            let (status, body) = crate::client_api::client_error_payload(&error);
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(body["error"]["param"].is_null());
+            assert!(!body.to_string().contains("PRIVATE"));
+        }
+        assert!(
+            native_output_error(&json!({"output":[{"type":"input_text","text":"HTTP 400"}]}))
+                .is_none()
+        );
+        assert!(native_output_error(&json!({"output":"http 600"})).is_none());
+        assert_eq!(
+            native_output_error(&json!({"output":"http 429"}))
+                .unwrap()
+                .code,
+            "UPSTREAM_RATE_LIMITED"
+        );
+        assert_eq!(
+            native_output_error(&json!({"output":"PRIVATE","success":false}))
+                .unwrap()
+                .code,
+            "UPSTREAM_TOOL_FAILED"
+        );
+    }
+
     #[tokio::test]
     async fn request_encoding_rejects_duplicate_and_non_ascii_headers() {
         for encodings in [
@@ -371,6 +516,27 @@ mod tests {
             assert!(
                 matches!(SearchRequest::decode(request).await, Err(error) if error.code == "UNSUPPORTED_MEDIA_TYPE")
             );
+        }
+    }
+
+    #[test]
+    fn search_usage_counts_one_confirmed_source_and_rejects_incomplete_counts() {
+        let native = json!({"inputTokens":8,"outputTokens":2,"totalTokens":10});
+        let usage = json!({"input_tokens":8,"output_tokens":2,"total_tokens":10});
+        for response in [
+            json!({"native_usage":native}),
+            json!({"usage":usage,"native_usage":native}),
+        ] {
+            assert_eq!(search_summary(&response).usage.unwrap().total_tokens, 10);
+        }
+        for response in [
+            json!({"results":[{"usage":usage}]}),
+            json!({"usage":{"total_tokens":10}}),
+            json!({"usage":{"input_tokens":8}}),
+            json!({"usage":{"input_tokens":8,"output_tokens":2,"total_tokens":9}}),
+            json!({"usage":{"input_tokens":u64::MAX,"output_tokens":2}}),
+        ] {
+            assert!(search_summary(&response).usage.is_none());
         }
     }
 

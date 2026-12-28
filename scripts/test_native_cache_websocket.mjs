@@ -125,7 +125,7 @@ try {
     });
     const move = async (groupId, dedicated = false) => {
       owner = await admin(`/api/api-keys/${owner.id}${dedicated ? '/group' : ''}`,
-        { revision: owner.revision, groupId });
+        { revision: owner.revision, ...(dedicated ? { groupId } : { groupIds: [groupId] }) });
       // Exercise the parked-turn watchdog after the old access becomes stale.
       await new Promise(resolve => setTimeout(resolve, 750));
     };
@@ -146,7 +146,7 @@ try {
     history.push(...firstHttp.output, { role: 'user', content: 'concurrency-desktop' });
     await move(target);
     await http(history);
-    const foreign = await admin('/api/api-keys', { name: 'other owner', groupId: target });
+    const foreign = await admin('/api/api-keys', { name: 'other owner', groupIds: [target] });
     await http(history, foreign.secret);
     const httpRows = await records();
     assert.equal(httpRows.length, 3);
@@ -187,8 +187,8 @@ try {
     ] });
     assert.equal(result.output[0].encrypted_content, 'SYNTHETIC_DIRECT_CIPHER');
     const recovered = await create({ tools: [], input: [
-      { type: 'custom_tool_call', id: 'fc_legacy_ws', call_id: 'legacy_ws', name: 'exec', input: 'synthetic' },
-      { type: 'custom_tool_call_output', id: 'ctco_legacy_ws', call_id: 'legacy_ws', output: 'client result' },
+      { type: 'custom_tool_call', id: 'ctc_exec_ws', call_id: 'exec_ws', name: 'exec', input: 'synthetic' },
+      { type: 'custom_tool_call_output', id: 'ctco_exec_ws', call_id: 'exec_ws', output: 'client result' },
       { type: 'compaction_trigger' },
     ] });
     assert.equal(recovered.output[0].encrypted_content, 'SYNTHETIC_DIRECT_CIPHER');

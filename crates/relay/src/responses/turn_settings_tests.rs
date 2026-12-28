@@ -97,6 +97,7 @@ fn model_switch_rechecks_the_source_of_thread_instructions_and_summary_defaults(
     let lookup = |name: &str| crate::native_catalog::ResponseDefaults {
         use_responses_lite: name != "legacy",
         summary: Some(if name == "summarized" { "auto" } else { "none" }.into()),
+        ..Default::default()
     };
     let mut next = original.clone();
     for (target, compatible) in [
@@ -154,7 +155,9 @@ fn responses_effort_is_normalized_after_resolving_client_history() {
         }
         let body = json!({"model":"m","input":input,"reasoning":reasoning});
         assert_eq!(
-            super::super::admission_reasoning_effort(&store, &owner, &body).as_deref(),
+            super::super::admission_reasoning_effort(&store, &owner, &body)
+                .0
+                .as_deref(),
             Some(expected)
         );
         let mut request = Request::parse(body).unwrap();
@@ -206,7 +209,9 @@ fn all_turns_uses_latest_configuration_for_admission_and_native_turn() {
         assert_eq!(params["summary"], reasoning["summary"]);
         assert!(params.get("context").is_none());
         assert_eq!(
-            super::super::admission_reasoning_effort(&store, &owner, &body).as_deref(),
+            super::super::admission_reasoning_effort(&store, &owner, &body)
+                .0
+                .as_deref(),
             Some(expected)
         );
         assert_eq!(resolved.input, parsed.input);
@@ -219,7 +224,9 @@ fn all_turns_uses_latest_configuration_for_admission_and_native_turn() {
         "low"
     );
     assert_eq!(
-        super::super::admission_reasoning_effort(&store, &owner, &body).as_deref(),
+        super::super::admission_reasoning_effort(&store, &owner, &body)
+            .0
+            .as_deref(),
         Some("low")
     );
 
@@ -240,16 +247,22 @@ fn all_turns_uses_latest_configuration_for_admission_and_native_turn() {
         "high"
     );
     assert_eq!(
-        super::super::admission_reasoning_effort(&store, &owner, &next).as_deref(),
+        super::super::admission_reasoning_effort(&store, &owner, &next)
+            .0
+            .as_deref(),
         Some("high")
     );
     assert_eq!(
-        super::super::admission_reasoning_effort(&store, &access(), &next).as_deref(),
+        super::super::admission_reasoning_effort(&store, &access(), &next)
+            .0
+            .as_deref(),
         Some("low")
     );
     next["input"] = json!([{"type":"configuration_update","reasoning":{"effort":"medium"}}]);
     assert_eq!(
-        super::super::admission_reasoning_effort(&store, &owner, &next).as_deref(),
+        super::super::admission_reasoning_effort(&store, &owner, &next)
+            .0
+            .as_deref(),
         Some("medium")
     );
     next["input"][0]["reasoning"]["effort"] = json!("bad value");
@@ -677,6 +690,10 @@ async fn completed_native_turns_apply_overrides_and_defaults_without_restarting_
                     out.push(json!({"id":frame["id"],"result":{"thread":{"id":"thread"},"model":"m","modelProvider":"p","sandbox":{"type":"readOnly"},"approvalPolicy":"untrusted","reasoningEffort":"medium"}}));
                 }
                 Some("thread/inject_items") => {
+                    assert_eq!(
+                        turns, 3,
+                        "only the trailing configuration changes require history injection"
+                    );
                     let items = frame["params"]["items"].as_array().unwrap();
                     assert_eq!(items.iter().filter(|i| i["role"] == "user").count(), 1);
                     assert!(!items.iter().any(|i| i["role"] == "assistant"));
@@ -689,6 +706,12 @@ async fn completed_native_turns_apply_overrides_and_defaults_without_restarting_
                         ("low", Value::Null),
                         ("high", Value::Null),
                     ];
+                    let input = if turns == 3 {
+                        json!([])
+                    } else {
+                        json!([{"type":"text","text":"next","text_elements":[]}])
+                    };
+                    assert_eq!(frame["params"]["input"], input);
                     assert_eq!(frame["params"]["effort"], expected[turns].0);
                     assert_eq!(
                         frame["params"]["summary"].as_str(),
@@ -770,6 +793,7 @@ async fn completed_native_turns_apply_overrides_and_defaults_without_restarting_
                     defaults: crate::native_catalog::ResponseDefaults {
                         use_responses_lite: true,
                         summary: Some("none".into()),
+                        ..Default::default()
                     },
                     access: &access,
                     session: &mut session,

@@ -2,13 +2,13 @@ import { test, expect } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { mockConsole, groupId } from './fixtures';
 
-const entry = { name: '备份客户端', secret: `cr_live_${'a'.repeat(64)}`, groupId, models: ['test-model'], state: 'paused', createdAt: 1, expiresAt: null, maxConcurrency: 3 };
+const entry = { name: '备份客户端', secret: 'sk-Custom.Key_~+/0123456789==', groupId, models: ['test-model'], deniedModels: [], fastMode: false, state: 'paused', createdAt: 1, expiresAt: null, maxConcurrency: 3 };
 const backup = { version: 1, keys: [entry] };
 
 test('exports all keys across filters and pages, then imports the downloaded backup', async ({ page }, testInfo) => {
   const state = await mockConsole(page);
   const key = state.keys[0];
-  state.keys.splice(0, 1, ...Array.from({ length: 25 }, (_, i) => ({ ...key, id: `key-${i}`, name: `客户端 ${i}`, secret: `cr_live_${i.toString(16).padStart(64, '0')}` })));
+  state.keys.splice(0, 1, ...Array.from({ length: 25 }, (_, i) => ({ ...key, id: `key-${i}`, name: `客户端 ${i}`, secret: `cr_${i.toString(16).padStart(42, '0')}A` })));
   const exported = { version: 1, keys: state.keys.map(key => ({ ...entry, name: key.name, secret: key.secret })) };
   await page.route('**/api/api-keys/export', route => route.fulfill({ json: exported }));
   let imported: unknown;
@@ -47,6 +47,7 @@ test('invalid JSON stays local and server validation can be corrected with a des
   const trigger = page.getByRole('button', { name: '批量导入', exact: true });
   await trigger.click();
   const dialog = page.getByRole('dialog');
+  await expect(dialog).toContainText('密钥无需固定前缀，长度为 16–512 个字符');
   await dialog.getByLabel('JSON 备份内容').fill('{bad json');
   await dialog.getByRole('button', { name: '导入密钥', exact: true }).click();
   await expect(dialog.getByRole('alert')).toContainText('JSON 格式无效');

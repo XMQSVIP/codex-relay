@@ -22,7 +22,7 @@ export function buildCodexConfig({
   websocketEnabled,
   relayOnly = DEFAULT_RELAY_ONLY,
 }: CodexConfigInput): string {
-  // This is a client-wide setting. Only emit it for a dedicated relay client.
+  // Window and compaction policy belong to the client, even in relay-only mode.
   const login = relayOnly
     ? '\n# 仅用于中转专用客户端。此设置影响整个 Codex 进程，不加载已保存的 ChatGPT 登录。\ncli_auth_credentials_store = "ephemeral"'
     : '';

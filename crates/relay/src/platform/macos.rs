@@ -8,6 +8,36 @@ use std::{
 };
 use tokio::process::Command;
 
+pub(crate) fn path_unused(path: &Path) -> Option<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    unsafe extern "C" {
+        fn proc_listpidspath(
+            kind: u32,
+            info: u32,
+            path: *const libc::c_char,
+            flags: u32,
+            buffer: *mut libc::c_void,
+            size: libc::c_int,
+        ) -> libc::c_int;
+    }
+    let name = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut pids = [0i32; 8];
+    const PROC_ALL_PIDS: u32 = 1;
+    // SAFETY: name is NUL-terminated and the PID buffer is writable for its
+    // reported byte length. Both a match and a query failure defer cleanup.
+    let bytes = unsafe {
+        proc_listpidspath(
+            PROC_ALL_PIDS,
+            0,
+            name.as_ptr(),
+            0,
+            pids.as_mut_ptr().cast(),
+            std::mem::size_of_val(&pids) as i32,
+        )
+    };
+    (bytes == 0).then_some(())
+}
+
 /// Rust's HTTP stack does not automatically inherit macOS System Settings proxies.
 /// Only supply missing environment settings; upstream transport stays in app-server.
 pub async fn apply_system_proxy(command: &mut Command) -> Result<()> {

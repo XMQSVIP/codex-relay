@@ -131,7 +131,7 @@ async fn detect(state: &Arc<AdminState>, run: &Run, first: Lease) -> Result<Scor
             expected_count: challenge.expected_count,
         });
     }
-    // Serialize CPU/memory-intensive classification after releasing all inference slots.
+    // Serialize CPU/memory-intensive classification after the last probe finishes.
     static SCORER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let _permit = tokio::select! {
         _=run.cancel.cancelled()=>return Err(Error::new("REQUEST_CANCELLED","检测已取消。")),
@@ -267,12 +267,13 @@ mod tests {
         let key = ops
             .create_api_key(
                 serde_json::from_value(json!({
-                    "name":"caller", "groupId": crate::operations::DEFAULT_GROUP
+                    "name":"caller", "groupIds": [crate::operations::DEFAULT_GROUP]
                 }))
                 .unwrap(),
             )
             .unwrap();
         let access = ops.authenticate_api_key(&key.secret).unwrap();
+        ops.set_global(ops.settings_revision(), 1).unwrap();
         let client = ops.acquire_client(id, &access).await.unwrap();
         activation::start_enabled(&state);
         wait_for(3, 1).await;

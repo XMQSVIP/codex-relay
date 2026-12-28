@@ -62,6 +62,10 @@ fn optional_reasoning(item: &Value) -> bool {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Omitted(HashSet<String>);
 impl Omitted {
+    #[cfg(test)]
+    pub(crate) fn omit_test_item(&mut self, item: &Value) {
+        self.0.extend(Store::history_keys(item));
+    }
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -181,12 +185,15 @@ pub(super) fn local_options(options: &Value) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Locked,
+    Prewarm,
     Turn,
     Compact,
 }
 impl Mode {
     pub(super) fn from_options(options: &Value, compact: bool) -> Self {
-        if !standalone(options) {
+        if options["generate"] == false {
+            Self::Prewarm
+        } else if !standalone(options) {
             Self::Locked
         } else if compact {
             Self::Compact
@@ -212,19 +219,20 @@ impl Routing<'_> {
         local: Option<Binding>,
         admission: Option<&crate::execution::Admission>,
     ) -> Result<(Option<Binding>, Option<Replay>)> {
-        let mut sources = self
-            .store
-            .bindings_for_keys(self.access, self.model, self.keys)?;
+        let mut sources = self.store.bindings_for_keys(
+            self.access,
+            self.model,
+            self.keys,
+            admission.is_none() && mode != Mode::Prewarm,
+        )?;
         sources.extend(local.iter().cloned());
         let mixed = sources.len() > 1;
         let mut binding = sources.iter().next().cloned();
-        if !mixed
-            && (mode == Mode::Locked
-                || !can_rebind(self.ops, self.access, binding.as_ref(), admission)?)
-        {
+        let locked = matches!(mode, Mode::Locked | Mode::Prewarm);
+        if !mixed && (locked || !can_rebind(self.ops, self.access, binding.as_ref(), admission)?) {
             return Ok((binding, None));
         }
-        if mode == Mode::Locked || !self_contained(self.history) {
+        if locked || !self_contained(self.history) {
             return if mixed {
                 Err(mismatch())
             } else {

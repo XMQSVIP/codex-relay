@@ -25,13 +25,20 @@ from relay_fixture import disable_automatic_probes
 
 class Provider(Fixture):
     def do_POST(self):
+        if self.path == "/api/codex/statsig/bootstrap":
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            return self.reply({})
         if self.server.case == "search_partial":
             return self.partial_search()
-        if self.server.case not in ("masked", "sized", "invalid_background"):
+        if self.server.case not in ("masked", "sized", "invalid_background", "direct_search"):
             return super().do_POST()
         try:
             raw = self.rfile.read(int(self.headers["Content-Length"]))
             assert self.headers["Authorization"] == "Bearer " + self.server.synthetic_token, "Direct auth must use the native account credential"
+            if self.server.case == "direct_search":
+                assert self.path == "/v1/alpha/search"
+                self.server.requests.append({"case":"direct_search", "path":self.path, "body":json.loads(raw)})
+                return self.reply({"output":"direct search"})
             assert self.path.startswith("/v1/images/")
             if self.server.case == "masked":
                 parsed = BytesParser(policy=default).parsebytes(b"Content-Type: " + self.headers["Content-Type"].encode() + b"\r\n\r\n" + raw)
@@ -65,7 +72,7 @@ class Provider(Fixture):
                 assert count <= 2, "Failed search must not be replayed"
                 if count == 1:
                     return self.reply({"output":"First search succeeded","results":[{"url":"https://example.test"}]})
-                return self.reply({"error":{"message":"Second search failed"}}, 400)
+                return self.reply({"error":{"message":"PRIVATE SEARCH DETAIL", "param":"commands.search_query"}}, 400)
             assert self.path == "/v1/responses" and count <= 3
             if count < 3:
                 item = {"type":"function_call","id":f"fc_partial_{count}","call_id":f"partial_{count}",
@@ -163,9 +170,9 @@ experimental_bearer_token="SYNTHETIC_NATIVE_TOOLS"
                     account = post("/api/accounts", {"name": "Native tool fixture", "nativeConfig": True})
                     revision = admin.get("/api/operations").json()["revision"]
                     post(f"/api/accounts/{account['id']}/route", {"revision": revision, "enabled": True})
-                    key = post("/api/api-keys", {"name": "Native tools", "groupId": "00000000-0000-0000-0000-000000000000"})
+                    key = post("/api/api-keys", {"name": "Native tools", "groupIds": ["00000000-0000-0000-0000-000000000000"]})
                     headers = {"Authorization": "Bearer " + key["secret"]}
-                    image = {"model": "gpt-image-2", "prompt": "fixture", "background": "transparent", "quality": "auto", "size": "auto"}
+                    image = {"model": "gpt-image-2", "prompt": "fixture", "background": "transparent", "quality": "auto", "size": "auto", "output_format": "png"}
                     settings = {"search_context_size":"high", "filters":{"allowed_domains":["example.com"]},
                                 "user_location":{"type":"approximate","country":"US","city":"Boston","timezone":"America/New_York"}}
                     for case in ("generate", "edit", "search", "open", "image_error", "masked", "sized", "invalid_background"):
@@ -175,7 +182,13 @@ experimental_bearer_token="SYNTHETIC_NATIVE_TOOLS"
                                 files=[("image[]", ("image.png", PNG, "image/png")), ("mask", ("mask.png", PNG, "image/png"))], headers=headers)
                         elif case in ("search", "open"):
                             commands = {"search_query": [{"q": "native fixture"}]} if case == "search" else {"open": [{"ref_id": "turn0search0"}]}
-                            response = admin.post("/v1/alpha/search", json={"id": "native-session", "model": MODEL, "input": [], "commands": commands, "settings":settings}, headers=headers)
+                            search = {"id": "native-session", "model": MODEL, "input": [], "commands": commands,
+                                      "settings": settings, "max_output_tokens": 4321}
+                            if case == "search":
+                                search["reasoning"] = {}
+                                search["settings"] = {**settings, "image_settings": None,
+                                                      "filters": {**settings["filters"], "blocked_domains": None}}
+                            response = admin.post("/v1/alpha/search", json=search, headers=headers)
                         else:
                             body = {**image, "prompt": case}
                             if case == "edit":
@@ -201,12 +214,20 @@ experimental_bearer_token="SYNTHETIC_NATIVE_TOOLS"
                                 assert "encrypted_output" not in response.json()
                                 assert response.json()["usage"]["total_tokens"] == 24
                                 assert response.json()["native_usage"]["totalTokens"] == 24
-                                sent = next(r["body"]["settings"] for r in fixture.requests if r["case"] == case and r["path"] == "/v1/alpha/search")
+                                upstream = next(r["body"] for r in fixture.requests if r["case"] == case and r["path"] == "/v1/alpha/search")
+                                assert upstream.get("max_output_tokens") == 4321, upstream.get("max_output_tokens")
+                                sent = upstream["settings"]
                                 assert sent["search_context_size"] == "high", sent
                                 assert sent["filters"]["allowed_domains"] == ["example.com"], sent
                                 assert sent["user_location"]["city"] == "Boston", sent
                             else:
                                 assert base64.b64decode(response.json()["data"][0]["b64_json"]) == PNG
+                        record = next(r for r in admin.get("/api/statistics").json()["records"] if r["id"] == response.headers["x-request-id"])
+                        direct_field = {"masked": "mask", "sized": "size", "invalid_background": "background"}.get(case)
+                        if direct_field:
+                            assert record["upstreamTransport"] == "http" and direct_field in record["directReason"], record
+                        else:
+                            assert record["upstreamTransport"] == "native" and record["directReason"] is None, record
                         requests = [r for r in fixture.requests if r["case"] == case]
                         if case == "invalid_background":
                             assert all(r["path"] != "/v1/responses" for r in requests), "Invalid background must not start a native turn"
@@ -224,20 +245,69 @@ experimental_bearer_token="SYNTHETIC_NATIVE_TOOLS"
                         print("PASS relay " + case, flush=True)
                         if case == "open":
                             count = len(fixture.requests)
-                            changed = admin.post("/v1/alpha/search", json={"id": "native-session", "model": MODEL,
-                                "input": [], "commands": commands, "settings": {"external_web_access": False}}, headers=headers)
-                            assert not changed.is_success and changed.json()["error"]["code"] == "SEARCH_SESSION_EXPIRED"
-                            assert len(fixture.requests) == count, "Changed search settings must not start another model turn"
+                            for change in ({"settings": {"external_web_access": False}}, {"max_output_tokens": 4322}):
+                                changed = admin.post("/v1/alpha/search", json={**search, **change}, headers=headers)
+                                assert changed.status_code == 409 and changed.json()["error"]["code"] == "SEARCH_SESSION_EXPIRED"
+                                assert len(fixture.requests) == count, "Changed search settings must not start another model turn"
                             print("PASS changed search settings preserve the original session boundary", flush=True)
+                    fixture.case = "direct_search"
+                    upstream_id = None
+                    for options, cause in [({"filters":{"blocked_domains":["private.example"]}}, "blocked_domains"),
+                                           ({}, "沿用搜索会话")]:
+                        direct = {"id":"direct-session", "model":MODEL, "commands":{}, "settings":options}
+                        response = admin.post("/v1/alpha/search", json=direct, headers=headers)
+                        assert response.is_success and response.headers["x-codex-relay-upstream-transport"] == "direct-http"
+                        sent = fixture.requests[-1]["body"]
+                        if upstream_id is None:
+                            upstream_id = sent["id"]
+                            assert upstream_id and upstream_id != direct["id"]
+                        assert sent == {**direct, "id": upstream_id}, sent
+                        record = next(r for r in admin.get("/api/statistics").json()["records"] if r["id"] == response.headers["x-request-id"])
+                        assert record["upstreamTransport"] == "http" and cause in record["directReason"]
+                        assert "private.example" not in record["directReason"]
+                    print("PASS direct search preserves domain restrictions and session bindings", flush=True)
                     fixture.case = "search_partial"
                     partial = admin.post("/v1/alpha/search", json={"id":"partial-session","model":MODEL,
                         "commands":{"search_query":[{"q":"fixture"}]}}, headers=headers)
-                    assert not partial.is_success, partial.text
-                    assert partial.json()["error"]["code"] == "NATIVE_TOOL_PROTOCOL", partial.text
-                    assert sum(r["case"] == "search_partial" and r["path"] == "/v1/alpha/search" for r in fixture.requests) == 2
+                    assert partial.status_code == 400, partial.text
+                    assert partial.json()["error"]["code"] == "UPSTREAM_REQUEST_REJECTED", partial.text
+                    assert partial.json()["error"]["param"] == "commands.search_query", partial.text
+                    content = admin.get(f"/api/requests/{partial.headers['x-request-id']}/content").json()
+                    assert content["response"]["statusCode"] == 400 and content["response"]["body"] == partial.json(), content
+                    assert "PRIVATE SEARCH DETAIL" not in json.dumps(content)
+                    for r in fixture.requests:
+                        if r["case"] == "search_partial" and r["path"] == "/v1/alpha/search":
+                            settings = r["body"]["settings"]
+                            assert "filters" not in settings and "user_location" not in settings, settings
+                    count = len(fixture.requests)
+                    old_ref = {"id":"partial-session", "model":MODEL, "commands":{"open":[{"ref_id":"turn0search0"}]}}
+                    expired = admin.post("/v1/alpha/search", json=old_ref, headers=headers)
+                    assert expired.status_code == 409 and expired.json()["error"]["code"] == "SEARCH_SESSION_EXPIRED", expired.text
+                    assert len(fixture.requests) == count, "Expired reference must not start another model turn"
+                    budgets = [r["body"].get("max_output_tokens") for r in fixture.requests
+                               if r["case"] == "search_partial" and r["path"] == "/v1/alpha/search"]
+                    assert len(budgets) == 2 and all(b and b > 0 for b in budgets), budgets
+                    print(f"PASS native search limits: explicit 4321, automatic {budgets}", flush=True)
+                    # The previous worker was cleaned up after the partial failure.
+                    # A fresh query can start over, even if the provider reuses a ref_id.
+                    with fixture.lock:
+                        fixture.requests.clear()
+                    fixture.case = "search"
+                    renewed = admin.post("/v1/alpha/search", json={"id":"partial-session", "model":MODEL,
+                        "commands":{"search_query":[{"q":"native fixture"}]}}, headers=headers)
+                    assert renewed.status_code == 200, renewed.text
+                    ref = renewed.json()["results"][0]["ref_id"]
+                    assert ref != "turn0search0" and ref in renewed.json()["output"]
+                    count = len(fixture.requests)
+                    assert admin.post("/v1/alpha/search", json=old_ref, headers=headers).status_code == 409
+                    assert len(fixture.requests) == count, "Old reference reached replacement session"
+                    fixture.case = "open"
+                    follow = admin.post("/v1/alpha/search", json={**old_ref, "commands":{"open":[{"ref_id":ref}]}}, headers=headers)
+                    assert follow.status_code == 200, follow.text
+                    print("PASS native search recovers with fresh references after cleanup", flush=True)
                     assert fixture.failures.empty(), list(fixture.failures.queue)
                     record = next(r for r in admin.get("/api/statistics").json()["records"] if r["id"] == partial.headers["x-request-id"])
-                    assert record["status"] == "failed", record
+                    assert record["status"] == "failed" and record["errorCode"] == "UPSTREAM_REQUEST_REJECTED", record
                     assert record["inputTokens"] == 30 and record["outputTokens"] == 6, record
                     print("PASS partial search failure preserves confirmed usage without success or replay", flush=True)
                     fixture.case = "cancel"

@@ -2,6 +2,7 @@ import { useEffect, useId, useState } from 'react';
 import { api } from './api';
 import type { Account } from './api';
 import { useToast } from './Toast';
+import { AccountCredentialExit } from './AccountCredentialExit';
 
 export type UpstreamForm = { baseUrl: string; apiKey: string; transport: 'http-sse' | 'ws-first' };
 export const emptyUpstream = (): UpstreamForm => ({
@@ -208,6 +209,18 @@ export function ApiKeyAccount({
           {pending ? '正在保存…' : '保存上游配置'}
         </button>
       </div>
+      <AccountCredentialExit
+        account={account}
+        token={token}
+        revision={revision}
+        disabled={disabled || pending}
+        onChange={onChange}
+        onCleared={() => {
+          setDraftRevision(null);
+          setValue({ ...value, apiKey: '' });
+          setErrors({});
+        }}
+      />
     </form>
   );
 }

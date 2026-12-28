@@ -44,7 +44,7 @@ async fn post(app: axum::Router, path: String, body: Value) -> (StatusCode, Valu
 }
 
 #[tokio::test]
-async fn diagnostics_never_enable_disable_or_rewrite_account_routes() {
+async fn removed_connection_test_cannot_change_account_routes() {
     let temp = tempfile::tempdir().unwrap();
     let state = AdminState::new_with_network(4317, temp.path().join("accounts"), None, vec![])
         .await
@@ -68,11 +68,10 @@ async fn diagnostics_never_enable_disable_or_rewrite_account_routes() {
             json!({"model":"another-model"}),
         )
         .await;
-        assert!(
-            !status.is_success(),
-            "An account without credentials cannot pass a model test"
-        );
-        assert_ne!(status, StatusCode::NOT_FOUND);
+        assert!(matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ));
         assert_eq!(state.operations.configured_provider(account.id), route);
         let after = state.operations.snapshot();
         assert_eq!(after["revision"], before["revision"]);
@@ -85,7 +84,7 @@ async fn diagnostics_never_enable_disable_or_rewrite_account_routes() {
 }
 
 #[tokio::test]
-async fn enabling_has_no_model_parameter_and_test_input_is_validated_early() {
+async fn enabling_has_no_model_parameter() {
     let temp = tempfile::tempdir().unwrap();
     let state = AdminState::new_with_network(4317, temp.path().join("accounts"), None, vec![])
         .await
@@ -98,22 +97,12 @@ async fn enabling_has_no_model_parameter_and_test_input_is_validated_early() {
     let revision = state.operations.snapshot()["revision"].clone();
     let app = router(state.clone(), temp.path().join("web"));
     let (status, _) = post(
-        app.clone(),
+        app,
         format!("/api/accounts/{}/route", account.id),
         json!({"revision":revision,"enabled":true,"model":"must-not-bind"}),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    for model in [String::new(), "bad\nmodel".into(), "a".repeat(129)] {
-        let (status, body) = post(
-            app.clone(),
-            format!("/api/accounts/{}/connection-test", account.id),
-            json!({"model":model}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["error"]["code"], "INVALID_INPUT");
-    }
     assert_eq!(state.operations.snapshot()["revision"], revision);
     assert_eq!(state.operations.snapshot()["active"], 0);
     assert!(state.operations.configured_provider(account.id).is_none());

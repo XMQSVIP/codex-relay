@@ -518,6 +518,7 @@ async fn guarded_stream_inner(
     let metrics = guard.client_metrics();
     let stream = StreamSummary {
         model_started_at: Some(model_started_at.load(std::sync::atomic::Ordering::Relaxed)),
+        first_model_activity_at: None,
         response_model: stats.response_model.clone(),
         response_service_tier: None,
         thread_id: thread,

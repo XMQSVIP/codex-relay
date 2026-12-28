@@ -104,14 +104,35 @@ impl Operations {
             .and_then(|a| a.route.clone())
     }
     pub fn invalidate_credentials(&self, account: Uuid) -> Result<()> {
-        self.invalidate_credentials_except(account, None)
+        Self::invalidate_credentials_except(&mut self.inner.lock().unwrap(), account, None, None)
     }
-    fn invalidate_credentials_except(&self, account: Uuid, import: Option<Uuid>) -> Result<()> {
+    pub(crate) fn invalidate_for_logout(
+        &self,
+        account: Uuid,
+        lease: Option<&Lease>,
+        revision: Option<u64>,
+    ) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
+        if inner.pending.iter().any(|p| p.account == Some(account)) {
+            return Err(Error::new("BUSY", "账户仍有排队中的操作，请完成后重试。"));
+        }
+        Self::invalidate_credentials_except(
+            &mut inner,
+            account,
+            lease.map(Lease::request_id),
+            revision,
+        )
+    }
+    fn invalidate_credentials_except(
+        inner: &mut super::Inner,
+        account: Uuid,
+        owner: Option<Uuid>,
+        revision: Option<u64>,
+    ) -> Result<()> {
         if inner
             .active
             .iter()
-            .any(|(id, a)| a.account == Some(account) && Some(*id) != import)
+            .any(|(id, a)| a.account == Some(account) && Some(*id) != owner)
         {
             return Err(Error::new(
                 "BUSY",
@@ -128,8 +149,8 @@ impl Operations {
             return Err(Error::new("BUSY", "账户正在删除。"));
         }
         policy.route = None;
-        let revision = next.revision;
-        Self::save_with_cleanup(&mut inner, next, revision, |db| {
+        let revision = revision.unwrap_or(next.revision);
+        Self::save_with_cleanup(inner, next, revision, |db| {
             db.execute(
                 "DELETE FROM account_quotas WHERE account_id=?1",
                 [account.to_string()],
@@ -385,16 +406,106 @@ impl Operations {
         Ok(())
     }
 
-    pub(crate) fn check_retained_inference_route(
+    fn check_retained_inference_route(
         &self,
         account: Uuid,
         owner: Uuid,
         provider: &Provider,
         model: &str,
-    ) -> Result<()> {
+    ) -> Result<(Option<u64>, Vec<Uuid>)> {
         let inner = self.inner.lock().unwrap();
-        let access = super::api_keys::current_access(&inner, owner)?;
-        Self::check_route(&inner, account, &access, provider, model, None)
+        let (access, expiry) = super::api_keys::current_access(&inner, owner)?;
+        Self::check_route(&inner, account, &access, provider, model, None)?;
+        Ok((expiry, access.scopes().map(|s| s.group_id).collect()))
+    }
+
+    // Subscribe before checking. Unrelated notifications cannot reset the timer.
+    async fn authorization_lost(
+        &self,
+        owner: Uuid,
+        account: Option<Uuid>,
+        validate: impl Fn() -> Result<(Option<u64>, Vec<Uuid>)>,
+    ) -> Error {
+        use super::RouteChange;
+        let mut changes = self.inner.lock().unwrap().route_changes.subscribe();
+        loop {
+            let (expiry, groups) = match validate() {
+                Ok(snapshot) => snapshot,
+                Err(error) => return error,
+            };
+            let delay = expiry.map_or(30_000, |at| at.saturating_sub(crate::now_ms()).min(30_000));
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {},
+                _ = async {
+                    loop {
+                        match changes.recv().await {
+                            Ok(RouteChange::Key(id)) if id != owner => continue,
+                            Ok(RouteChange::Account(id)) if Some(id) != account => continue,
+                            Ok(RouteChange::Group(id)) if !groups.contains(&id) => continue,
+                            // A lagged receiver also needs a fresh snapshot.
+                            _ => break,
+                        }
+                    }
+                } => {},
+            }
+        }
+    }
+
+    // Active requests keep their admitted scope. Only parked callbacks may
+    // follow an authorized group move on their next admission.
+    pub(crate) async fn active_route_lost(
+        &self,
+        job: &crate::inference::RequestJob,
+        extra_model: Option<&str>,
+    ) -> Error {
+        self.authorization_lost(job.access.key_id, Some(job.account), || {
+            let inner = self.inner.lock().unwrap();
+            let key = super::api_keys::validate_access(&inner, &job.access)?;
+            for model in
+                std::iter::once(job.model.as_str()).chain(extra_model.filter(|m| *m != job.model))
+            {
+                Self::check_route(
+                    &inner,
+                    job.account,
+                    &job.access,
+                    &job.provider,
+                    model,
+                    Some(job.request_id),
+                )?;
+            }
+            Ok((key.expires_at, key.group_ids))
+        })
+        .await
+    }
+
+    pub(crate) async fn admitted_key_lost(&self, access: &ClientAccess) -> Error {
+        self.authorization_lost(access.key_id, None, || {
+            let key = super::api_keys::validate_access(&self.inner.lock().unwrap(), access)?;
+            Ok((key.expires_at, key.group_ids))
+        })
+        .await
+    }
+
+    pub(crate) async fn socket_key_lost(&self, owner: Uuid) -> Error {
+        self.authorization_lost(owner, None, || {
+            let (access, expiry) =
+                super::api_keys::current_access(&self.inner.lock().unwrap(), owner)?;
+            Ok((expiry, access.scopes().map(|s| s.group_id).collect()))
+        })
+        .await
+    }
+
+    pub(crate) async fn retained_route_lost(
+        &self,
+        account: Uuid,
+        owner: Uuid,
+        provider: &Provider,
+        model: &str,
+    ) {
+        self.authorization_lost(owner, Some(account), || {
+            self.check_retained_inference_route(account, owner, provider, model)
+        })
+        .await;
     }
     fn check_route(
         inner: &super::Inner,
@@ -656,18 +767,14 @@ impl Lease {
         let account = self
             .account_id
             .ok_or_else(|| Error::new("INVALID_INPUT", "缺少凭据账户。"))?;
-        {
-            let inner = self.owner.inner.lock().unwrap();
-            if !inner
-                .active
-                .get(&self.id)
-                .is_some_and(|a| a.exclusive && a.limited)
-            {
-                return Err(Error::new("BUSY", "凭据修改需要独占账户。"));
-            }
+        let mut inner = self.owner.inner.lock().unwrap();
+        if !inner.active.get(&self.id).is_some_and(|a| {
+            a.slot
+                .is_some_and(|slot| slot.exclusive() && slot.counts_toward_limit())
+        }) {
+            return Err(Error::new("BUSY", "凭据修改需要独占账户。"));
         }
-        self.owner
-            .invalidate_credentials_except(account, Some(self.id))
+        Operations::invalidate_credentials_except(&mut inner, account, Some(self.id), None)
     }
     pub fn request_id(&self) -> Uuid {
         self.id
@@ -755,7 +862,7 @@ mod retained_route_tests {
         let key = ops
             .create_api_key(
                 serde_json::from_value(
-                    json!({"name":"model hints","groupId":DEFAULT_GROUP,"models":["m"]}),
+                    json!({"name":"model hints","groupIds":[DEFAULT_GROUP],"models":["m"]}),
                 )
                 .unwrap(),
             )
@@ -828,7 +935,7 @@ mod retained_route_tests {
             let created = ops
                 .create_api_key(
                     serde_json::from_value(json!({
-                        "name":name,"groupId":group,"models":["m"]
+                        "name":name,"groupIds":[group],"models":["m"]
                     }))
                     .unwrap(),
                 )
@@ -853,9 +960,13 @@ mod retained_route_tests {
             provider: provider.clone(),
             model: "m".into(),
         };
+        let running = ops.active_route_lost(&job, None);
+        tokio::pin!(running);
+        assert!(futures_util::poll!(&mut running).is_pending());
         ops.update_group_members(DEFAULT_GROUP, revision(), &[], &[account])
             .unwrap();
         job.revalidate(&ops).unwrap();
+        assert!(futures_util::poll!(&mut running).is_pending());
         assert!(
             ops.check_inference_route(account, &access, &provider, "m")
                 .is_err()
@@ -891,7 +1002,24 @@ mod retained_route_tests {
         let fresh = ops.acquire_client(account, &target).await.unwrap();
         ops.check_active_inference_route(fresh.request_id(), account, &target, &provider, "m")
             .unwrap();
+        let active_job = crate::inference::RequestJob {
+            request_id: fresh.request_id(),
+            account,
+            access: target.clone(),
+            provider: provider.clone(),
+            model: "m".into(),
+        };
+        let active = ops.active_route_lost(&active_job, None);
+        let admitted = ops.admitted_key_lost(&target);
+        let socket = ops.socket_key_lost(target.key_id);
+        tokio::pin!(active, admitted, socket);
+        assert!(futures_util::poll!(&mut active).is_pending());
+        assert!(futures_util::poll!(&mut admitted).is_pending());
+        assert!(futures_util::poll!(&mut socket).is_pending());
         ops.delete_api_key(target.key_id, 1).unwrap();
+        assert!(futures_util::poll!(&mut active).is_ready());
+        assert!(futures_util::poll!(&mut admitted).is_ready());
+        assert!(futures_util::poll!(&mut socket).is_ready());
         assert_eq!(
             ops.check_active_inference_route(fresh.request_id(), account, &target, &provider, "m")
                 .unwrap_err()
@@ -902,8 +1030,8 @@ mod retained_route_tests {
         assert_eq!(ops.snapshot()["active"], 0);
     }
 
-    #[test]
-    fn parked_turns_follow_current_permissions_without_relaxing_admitted_requests() {
+    #[tokio::test(start_paused = true)]
+    async fn parked_turns_follow_current_permissions_without_relaxing_admitted_requests() {
         let root = tempfile::tempdir().unwrap();
         let ops = Operations::open(root.path()).unwrap();
         let revision = || ops.snapshot()["revision"].as_u64().unwrap();
@@ -942,12 +1070,21 @@ mod retained_route_tests {
         let key = ops
             .create_api_key(
                 serde_json::from_value(
-                    json!({"name":"owner","groupId":DEFAULT_GROUP,"models":["m"]}),
+                    json!({"name":"owner","groupIds":[DEFAULT_GROUP],"models":["m"]}),
                 )
                 .unwrap(),
             )
             .unwrap();
         let old = ops.authenticate_api_key(&key.secret).unwrap();
+        assert_eq!(
+            ops.check_retained_inference_route(account, old.key_id, &provider, "m")
+                .unwrap()
+                .0,
+            None
+        );
+        let monitor = ops.retained_route_lost(account, old.key_id, &provider, "m");
+        tokio::pin!(monitor);
+        assert!(futures_util::poll!(&mut monitor).is_pending());
         ops.set_api_key_group(
             old.key_id,
             ApiKeyGroup {
@@ -956,6 +1093,7 @@ mod retained_route_tests {
             },
         )
         .unwrap();
+        assert!(futures_util::poll!(&mut monitor).is_pending());
         assert!(
             ops.check_retained_inference_route(account, old.key_id, &provider, "m")
                 .is_ok()
@@ -983,6 +1121,7 @@ mod retained_route_tests {
                 .is_err()
         );
         groups(vec![DEFAULT_GROUP]);
+        assert!(futures_util::poll!(&mut monitor).is_ready());
         assert!(
             ops.check_retained_inference_route(account, old.key_id, &provider, "m")
                 .is_err()
@@ -1027,10 +1166,89 @@ mod retained_route_tests {
             );
             ops.inner.lock().unwrap().db.execute(undo, []).unwrap();
         }
+        let deleted = ops.retained_route_lost(account, old.key_id, &provider, "m");
+        tokio::pin!(deleted);
+        assert!(futures_util::poll!(&mut deleted).is_pending());
         ops.delete_api_key(old.key_id, 2).unwrap();
+        assert!(futures_util::poll!(&mut deleted).is_ready());
         assert!(
             ops.check_retained_inference_route(account, old.key_id, &provider, "m")
                 .is_err()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unrelated_key_changes_do_not_refresh_or_postpone_the_periodic_route_check() {
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let ops = Operations::open(root.path()).unwrap();
+        let account = Uuid::new_v4();
+        ops.register_accounts(&[(account, "synthetic".into())])
+            .unwrap();
+        let provider: Provider = serde_json::from_value(json!({"id":"synthetic","model":"m","baseUrl":"http://127.0.0.1:1/v1","auth":"none","requiredHeaders":[],"forwardHeaders":[],"mcpServers":[]})).unwrap();
+        ops.set_inference_route(
+            account,
+            ops.snapshot()["revision"].as_u64().unwrap(),
+            Some(provider.clone()),
+        )
+        .unwrap();
+        let key = ops
+            .create_api_key(
+                serde_json::from_value(json!({"name":"owner","groupIds":[DEFAULT_GROUP]})).unwrap(),
+            )
+            .unwrap();
+        let owner = ops.authenticate_api_key(&key.secret).unwrap().key_id;
+        let monitor = ops.retained_route_lost(account, owner, &provider, "m");
+        let socket = ops.socket_key_lost(owner);
+        tokio::pin!(monitor, socket);
+        assert!(futures_util::poll!(&mut socket).is_pending());
+        assert!(futures_util::poll!(&mut monitor).is_pending());
+        // Simulate a change with no notification. Any early query would now revoke the turn.
+        {
+            let inner = ops.inner.lock().unwrap();
+            inner
+                .db
+                .execute("UPDATE api_keys SET state='paused'", [])
+                .unwrap();
+            use crate::operations::RouteChange;
+            for change in [
+                RouteChange::Key(Uuid::new_v4()),
+                RouteChange::Group(Uuid::new_v4()),
+                RouteChange::Account(Uuid::new_v4()),
+            ] {
+                inner.route_changes.send(change).unwrap();
+            }
+        }
+        tokio::time::advance(Duration::from_secs(29)).await;
+        assert!(futures_util::poll!(&mut monitor).is_pending());
+        assert!(futures_util::poll!(&mut socket).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(futures_util::poll!(&mut monitor).is_ready());
+        assert!(futures_util::poll!(&mut socket).is_ready());
+        ops.inner
+            .lock()
+            .unwrap()
+            .db
+            .execute("UPDATE api_keys SET state='active'", [])
+            .unwrap();
+        let lagged = ops.socket_key_lost(owner);
+        tokio::pin!(lagged);
+        assert!(futures_util::poll!(&mut lagged).is_pending());
+        ops.inner
+            .lock()
+            .unwrap()
+            .db
+            .execute("UPDATE api_keys SET state='paused'", [])
+            .unwrap();
+        // Losing notifications must trigger a fresh snapshot even before the safety timer.
+        for _ in 0..40 {
+            ops.inner
+                .lock()
+                .unwrap()
+                .route_changes
+                .send(crate::operations::RouteChange::Key(Uuid::new_v4()))
+                .unwrap();
+        }
+        assert!(futures_util::poll!(&mut lagged).is_ready());
     }
 }

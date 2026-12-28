@@ -88,30 +88,60 @@ impl Metrics {
     }
 }
 
+/// Only an independently identified conversation can follow its home across models.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoftAffinity {
+    Conversation([u8; 32]),
+    Model([u8; 32]),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct AffinityKey {
     key: Uuid,
-    model: String,
+    model: Option<String>,
     digest: [u8; 32],
 }
 impl AffinityKey {
-    fn new(access: &ClientAccess, model: &str, digest: [u8; 32]) -> Self {
+    fn new(access: &ClientAccess, model: &str, hint: SoftAffinity) -> Self {
+        match hint {
+            SoftAffinity::Conversation(digest) => Self::conversation(access, digest),
+            SoftAffinity::Model(digest) => Self::model(access, model, digest),
+        }
+    }
+    fn conversation(access: &ClientAccess, digest: [u8; 32]) -> Self {
         Self {
             key: access.key_id,
-            model: model.into(),
+            model: None,
+            digest,
+        }
+    }
+    fn model(access: &ClientAccess, model: &str, digest: [u8; 32]) -> Self {
+        Self {
+            key: access.key_id,
+            model: Some(model.into()),
             digest,
         }
     }
 }
 struct Affinity {
     account: Uuid,
+    // A new child may inherit only the last model admitted on the parent's home.
+    parent_model: Option<String>,
     generation: String,
     revision: Uuid,
     ambiguous: bool,
     expires: Instant,
     touched: u64,
 }
+struct HomeChange {
+    identity: AffinityKey,
+    revision: Uuid,
+    admission: u64,
+    group: Uuid,
+    settings_revision: u64,
+}
 struct Flight {
+    home_change: Option<HomeChange>,
     key: MetricKey,
     admitted_at: u64,
 }
@@ -126,6 +156,22 @@ pub(super) struct State {
 impl State {
     pub(super) fn invalidate_key(&mut self, key: Uuid) {
         self.affinities.retain(|identity, _| identity.key != key);
+    }
+    pub(super) fn cancel_key_changes(&mut self, key: Uuid) {
+        for flight in self.flights.values_mut() {
+            if flight
+                .home_change
+                .as_ref()
+                .is_some_and(|c| c.identity.key == key)
+            {
+                flight.home_change = None;
+            }
+        }
+    }
+    pub(super) fn cancel_home_change(&mut self, request: Uuid) {
+        if let Some(flight) = self.flights.get_mut(&request) {
+            flight.home_change = None;
+        }
     }
     // Any cleanup holding an earlier snapshot must match both generations.
     fn remove_affinity(&mut self, key: &AffinityKey, revision: Uuid, generation: &str) {
@@ -185,7 +231,7 @@ fn commit_affinity(
     if !crate::native_cache::enabled() {
         return;
     }
-    let Some(digest) = request.soft_affinity else {
+    let Some(hint) = request.soft_affinity else {
         return;
     };
     let Some(provider) = inner
@@ -202,7 +248,7 @@ fn commit_affinity(
     }
     let generation = runtime::fingerprint(provider);
     let ttl = Duration::from_secs(u64::from(inner.settings.native_affinity_ttl_hours) * 60 * 60);
-    let key = AffinityKey::new(access, &request.model, digest);
+    let key = AffinityKey::new(access, &request.model, hint);
     let preserve = inner
         .runtime
         .scheduling
@@ -223,6 +269,11 @@ fn commit_affinity(
     state.tick = state.tick.wrapping_add(1);
     if preserve {
         let entry = state.affinities.get_mut(&key).unwrap();
+        if entry.account == account
+            && let Some(model) = &mut entry.parent_model
+        {
+            model.clone_from(&request.model);
+        }
         entry.expires = now + ttl;
         entry.touched = state.tick;
     } else {
@@ -230,6 +281,8 @@ fn commit_affinity(
             key,
             Affinity {
                 account,
+                parent_model: matches!(hint, SoftAffinity::Conversation(_))
+                    .then(|| request.model.clone()),
                 generation,
                 revision: Uuid::new_v4(),
                 ambiguous: false,
@@ -345,7 +398,30 @@ pub(super) fn reference_score(inner: &Inner, account: &AccountPolicy) -> Option<
     )
 }
 
-/// Only the request's own native binding can defer an otherwise ready route.
+/// Selection and queueing must agree on the preferred account. A valid child
+/// binding takes precedence even while its account is temporarily unavailable.
+fn preferred_binding<'a>(
+    inner: &'a Inner,
+    access: &ClientAccess,
+    request: &RoutingRequest,
+    hint: SoftAffinity,
+    now: Instant,
+) -> Option<&'a Affinity> {
+    let bindings = &inner.runtime.scheduling.affinities;
+    let own = bindings.get(&AffinityKey::new(access, &request.model, hint));
+    if let Some(digest) = request.parent_affinity
+        && crate::native_cache::enabled()
+        && own.is_none_or(|e| e.expires <= now || !affinity_current(inner, access, e))
+        && let Some(parent) = bindings.get(&AffinityKey::conversation(access, digest))
+        && parent.parent_model.as_deref() == Some(request.model.as_str())
+        && parent.expires > now
+        && affinity_current(inner, access, parent)
+    {
+        return Some(parent);
+    }
+    own
+}
+
 /// The group candidates already passed membership, enablement and feature checks.
 pub(super) fn busy_home(
     inner: &Inner,
@@ -354,17 +430,17 @@ pub(super) fn busy_home(
     request: &RoutingRequest,
     alternative: &AccountPolicy,
 ) -> bool {
-    let Some(digest) = request
+    let Some(hint) = request
         .soft_affinity
         .filter(|_| crate::native_cache::enabled())
     else {
         return false;
     };
-    let key = AffinityKey::new(access, &request.model, digest);
-    let Some(entry) = inner.runtime.scheduling.affinities.get(&key) else {
+    let now = Instant::now();
+    let Some(entry) = preferred_binding(inner, access, request, hint, now) else {
         return false;
     };
-    if entry.account == alternative.id || entry.ambiguous || entry.expires <= Instant::now() {
+    if entry.account == alternative.id || entry.ambiguous || entry.expires <= now {
         return false;
     }
     let Some(home) = candidates.iter().copied().find(|a| a.id == entry.account) else {
@@ -374,10 +450,9 @@ pub(super) fn busy_home(
     // tier must never delay spillover, even when the account is also full.
     !inner.native_paused(home.id)
         && !inner.proxy_changes.contains_key(&home.id)
-        && !inner
-            .active
-            .values()
-            .any(|a| a.limited && a.account == Some(home.id) && a.exclusive)
+        && !inner.active.values().any(|a| {
+            a.account == Some(home.id) && a.slot.is_some_and(super::admission::Slot::exclusive)
+        })
         && Operations::active_count(inner, Some(home.id), None) >= home.max_concurrency as usize
         && affinity_current(inner, access, entry)
         && runtime::available(inner, home, Some(&request.model))
@@ -437,28 +512,8 @@ pub(super) fn choose(
         .max_by(f64::total_cmp)?;
     let mut affinity = "notRequested";
     let mut preferred = None;
-    if let Some(digest) = request.soft_affinity {
-        let own = state
-            .affinities
-            .get(&AffinityKey::new(access, &request.model, digest));
-        // Inheritance is only a first-admission hint. A valid child home, even
-        // temporarily unavailable, must never be replaced by the parent's home.
-        let parent = if crate::native_cache::enabled()
-            && own.is_none_or(|e| e.expires <= now || !affinity_current(inner, access, e))
-        {
-            request
-                .parent_affinity
-                .and_then(|digest| {
-                    state
-                        .affinities
-                        .get(&AffinityKey::new(access, &request.model, digest))
-                })
-                .filter(|e| e.expires > now && affinity_current(inner, access, e))
-        } else {
-            None
-        };
-        let entry = parent.or(own);
-        affinity = match entry {
+    if let Some(hint) = request.soft_affinity {
+        affinity = match preferred_binding(inner, access, request, hint, now) {
             None => "notFound",
             Some(e) if e.expires <= now => "expired",
             Some(e)
@@ -578,6 +633,7 @@ pub(super) fn admitted(
     state.flights.insert(
         id,
         Flight {
+            home_change: None,
             key,
             admitted_at: crate::now_ms(),
         },
@@ -587,17 +643,101 @@ pub(super) fn admitted(
         *count = count.wrapping_add(1);
     }
     if !crate::native_cache::enabled()
-        && let Some(digest) = request.soft_affinity
+        && let Some(hint) = request.soft_affinity
     {
         if let Some(entry) =
             state
                 .affinities
-                .get_mut(&AffinityKey::new(access, &request.model, digest))
+                .get_mut(&AffinityKey::new(access, &request.model, hint))
         {
             entry.touched = state.tick;
         }
     }
-    commit_affinity(inner, access, request, account, Instant::now());
+    let now = Instant::now();
+    commit_affinity(inner, access, request, account, now);
+    // Only durable unavailability may displace an existing explicit home.
+    // A capacity spill, another model tier or a hard reference cannot do so.
+    if crate::native_cache::enabled()
+        && decision.mode != "hardBinding"
+        && request.compaction.is_none()
+        && let Some(SoftAffinity::Conversation(digest)) = request.soft_affinity
+        && let Some(change) = pending_home_change(inner, access, digest, account, now)
+    {
+        inner
+            .runtime
+            .scheduling
+            .flights
+            .get_mut(&id)
+            .unwrap()
+            .home_change = Some(change);
+    }
+}
+
+fn pending_home_change(
+    inner: &Inner,
+    access: &ClientAccess,
+    digest: [u8; 32],
+    account: Uuid,
+    now: Instant,
+) -> Option<HomeChange> {
+    let identity = AffinityKey::conversation(access, digest);
+    let entry = inner.runtime.scheduling.affinities.get(&identity)?;
+    if entry.account == account || entry.expires <= now || !affinity_current(inner, access, entry) {
+        return None;
+    }
+    let home = inner
+        .settings
+        .accounts
+        .iter()
+        .find(|a| a.id == entry.account)?;
+    if home.enabled && !quota::current(inner, home).is_some_and(|q| q.blocked) {
+        return None;
+    }
+    let destination = inner
+        .settings
+        .accounts
+        .iter()
+        .find(|a| a.id == account)?
+        .route
+        .as_ref()?;
+    if destination.execution == crate::provider::Execution::ApiKey {
+        return None;
+    }
+    Some(HomeChange {
+        identity,
+        revision: entry.revision,
+        admission: entry.touched,
+        group: access.group_id,
+        settings_revision: inner.settings.revision,
+    })
+}
+
+fn promote_home(inner: &mut Inner, change: HomeChange, key: &MetricKey, now: Instant) {
+    if inner.settings.revision != change.settings_revision
+        || !inner
+            .settings
+            .accounts
+            .iter()
+            .any(|a| a.id == key.account && a.enabled && a.belongs_to(change.group))
+    {
+        return;
+    }
+    // Compare the admission sequence as well as the generation. A late result
+    // must not displace a newer admission or recreate an evicted binding.
+    if let Some(home) = inner
+        .runtime
+        .scheduling
+        .affinities
+        .get_mut(&change.identity)
+        && home.revision == change.revision
+        && home.touched == change.admission
+        && home.expires > now
+    {
+        home.account = key.account;
+        home.generation = key.generation.clone();
+        home.parent_model = Some(key.model.clone());
+        home.revision = Uuid::new_v4();
+    }
 }
 
 pub(super) fn finished(
@@ -640,6 +780,12 @@ pub(super) fn finished(
         return;
     }
     let now = Instant::now();
+    if success
+        && code.is_none()
+        && let Some(change) = flight.home_change
+    {
+        promote_home(inner, change, &flight.key, now);
+    }
     let state = &mut inner.runtime.scheduling;
     state.tick = state.tick.wrapping_add(1);
     let metrics = state.metrics.entry(flight.key.account_key()).or_default();
@@ -659,6 +805,20 @@ pub(super) fn finished(
 }
 
 impl Operations {
+    pub(crate) fn session_binding_count(&self) -> usize {
+        let inner = self.inner.lock().unwrap();
+        let now = Instant::now();
+        inner
+            .runtime
+            .scheduling
+            .affinities
+            .iter()
+            .filter(|(identity, entry)| {
+                identity.model.is_none() && entry.expires > now && !entry.ambiguous
+            })
+            .count()
+    }
+
     /// Digest-only success cache. Route validation is repeated under the same
     /// operations lock, so a credential or group change cannot publish stale affinity.
     pub(crate) fn remember_soft_affinity(
@@ -685,7 +845,7 @@ impl Operations {
         }
         let now = Instant::now();
         let generation = runtime::fingerprint(provider);
-        let key = AffinityKey::new(access, model, digest);
+        let key = AffinityKey::model(access, model, digest);
         let state = &mut inner.runtime.scheduling;
         state.affinities.retain(|_, value| value.expires > now);
         state.tick = state.tick.wrapping_add(1);
@@ -696,6 +856,7 @@ impl Operations {
             key,
             Affinity {
                 account,
+                parent_model: None,
                 generation,
                 revision: Uuid::new_v4(),
                 ambiguous,

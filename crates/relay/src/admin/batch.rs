@@ -62,7 +62,7 @@ fn validate(input: &BatchInput) -> Result<()> {
     if !["configure", "delete", "import"].contains(&input.action.as_str())
         || input
             .max_concurrency
-            .is_some_and(|v| !(1..=256).contains(&v))
+            .is_some_and(|v| !AccountPolicy::valid_concurrency(v))
     {
         return Err(invalid());
     }
@@ -80,7 +80,7 @@ fn validate(input: &BatchInput) -> Result<()> {
             .is_err()
                 || item
                     .max_concurrency
-                    .is_some_and(|v| !(1..=256).contains(&v))
+                    .is_some_and(|v| !AccountPolicy::valid_concurrency(v))
                 || item
                     .document
                     .as_ref()
@@ -398,35 +398,37 @@ pub(super) async fn export(
     if input.account_ids.is_empty() || input.account_ids.len() > 32 {
         return Err(invalid());
     }
-    let _setup = state.account_setup.lock().await;
+    let _setup = state.account_setup.backup().await;
     let groups = state.operations.batch_group_names();
-    let mut items = vec![];
-    let metadata = state.profiles.list().await;
-    for id in &input.account_ids {
-        if state.profiles.is_siwc(*id).await? {
+    let mut items = Vec::with_capacity(input.account_ids.len());
+    for id in input.account_ids {
+        let profile = state.profiles.profile_metadata(id).await?;
+        if profile.source == "siwc" {
             return Err(Error::new(
                 "INVALID_INPUT",
                 "SIWC 注册与本机绑定，请取消勾选 SIWC 账户后导出。",
             ));
         }
+        // Journal credential access without reserving inference capacity.
         let lease =
             state
                 .operations
-                .begin_account_maintenance(*id, "management", "export_credentials")?;
-        let account = metadata
-            .iter()
-            .find(|a| a.profile.id == *id)
-            .ok_or_else(|| Error::new("NOT_FOUND", "账号不存在。"))?;
-        let p = policy(&state, *id)?;
+                .begin(Some(id), None, "management", "export_credentials", false)?;
+        let p = policy(&state, id)?;
         let group_names: Vec<_> = groups
             .iter()
             .filter(|(id, _)| p.groups().contains(id))
             .map(|(_, name)| name)
             .collect();
-        let document = state.profiles.export_credentials(*id).await?;
-        let mut item = json!({"name":account.profile.name,"note":account.profile.note,"email":account.profile.email,"autoName":account.profile.auto_name,"source":account.profile.source,"groupIds":p.groups(),"groupNames":group_names,"maxConcurrency":p.max_concurrency,"requiresReconnect":document.is_none(),"document":document});
-        if account.profile.source == "api-key" {
-            item["upstream"] = serde_json::to_value(state.profiles.upstream(*id).await?.backup()?)?;
+        let document = state.profiles.export_credentials(id).await?;
+        let mut item = json!({
+            "name":profile.name, "note":profile.note, "email":profile.email,
+            "autoName":profile.auto_name, "source":profile.source,
+            "groupIds":p.groups(), "groupNames":group_names, "maxConcurrency":p.max_concurrency,
+            "requiresReconnect":document.is_none(), "document":document
+        });
+        if profile.source == "api-key" {
+            item["upstream"] = serde_json::to_value(state.profiles.upstream(id).await?.backup()?)?;
             item["requiresReconnect"] = json!(false);
         }
         items.push(item);

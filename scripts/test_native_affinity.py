@@ -26,13 +26,16 @@ def check_affinity(work, base, key, request, pool, wait, seen, unblock, wire, ac
     def records():
         return [row for row in request("/api/statistics")["records"] if row["action"] == "responses"]
 
-    def send(marker, thread, parent=None, history=None):
+    def send(marker, thread, parent=None, history=None, *, model="gpt-6.1-sol", effort=None):
         turn = {"session_id": thread, "thread_id": thread, "window_id": thread + ":0"}
         metadata = {"thread_id": thread, "x-codex-turn-metadata": json.dumps(turn)}
         if parent:
             metadata["parent_thread_id"] = parent
-        return request("/v1/responses", {"model": "gpt-6.1-sol", "input": history or marker,
-                       "client_metadata": metadata, "prompt_cache_key": thread, "stream": False}, key)
+        body = {"model": model, "input": history or marker, "client_metadata": metadata,
+                "prompt_cache_key": thread, "stream": False}
+        if effort:
+            body["reasoning"] = {"effort": effort}
+        return request("/v1/responses", body, key)
 
     def latest_new(before):
         added = [row for row in records() if row["id"] not in before]
@@ -67,19 +70,34 @@ def check_affinity(work, base, key, request, pool, wait, seen, unblock, wire, ac
     unblock("concurrency-C")
     child_answer = child.result(timeout=60)
     child_record = latest_new(before)
-    assert child_record["accountId"] != home, "busy parent must not cause affinity waiting"
-    assert child_record["waitMs"] == 0, "a child without its own binding must not wait for the parent"
+    assert child_record["accountId"] != home, "child must spill over after the parent wait"
+    assert child_record["waitMs"] >= 4900, "new child bypassed the default affinity wait"
+
+    # A sibling whose parent becomes available during the wait inherits that
+    # account, without claiming the parent's native thread or another slot.
+    before = {row["id"] for row in records()}
+    sibling = pool.submit(send, "concurrency-D", "sibling", "root", effort="disabled")
+    wait(lambda: request("/api/operations")["queued"] == 1)
+    assert not seen("concurrency-D") and request("/api/operations")["active"] == 1
     unblock("concurrency-A")
     root_answer = first.result(timeout=60)
+    wait(lambda: seen("concurrency-D"))
+    unblock("concurrency-D")
+    sibling.result(timeout=60)
+    sibling_record = latest_new(before)
+    assert sibling_record["accountId"] == home
+    assert sibling_record["scheduling"]["mode"] == "softAffinity"
+    assert wire[-1]["body"]["reasoning"]["effort"] == "disabled"
 
     before = {row["id"] for row in records()}
     root_history = [{"role": "user", "content": "concurrency-A"}, *root_answer["output"],
                     {"role": "user", "content": "concurrency-A"}]
-    send("concurrency-A", "root", history=root_history)
+    answer = send("concurrency-A", "root", history=root_history)
     returned = latest_new(before)
     root_record = next(row for row in records() if row["id"] == root_record["id"])
     assert returned["accountId"] == home
     assert returned["nativeThreadId"] == root_record["nativeThreadId"]
+    assert sibling_record["nativeThreadId"] != root_record["nativeThreadId"]
 
     before = {row["id"] for row in records()}
     child_history = [{"role": "user", "content": "concurrency-C"}, *child_answer["output"],
@@ -95,7 +113,7 @@ def check_affinity(work, base, key, request, pool, wait, seen, unblock, wire, ac
     fork = latest_new(before)
     assert fork["accountId"] == home
     assert fork["nativeThreadId"] != returned["nativeThreadId"]
-    assert len(wire) == 6, "a model request must be sent exactly once per HTTP request"
+    assert len(wire) == 7, "a model request must be sent exactly once per HTTP request"
     for marker in ("concurrency-A", "concurrency-C"):
         entries = [entry for entry in wire if entry["marker"] == marker][:2]
         assert entries[0]["session"] == entries[1]["session"]
@@ -103,13 +121,26 @@ def check_affinity(work, base, key, request, pool, wait, seen, unblock, wire, ac
         prefix = entries[0]["body"]["input"]
         assert entries[1]["body"]["input"][:len(prefix)] == prefix
 
+    # Check the scheduling decision too: round-robin could pick the same account by chance.
+    for model in ("gpt-6-luna", "gpt-6.1-sol"):
+        before = {row["id"] for row in records()}
+        root_history.extend([*answer["output"], {"role": "user", "content": "concurrency-A"}])
+        answer = send("concurrency-A", "root", history=root_history, model=model, effort="low")
+        switched = latest_new(before)
+        assert switched["scheduling"]["mode"] == "softAffinity", switched["scheduling"]
+        assert switched["accountId"] == home
+        assert switched["nativeThreadId"] == root_record["nativeThreadId"]
+        assert wire[-1]["body"]["model"] == model
+    assert len(wire) == 9
+
     unblock("concurrency-desktop")
     result = subprocess.run(["node", str(Path(__file__).with_name("test_native_cache_websocket.mjs")),
                              base, key, "identity"], capture_output=True, text=True, encoding="utf-8", timeout=150,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     assert result.returncode == 0, result.stdout + result.stderr
-    assert len(wire) == 9
+    assert len(wire) == 12
     return {"first_admission_and_spillover": "passed", "independent_child_home": "passed",
-            "spillover_wait_ms": spill_record["waitMs"],
+            "child_spillover_wait_ms": child_record["waitMs"], "child_inherited_after_release": "passed",
+            "spillover_wait_ms": spill_record["waitMs"], "model_switch_and_return": "passed",
             "parent_inheritance_and_thread_isolation": "passed", "websocket_frame_identity": "passed",
             "model_requests": len(wire), "real_model_calls": 0}

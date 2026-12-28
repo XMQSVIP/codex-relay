@@ -1,5 +1,5 @@
 //! One revision for the edited sections of the connection page.
-use super::{ModelMapping, Operations, valid_limit, validate_mappings};
+use super::{ModelMapping, Operations, validate_mappings};
 use crate::{
     error::{Error, Result},
     operations::{model_trace::Schedule, retention},
@@ -71,7 +71,7 @@ impl Operations {
         match (input.global_limit_auto, input.global_limit) {
             (None, None) => (),
             (Some(true), None) => next.global_limit_auto = true,
-            (Some(false), Some(limit)) if valid_limit(limit) => {
+            (Some(false), Some(limit @ 1..=256)) => {
                 next.global_limit_auto = false;
                 next.global_limit = limit;
             }
@@ -139,6 +139,10 @@ impl Operations {
                 ));
             }
         }
-        Self::save(&mut inner, next, input.revision)
+        // Existing requests keep their queue deadline, affinity window and body limit.
+        let wake = inner.settings.global_limit != next.global_limit
+            || inner.settings.global_limit_auto != next.global_limit_auto
+            || inner.settings.model_trace_skip_degraded != next.model_trace_skip_degraded;
+        Self::commit_settings(&mut inner, next, wake, input.revision, |_| Ok(()))
     }
 }

@@ -1,4 +1,4 @@
-//! Request-history queries, usage aggregation and idle-only history clearing.
+//! Request-history queries, usage aggregation and clearing finished requests.
 
 use super::{Operations, storage};
 use crate::error::{Error, Result};
@@ -33,23 +33,19 @@ pub struct StatsQuery {
 impl Operations {
     pub fn clear_request_history(&self) -> Result<usize> {
         let mut inner = self.inner.lock().unwrap();
-        // Admission uses this same lock: no request can lose its journal row
-        // between the idle check and the committed deletion.
-        if !inner.active.is_empty() || !inner.pending.is_empty() {
-            return Err(Error::new(
-                "BUSY",
-                "还有执行中或排队的请求，请等待结束或取消后再清空记录。",
-            ));
-        }
         if inner.draining {
             return Err(Error::new(
                 "SERVICE_DRAINING",
                 "服务正在退出，请稍后再清空记录。",
             ));
         }
+        // Queue promotion and settlement still need their journal rows.
         let transaction = inner.db.transaction().map_err(storage)?;
         let deleted = transaction
-            .execute("DELETE FROM requests", [])
+            .execute(
+                "DELETE FROM requests WHERE status NOT IN ('running','queued')",
+                [],
+            )
             .map_err(storage)?;
         transaction.commit().map_err(storage)?;
         Ok(deleted)
@@ -128,7 +124,7 @@ impl Operations {
         // Desktop diagnostic jobs keep their journal rows for queue tracking and
         // recovery, but are not request history. Apply this before pagination and
         // aggregation so existing rows cannot inflate totals or leave page gaps.
-        // Account-scoped diagnostics (such as connection tests) remain visible.
+        // Account-scoped diagnostics (such as capability checks) remain visible.
         // Emit only active predicates so SQLite can use the account/key/group
         // time indexes. Values always remain bound parameters, including names.
         let mut filter = "NOT (kind='diagnostic' AND account_id IS NULL AND group_id IS NULL AND action IN ('shared','guard','stream','provider','inspect-provider','doctor','prepare')) AND started_at>=?1 AND started_at<=?2".to_owned();
@@ -203,12 +199,23 @@ impl Operations {
             let mut records=statement.query_map(bind,|r| {
             let mut routing = r.get::<_, Option<String>>(32)?
                 .and_then(|s| serde_json::from_str::<serde_json::Map<String, Value>>(&s).ok());
+            let original_effort = routing.as_mut().and_then(|r| r.remove("originalReasoningEffort"));
             let original_model = routing.as_mut().and_then(|r| r.remove("originalModel"));
+            let direct_reason = routing.as_mut().and_then(|r| r.remove("directReason"));
+            let compaction_trigger = routing.as_mut().and_then(|r| r.remove("compactionTrigger"));
+            let native_execution = routing.as_mut().and_then(|r| r.remove("nativeExecution"));
             let parameter_handling = r.get::<_, Option<String>>(31)?
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .unwrap_or_else(|| json!([]));
             let scheduling = routing.filter(|r| !r.is_empty());
-            Ok(json!({"endpoint":r.get::<_,Option<String>>(36)?,"clientTransport":r.get::<_,Option<String>>(37)?,"upstreamTransport":r.get::<_,Option<String>>(38)?,"id":r.get::<_,String>(0)?,"startedAt":r.get::<_,i64>(1)?,"kind":r.get::<_,String>(2)?,"action":r.get::<_,String>(3)?,"accountId":r.get::<_,Option<String>>(4)?,"accountName":r.get::<_,Option<String>>(5)?,"groupId":r.get::<_,Option<String>>(6)?,"groupName":r.get::<_,Option<String>>(7)?,"status":r.get::<_,String>(8)?,"durationMs":r.get::<_,Option<i64>>(9)?,"errorCode":r.get::<_,Option<String>>(10)?,"waitMs":r.get::<_,Option<i64>>(11)?,"keyId":r.get::<_,Option<String>>(12)?,"model":r.get::<_,Option<String>>(13)?,"inputTokens":r.get::<_,Option<i64>>(14)?,"outputTokens":r.get::<_,Option<i64>>(15)?,"reasoningOutputTokens":r.get::<_,Option<i64>>(39)?,"nativeThreadId":r.get::<_,Option<String>>(16)?,"nativeTurnId":r.get::<_,Option<String>>(17)?,"modelOutcome":r.get::<_,Option<String>>(18)?,"failureStage":r.get::<_,Option<String>>(19)?,"cleanupErrorCode":r.get::<_,Option<String>>(20)?,"firstDeltaMs":r.get::<_,Option<i64>>(21)?,"deliveryStatus":r.get::<_,Option<String>>(22)?,"cachedInputTokens":r.get::<_,Option<i64>>(23)?,"keyName":r.get::<_,Option<String>>(24)?,"totalMs":r.get::<_,Option<i64>>(25)?,"firstResponseMs":r.get::<_,Option<i64>>(26)?,"reasoningEffort":r.get::<_,Option<String>>(27)?,"userAgent":r.get::<_,Option<String>>(28)?,"streaming":r.get::<_,Option<bool>>(29)?,"responseModel":r.get::<_,Option<String>>(30)?,"subagentKind":r.get::<_,Option<String>>(33)?,"serviceTier":r.get::<_,Option<String>>(34)?,"responseServiceTier":r.get::<_,Option<String>>(35)?,"originalModel":original_model,"scheduling":scheduling,"parameterHandling":parameter_handling}))
+            let mut record = json!({"endpoint":r.get::<_,Option<String>>(36)?,"clientTransport":r.get::<_,Option<String>>(37)?,"upstreamTransport":r.get::<_,Option<String>>(38)?,"id":r.get::<_,String>(0)?,"startedAt":r.get::<_,i64>(1)?,"kind":r.get::<_,String>(2)?,"action":r.get::<_,String>(3)?,"accountId":r.get::<_,Option<String>>(4)?,"accountName":r.get::<_,Option<String>>(5)?,"groupId":r.get::<_,Option<String>>(6)?,"groupName":r.get::<_,Option<String>>(7)?,"status":r.get::<_,String>(8)?,"durationMs":r.get::<_,Option<i64>>(9)?,"errorCode":r.get::<_,Option<String>>(10)?,"waitMs":r.get::<_,Option<i64>>(11)?,"keyId":r.get::<_,Option<String>>(12)?,"model":r.get::<_,Option<String>>(13)?,"inputTokens":r.get::<_,Option<i64>>(14)?,"outputTokens":r.get::<_,Option<i64>>(15)?,"reasoningOutputTokens":r.get::<_,Option<i64>>(39)?,"nativeThreadId":r.get::<_,Option<String>>(16)?,"nativeTurnId":r.get::<_,Option<String>>(17)?,"modelOutcome":r.get::<_,Option<String>>(18)?,"failureStage":r.get::<_,Option<String>>(19)?,"cleanupErrorCode":r.get::<_,Option<String>>(20)?,"firstDeltaMs":r.get::<_,Option<i64>>(21)?,"deliveryStatus":r.get::<_,Option<String>>(22)?,"cachedInputTokens":r.get::<_,Option<i64>>(23)?,"keyName":r.get::<_,Option<String>>(24)?,"totalMs":r.get::<_,Option<i64>>(25)?,"firstResponseMs":r.get::<_,Option<i64>>(26)?,"reasoningEffort":r.get::<_,Option<String>>(27)?,"userAgent":r.get::<_,Option<String>>(28)?,"streaming":r.get::<_,Option<bool>>(29)?,"responseModel":r.get::<_,Option<String>>(30)?,"subagentKind":r.get::<_,Option<String>>(33)?,"serviceTier":r.get::<_,Option<String>>(34)?,"responseServiceTier":r.get::<_,Option<String>>(35)?,"parameterHandling":parameter_handling});
+            record["originalReasoningEffort"] = original_effort.unwrap_or(Value::Null);
+            record["originalModel"] = original_model.unwrap_or(Value::Null);
+            record["directReason"] = direct_reason.unwrap_or(Value::Null);
+            record["compactionTrigger"] = compaction_trigger.unwrap_or(Value::Null);
+            record["nativeExecution"] = native_execution.unwrap_or(Value::Null);
+            record["scheduling"] = json!(scheduling);
+            Ok(record)
         }).map_err(storage)?.collect::<std::result::Result<Vec<_>,_>>().map_err(storage)?;
             if back < start {
                 records.reverse();

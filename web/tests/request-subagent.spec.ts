@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import { mockConsole } from './fixtures';
 
 for (const width of [375, 1440]) {
-  test(`only subagent requests have an icon beside reasoning effort at ${width}px`, async ({ page }, info) => {
+  test(`only subagent requests have an icon centered above reasoning effort at ${width}px`, async ({ page }, info) => {
     await page.setViewportSize({ width, height: 1000 });
     await page.emulateMedia({ colorScheme: 'dark' });
     const state = await mockConsole(page);
@@ -24,9 +24,9 @@ for (const width of [375, 1440]) {
       range.selectNode(text);
       const label = range.getBoundingClientRect();
       const image = element.getBoundingClientRect();
-      return { beside: image.left >= label.right, overlaps: image.top < label.bottom && image.bottom > label.top };
+      return { above: image.bottom <= label.top, centered: Math.abs(image.left + image.width / 2 - label.left - label.width / 2) < 1 };
     });
-    expect(alignment).toEqual({ beside: true, overlaps: true });
+    expect(alignment).toEqual({ above: true, centered: true });
     await expect(rows.filter({ has: page.getByRole('button', { name: '查看请求详情 40000000', exact: true }) }).getByRole('img')).toHaveCount(0);
     await page.locator('.records-table').screenshot({ path: info.outputPath('subagent-icons.png') });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

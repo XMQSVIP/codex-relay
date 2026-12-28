@@ -14,7 +14,7 @@ use std::{
 use uuid::Uuid;
 
 fn input(limit: u32) -> ApiKeyCreate {
-    serde_json::from_value(json!({"name":"key test","groupId":DEFAULT_GROUP,"models":["a"],"expiresInDays":1,"maxConcurrency":limit})).unwrap()
+    serde_json::from_value(json!({"name":"key test","groupIds":[DEFAULT_GROUP],"models":["a"],"expiresInDays":1,"maxConcurrency":limit})).unwrap()
 }
 fn policy(revision: u64, max_concurrency: u32) -> ApiKeyConcurrency {
     ApiKeyConcurrency {

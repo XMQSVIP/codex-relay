@@ -24,10 +24,11 @@ impl Operations {
         self.idle.notify_waiters();
         if !inner.storage_healthy {
             inner.changed.notify_waiters();
-        } else if let Some(next) = Self::next_waiter(inner) {
-            next.wake.notify_one();
         } else {
-            inner.runtime.model_trace.capacity_changed();
+            if let Some(next) = Self::next_waiter(inner) {
+                next.wake.notify_one();
+            }
+            inner.runtime.model_trace.wake_after_maintenance();
         }
     }
 
@@ -112,6 +113,7 @@ impl Operations {
     pub fn start_shutdown(&self) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
         inner.draining = true;
+        let _ = inner.route_changes.send(super::RouteChange::Shutdown);
         let pending: Vec<_> = inner.pending.iter().cloned().collect();
         let persisted = (|| -> rusqlite::Result<()> {
             let transaction = inner.db.transaction()?;
@@ -170,7 +172,7 @@ impl Waiter {
             true,
             pending.client.as_ref(),
             pending.routing.as_ref(),
-            super::admission::Slot::regular(pending.client.as_ref()),
+            pending.slot,
         );
         let error = if !inner.storage_healthy {
             Some(Error::new(
@@ -221,15 +223,11 @@ impl Waiter {
                 .cooldown
                 .map(|b| b.until)
                 .filter(|at| *at > now)
-                .unwrap_or_else(|| {
-                    let fallback = if super::runtime::recovering(&inner) {
-                        250
-                    } else {
-                        2000
-                    };
-                    now + Duration::from_millis(fallback)
-                });
+                .unwrap_or(now + Duration::from_secs(2));
             self.check_at = self.deadline.min(next);
+            if let Some(at) = selected.recovery_at {
+                self.check_at = self.check_at.min(at);
+            }
             // Arm this even while all slots are full. If another account
             // frees up first, the eligibility scan skips us until this timer.
             if pending.affinity_until > now {
@@ -264,6 +262,11 @@ impl Waiter {
                         .routing
                         .as_ref()
                         .and_then(|r| r.original_model.as_deref()),
+                    pending
+                        .routing
+                        .as_ref()
+                        .and_then(|r| r.original_reasoning_effort.as_deref()),
+                    pending.routing.as_ref().and_then(|r| r.compaction),
                     selected.scheduling.as_ref()
                 ),
                 group_id.map(|g| g.to_string()),
@@ -305,9 +308,8 @@ impl Waiter {
             Active {
                 account: account_id,
                 group: group_id,
-                limited: true,
+                slot: Some(pending.slot),
                 key_id: pending.client.as_ref().map(|access| access.key_id),
-                exclusive: pending.client.is_none(),
                 stale_proxy: false,
             },
         );

@@ -8,6 +8,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 CANARY = "SYNTHETIC_NO_DISK_COMPACT"
@@ -18,6 +19,7 @@ def respond(handler, body, wire, lock):
     headers = {name: handler.headers[name] for name in (
         "session-id", "thread-id", "x-client-request-id", "x-codex-window-id",
         "x-codex-turn-metadata", "x-codex-beta-features", "accept-encoding",
+        "x-codex-exclude", "x-openai-internal-codex-responses-lite",
         "originator", "user-agent", "x-codex-routing-hint",
     ) if name in handler.headers}
     with lock:
@@ -51,6 +53,18 @@ def respond(handler, body, wire, lock):
     item = ({"type": "compaction", "id": "cmp_direct", "encrypted_content": CIPHER}
             if compact else {"type":"message","id":f"msg_direct_{index}","role":"assistant",
                              "content":[{"type":"output_text","text":"continued","annotations":[]}]})
+    if not compact and "First turn" in serialized:
+        # Some upstreams include status in the stored assistant item. Keep it
+        # during compaction even though the client always displays completed.
+        item["status"] = "completed"
+    if not compact and "TEST_PENDING_COMPACT" in serialized:
+        step = 1 + sum(i.get("type") == "function_call_output" and i["call_id"].startswith("pending-")
+                       for i in body["input"])
+        if step <= 2:
+            item = {"type": "function_call", "id": f"fc_pending{step}", "call_id": f"pending-{step}",
+                    "namespace": "functions", "name": "exec", "status": "completed", 'arguments': '{"input": "hello"}'}
+    # Between the two clients' thresholds, below the native limit.
+    tokens = 205000 if not compact and "TEST_CLIENT_FIRST" in serialized and CIPHER not in serialized else 10
     events = [{"type":"response.output_item.done","output_index":0,"item":item}]
     if "TEST_TRUNCATED" in serialized:
         events.insert(0, {"type": "response.created", "response": {
@@ -58,7 +72,7 @@ def respond(handler, body, wire, lock):
     else:
         events.append({"type":"response.completed","response":{"id":f"resp_direct_{index}",
             "object":"response", "created_at":1234567890,"status":"completed", "output":[item],
-            "usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}})
+            "usage":{"input_tokens":tokens,"output_tokens":2,"total_tokens":tokens+2}}})
     if "TEST_TERMINAL_ONLY" in serialized:
         events = events[-1:]
     if "TEST_FAILED_USAGE" in serialized:
@@ -89,10 +103,16 @@ def check_continuity(post, admin, wire, account, key, other_key):
 
     def send(token, history, path="/v1/responses"):
         before = len(wire)
+        private = "synthetic-private-user-" + ("a" if token == key else "b")
+        turn = {"user_id": private, "email": private, "custom_tag": private}
         result = post(path, {"model": "gpt-6.1-sol", "input": history,
-                            "client_metadata": {"thread_id": "shared-client-id"},
+                            "metadata": {"user_id": private},
+                            "client_metadata": {"thread_id": "shared-client-id", "user_id": private,
+                                                "x-codex-turn-metadata": json.dumps(turn)},
                             "prompt_cache_key": "shared-client-id"}, token)
         assert len(wire) == before + 1, "One model submission per request"
+        assert "synthetic-private-user-" not in json.dumps(wire[-1])
+        assert "metadata" not in wire[-1]["body"]
         prompt = wire[-1]["body"]["prompt_cache_key"]
         assert prompt and prompt != "shared-client-id"
         return result["output"], prompt
@@ -148,8 +168,77 @@ def check_continuity(post, admin, wire, account, key, other_key):
         assert wire[-1]["headers"].get("session-id") != child_key
         assert wire[-1]["body"].get("prompt_cache_key") is None
         assert wire[-1]["body"]["reasoning"]["effort"] == "low"
+    check_pending_prefix(post, admin, wire, other_key)
     assert admin("/api/operations")["active"] == 0
     set_limit(2)
+
+
+def check_pending_prefix(post, admin, wire, other_key):
+    """Desktop-style custom tool: compaction may borrow the prefix, never the callback."""
+    catalog = {"type": "additional_tools", "role": "developer", "tools": [
+        {"type": "namespace", "name": "functions", "description": "", "tools": [
+            {"type": "custom", "name": "exec", "description": "Run", "format": {"type": "text"}}]}]}
+    # An injected command inventory can cause the worker to insert its own
+    # empty-session update before the first tool call.
+    inventory = {"type": "message", "role": "developer", "content": [
+        {"type": "input_text", "text": "<command_sessions>none</command_sessions>"}],
+        "internal_chat_message_metadata_passthrough": {"content_item_kinds": ["exec.command_sessions"]}}
+    # The first request rebuilds an existing conversation. Its old calls use
+    # the injection layout even though the next two calls are live callbacks.
+    history = [catalog, {"role": "user", "content": "prior turn"},
+               {"type": "custom_tool_call", "name": "exec", "namespace": "functions",
+                "call_id": "prior", "input": "hello", "status": "completed"},
+               {"type": "custom_tool_call_output", "call_id": "prior",
+                "output": [{"type": "input_text", "text": "prior result"}]},
+               {"role": "assistant", "status": "completed", "content": [
+                   {"type": "output_text", "text": "done", "annotations": []}]},
+               inventory, {"role": "user", "content": "TEST_PENDING_COMPACT"}]
+    body = {"model": "gpt-6.1-sol", "client_metadata": {"thread_id": "pending"},
+            "prompt_cache_key": "pending", "input": history}
+    before = len(wire)
+    for step in (1, 2):
+        history.extend(post("/v1/responses", body)["output"])
+        assert history[-1]["type"] == "custom_tool_call" and history[-1]["call_id"] == f"pending-{step}"
+        history.append({"type": "custom_tool_call_output", "call_id": f"pending-{step}",
+                        "output": [{"type": "input_text", "text": "result"}]})
+    previous = wire[-1]
+    original = previous["body"]["prompt_cache_key"]
+    assert original == wire[before]["body"]["prompt_cache_key"]
+    post("/v1/responses/compact", body, other_key)
+    assert wire[-1]["body"].get("prompt_cache_key") != original
+    assert "x-openai-internal-codex-responses-lite" not in wire[-1]["headers"]
+    turn = {"request_kind": "compaction", "compaction": {
+        "trigger": "auto", "reason": "context_limit", "phase": "mid_turn", "strategy": "memento"}}
+    post("/v1/responses", {**body, "stream": True, "input": history + [{"type": "compaction_trigger"}],
+         "client_metadata": {**body["client_metadata"], "x-codex-turn-metadata": json.dumps(turn)}})
+    compact = wire[-1]
+    assert compact["headers"]["x-codex-exclude"] == "tools,usage.attribution"
+    assert compact["headers"]["x-openai-internal-codex-responses-lite"] == "true"
+    assert json.loads(compact["headers"]["x-codex-turn-metadata"])["compaction"] == {
+        **turn["compaction"], "implementation": "responses_compaction_v2"}
+    for header in ("session-id", "thread-id", "x-codex-window-id"):
+        assert previous["headers"][header] == compact["headers"][header]
+    assert compact["body"]["prompt_cache_key"] == original
+    items = compact["body"]["input"]
+    assert prefix(previous["body"]["input"]) == prefix(items[:-3])
+    for old, new in zip(previous["body"]["input"], items[:-3], strict=True):
+        if old["type"] in ("additional_tools", "function_call", "function_call_output"):
+            assert old["id"] == new["id"], old["type"]
+    assert items[-3]["id"] == "fc_pending2"
+    assert "id" not in items[-2]
+    assert [v["type"] for v in items[-3:]] == ["function_call", "function_call_output", "compaction_trigger"]
+    assert items[-3]["call_id"] == items[-2]["call_id"] == "pending-2"
+    # A client ignoring the compacted result can still submit the original callback once.
+    post("/v1/responses", body)
+    assert wire[-1]["body"]["prompt_cache_key"] == original
+    assert admin("/api/statistics")["records"][0]["nativeExecution"]["reason"] == "reused_tool"
+    assert len(wire) == before + 5
+
+
+def prefix(items):
+    # Native item IDs are per worker. WS can also carry opaque assistant metadata.
+    return [{k: v for k, v in item.items() if k not in
+             ("id", "internal_chat_message_metadata_passthrough")} for item in items]
 
 
 def check_desktop_prefix(native, settings, wire):
@@ -176,15 +265,59 @@ def check_desktop_prefix(native, settings, wire):
     old, sent = previous["body"], compact["body"]
     for name in ("prompt_cache_key", "reasoning", "parallel_tool_calls", "tools", "instructions"):
         assert old.get(name) == sent.get(name), name
-    # Native item IDs are per worker. WS may additionally carry an opaque
-    # assistant metadata field, which must not be stripped to force a match.
-    def prefix(items):
-        return [{k: v for k, v in item.items() if k not in
-                 ("id", "internal_chat_message_metadata_passthrough")} for item in items]
     assert old["input"][0]["type"] == "additional_tools"
-    assert prefix(old["input"]) == prefix(sent["input"][:len(old["input"])])
+    assert any(i.get("role") == "assistant" and i.get("status") == "completed" for i in old["input"])
+    expected = prefix(old["input"])
+    actual = prefix(sent["input"][:len(old["input"])])
+    assert expected == actual
+    assert json.dumps(expected) == json.dumps(actual), "manual compaction changed native field order"
     assert sent["input"][-1]["type"] == "compaction_trigger"
     assert sum(i.get("encrypted_content") == CIPHER for i in rebuilt["body"]["input"]) == 1
+
+
+def check_client_thresholds(native, settings, wire, base, key, other_key, admin):
+    """Two users on one relay choose their own thresholds for the same 205k response."""
+    import tomllib
+    from probe_native_context_management import finish_turn
+    from test_codex_client_startup import render
+
+    for token, limit, should_compact in [(key, 180000, True), (other_key, 235000, False)]:
+        config = tomllib.loads(render(base, token, True, False))
+        assert not {"model_context_window", "model_auto_compact_token_limit",
+                    "model_auto_compact_token_limit_scope"}.intersection(config)
+        provider = config["model_providers"]["OpenAI"]
+        options = {**settings["config"],
+                   "model_providers.synthetic.experimental_bearer_token": provider["experimental_bearer_token"],
+                   "model_providers.synthetic.capabilities.remote_compaction": provider["capabilities"]["remote_compaction"],
+                   "model_auto_compact_token_limit": limit,
+                   "model_auto_compact_token_limit_scope": "total"}
+        thread = native.call("thread/start", {**settings, "model": config["model"], "config": options})["result"]["thread"]["id"]
+        previous = {r["id"] for r in admin("/api/statistics")["records"]}
+        before = len(wire)
+        for text in ["TEST_CLIENT_FIRST", "continue with my history"]:
+            assert "result" in native.call("turn/start", {"threadId": thread, "input": [
+                {"type": "text", "text": text, "text_elements": []}]})
+            finish_turn(native, thread)
+        first, *middle, resumed = wire[before:]
+        assert "TEST_CLIENT_FIRST" in json.dumps(first["body"]["input"])
+        assert len(middle) == int(should_compact)
+        new_input = resumed["body"]["input"]
+        assert sum(i.get("encrypted_content") == CIPHER for i in new_input) == int(should_compact)
+        rows = [r for r in admin("/api/statistics")["records"] if r["id"] not in previous]
+        assert not any(r["nativeExecution"] and r["nativeExecution"]["autoCompaction"] for r in rows)
+        if should_compact:
+            assert middle[0]["body"]["input"][-1]["type"] == "compaction_trigger"
+            # Remote v2 may retain user messages, but not the replaced assistant reply.
+            assert json.dumps(new_input).count("TEST_CLIENT_FIRST") <= 1
+            assert not any(i.get("role") == "assistant" for i in new_input)
+            assert sorted(r["action"] for r in rows) == ["responses", "responses", "responses.compact"]
+            assert [r["compactionTrigger"] for r in rows if r["action"] == "responses.compact"] == ["auto"]
+            assert all(r["compactionTrigger"] is None for r in rows if r["action"] == "responses")
+            assert any(r["nativeExecution"] and r["nativeExecution"].get("rebuild", {}).get("injectedItems") for r in rows)
+        else:
+            assert json.dumps(new_input).count("TEST_CLIENT_FIRST") == 1
+            assert any(i.get("role") == "assistant" for i in new_input)
+            assert [r["action"] for r in rows] == ["responses", "responses"]
 
 
 def check(work, base, key, other_key, admin, wire, account):
@@ -200,11 +333,12 @@ def check(work, base, key, other_key, admin, wire, account):
                 return next(e["response"] for e in events if e["type"]=="response.completed")
             return json.loads(data)
     body = {"model":"gpt-6.1-sol", "input":[{"role":"user","content":CANARY}]}
-    client = {"prompt_cache_key":"fixture-session", "client_metadata":{
+    client = {"prompt_cache_key":"fixture-session", "metadata":{"user_id":"private-user"}, "client_metadata":{
         "thread_id":"fixture-session", "originator":"untrusted-client",
         "x-codex-installation-id":"private-installation",
         "x-codex-turn-metadata":json.dumps({"request_kind":"compaction","window_number":2,
-            "compaction":{"trigger":"manual","reason":"user_requested"}})}}
+            "user_id":"private-user", "compaction":{"trigger":"manual","reason":"user_requested",
+                                                    "custom_tag":"private-user"}})}}
     result = post("/v1/responses/compact", body)
     assert result["object"] == "response.compaction"
     expected = {"type":"compaction","id":"cmp_direct","encrypted_content":CIPHER}
@@ -218,12 +352,15 @@ def check(work, base, key, other_key, admin, wire, account):
         headers, sent = wire[-1]["headers"], wire[-1]["body"]
         assert headers["accept-encoding"] == "zstd,gzip"
         assert headers["x-codex-beta-features"] == "remote_compaction_v2"
+        assert headers["x-codex-exclude"] == "tools,usage.attribution"
+        assert "x-openai-internal-codex-responses-lite" not in headers
         assert headers["originator"] == sent["client_metadata"]["originator"]
         assert headers["user-agent"] and "x-codex-routing-hint" not in headers
-        assert not any(v in json.dumps(wire[-1]) for v in ("untrusted-client","private-installation","fixture-session"))
+        assert not any(v in json.dumps(wire[-1]) for v in ("untrusted-client","private-installation","fixture-session","private-user"))
         assert headers["x-codex-turn-metadata"] == sent["client_metadata"]["x-codex-turn-metadata"]
         turn = json.loads(headers["x-codex-turn-metadata"])
         assert turn["request_kind"] == "compaction" and turn["compaction"]["trigger"] == "manual"
+        assert turn["compaction"]["reason"] == "user_requested"
         if os.environ.get("BRIDGE_NATIVE_CACHE_REUSE") != "0":
             assert headers["session-id"] == headers["thread-id"] == sent["prompt_cache_key"] == turn["thread_id"]
             assert headers["x-codex-window-id"] == turn["window_id"] == headers["session-id"] + ":2"
@@ -232,25 +369,32 @@ def check(work, base, key, other_key, admin, wire, account):
     assert len(wire) == 3
     assert wire[1]["headers"].get("session-id") == wire[2]["headers"].get("session-id")
     assert wire[1]["headers"]["x-client-request-id"] != wire[2]["headers"]["x-client-request-id"]
-    # Existing caller histories can contain an fc_ ID from a function/custom
-    # adaptation. The real upstream rejects that typed ID during compaction.
-    legacy = [{"type":"custom_tool_call","id":"fc_legacy","call_id":"call_legacy",
-               "name":"exec","input":CANARY},
-              {"type":"custom_tool_call_output","id":"ctco_legacy",
-               "call_id":"call_legacy","output":"client result"}]
-    recovered = post("/v1/responses/compact", {**body,"input":legacy})
-    assert recovered["output"] == [expected]
-    assert "id" not in wire[-1]["body"]["input"][0]
-    assert wire[-1]["body"]["input"][0]["call_id"] == "call_legacy"
-    assert wire[-1]["body"]["input"][1] == legacy[1]
+    calls = [{"type":"custom_tool_call","id":"ctc_exec","call_id":"call_exec",
+              "name":"exec","input":CANARY},
+             {"type":"custom_tool_call_output","id":"ctco_exec",
+              "call_id":"call_exec","output":"client result"}]
+    compacted = post("/v1/responses/compact", {**body,"input":calls})
+    assert compacted["output"] == [expected]
+    assert wire[-1]["body"]["input"][:2] == calls
     continued = post("/v1/responses", {**body, "input":[expected,{"role":"user","content":"continue"}]})
     assert continued["status"] == "completed"
+    before = len(wire)
+    # An upstream capacity rejection must not trigger a relay-side rewrite or retry.
+    try:
+        rejected = post("/v1/responses", {**body, "input": "TEST_OVER_CONTEXT"})
+    except urllib.error.HTTPError as error:
+        assert error.code == 400, error.code
+        rejected = json.load(error)
+    assert rejected["error"]["code"] == "context_length_exceeded"
+    assert len(wire) == before + 1 and "TEST_OVER_CONTEXT" in json.dumps(wire[-1]["body"]["input"])
+    assert all(i.get("type") != "compaction_trigger" for i in wire[-1]["body"]["input"])
     before = len(wire)
     # Full client-supplied history may be imported into another authorized Key's
     # scope. It starts a new request; it does not claim the owner's live thread.
     imported = post("/v1/responses/compact", {**body, **client, "input":[expected]}, other_key)
     assert imported["output"] == [expected]
     assert len(wire)==before+1, "Imported history must be dispatched exactly once"
+    assert "private-user" not in json.dumps(wire[-1])
     assert wire[-1]["body"]["input"][0] == expected
     if os.environ.get("BRIDGE_NATIVE_CACHE_REUSE") != "0":
         assert wire[-1]["headers"]["session-id"] != wire[1]["headers"]["session-id"]
@@ -347,6 +491,7 @@ def check(work, base, key, other_key, admin, wire, account):
             assert "result" in native.call("thread/compact/start", {"threadId": thread})
             finish_turn(native, thread)
             assert len(wire) == before + 1
+            check_client_thresholds(native, settings, wire, base, key, other_key, admin)
         finally:
             native.close()
     assert admin("/api/operations")["active"] == 0
@@ -354,12 +499,53 @@ def check(work, base, key, other_key, admin, wire, account):
     records = admin("/api/statistics?pageSize=50")["records"]
     assert any(row.get("errorCode") == "UPSTREAM_CONTEXT_LENGTH_EXCEEDED" for row in records)
     compact_records = [row for row in records if row.get("inputTokens") is not None and not row.get("nativeThreadId")]
-    assert len(compact_records) == 11 + int(cache_enabled)
+    assert len(compact_records) == 12 + int(cache_enabled)
     assert all(row["action"] == "responses.compact" for row in compact_records)
+    assert {row["compactionTrigger"] for row in compact_records} == {"manual", "auto", None}
+    assert all(row["nativeExecution"] is None for row in compact_records)
     assert all(row["action"] == "responses" for row in records if row.get("nativeThreadId"))
     assert all(row["inputTokens"]==10 and row["outputTokens"]==2 and row.get("cachedInputTokens") is None for row in compact_records)
     if cache_enabled:
         check_continuity(post, admin, wire, account, key, other_key)
+        diagnostics = [json.loads(line) for line in (work / "gateway.log").read_text().splitlines()
+                       if '"event":"compaction_preflight"' in line]
+        assert {d["cacheKeySource"] for d in diagnostics} == {"native_thread", "isolated_session", "absent"}
+        # The final user goes to turn/start. Only the preceding five items are
+        # injected. The native command reset must precede that user on the wire.
+        assert any(d["nativeLayout"] and d["initialInjectedItems"] == 5 and d["restoredItemIds"] >= 6
+                   and d["restoredCommandStates"] == 1 and d["matchedHistoryItems"] == 10
+                   and d["cacheKeySource"] == "native_thread" for d in diagnostics)
+        assert all(d["nativeLayout"] or not (d["restoredItemIds"] or d["restoredCommandStates"])
+                   for d in diagnostics)
+
+        def check_values(value, path=()):
+            # No arbitrary text, credentials, item IDs or digest values, even nested.
+            if isinstance(value, dict):
+                for name, child in value.items():
+                    check_values(child, (*path, name))
+            elif isinstance(value, list):
+                for child in value:
+                    check_values(child, path)
+            elif isinstance(value, str):
+                if path == ("requestId",):
+                    assert str(uuid.UUID(value)) == value
+                else:
+                    allowed = {
+                        ("event",): {"compaction_preflight"},
+                        ("cacheKeySource",): {"native_thread", "isolated_session", "absent"},
+                        ("trigger",): {"auto", "manual"},
+                        ("phase",): {"pre_turn", "mid_turn", "post_turn", "standalone_turn"},
+                        ("ledgerCheck", "reason"): {"matched", "settings", "no_eligible_ledger", "ineligible",
+                            "history", "ambiguous", "pending_results", "pending_unavailable", "unsupported_identity_or_effort"},
+                        ("rpcComparison", "firstDifference", "reason"): {"order", "metadata", "payload"},
+                        ("rpcComparison", "firstDifference", "kind"): {"message", "function_call", "function_call_output",
+                            "reasoning", "agent_message", "additional_tools", "other"},
+                    }
+                    assert value in allowed.get(path, set()), path
+            else:
+                assert value is None or isinstance(value, int)
+        for entry in diagnostics:
+            check_values(entry)
     # Scan service-owned data/logs while alive. The harness writes its synthetic
     # capture only after this check; production must never write either marker.
     found = []
@@ -407,7 +593,7 @@ def check(work, base, key, other_key, admin, wire, account):
     assert admin("/api/operations")["active"]==0
     assert len(wire) == before + 1, "Cancelled compaction was replayed"
     assert not set(work.rglob("*.jsonl")) - sessions, "Cancelled compaction left a persistent thread"
-    return {"http_json_sse_websocket":"passed","official_remote_compaction_and_continue":"passed",
+    return {"independent_client_thresholds":"passed","http_json_sse_websocket":"passed","official_remote_compaction_and_continue":"passed",
             "shared_host_and_scoped_cache_hint": "passed" if cache_enabled else "disabled",
             "official_sse_compaction_failure_and_context_limit":"passed",
             "location_and_cancelled_thread_cleanup":"passed",

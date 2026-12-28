@@ -38,11 +38,16 @@ test('batch configuration submits only modified fields and renders direct result
   await expect(more).toHaveAttribute('aria-expanded', 'false');
   await more.click();
   await page.getByRole('button', { name: '批量配置', exact: true }).click();
-  await page.getByRole('spinbutton', { name: '账户并发上限', exact: true }).fill('7');
-  await page.getByRole('button', { name: '提交配置' }).click();
+  const limit = page.getByRole('spinbutton', { name: '账户并发上限', exact: true });
+  const save = page.getByRole('button', { name: '提交配置' });
+  await limit.fill('31');
+  await expect(save).toBeDisabled();
+  await expect(page.getByRole('dialog').getByRole('alert')).toHaveText('并发上限无效');
+  await limit.fill('30');
+  await save.click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(page.locator('.batch-result')).toContainText('成功 1，失败 0，跳过 0');
-  expect(payload).toEqual({ revision: 1, action: 'configure', accountIds: [nativeId], maxConcurrency: 7 });
+  expect(payload).toEqual({ revision: 1, action: 'configure', accountIds: [nativeId], maxConcurrency: 30 });
 });
 
 test('quota is separate from token usage and unknown errors retain old data', async ({ page }) => {

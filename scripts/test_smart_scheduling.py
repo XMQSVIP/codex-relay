@@ -137,7 +137,7 @@ def main():
             account = request("/api/accounts", {"name": name, "nativeConfig": True})["id"]
             accounts.append(account)
             request(f"/api/accounts/{account}/route", {"revision": request("/api/operations")["revision"], "enabled": True})
-        key = request("/api/api-keys", {"name": "synthetic", "groupId": GROUP})["secret"]
+        key = request("/api/api-keys", {"name": "synthetic", "groupIds": [GROUP]})["secret"]
         print("synthetic accounts ready", flush=True)
         initial = infer("scheduler-first")
         origin = record()["accountId"]

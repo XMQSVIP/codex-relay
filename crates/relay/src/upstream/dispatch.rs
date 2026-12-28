@@ -199,7 +199,13 @@ fn bound_account(
     );
     let previous = value["previous_response_id"]
         .as_str()
-        .map(|id| bindings::lookup_route(&state.operations, access, id, "upstream"))
+        .map(|id| {
+            if value["generate"] == false {
+                bindings::lookup_route(&state.operations, access, id, "upstream")
+            } else {
+                bindings::continuation_route(&state.operations, access, id, "upstream")
+            }
+        })
         .transpose()?
         .flatten();
     let (pinned, input) = if let Some((group, previous)) = &previous {
@@ -367,10 +373,13 @@ pub(crate) async fn prepare(
     if raw.path == "responses" && super::requirements::requires_direct(&raw.value) {
         class = RequestClass::HostedTools;
     }
-    let reasoning_effort = if raw.path == "responses" {
+    let (reasoning_effort, original_reasoning_effort) = if raw.path == "responses" {
         crate::responses::admission_reasoning_effort(&state.responses, access, &raw.value)
     } else {
-        raw.value["reasoning"]["effort"].as_str().map(str::to_owned)
+        (
+            raw.value["reasoning"]["effort"].as_str().map(str::to_owned),
+            None,
+        )
     };
     let native_request = if raw.path == "responses"
         && !matches!(raw.body, Payload::Wire(..))
@@ -406,7 +415,7 @@ pub(crate) async fn prepare(
             model: model.into(),
             original_model: context.original_model.clone(),
             streaming: raw.value["stream"] == true,
-            compaction,
+            compaction: compaction.then(|| context.identity_headers.compaction_trigger(&raw.value)),
             endpoint: context.endpoint.clone(),
             client_transport: context.endpoint.as_ref().map(|_| {
                 if context.websocket {
@@ -418,6 +427,7 @@ pub(crate) async fn prepare(
                 }
                 .into()
             }),
+            original_reasoning_effort,
             reasoning_effort,
             service_tier: raw.value["service_tier"].as_str().map(str::to_owned),
             user_agent: context.user_agent.clone(),
@@ -797,6 +807,7 @@ pub(crate) async fn forward(
         let binding = Binding {
             pending_request: raw.pending_request,
             native_tools: false,
+            search_options: None,
             account,
             model: raw.value["model"].as_str().unwrap_or("").into(),
             provider: provider.clone(),
@@ -866,8 +877,17 @@ pub(crate) async fn forward(
         .await?;
         Ok::<_, Error>((transfer, binding))
     };
-    let (transfer, mut binding) = match tokio::select! {_=cancel.cancelled()=>Err(Error::new("REQUEST_CANCELLED","请求已取消。")),r=setup=>r}
-    {
+    // Keep the same subscription through connection, upload, response headers and body.
+    // In particular, a silent upstream must not keep a paused key's lease occupied.
+    let operations = state.operations.clone();
+    let admitted = access.clone();
+    let mut revoked = Box::pin(async move { operations.admitted_key_lost(&admitted).await });
+    let (transfer, mut binding) = match tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(Error::new("REQUEST_CANCELLED", "请求已取消。")),
+        error = &mut revoked => Err(error),
+        result = setup => result,
+    } {
         Ok(v) => v,
         Err(e) => {
             let _ = lease.complete::<()>(Err(e.clone()));
@@ -877,20 +897,16 @@ pub(crate) async fn forward(
     binding.websocket = transfer.link.is_some();
     let protocol = if binding.websocket {
         "ws"
-    } else if transfer
-        .headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| crate::http_media::is_type(v, "text/event-stream"))
-    {
+    } else if crate::http_media::is_event_stream(&transfer.headers) {
         "sse"
     } else {
         "http"
     };
     // Submission has already happened; diagnostics must not interrupt delivery.
-    let _ = state
-        .operations
-        .record_upstream_transport(context.id, protocol);
+    let _ =
+        state
+            .operations
+            .record_direct_transport(context.id, protocol, "API Key 账户使用上游直连");
     let status = transfer.status;
     let mut response_headers = transfer.headers.clone();
     if let Some(id) = response_headers.get("x-request-id").cloned() {
@@ -916,7 +932,7 @@ pub(crate) async fn forward(
         cancel,
         _registration: registration,
     };
-    state.tasks.spawn(delivery.run(tx));
+    state.tasks.spawn(delivery.run(tx, revoked));
     let stream = futures_util::stream::unfold(
         (rx, crate::inference::CancelOnDrop(stream_cancel)),
         |(mut rx, guard)| async move { rx.recv().await.map(|v| (v, (rx, guard))) },
@@ -993,7 +1009,11 @@ pub(crate) fn json_response_event_type(response: &Value) -> Result<&'static str>
 }
 
 impl Delivery {
-    async fn run(mut self, tx: mpsc::Sender<Result<Bytes>>) {
+    async fn run(
+        mut self,
+        tx: mpsc::Sender<Result<Bytes>>,
+        mut revoked: futures_util::future::BoxFuture<'static, Error>,
+    ) {
         let status = self.transfer.status;
         let sse = self
             .transfer
@@ -1018,14 +1038,14 @@ impl Delivery {
         let mut notice = None;
         let deadline = tokio::time::sleep(Duration::from_secs(1800));
         tokio::pin!(deadline);
-        let mut authorization = tokio::time::interval(Duration::from_secs(1));
         let result:Result<()>=async {
             loop {
                 let chunk=tokio::select! {
+                    biased;
                     _=self.cancel.cancelled()=>return Err(Error::new("REQUEST_CANCELLED","请求已取消。")),
                     _=&mut deadline=>Some(Err(Error::new("UPSTREAM_TIMEOUT","上游请求超过 30 分钟。"))),
                     _=tx.closed()=>return Err(Error::new("STREAM_CONSUMER_CLOSED","客户端已断开。")),
-                    _=authorization.tick()=>{self.state.operations.revalidate_api_key(&self.access)?;continue;},
+                    error=&mut revoked=>return Err(error),
                     chunk=self.transfer.chunks.next()=>chunk,
                 };
                 let Some(chunk)=chunk else {break;};
@@ -1176,7 +1196,7 @@ impl Delivery {
         self.lease.retry_after = transport::retry_after(&self.transfer.headers);
         let _ = self
             .lease
-            .finish_observed(&outcome, response_error, notice.as_ref());
+            .finish_observed(&outcome, response_error, notice.as_ref(), None);
         let _ = self
             .state
             .operations

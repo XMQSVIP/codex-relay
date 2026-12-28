@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef } from 'react';
 import type { ReactNode, RefObject } from 'react';
 import { X } from 'lucide-react';
+import { SettingHelp } from './SettingHeading';
 
 export function Tabs({
   items,
@@ -22,6 +23,7 @@ export function Tabs({
 
 export function Modal({
   title,
+  help,
   close,
   busy = false,
   trapFocus = false,
@@ -29,6 +31,7 @@ export function Modal({
   children,
 }: {
   title: string;
+  help?: string;
   close: () => void;
   busy?: boolean;
   trapFocus?: boolean;
@@ -75,7 +78,16 @@ export function Modal({
       }}
     >
       <div className="section-heading">
-        <h2 id={heading}>{title}</h2>
+        {help ? (
+          <div className="setting-heading">
+            <h2 id={heading}>{title}</h2>
+            <SettingHelp id={heading} title={title}>
+              {help}
+            </SettingHelp>
+          </div>
+        ) : (
+          <h2 id={heading}>{title}</h2>
+        )}
         <button
           className="toolbar-icon"
           aria-label="关闭窗口"

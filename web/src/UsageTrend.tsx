@@ -1,4 +1,5 @@
 import { useId, useRef, useState } from 'react';
+import type { CSSProperties } from 'react';
 import type { Statistics } from './api';
 import { exactTokens, formatTokens } from './tokenFormat';
 
@@ -84,7 +85,7 @@ export function UsageTrend({
   error: boolean;
 }) {
   const headingId = useId();
-  const [activeBucket, setActiveBucket] = useState<number | null>(null);
+  const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
   const buttons = useRef<(HTMLButtonElement | null)[]>([]);
   const buckets = data?.trend ?? [];
   const now = Date.now();
@@ -118,8 +119,9 @@ export function UsageTrend({
   const latestBucket = buckets.findLastIndex(
     (bucket) => bucket.inferenceRequests > 0 && bucket.startedAt <= now,
   );
-  const selectedIndex = activeBucket ?? (latestBucket < 0 ? null : latestBucket);
   const selected = selectedIndex === null ? undefined : buckets[selectedIndex];
+  const position =
+    selected && selectedIndex !== null ? (selectedIndex + 0.5) / buckets.length : null;
   const hasRequests = buckets.some((bucket) => bucket.inferenceRequests > 0);
   const hasUsage = series.some((series) => series.values.some((value) => value !== null));
   const tokenValue = (bucket: Bucket, field: (typeof seriesFields)[number]['field']) =>
@@ -167,11 +169,11 @@ export function UsageTrend({
                 )}
               </g>
             ))}
-            {selectedIndex !== null ? (
+            {position !== null ? (
               <line
                 className="usage-selection-line"
-                x1={((selectedIndex + 0.5) / buckets.length) * 960}
-                x2={((selectedIndex + 0.5) / buckets.length) * 960}
+                x1={position * 960}
+                x2={position * 960}
                 y1={4}
                 y2={190}
               />
@@ -179,6 +181,9 @@ export function UsageTrend({
           </svg>
           <div
             className="usage-trend-targets"
+            onPointerLeave={(event) => {
+              if (event.pointerType !== 'touch') setSelectedIndex(null);
+            }}
             style={{
               gridTemplateColumns: `repeat(${Math.max(1, buckets.length)}, minmax(0, 1fr))`,
             }}
@@ -195,12 +200,22 @@ export function UsageTrend({
                     buttons.current[index] = element;
                   }}
                   className={`${selectedIndex === index ? 'is-active' : ''} ${unknown ? 'is-unknown' : ''}`}
-                  tabIndex={index === (selectedIndex ?? 0) ? 0 : -1}
+                  tabIndex={index === (selectedIndex ?? Math.max(0, latestBucket)) ? 0 : -1}
                   aria-label={`${interval(index)}，${bucket.inferenceRequests} 次模型请求，${bucket.totalTokens === null ? (bucket.inferenceRequests ? 'Token 未知' : '无模型请求') : `${number.format(bucket.totalTokens)} Token`}，输入 ${tokenValue(bucket, 'inputTokens')}，输出 ${tokenValue(bucket, 'outputTokens')}，推理 ${tokenValue(bucket, 'reasoningOutputTokens')}，缓存 ${tokenValue(bucket, 'cachedInputTokens')}，缓存命中率 ${cacheRate(bucket.cacheHitRate)}，${bucket.usageKnownRequests} 次用量已知`}
-                  onPointerEnter={() => setActiveBucket(index)}
-                  onFocus={() => setActiveBucket(index)}
-                  onClick={() => setActiveBucket(index)}
+                  onPointerEnter={(event) => {
+                    if (event.pointerType !== 'touch') setSelectedIndex(index);
+                  }}
+                  onFocus={() => setSelectedIndex(index)}
+                  onBlur={() => setSelectedIndex(null)}
+                  onClick={(event) => {
+                    event.currentTarget.focus({ preventScroll: true });
+                    setSelectedIndex(index);
+                  }}
                   onKeyDown={(event) => {
+                    if (event.key === 'Escape') {
+                      setSelectedIndex(null);
+                      return;
+                    }
                     const next =
                       event.key === 'ArrowRight'
                         ? Math.min(buckets.length - 1, index + 1)
@@ -222,7 +237,39 @@ export function UsageTrend({
               );
             })}
           </div>
-          {!hasRequests || !hasUsage ? (
+          {selected && position !== null && selectedIndex !== null ? (
+            <div
+              className={position > 0.5 ? 'usage-trend-readout is-left' : 'usage-trend-readout'}
+              role="tooltip"
+              style={{ '--bucket-x': position * 100 + '%' } as CSSProperties}
+            >
+              <strong>{interval(selectedIndex)}</strong>
+              <div>{number.format(selected.inferenceRequests)} 次模型请求</div>
+              <dl>
+                {seriesFields.map((series) => (
+                  <div key={series.field} className={`trend-${series.style}`}>
+                    <dt>{series.label}</dt>
+                    <dd>{tokenValue(selected, series.field)}</dd>
+                  </div>
+                ))}
+                <div>
+                  <dt>缓存命中率</dt>
+                  <dd>
+                    {cacheRate(selected.cacheHitRate, selected.inferenceRequests ? '未知' : '—')}
+                  </dd>
+                </div>
+              </dl>
+              {selected.inferenceRequests > 0 && (
+                <p>
+                  <span>已知次数</span>
+                  <span>输入输出 {number.format(selected.usageKnownRequests)}</span>
+                  <span>推理 {number.format(selected.reasoningKnownRequests)}</span>
+                  <span>缓存 {number.format(selected.cacheKnownRequests)}</span>
+                </p>
+              )}
+            </div>
+          ) : null}
+          {!selected && (!hasRequests || !hasUsage) ? (
             <p className="usage-trend-empty">
               {loading
                 ? '正在读取用量趋势…'
@@ -238,37 +285,6 @@ export function UsageTrend({
       <div className="usage-trend-dates" aria-hidden="true">
         <span>{data ? time(data.from) : '—'}</span>
         <span>{data ? time(data.to) : '—'}</span>
-      </div>
-      <div className="usage-trend-readout" role="status">
-        {selected ? (
-          <>
-            <div className="usage-readout-heading">
-              <strong>{interval(selectedIndex!)}</strong>
-              <span>{selected.inferenceRequests} 次模型请求</span>
-            </div>
-            <dl>
-              {seriesFields.map((series) => (
-                <div key={series.field} className={`trend-${series.style}`}>
-                  <dt>{series.label}</dt>
-                  <dd>{tokenValue(selected, series.field)}</dd>
-                </div>
-              ))}
-              <div>
-                <dt>缓存命中率</dt>
-                <dd>
-                  {cacheRate(selected.cacheHitRate, selected.inferenceRequests ? '未知' : '—')}
-                </dd>
-              </div>
-            </dl>
-            <p>
-              {selected.usageKnownRequests} / {selected.inferenceRequests} 次输入和输出已知，
-              {selected.reasoningKnownRequests} / {selected.inferenceRequests} 次推理用量已知，
-              {selected.cacheKnownRequests} / {selected.inferenceRequests} 次缓存用量已知
-            </p>
-          </>
-        ) : (
-          <p>悬停、点击或用方向键查看时段详情</p>
-        )}
       </div>
       <details className="usage-trend-table">
         <summary>查看时段数据</summary>

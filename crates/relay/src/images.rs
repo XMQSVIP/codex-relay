@@ -448,6 +448,15 @@ impl ImageOutput {
         response: reqwest::Response,
         operation: Operation,
     ) -> Result<ImageResponse> {
+        self.forward_with_transport(response, operation, "direct-http")
+            .await
+    }
+    pub(crate) async fn forward_with_transport(
+        &mut self,
+        response: reqwest::Response,
+        operation: Operation,
+        transport: &'static str,
+    ) -> Result<ImageResponse> {
         if !response
             .headers()
             .get(header::CONTENT_TYPE)
@@ -466,7 +475,7 @@ impl ImageOutput {
         );
         headers.insert(
             "x-codex-relay-upstream-transport",
-            header::HeaderValue::from_static("direct-http"),
+            header::HeaderValue::from_static(transport),
         );
         if let Some(id) = response.headers().get("x-codex-imagegen-request-id") {
             headers.insert("x-codex-imagegen-request-id", id.clone());

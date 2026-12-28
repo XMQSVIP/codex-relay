@@ -24,6 +24,8 @@ export const requestStatuses: Record<string, string> = {
   cancelled: '已取消',
   interrupted: '服务中断',
 };
+export const modelFirstResponseHint =
+  '从提交模型请求到首次观察到模型输出活动，不含本地排队和提交前准备。原生请求可在推理或回复开始时记录，早于首个可见输出。';
 export const formatDuration = (ms: number | null | undefined) =>
   ms == null
     ? '—'
@@ -48,8 +50,13 @@ const mapped = (r: RequestRecord) =>
   r.kind === 'inference' && r.originalModel && r.model && r.originalModel !== r.model;
 const modelLabel = (r: RequestRecord) =>
   mapped(r) ? `${r.originalModel} → ${r.model}` : (r.model ?? requestActionLabel(r.action));
-const effort = (r: RequestRecord) =>
-  r.reasoningEffort === 'default' ? '默认' : (r.reasoningEffort ?? '—');
+const effort = (r: RequestRecord) => {
+  const actual = r.reasoningEffort;
+  if (r.originalReasoningEffort && actual && r.originalReasoningEffort !== actual) {
+    return [r.originalReasoningEffort, actual].join(' → ');
+  }
+  return actual === 'default' ? '默认' : (actual ?? '—');
+};
 const serviceModes: Record<string, string> = {
   priority: '快速模式',
   fast: '快速模式',
@@ -97,17 +104,71 @@ function ModelChange({ kind, model }: { kind: 'mapped' | 'response'; model: stri
 
 const transportLabel = (value: string | null) =>
   ({ ws: 'WS', sse: 'SSE', http: 'HTTP', native: '原生' })[value ?? ''] ?? '未知';
-function TransportBadge({ value }: { value: string | null }) {
+function TransportBadge({
+  value,
+  directReason,
+}: {
+  value: string | null;
+  directReason?: string | null;
+}) {
+  const title =
+    value === 'native'
+      ? '通过原生 app-server 执行，内部上游协议不可观测'
+      : directReason
+        ? `直连原因：${directReason}`
+        : undefined;
   return (
-    <span
-      className={`transport-badge transport-${value ?? 'unknown'}`}
-      title={value === 'native' ? '通过原生 app-server 执行，内部上游协议不可观测' : undefined}
-    >
+    <span className={`transport-badge transport-${value ?? 'unknown'}`} title={title}>
       {transportLabel(value)}
     </span>
   );
 }
 const hasTransport = (r: RequestRecord) => r.kind === 'inference' || r.kind === 'response_access';
+function compaction(r: RequestRecord) {
+  if (r.action === 'responses.compact' || r.endpoint === '/v1/responses/compact') {
+    if (r.compactionTrigger === 'auto') return '自动压缩';
+    if (r.compactionTrigger === 'manual') return '手动压缩';
+    return '上下文压缩';
+  }
+  if (r.nativeExecution?.compactionUnfinished) {
+    return r.errorCode === 'UPSTREAM_CONTEXT_LENGTH_EXCEEDED' ? '压缩超限' : '压缩未完成';
+  }
+  return r.nativeExecution?.autoCompaction ? '自动压缩' : null;
+}
+const threadLabels = { new: '线程新建', reused: '线程复用', rebuilt: '线程重建' };
+const rebuildReasons: Record<string, string> = {
+  cache_disabled: '已关闭原生缓存优化',
+  identity_not_reusable: '当前会话身份不满足复用条件',
+  no_candidate: '未找到可复用的原线程',
+  settings_changed: '同一会话的请求设置与原线程不兼容',
+  interrupted_thread_closed: '上次中断后，原生线程已关闭',
+  timeout_thread_closed: '上次请求超时，原生线程已关闭',
+  tool_wait_expired: '等待客户端工具结果超时，原回调已过期',
+  tool_wait_evicted: '资源不足，原工具回调已回收',
+  tool_wait_disconnected: '等待工具结果时原生连接已断开',
+  history_not_extended: '历史没有在原线程基础上追加',
+  client_compaction: '客户端历史中出现了新的压缩摘要',
+  client_audio_trimmed: '客户端历史中原有的音频片段减少',
+  history_shortened_after_compaction: '客户端历史比已压缩线程的原始记录更短',
+  not_user_append: '追加内容不符合续聊条件',
+  tool_results_mismatch: '工具结果与待答调用不匹配',
+  history_changed: '历史内容与原线程不一致',
+  matched_not_acquired: '找到匹配线程，但未能取得使用权',
+};
+function ExecutionBadges({ record }: { record: RequestRecord }) {
+  const label = compaction(record);
+  const native = record.nativeExecution;
+  return (
+    <>
+      {label ? <span className="transport-badge record-compaction">{label}</span> : null}
+      {native?.thread === 'rebuilt' ? (
+        <span className="transport-badge record-thread" title={rebuildReasons[native.reason]}>
+          {threadLabels[native.thread]}
+        </span>
+      ) : null}
+    </>
+  );
+}
 const responseMode = (r: RequestRecord) =>
   !hasTransport(r)
     ? '—'
@@ -194,32 +255,34 @@ export function RequestRows({
                 : undefined
             }
           >
-            {r.kind === 'inference' ? effort(r) : '—'}
-            {r.kind === 'inference' && r.subagentKind ? (
-              <span
-                className="record-subagent"
-                role="img"
-                title={`子代理请求：${r.subagentKind}`}
-                aria-label={`子代理请求：${r.subagentKind}`}
-              >
-                <Bot size={14} aria-hidden="true" />
-              </span>
-            ) : null}
+            <span className="record-effort-value">
+              {r.kind === 'inference' && r.subagentKind ? (
+                <span
+                  className="record-subagent"
+                  role="img"
+                  title={`子代理请求：${r.subagentKind}`}
+                  aria-label={`子代理请求：${r.subagentKind}`}
+                >
+                  <Bot size={14} aria-hidden="true" />
+                </span>
+              ) : null}
+              {r.kind === 'inference' ? effort(r) : '—'}
+            </span>
           </td>
           <td className="record-connection">
             <div className="record-endpoint" data-label="端点">
               <code>{r.endpoint ?? (r.kind === 'inference' ? '未知' : '—')}</code>
-              {r.action === 'responses.compact' || r.endpoint === '/v1/responses/compact' ? (
-                <span className="transport-badge record-compaction" title="上下文压缩">
-                  压缩
-                </span>
-              ) : null}
+              <ExecutionBadges record={r} />
             </div>
             <div className="record-transports">
               <span>
                 上游{' '}
                 <span className="record-upstream">
-                  {hasTransport(r) ? <TransportBadge value={r.upstreamTransport} /> : '—'}
+                  {hasTransport(r) ? (
+                    <TransportBadge value={r.upstreamTransport} directReason={r.directReason} />
+                  ) : (
+                    '—'
+                  )}
                 </span>
               </span>
               <span>
@@ -263,7 +326,7 @@ export function RequestRows({
               <span>首响</span>
               <strong>{formatDuration(r.firstResponseMs)}</strong>
             </div>
-            <div title="从提交模型请求到记录首个有效输出（文本、推理摘要或工具调用），不含本地排队和提交前准备时间">
+            <div title={modelFirstResponseHint}>
               <span>模型首响</span>
               <strong>{formatDuration(r.firstDeltaMs)}</strong>
             </div>
@@ -395,6 +458,7 @@ export function RequestDetailsDialog({
     ['请求 ID', r.id],
     ['端点', r.endpoint],
     ['上游', transportLabel(r.upstreamTransport)],
+    ...(r.directReason ? [['直连原因', r.directReason]] : []),
     ['接入', transportLabel(r.clientTransport)],
     ['响应类型', responseMode(r)],
     ['账户调度', r.scheduling ? (schedulingModes[r.scheduling.mode] ?? r.scheduling.mode) : '未知'],
@@ -403,6 +467,43 @@ export function RequestDetailsDialog({
     ['推理 Token（含在输出中）', exactTokens(r.reasoningOutputTokens)],
     ['缓存 Token', exactTokens(r.cachedInputTokens)],
     ['缓存命中率', cacheRate(r)],
+    ...(r.kind === 'inference'
+      ? [['上下文压缩', compaction(r) ?? (r.nativeExecution ? '本次未检测到' : '未记录')]]
+      : []),
+    ...(r.nativeExecution
+      ? [
+          [
+            '线程处理',
+            r.nativeExecution.reason === 'reused_tool'
+              ? '线程复用（工具回调）'
+              : threadLabels[r.nativeExecution.thread],
+          ],
+        ]
+      : []),
+    ...(r.nativeExecution?.thread === 'rebuilt'
+      ? [['重建原因', rebuildReasons[r.nativeExecution.reason] ?? '未确认']]
+      : []),
+    ...(r.nativeExecution?.rebuild
+      ? [
+          [
+            '重建历史',
+            `客户端 ${r.nativeExecution.rebuild.historyItems} 项，原生注入 ${r.nativeExecution.rebuild.injectedItems} 项`,
+          ],
+          [
+            '历史媒体',
+            [
+              r.nativeExecution.rebuild.hasAudio && '音频',
+              r.nativeExecution.rebuild.hasImages && '图片',
+            ]
+              .filter(Boolean)
+              .join('、') || '未检测到',
+          ],
+        ]
+      : []),
+    ...(r.nativeExecution?.compactionUnfinished &&
+    r.errorCode === 'UPSTREAM_CONTEXT_LENGTH_EXCEEDED'
+      ? [['处理建议', '原生自动压缩时上下文已超限。请缩短历史或新建对话，并在客户端提前压缩。']]
+      : []),
     ['原生线程', r.nativeThreadId],
     ['原生轮次', r.nativeTurnId],
     ['模型结果', r.modelOutcome ? (outcome[r.modelOutcome] ?? r.modelOutcome) : null],
@@ -460,7 +561,9 @@ export function RequestDetailsDialog({
           ))}
         </dl>
         <p id={`${id}-timing`} className="request-timing-note">
-          首响从进入调度统计到首个有效输出（文本、推理摘要或工具调用），包含排队；模型首响从提交模型请求到首个有效输出（文本、推理摘要或工具调用），不含本地排队和提交前准备；总耗时到服务端执行结算，包含排队、执行与清理。尚未记录的用量与耗时显示“—”或“未知”。
+          首响从进入调度到首个可交付输出（文本、推理摘要或工具调用），包含排队。模型首响
+          {modelFirstResponseHint}
+          纯工具调用若没有更早的信号，以首个有效调用为准。总耗时从进入调度到服务端结算，包含排队、执行和清理。尚未记录的用量与耗时显示“—”或“未知”。
         </p>
         <dl className="request-fields">
           {errorReason ? (

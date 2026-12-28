@@ -103,7 +103,12 @@ impl Operations {
     }
 
     fn status_snapshot(inner: &Inner) -> Value {
+        let has_enabled_degraded_account =
+            inner.settings.accounts.iter().any(|a| {
+                a.enabled && a.route.is_some() && inner.runtime.model_trace.has_warning(a.id)
+            });
         json!({"revision":inner.settings.revision,"queued":inner.pending.len(),
+            "hasEnabledDegradedAccount":has_enabled_degraded_account,
             "storageHealthy":inner.storage_healthy,"draining":inner.draining})
     }
 
@@ -157,6 +162,7 @@ impl Operations {
         snapshot["modelMappings"] = json!(inner.settings.model_mappings);
         snapshot["modelTrace"] = model_trace::settings_view(&inner);
         snapshot["groups"] = Self::group_snapshot(&inner);
+        snapshot["accountOrder"] = json!(inner.settings.account_order);
         snapshot["accounts"] = Value::Array(
             inner
                 .settings

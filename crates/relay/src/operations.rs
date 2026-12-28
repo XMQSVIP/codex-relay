@@ -44,7 +44,7 @@ mod telemetry;
 
 pub use account_metrics::AccountMetricsQuery;
 pub(crate) use activation::NativeChange;
-pub use admission::RoutingRequest;
+pub use admission::{CompactionTrigger, RoutingRequest};
 pub use api_keys::{
     ApiKeyBackup, ApiKeyConcurrency, ApiKeyCreate, ApiKeyCreated, ApiKeyGroup, ApiKeyImport,
     ApiKeyImportResult, ApiKeyUpdate, ApiKeyView, ClientAccess,
@@ -52,7 +52,7 @@ pub use api_keys::{
 pub use history::StatsQuery;
 pub use queue::QueueQuery;
 pub use runtime::{Feature, NativeCapabilities};
-pub use scheduler::RequestClass;
+pub use scheduler::{RequestClass, SoftAffinity};
 pub use settings::{
     AccountInput, AccountPolicy, DEFAULT_ACCOUNT_CONCURRENCY, DEFAULT_GROUP, DESKTOP_ACCOUNT,
     Group, GroupInput, ModelMapping, Settings,
@@ -65,10 +65,17 @@ use storage::storage;
 struct Active {
     account: Option<Uuid>,
     group: Option<Uuid>,
-    limited: bool,
+    // Background reads do not participate in account exclusion.
+    slot: Option<admission::Slot>,
     key_id: Option<Uuid>,
-    exclusive: bool,
     stale_proxy: bool,
+}
+#[derive(Clone, Copy, Debug)]
+enum RouteChange {
+    Key(Uuid),
+    Account(Uuid),
+    Group(Uuid),
+    Shutdown,
 }
 struct Inner {
     debug_epoch: u64,
@@ -82,6 +89,8 @@ struct Inner {
     storage_healthy: bool,
     pending: VecDeque<Pending>,
     changed: Arc<Notify>,
+    // Never wake authorization monitors for queue, usage or quota traffic.
+    route_changes: tokio::sync::broadcast::Sender<RouteChange>,
     draining: bool,
     // While changing the native installation only direct upstream accounts run.
     direct_during_switch: Option<Arc<std::collections::HashSet<Uuid>>>,
@@ -97,6 +106,7 @@ struct Pending {
     account: Option<Uuid>,
     group: Option<Uuid>,
     client: Option<ClientAccess>,
+    slot: admission::Slot,
     deadline: tokio::time::Instant,
     affinity_until: tokio::time::Instant,
     started: Instant,
@@ -111,6 +121,7 @@ struct QueueLabels {
 }
 struct Selection {
     cooldown: Option<admission::Cooldown>,
+    recovery_at: Option<tokio::time::Instant>,
     busy_home: bool,
     key_expiry: Option<u64>,
     capacity_blocked: bool,

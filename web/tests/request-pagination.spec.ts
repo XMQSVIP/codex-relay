@@ -1,5 +1,63 @@
 import { test, expect } from '@playwright/test';
-import { mockConsole } from './fixtures';
+import { mockConsole, responseBindings } from './fixtures';
+
+test('records toolbar fits one desktop row and wraps on narrow screens', async ({ page }) => {
+  const state = await mockConsole(page);
+  state.data.operations.retentionDays = 90;
+  await page.goto('/?view=requests&status=succeeded');
+  const toolbar = page.locator('.records-heading');
+  await expect(toolbar.locator('.count')).toHaveText('1 条');
+  await expect(toolbar.getByRole('heading', { name: /请求记录/ })).toHaveCount(1);
+  const help = toolbar.getByRole('note');
+  const search = toolbar.getByRole('search');
+  const dates = toolbar.getByRole('group', { name: '日期范围' });
+  const clear = toolbar.getByRole('button', { name: '清空历史记录' });
+  for (const width of [1920, 1440, 1366, 1024, 390, 320]) {
+    await page.setViewportSize({ width, height: 900 });
+    if (width === 1440 || width === 320) {
+      await toolbar.getByRole('button', { name: '请求记录说明' }).click();
+      await expect(help).toContainText('保留 90 天');
+      await expect(help).toBeInViewport({ ratio: 1 });
+      expect(await help.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+      await page.keyboard.press('Escape');
+    }
+    const centers = await Promise.all([search, dates, clear].map(control => control.evaluate(el => {
+      const rect = el.getBoundingClientRect();
+      return rect.y + rect.height / 2;
+    })));
+    const spread = Math.max(...centers) - Math.min(...centers);
+    if (width >= 1366) expect(spread).toBeLessThanOrEqual(2);
+    else expect(spread).toBeGreaterThan(20);
+    expect(await toolbar.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  }
+});
+
+test('long record pages use the available height and leave room for binding details', async ({ page }) => {
+  const state = await mockConsole(page);
+  state.data.operations.responseBindings = { ...responseBindings(), bytes: 1024 };
+  for (let i = 1; i < 21; i++) state.records.push({ ...state.records[0], id: `row-${i}` });
+  await page.goto('/?view=requests');
+  const scroll = page.locator('.records-scroll');
+  const storage = page.locator('.storage-status');
+  await expect(scroll.locator('tbody tr')).toHaveCount(20);
+  for (const [width, height] of [[1920, 840], [1440, 1080], [1024, 768]]) {
+    await page.setViewportSize({ width, height });
+    const bottomGap = await storage.evaluate(el => innerHeight - el.getBoundingClientRect().bottom);
+    expect(bottomGap).toBeGreaterThanOrEqual(0);
+    expect(bottomGap).toBeLessThanOrEqual(20);
+    expect(await scroll.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true);
+  }
+  const closedHeight = await scroll.evaluate(el => el.clientHeight);
+  await storage.locator('summary').click();
+  await expect(storage).toBeInViewport({ ratio: 1 });
+  expect(await scroll.evaluate(el => el.clientHeight)).toBeLessThan(closedHeight);
+  await scroll.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await expect(scroll.getByRole('columnheader', { name: '密钥名称' })).toBeInViewport();
+  await expect(scroll.locator('tbody tr').last()).toBeInViewport();
+  await page.getByRole('button', { name: '下一页' }).click();
+  await expect(scroll.locator('tbody tr')).toHaveCount(1);
+  expect(await scroll.evaluate(el => el.clientHeight)).toBeLessThan(closedHeight / 2);
+});
 
 test('request records default to 20 per page and reset paging when filters or size change', async ({ page }) => {
   const state = await mockConsole(page);

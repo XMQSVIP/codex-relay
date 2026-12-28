@@ -18,7 +18,7 @@ pub(in crate::responses) fn parse_owned(mut value: Value) -> Result<Vec<Value>> 
         .as_array()
         .ok_or_else(|| invalid("tools 必须是数组。"))?;
     validate_custom(tools)?;
-    let mut registrations = functions(tools);
+    let mut registrations = functions(tools, None);
     // Validate dotted Responses names through a safe surrogate. The native
     // protocol itself retains its original identifier rules.
     fn prepare(batch: &mut [Value]) -> Result<()> {
@@ -142,11 +142,14 @@ fn restore_custom(normalized: Vec<Value>, original: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-pub(in crate::responses) fn functions(tools: &[Value]) -> Vec<Value> {
-    tools.iter().map(as_function).collect()
+pub(in crate::responses) fn functions(tools: &[Value], namespace: Option<&str>) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|tool| as_function(tool, namespace))
+        .collect()
 }
 
-fn as_function(tool: &Value) -> Value {
+fn as_function(tool: &Value, namespace: Option<&str>) -> Value {
     if let Some(action) = client_actions::definition(tool) {
         return action.function(tool);
     }
@@ -156,11 +159,11 @@ fn as_function(tool: &Value) -> Value {
         Some("namespace") => {
             let mut tool = tool.clone();
             if let Some(members) = tool["tools"].as_array() {
-                tool["tools"] = functions(members).into();
+                tool["tools"] = functions(members, tool["name"].as_str()).into();
             }
             tool
         }
-        Some("custom") => custom_function(tool),
+        Some("custom") => custom_function(tool, namespace),
         _ => tool.clone(),
     }
 }
@@ -184,9 +187,39 @@ fn search_function(tool: &Value) -> Value {
     })
 }
 
-fn custom_function(tool: &Value) -> Value {
-    let mut description = tool["description"].as_str().unwrap_or("").to_owned();
-    description.push_str("\nPass the complete freeform tool input verbatim in the input string.");
+const EXEC_HEADER: &str = r#"Call this function with exactly {"input":"..."}. Write the input key only once and put all JavaScript in that one string. Optional yield_time_ms and max_output_tokens belong inside its first-line comment, as in this example.
+{"input":"// @exec: {\"yield_time_ms\": 10000, \"max_output_tokens\": 1000}\ntext(42)"}
+The following instructions and grammar describe the decoded input string."#;
+
+pub(super) fn code_mode_exec(tool: &Value) -> bool {
+    let original = tool["description"].as_str().unwrap_or("");
+    tool["type"] == "custom"
+        && tool["name"] == "exec"
+        && tool["format"]["syntax"] == "lark"
+        && tool["format"]["definition"]
+            .as_str()
+            .is_some_and(|s| s.contains("@exec:"))
+        && original.contains("JavaScript")
+        && original.contains("yield_time_ms")
+        && original.contains("max_output_tokens")
+}
+
+fn custom_function(tool: &Value, namespace: Option<&str>) -> Value {
+    let original = tool["description"].as_str().unwrap_or("");
+    let code_mode = namespace == Some("functions") && code_mode_exec(tool);
+    // The desktop description embeds a potentially large nested tool catalog.
+    // Explain the function envelope before it, and scope the original freeform
+    // instruction to the decoded string in this native copy only.
+    let mut description = if code_mode {
+        let body = original.replacen(
+            "- Accepts raw JavaScript source text, not JSON, quoted strings, or markdown code fences.",
+            "- The decoded input string contains raw JavaScript without extra quotes or Markdown fences.",
+            1,
+        );
+        format!("{EXEC_HEADER}\n{body}")
+    } else {
+        original.to_owned()
+    };
     if tool["format"]["type"] == "grammar" {
         description.push_str(&format!(
             "\nInput grammar ({}):\n{}",
@@ -194,11 +227,23 @@ fn custom_function(tool: &Value) -> Value {
             tool["format"]["definition"].as_str().unwrap_or("")
         ));
     }
+    // The client's grammar describes the text inside the wrapper, not the
+    // function arguments. Keep this explicit even with no previous calls.
+    if !code_mode {
+        description.push_str(
+            "\nCall this function with exactly {\"input\":\"...\"}. Put the complete freeform text verbatim in the input string. The tool's format rules apply to that string only.",
+        );
+    }
     // Keep invalid names/descriptions visible to the shared validator.
     let description = if !tool["description"].is_null() && !tool["description"].is_string() {
         tool["description"].clone()
     } else {
         json!(description)
+    };
+    let input_description = if code_mode {
+        "The complete JavaScript source, including any // @exec: comment. This is the only argument."
+    } else {
+        "The complete freeform tool input, verbatim. This is the only argument."
     };
     let mut value = json!({
         "type": "function",
@@ -206,7 +251,10 @@ fn custom_function(tool: &Value) -> Value {
         "description": description,
         "parameters": {
             "type": "object",
-            "properties": {"input": {"type": "string"}},
+            "properties": {"input": {
+                "type": "string",
+                "description": input_description
+            }},
             "required": ["input"],
             "additionalProperties": false
         },

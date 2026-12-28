@@ -1,9 +1,7 @@
-//! Route access, connection checks and capability verification.
+//! Route access, account checks and capability verification.
 
 use super::AdminState;
 use crate::error::{Error, Result};
-use crate::profiles::RouteCheck;
-use crate::provider::valid_model_id;
 use axum::{
     Json,
     extract::{Path, State},
@@ -56,12 +54,8 @@ pub(super) async fn inspect_access(
     let (tx, rx) = tokio::sync::oneshot::channel();
     state.tasks.clone().spawn(async move {
         let _registration = registration;
-        let result = task_state
-            .profiles
-            .inspect_route(id, RouteCheck::Access, cancel)
-            .await;
-        let result = lease.complete(result.map(|(provider, caps, _)| (provider, caps)));
-        let _ = tx.send(result);
+        let result = task_state.profiles.inspect_route(id, cancel).await;
+        let _ = tx.send(lease.complete(result));
     });
     let result = rx
         .await
@@ -72,57 +66,7 @@ pub(super) async fn inspect_access(
     }
     result
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ConnectionTestInput {
-    model: Option<String>,
-}
-pub(super) async fn test_connection(
-    State(state): State<Arc<AdminState>>,
-    Path(id): Path<uuid::Uuid>,
-    Json(input): Json<ConnectionTestInput>,
-) -> Result<Json<Value>> {
-    if input.model.as_ref().is_some_and(|m| !valid_model_id(m)) {
-        return Err(Error::new("INVALID_INPUT", "测试模型 ID 格式无效。"));
-    }
-    let setup = state.account_setup.edit(id).await;
-    let lease = state.account_lease_now(id, "diagnostic", "connection_test")?;
-    drop(setup);
-    let cancel = state.shutdown.child_token();
-    let guard = crate::inference::CancelOnDrop(cancel.clone());
-    let registration = state.profiles.register_inference(id, cancel.clone())?;
-    let task_state = state.clone();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    state.tasks.clone().spawn(async move {
-        let _registration = registration;
-        let result = task_state
-            .profiles
-            .inspect_route(id, RouteCheck::Connection { model: input.model }, cancel)
-            .await;
-        let result = match result {
-            Ok((provider, _, Some(outcome))) => {
-                let settled = lease.finish_execution(&outcome, None);
-                if let Some(error) = outcome.error() {
-                    Err(error)
-                } else {
-                    settled.map(|()| json!({"ok":true,"model":provider.model}))
-                }
-            }
-            Ok(_) => lease.complete(Err(Error::new(
-                "CONNECTION_TEST",
-                "连接测试未返回模型结果。",
-            ))),
-            Err(error) => lease.complete(Err(error)),
-        };
-        // Diagnostics never publish a route or alter its model, enabled state or health.
-        let _ = tx.send(result);
-    });
-    let result = rx
-        .await
-        .map_err(|_| Error::new("SERVICE_SHUTDOWN", "连接测试已结束。"))??;
-    drop(guard);
-    Ok(Json(result))
-}
+
 pub(super) async fn check_account(
     State(state): State<Arc<AdminState>>,
     Path(id): Path<uuid::Uuid>,

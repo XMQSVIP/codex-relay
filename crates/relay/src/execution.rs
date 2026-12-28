@@ -3,8 +3,30 @@ use crate::{
     error::{Error, Result},
     streaming::StreamSummary,
 };
-use std::time::Instant;
+use std::{sync::OnceLock, time::Instant};
 use uuid::Uuid;
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NativeExecution {
+    pub thread: &'static str,
+    pub reason: &'static str,
+    pub auto_compaction: bool,
+    // A start without a matching completion is not a reusable checkpoint.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub compaction_unfinished: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rebuild: Option<Rebuild>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Rebuild {
+    pub history_items: usize,
+    pub injected_items: usize,
+    pub has_audio: bool,
+    pub has_images: bool,
+}
 
 #[derive(Clone, Debug)]
 pub struct RequestContext {
@@ -14,6 +36,7 @@ pub struct RequestContext {
     pub websocket: bool,
     pub user_agent: Option<String>,
     pub subagent_kind: Option<String>,
+    pub(crate) native_execution: OnceLock<NativeExecution>,
     pub(crate) original_model: Option<String>,
     pub(crate) identity_headers: crate::responses::affinity::identity::Headers,
     pub(crate) native_handoff: std::sync::Arc<crate::profiles::continuations::Handoff>,
@@ -56,6 +79,7 @@ impl Default for RequestContext {
             websocket: false,
             user_agent: None,
             subagent_kind: None,
+            native_execution: OnceLock::new(),
             original_model: None,
             identity_headers: Default::default(),
             native_handoff: Default::default(),
@@ -68,7 +92,8 @@ impl Default for RequestContext {
 
 /// Local preparation ends at submission to app-server, before model output.
 /// This is not a measurement of when encrypted upstream bytes leave the host.
-pub(crate) struct PreflightTiming {
+pub(crate) struct PreflightTiming<'a> {
+    pub native_execution: &'a OnceLock<NativeExecution>,
     id: Uuid,
     started: Instant,
     tracing: bool,
@@ -78,14 +103,16 @@ pub(crate) struct PreflightTiming {
     pub reused_process: bool,
     pub native_process_id: Option<u32>,
     pub reused_thread: bool,
+    pub injected_items: usize,
     pub preconnected: bool,
     pub native_reuse_reason: &'static str,
     pub native_identity_issue: Option<crate::responses::affinity::identity::IdentityIssue>,
     pub scoped_fork: bool,
 }
-impl PreflightTiming {
-    pub fn new(context: &RequestContext) -> Self {
+impl<'a> PreflightTiming<'a> {
+    pub fn new(context: &'a RequestContext) -> Self {
         Self {
+            native_execution: &context.native_execution,
             id: context.id,
             started: context.started,
             tracing: crate::service_log::debug_enabled(),
@@ -95,6 +122,7 @@ impl PreflightTiming {
             reused_process: false,
             native_process_id: None,
             reused_thread: false,
+            injected_items: 0,
             preconnected: false,
             native_reuse_reason: "not_evaluated",
             native_identity_issue: None,
@@ -112,6 +140,7 @@ impl PreflightTiming {
         self.last = now;
     }
     pub fn mark_history(&mut self, items: usize, batches: usize, rpc_time: std::time::Duration) {
+        self.injected_items = items;
         if !self.tracing {
             return;
         }
@@ -122,22 +151,24 @@ impl PreflightTiming {
         }));
         self.last = now;
     }
-    pub fn submitted(&self) {
-        self.submitted_as("native_turn_start_submit");
-    }
-    pub fn submitted_as(&self, end: &str) {
+    pub fn submitted(&mut self, tool_results: bool) {
+        if self.reused_thread {
+            self.native_reuse_reason = if tool_results {
+                "reused_tool"
+            } else {
+                "reused_thread"
+            };
+        }
         if !self.tracing || !crate::service_log::debug_enabled() {
             return;
         }
         let mut event = serde_json::json!({
             "event":"request_preflight","requestId":self.id,
-            "measurementEnd":end,
+            "measurementEnd":if tool_results { "native_tool_results_submit" } else { "native_turn_start_submit" },
             "totalMs":self.started.elapsed().as_millis(),
             "cachedNativeCatalog":self.cached_catalog,"reusedNativeProcess":self.reused_process,"nativeProcessId":self.native_process_id,
             "reusedNativeThread":self.reused_thread,"preconnectedNativeThread":self.preconnected,"stages":self.stages,
-            "nativeReuseReason": if self.reused_thread {
-                if end == "native_tool_results_submit" { "reused_tool" } else { "reused_thread" }
-            } else { self.native_reuse_reason }
+            "nativeReuseReason": self.native_reuse_reason
         });
         if let Some(issue) = self.native_identity_issue {
             event["nativeIdentityIssue"] = serde_json::json!(issue);
@@ -222,6 +253,23 @@ pub fn failure_stage(code: &str) -> &'static str {
     }
 }
 
+// app-server carries the entire provider error frame as JSON in TurnError.message
+// for this 400. Match the complete envelope, never phrases from the description.
+fn invalid_output_schema(value: &serde_json::Value) -> bool {
+    let Some(raw) = value["message"].as_str().filter(|s| s.len() <= 16 * 1024) else {
+        return false;
+    };
+    let Ok(frame) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    let error = &frame["error"];
+    frame["type"] == "error"
+        && frame["status"] == 400
+        && error["type"] == "invalid_request_error"
+        && error["code"] == "invalid_json_schema"
+        && error["param"] == "text.format.schema"
+}
+
 /// Classify structured native facts only; arbitrary message text is not a policy input.
 pub fn native_failure(value: &serde_json::Value) -> Error {
     const AUTH_FAILED: &str = "中转站使用的账户未通过登录验证。请联系管理员检查登录状态。";
@@ -277,6 +325,10 @@ pub fn native_failure(value: &serde_json::Value) -> Error {
         Some("serverOverloaded" | "flexUnavailable") => (
             "UPSTREAM_CAPACITY",
             "模型服务正忙。请稍后再试，或切换模型。",
+        ),
+        Some("other" | "badRequest") if invalid_output_schema(value) => (
+            "UPSTREAM_INVALID_JSON_SCHEMA",
+            "模型服务拒绝了输出 JSON Schema（text.format.schema）。请检查严格模式下的必填字段和字段类型。",
         ),
         Some("badRequest") => (
             "UPSTREAM_REQUEST_REJECTED",

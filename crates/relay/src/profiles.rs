@@ -25,9 +25,12 @@ mod inspection;
 mod login;
 mod native_tools;
 mod oauth;
+mod outbound;
+pub(crate) use oauth::official::cloud;
 mod pool;
 mod quota;
 pub(crate) mod resources;
+mod responses_wire;
 mod search;
 mod shared;
 pub(crate) mod siwc;
@@ -40,7 +43,17 @@ pub(crate) mod transport;
 mod upstream;
 pub(crate) mod warm;
 mod workers;
-pub(crate) use inspection::RouteCheck;
+
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum RemoteLogout {
+    NotRequested,
+    NativeUnavailable,
+    NativeAccepted,
+    NativeFailed,
+    SiwcRevoked,
+    SiwcUnconfirmed,
+}
 
 fn isolated_source() -> String {
     "isolated".into()
@@ -102,6 +115,7 @@ pub struct Profiles {
     standby_start_limit: tokio::sync::Semaphore,
     deletion: Mutex<()>,
     inference: Arc<std::sync::Mutex<InferenceRegistry>>,
+    official_pool: Arc<oauth::official::Pool>,
     continuations: Arc<continuations::Store>,
     catalog_refresh: crate::native_catalog::Refreshes,
     runtime_clients: std::sync::Mutex<HashMap<uuid::Uuid, Vec<std::sync::Weak<Backend>>>>,

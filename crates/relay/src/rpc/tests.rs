@@ -83,6 +83,106 @@ async fn chunked_rpc_lines_preserve_split_unicode_crlf_and_following_responses()
 }
 
 #[tokio::test]
+async fn injection_ids_are_bounded_scoped_and_never_enter_the_event_queue() {
+    let (rpc, _) = Rpc::new();
+    let mut events = rpc.subscribe_thread("t");
+    let mut other = rpc.subscribe_thread("other");
+    let mut passive = rpc.subscribe_thread("t");
+    events.capture_injected_ids();
+    other.capture_injected_ids();
+    let emit = |id: &str| {
+        rpc.receive(
+            &json!({"method":"rawResponseItem/completed","params":{
+            "threadId":"t","turnId":"auto-compact-0","item":{"type":"function_call",
+            "name":"echo","call_id":"call","id":id,"arguments":"private"}}})
+            .to_string(),
+        )
+        .unwrap();
+    };
+    for invalid in [
+        "at_catalog",
+        "fc_",
+        "fc_bad id",
+        &format!("fc_{}", "a".repeat(126)),
+    ] {
+        emit(invalid);
+    }
+    for n in 0..item_ids::MAX_IDS + 1 {
+        emit(&format!("fc_{n}"));
+    }
+    let ids = events.take_injected_ids();
+    assert_eq!(ids.len(), item_ids::MAX_IDS);
+    assert_eq!(&*ids[0].id, "fc_0");
+    emit("fc_late");
+    for receiver in [&mut events, &mut passive, &mut other] {
+        assert!(receiver.try_recv().is_err());
+        assert!(receiver.take_injected_ids().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn replacement_window_stamps_only_fill_missing_fields_from_unique_thread_echoes() {
+    use std::borrow::Cow;
+
+    const META: &str = "internal_chat_message_metadata_passthrough";
+    let (rpc, _) = Rpc::new();
+    let mut events = rpc.subscribe_thread("t");
+    let mut passive = rpc.subscribe_thread("t");
+    let message = json!({"type":"message", "id":"msg_a", "role":"developer",
+        (META):{"turn_id":uuid::Uuid::new_v4(), "content_item_kinds":["model.base_instructions"]}});
+    let summary = json!({"type":"compaction", "id":"cmp_a", "encrypted_content":"opaque"});
+    let mut items = [Cow::Borrowed(&message), Cow::Borrowed(&summary)];
+    assert!(item_ids::InjectionStamps::missing(&items[..1]).is_none());
+    let missing = item_ids::InjectionStamps::missing(&items).unwrap();
+    events.capture_injection_stamps(missing.clone());
+    let emit = |thread: &str, item: &Value| {
+        rpc.receive(
+            &json!({"method":"rawResponseItem/completed", "params":{
+            "threadId":thread, "turnId":"auto-compact-2", "item":item}})
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let mut stamped = message.clone();
+    stamped[META]["create_time"] = json!(12.5);
+    stamped[META]["extra"] = json!("private");
+    let mut compact = summary.clone();
+    compact[META] = json!({"turn_id":"auto-compact-2", "extra":"private"});
+    emit("other", &stamped);
+    emit("t", &stamped);
+    emit("t", &compact);
+    let captured = events.take_injection_stamps().unwrap();
+    for item in &mut items {
+        captured.restore(item);
+    }
+    assert_eq!(items[0][META]["create_time"], 12.5);
+    assert_eq!(
+        items[0][META]["content_item_kinds"],
+        message[META]["content_item_kinds"]
+    );
+    assert!(items[0][META].get("extra").is_none());
+    assert_eq!(items[1][META], json!({"turn_id":"auto-compact-2"}));
+    assert!(message[META].get("create_time").is_none());
+    assert!(passive.take_injection_stamps().is_none());
+    assert!(events.try_recv().is_err() && passive.try_recv().is_err());
+
+    items[0].to_mut()[META]["create_time"] = json!(77);
+    captured.restore(&mut items[0]);
+    assert_eq!(items[0][META]["create_time"], 77);
+    events.capture_injection_stamps(missing);
+    emit("t", &stamped);
+    emit("t", &stamped);
+    compact[META]["turn_id"] = json!("unconfirmed");
+    emit("t", &compact);
+    let ambiguous = events.take_injection_stamps().unwrap();
+    for original in [&message, &summary] {
+        let mut copy = Cow::Borrowed(original);
+        ambiguous.restore(&mut copy);
+        assert!(matches!(copy, Cow::Borrowed(_)));
+    }
+}
+
+#[tokio::test]
 async fn large_text_and_tool_definitions_survive_native_echoes() {
     let (rpc, mut frames) = Rpc::with_limit(usize::MAX);
     let mut events = rpc.subscribe_thread("t");
@@ -498,7 +598,7 @@ async fn responses_thread_applies_account_location_without_rewriting_fixed_instr
     }));
     let instructions = "<codex_apps_client_time_context><timezone>Asia/Shanghai</timezone><current_date>2000-01-01</current_date></codex_apps_client_time_context>";
     let params = json!({"developerInstructions":instructions});
-    let (result, ()) = tokio::join!(rpc.start_responses_thread(params.clone()), async {
+    let (result, ()) = tokio::join!(rpc.preconnect_responses_thread(params.clone()), async {
         let request = outgoing.recv().await.unwrap();
         assert_eq!(request["method"], "thread/start");
         assert_eq!(request["params"]["developerInstructions"], instructions);
@@ -1087,6 +1187,16 @@ async fn start_capacity_only_bounds_new_threads_and_releases_on_drop_timeout_and
     for _ in 0..4 {
         held.push(rpc.response_start().await.unwrap());
     }
+    let before = tokio::time::Instant::now();
+    assert_eq!(
+        rpc.preconnect_responses_thread(json!({}))
+            .await
+            .unwrap_err()
+            .code,
+        "RPC_BACKPRESSURE"
+    );
+    assert_eq!(before.elapsed(), Duration::ZERO);
+    assert!(frames.try_recv().is_err());
     let mut waiter = Box::pin(rpc.response_start());
     assert!(futures_util::poll!(&mut waiter).is_pending());
     let _separate = other.response_start().await.unwrap();
@@ -1142,9 +1252,12 @@ async fn stalled_response_drains_in_order_and_next_turn_survives_previous_overfl
         let provider = provider.clone();
         let work = tokio::spawn(async move {
             let dir = tempfile::tempdir().unwrap();
-            let request = crate::responses::Request::parse(
-                json!({"model":"m","input":"continue","stream":true}),
-            )
+            // Plain user input travels via turn/start. Include prior history so
+            // the test actually exercises injection echoes under backpressure.
+            let request = crate::responses::Request::parse(json!({"model":"m","input":[
+                {"role":"developer","content":"prior context"},
+                {"role":"user","content":"continue"}
+            ],"stream":true}))
             .unwrap();
             crate::responses::run(
                 &active,
@@ -1168,6 +1281,9 @@ async fn stalled_response_drains_in_order_and_next_turn_survives_previous_overfl
             ] {
                 let frame = frames.recv().await.unwrap();
                 assert_eq!(frame["method"], method);
+                if method == "thread/inject_items" {
+                    assert_eq!(frame["params"]["items"][0]["role"], "developer");
+                }
                 if method == "thread/inject_items" && turn == "next" {
                     let echo = json!({"method":"rawResponseItem/completed","params":{"threadId":"t","turnId":"auto-compact-0","item":{"type":"message"}}}).to_string();
                     for _ in 0..9000 {

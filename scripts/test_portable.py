@@ -64,7 +64,7 @@ with tempfile.TemporaryDirectory(prefix='portable smoke 空格 ', dir=ROOT/'.cac
         assert status == 200 and overview['accounts'] == [] and overview['installation'] is None
         assert json.loads(get('/api/api-keys')[1])['keys'] == []
         request = urllib.request.Request(f'http://127.0.0.1:{port}/api/api-keys',
-            data=json.dumps({'name':'portable test', 'groupId':overview['operations']['groups'][0]['id']}).encode(),
+            data=json.dumps({'name':'portable test', 'groupIds':[overview['operations']['groups'][0]['id']]}).encode(),
             headers={'Content-Type':'application/json'})
         with opener.open(request, timeout=5) as response:
             created = json.load(response)

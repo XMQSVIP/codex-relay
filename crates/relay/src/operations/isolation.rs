@@ -38,12 +38,6 @@ impl State {
         self.stopped.as_ref().map(|s| (s.until, s.reason))
     }
 
-    pub(super) fn timed(&self) -> bool {
-        let now = Instant::now();
-        self.stopped.as_ref().is_some_and(|s| s.until > now)
-            || self.models.values().any(|until| *until > now)
-    }
-
     pub(super) fn models(&self, now: Instant) -> Vec<Value> {
         self.models.iter().filter(|(_, until)| **until > now)
             .map(|(model,until)| json!({"model":model, "retryAt":crate::now_ms()+until.duration_since(now).as_millis() as u64})).collect()

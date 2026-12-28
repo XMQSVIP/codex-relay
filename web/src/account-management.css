@@ -307,6 +307,10 @@
   gap: 2px 6px;
   line-height: 1.5;
 }
+.quota-summary-meta .quota-rate {
+  font-size: 13px;
+  font-weight: 600;
+}
 .quota-rate {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -545,14 +549,13 @@
   border-radius: 10px;
   overflow: hidden;
 }
-.account-environment-settings,
-.account-control-settings {
+.account-settings-column {
   display: flex;
   flex-direction: column;
   min-width: 0;
 }
-.account-environment-settings {
-  border-right: 1px solid var(--line);
+.account-settings-column + .account-settings-column {
+  border-left: 1px solid var(--line);
 }
 .account-detail-section .detail-form {
   display: block;
@@ -562,8 +565,7 @@
   border-radius: 0;
   background: transparent;
 }
-.account-environment-settings > .detail-form + .detail-form,
-.account-control-settings > .detail-form + .detail-form {
+.account-settings-column > .detail-form + .detail-form {
   border-top: 1px solid var(--line);
 }
 #account-proxy,
@@ -762,24 +764,6 @@
   gap: 10px 16px;
   align-items: center;
 }
-.account-detail-section .account-connection-test {
-  margin-top: 16px;
-  padding: 0;
-  border-top: 1px solid var(--line);
-}
-.account-connection-test > summary {
-  cursor: pointer;
-  color: var(--link);
-  font-size: 12px;
-  min-height: 40px;
-}
-.account-connection-test > summary:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
-}
-.account-connection-test .account-diagnostic-body {
-  padding: 8px 0 0;
-}
 .settings-scheduling-body {
   display: grid;
   flex: 1;
@@ -817,10 +801,8 @@
     padding: 24px;
     border: 0;
   }
-  .account-environment-settings {
-    border-right: 0;
-  }
-  .account-control-settings {
+  .account-settings-column + .account-settings-column {
+    border-left: 0;
     border-top: 1px solid var(--line);
   }
   .settings-card-footer {
@@ -942,18 +924,35 @@
 .account-list-page .account-column-headings,
 .account-list-page .account-console-row {
   grid-template-columns:
-    minmax(154px, 1.35fr) minmax(154px, 1.26fr) minmax(76px, 0.64fr) minmax(108px, 0.74fr)
-    minmax(166px, 1.45fr) minmax(64px, 0.53fr) minmax(86px, 0.78fr) 76px;
+    minmax(154px, 1.35fr) minmax(76px, 0.64fr) minmax(154px, 1.26fr) minmax(64px, 0.53fr)
+    minmax(108px, 0.74fr) minmax(166px, 1.45fr) minmax(86px, 0.78fr) 76px;
   column-gap: clamp(10px, 3cqi - 20px, 20px);
   padding: 10px 16px;
 }
 .account-list-page .account-column-headings {
-  padding-block: 7px;
+  padding-block: 3px;
   font-size: 13px;
   font-weight: 550;
 }
-.account-list-page .account-column-headings > span:is(:nth-child(3), :last-child) {
-  text-align: center;
+@container account-list (width >= 988px) {
+  .account-column-headings > span,
+  .account-concurrency-cell,
+  .account-group-cell,
+  .account-usage-cell {
+    text-align: center;
+  }
+  .account-group-control {
+    justify-content: center;
+  }
+  .account-limit-trigger,
+  .account-limit-editor,
+  .account-runtime-cell {
+    margin-inline: auto;
+  }
+  .account-runtime-cell {
+    width: fit-content;
+    max-width: 100%;
+  }
 }
 .account-list-page .account-identity {
   gap: 8px;
@@ -996,6 +995,103 @@
 .account-list-page .account-control-cell p {
   margin-top: 3px;
   font-size: 12px;
+}
+.account-limit-trigger {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 44px;
+  padding: 0;
+  white-space: nowrap;
+}
+.account-limit-trigger > svg,
+.account-limit-trigger:is(:hover, :focus-visible):not(:disabled) {
+  color: var(--link);
+}
+.account-concurrency-cell {
+  container-type: inline-size;
+}
+.account-concurrency-cell p strong {
+  font-size: inherit;
+}
+.account-limit-editor {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  grid-template-rows: 22px 22px;
+  width: 64px;
+}
+.account-limit-value {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  font-size: 13px;
+}
+.account-limit-editor input {
+  appearance: textfield;
+  min-height: 0;
+  height: 100%;
+  padding: 0;
+  text-align: center;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--link);
+  background: var(--surface-subtle);
+  border: 0;
+  border-bottom: 1px solid var(--control-border);
+  border-radius: 3px 3px 0 0;
+}
+.account-limit-editor input::-webkit-inner-spin-button {
+  appearance: none;
+}
+.account-limit-editor input:focus-visible {
+  outline: none;
+  border-bottom: 2px solid var(--focus);
+}
+.account-limit-editor input[aria-invalid='true'] {
+  border-color: var(--error);
+}
+.account-limit-editor button {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  color: var(--muted);
+  border-radius: 4px;
+}
+.account-limit-editor button[type='submit'] {
+  color: var(--link);
+}
+.account-limit-editor button:hover:not(:disabled) {
+  background: var(--surface-subtle);
+}
+.account-limit-editor button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.account-limit-editor [role='alert'] {
+  position: absolute;
+  bottom: calc(100% + 2px);
+  left: 0;
+  width: max-content;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: var(--error-bg);
+  color: var(--error);
+  font-size: 12px;
+}
+@container (min-width: 128px) {
+  .account-limit-editor {
+    width: min(100%, 160px);
+    grid-template-columns: 72px repeat(2, 1fr);
+    grid-template-rows: 44px;
+  }
+  .account-limit-value {
+    grid-column: auto;
+    align-self: center;
+    height: 32px;
+  }
 }
 .account-list-page .quota-summary {
   gap: 4px;
@@ -1102,7 +1198,7 @@
 .account-list-page .account-console-toolbar {
   gap: 10px;
   align-items: center;
-  padding: 18px 20px;
+  padding: 10px 20px;
 }
 .account-console-toolbar .account-batch-toolbar {
   padding: 0;
@@ -1121,17 +1217,16 @@
 @container account-list (width < 988px) {
   .account-list-page .account-column-headings {
     display: flex;
-    padding-block: 4px;
   }
   .account-list-page .account-column-headings > span {
     display: none;
   }
   .account-list-page .account-console-row {
-    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(100px, 0.65fr) minmax(
+    grid-template-columns: minmax(0, 1.3fr) minmax(100px, 0.65fr) minmax(0, 1fr) minmax(
         156px,
         0.85fr
       );
-    grid-template-areas: 'identity quota subscription group' 'runtime usage concurrency actions';
+    grid-template-areas: 'identity subscription quota concurrency' 'runtime usage group actions';
     align-items: start;
     gap: 12px 16px;
     padding-block: 14px;
@@ -1154,7 +1249,7 @@
   .account-group-cell {
     grid-area: group;
   }
-  .account-runtime-cell {
+  .account-runtime-column {
     grid-area: runtime;
   }
   .account-concurrency-cell {
@@ -1185,7 +1280,7 @@
   }
   .account-list-page .account-console-row {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr) minmax(108px, 0.72fr);
-    grid-template-areas: 'identity identity actions' 'quota runtime subscription' 'group concurrency usage';
+    grid-template-areas: 'identity identity actions' 'subscription quota concurrency' 'runtime group usage';
     gap: 10px 12px;
     padding: 12px;
   }
@@ -1193,7 +1288,7 @@
     padding-inline: 12px;
   }
   .account-list-page .account-console-toolbar {
-    padding: 12px;
+    padding: 8px 12px;
     gap: 8px;
   }
   .account-filter-select select {
@@ -1221,7 +1316,7 @@
   }
   .account-list-page .account-console-row {
     grid-template-columns: minmax(0, 4fr) minmax(0, 1fr) 92px;
-    grid-template-areas: 'identity identity actions' 'runtime group group' 'quota subscription subscription' 'concurrency usage usage';
+    grid-template-areas: 'identity identity actions' 'runtime group group' 'subscription quota quota' 'concurrency usage usage';
     gap: 8px 10px;
   }
   .account-list-page .account-search {

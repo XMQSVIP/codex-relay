@@ -260,7 +260,7 @@ async fn dropping_receipt_wait_preserves_the_already_consumed_terminal() {
         server,
         tokio::time::timeout(
             std::time::Duration::from_millis(100),
-            guard.cleanup_observed(|_, _, _| true)
+            guard.cleanup_observed(None, |_, _, _| true)
         )
     );
     assert!(
@@ -316,7 +316,7 @@ async fn tool_results_resume_the_same_turn_and_usage_is_per_response() {
 }
 
 #[tokio::test]
-async fn tool_results_resume_across_native_compactions() {
+async fn tool_results_resume_across_native_compactions_with_long_history() {
     tool_roundtrip(true, None, false).await;
 }
 
@@ -359,9 +359,15 @@ async fn tool_roundtrip(compact: bool, update: Option<&'static str>, history_upd
             let mut out = Vec::new();
             match frame["method"].as_str() {
                 Some("thread/start")=>out.push(json!({"id":frame["id"],"result":{"thread":{"id":"thread"},"model":"m","modelProvider":"p","sandbox":{"type":"readOnly"},"approvalPolicy":"untrusted"}})),
-                Some("thread/inject_items")=>{injected+=1;out.push(json!({"id":frame["id"],"result":{}}));},
+                Some("thread/inject_items")=>{
+                    assert!(compact);
+                    assert_eq!(frame["params"]["items"].as_array().unwrap().len(), 1024);
+                    injected+=1;
+                    out.push(json!({"id":frame["id"],"result":{}}));
+                },
                 Some("turn/start")=>{
                     starts+=1;
+                    assert_eq!(frame["params"]["input"],json!([{"type":"text","text":"first","text_elements":[]}]));
                     out.push(json!({"id":frame["id"],"result":{"turn":{"id":"turn"}}}));
                     if compact { compaction_events(&mut out, "before-tools"); }
                     out.push(json!({"method":"rawResponseItem/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"reasoning","id":"rs_fixture","summary":[],"encrypted_content":"synthetic-reasoning"}}}));
@@ -408,7 +414,13 @@ async fn tool_roundtrip(compact: bool, update: Option<&'static str>, history_upd
     });
     let tools =
         json!([{"type":"function","name":"echo","parameters":{"type":"object","properties":{}}}]);
-    let request = Request::parse(json!({"model":"m","input":"first","tools":tools})).unwrap();
+    let input = if compact {
+        // The client still sends more than 1024 items after native compaction.
+        Value::Array(vec![json!({"role":"user","content":"first"}); 1025])
+    } else {
+        json!("first")
+    };
+    let request = Request::parse(json!({"model":"m","input":input,"tools":tools})).unwrap();
     let owner = access();
     let directory = tempfile::tempdir().unwrap();
     let mut session = None;
@@ -468,6 +480,18 @@ async fn tool_roundtrip(compact: bool, update: Option<&'static str>, history_upd
         }
     }
     let next = Request::parse(next_body).unwrap();
+    if compact {
+        let mut edited = next.input.clone();
+        edited[0]["content"][0]["text"] = json!("edited before compaction");
+        assert!(
+            session
+                .as_ref()
+                .unwrap()
+                .continuation(&owner, &next, &edited)
+                .unwrap()
+                .is_none()
+        );
+    }
     continuation.incoming = continuation.waiting.take();
     let (tx, mut rx) = mpsc::channel(128);
     let resume_started = crate::now_ms();
@@ -501,7 +525,7 @@ async fn tool_roundtrip(compact: bool, update: Option<&'static str>, history_upd
         assert!(session.is_none());
         assert!(continuation.incoming.is_none() && continuation.waiting.is_none());
         done.send(()).unwrap();
-        assert_eq!(server.await.unwrap(), (1, 0, 1));
+        assert_eq!(server.await.unwrap(), (1, 0, usize::from(compact)));
         rpc.close();
         return;
     }
@@ -525,7 +549,7 @@ async fn tool_roundtrip(compact: bool, update: Option<&'static str>, history_upd
     assert!(session.calls.is_empty());
     assert_eq!(session.native_checkpoint != before, compact);
     done.send(()).unwrap();
-    assert_eq!(server.await.unwrap(), (1, 1, 1));
+    assert_eq!(server.await.unwrap(), (1, 1, usize::from(compact)));
     rpc.close();
 }
 
@@ -538,8 +562,7 @@ fn compaction_events(out: &mut Vec<Value>, id: &str) {
     }
 }
 
-#[test]
-fn reply_batches_validate_all_calls_and_preserve_error_text() {
+fn mixed_tool_batch() -> (ClientAccess, Request, Session, Value, Value) {
     let owner = access();
     let request = Request::parse(json!({"model":"m","input":"hello"})).unwrap();
     let mut session = Session::new(
@@ -571,6 +594,147 @@ fn reply_batches_validate_all_calls_and_preserve_error_text() {
     ];
     let a = json!({"type":"function_call_output","call_id":"a","output":"Error: user tool failed"});
     let b = json!({"type":"custom_tool_call_output","call_id":"b","output":[{"type":"input_text","text":"ok"},{"type":"input_image","image_url":"data:image/png;base64,AA=="}]});
+    (owner, request, session, a, b)
+}
+
+#[test]
+fn queued_text_must_follow_complete_results_to_resume() {
+    let (owner, request, session, a, b) = mixed_tool_batch();
+    let state = json!({"type":"message","role":"developer","content":[{"type":"input_text","text":"<command_sessions>running 1000</command_sessions>"}]});
+    let note = json!({"type":"message","role":"user","status":"completed","id":"msg_followup",
+        "content":[{"type":"input_text","text":"next"}],
+        "internal_chat_message_metadata_passthrough":{"turn_id":"turn","create_time":1234.5,
+            "content_item_kinds":["text"],"content_item_metadata":[{}]}});
+    for invalid in [
+        vec![note.clone(), a.clone(), b.clone()],
+        vec![a.clone(), note.clone(), b.clone()],
+        vec![b.clone(), note.clone()],
+        vec![state.clone(), a.clone(), b.clone()],
+        vec![a.clone(), state.clone(), b.clone()],
+        vec![a.clone(), state.clone()],
+        vec![a.clone(), a.clone(), state.clone()],
+        vec![a.clone(), b.clone(), state.clone(), a.clone()],
+    ] {
+        assert!(replies(&request, &session, &invalid, 0).is_none());
+    }
+    for (key, value) in [
+        ("role", json!("assistant")),
+        ("status", json!("in_progress")),
+        ("content", json!([{"type":"output_text","text":"bad"}])),
+        (
+            "content",
+            json!([{"type":"input_image","image_url":"data:image/png;base64,AA=="}]),
+        ),
+        (
+            "internal_chat_message_metadata_passthrough",
+            json!({"executed_tool_calls":[]}),
+        ),
+        ("encrypted_content", json!("opaque")),
+    ] {
+        let mut bad = note.clone();
+        bad[key] = value;
+        assert!(replies(&request, &session, &[a.clone(), b.clone(), bad], 0).is_none());
+    }
+    let mut history = request.input.clone();
+    let offset = history.len();
+    history.extend([b, a, state.clone(), note.clone()]);
+    let batch = replies(&request, &session, &history, offset);
+    if !crate::native_cache::enabled() {
+        assert!(batch.is_none());
+        return;
+    }
+    let batch = batch.unwrap();
+    assert_eq!(batch.answers.len(), 2);
+    assert_eq!(
+        batch.trailing,
+        [Cow::Borrowed(&state), Cow::Borrowed(&note)]
+    );
+    let reserved = |items: &[Value]| {
+        crate::responses::ReservationPlan::new(&owner, &request, items).bytes(None, Some(&session))
+    };
+    assert_eq!(
+        reserved(&history).unwrap() - reserved(&history[..offset + 2]).unwrap(),
+        crate::media::json_size(&state).unwrap() + crate::media::json_size(&note).unwrap()
+    );
+    history[0]["content"][0]["text"] = json!("changed");
+    assert!(reserved(&history).is_err());
+}
+
+#[test]
+fn command_state_preserves_desktop_provenance_and_rejects_execution_state() {
+    let (owner, request, session, a, mut b) = mixed_tool_batch();
+    b["output"] = json!("second result");
+    let mut state = json!({"type":"message","id":"msg_state","role":"developer",
+    "content":[{"type":"input_text","text":"<command_sessions>running 42</command_sessions>"}],
+    "internal_chat_message_metadata_passthrough":{
+        "turn_id":"turn", "create_time":1234.5,
+        "content_item_kinds":["exec.command_sessions"],
+        "content_item_metadata":[{"provenance":{"type":"harness","hook":false}}]
+    }});
+    let mut history = request.input.clone();
+    let offset = history.len();
+    history.extend([a, b, state.clone()]);
+    let batch = replies(&request, &session, &history, offset);
+    if !crate::native_cache::enabled() {
+        assert!(batch.is_none());
+        return;
+    }
+    assert_eq!(batch.unwrap().trailing, [Cow::Borrowed(&state)]);
+    assert_eq!(
+        session.continuation(&owner, &request, &history).unwrap(),
+        Some(offset)
+    );
+    let continued =
+        Session::new("t".into(), "unused".into(), &owner, &request, &history, &[]).unwrap();
+    history.push(request.input[0].clone());
+    assert_eq!(
+        continued.continuation(&owner, &request, &history).unwrap(),
+        Some(offset + 3)
+    );
+    history[offset + 2]["content"][0]["text"] = json!("changed");
+    assert_eq!(
+        continued.continuation(&owner, &request, &history).unwrap(),
+        None
+    );
+    for bad in [
+        json!({"executed_tool_calls":[]}),
+        json!({"turn_id":42}),
+        json!({"cell_id":"cell"}),
+        json!("metadata"),
+    ] {
+        state["internal_chat_message_metadata_passthrough"] = bad;
+        assert!(!queued_message(&state));
+    }
+}
+
+#[test]
+fn pending_mail_is_queued_once_after_every_callback_result() {
+    let (owner, request, session, a, b) = mixed_tool_batch();
+    let mail = json!({"type":"agent_message","id":"agent_1","author":"/root/worker","recipient":"/root",
+        "content":[{"type":"encrypted_content","encrypted_content":"opaque"}]});
+    let mut history = request.input.clone();
+    let offset = history.len();
+    history.extend([a, b, mail.clone()]);
+    let matches = |items: &[Value]| session.continuation(&owner, &request, items).unwrap();
+    assert_eq!(
+        matches(&history),
+        crate::native_cache::enabled().then_some(offset)
+    );
+    if crate::native_cache::enabled() {
+        let batch = replies(&request, &session, &history, offset).unwrap();
+        assert_eq!(batch.answers.len(), 2);
+        assert_eq!(batch.trailing, [Cow::Borrowed(&mail)]);
+    }
+    history.swap(offset + 1, offset + 2);
+    assert_eq!(matches(&history), None);
+    history.swap(offset + 1, offset + 2);
+    history.push(mail);
+    assert_eq!(matches(&history), None);
+}
+
+#[test]
+fn reply_batches_validate_all_calls_and_preserve_error_text() {
+    let (_, request, session, a, b) = mixed_tool_batch();
     let mut named = a.clone();
     named["namespace"] = json!("functions");
     assert!(replies(&request, &session, &[b.clone(), named.clone()], 0).is_some());
@@ -581,7 +745,9 @@ fn reply_batches_validate_all_calls_and_preserve_error_text() {
     assert!(replies(&request, &session, &[wrong, a.clone()], 0).is_none());
     let changed = json!({"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"new"}]});
     assert!(replies(&request, &session, &[b.clone(), changed, a.clone()], 0).is_none());
-    let values = replies(&request, &session, &[b.clone(), a.clone()], 0).unwrap();
+    let values = replies(&request, &session, &[b.clone(), a.clone()], 0)
+        .unwrap()
+        .answers;
     assert_eq!(
         values[0].1["contentItems"][0]["text"],
         "Error: user tool failed"

@@ -59,7 +59,7 @@ async fn client_ua_allowlist_applies_only_to_model_calls_and_survives_restart() 
         .operations
         .create_api_key(
             serde_json::from_value(json!({
-                "name":"ua test", "groupId":DEFAULT_GROUP
+                "name":"ua test", "groupIds":[DEFAULT_GROUP]
             }))
             .unwrap(),
         )
@@ -230,7 +230,7 @@ async fn changing_ua_rules_gates_new_work_on_open_model_sockets() {
         .operations
         .create_api_key(
             serde_json::from_value(json!({
-                "name":"ua socket test","groupId":DEFAULT_GROUP
+                "name":"ua socket test","groupIds":[DEFAULT_GROUP]
             }))
             .unwrap(),
         )

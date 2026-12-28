@@ -372,10 +372,12 @@ async fn boundary(
                 | ("/v1/images/generations", Some("POST"))
                 | ("/v1/images/edits", Some("POST"))
                 | ("/v1/alpha/search", Some("POST"))
-        ) || (path
-            .strip_prefix("/v1/responses/")
-            .is_some_and(|id| !id.is_empty() && id != "compact" && !id.contains('/'))
-            && matches!(method, Some("GET" | "DELETE")));
+        ) || (method == Some("POST")
+            && crate::profiles::cloud::preflight(path))
+            || (path
+                .strip_prefix("/v1/responses/")
+                .is_some_and(|id| !id.is_empty() && id != "compact" && !id.contains('/'))
+                && matches!(method, Some("GET" | "DELETE")));
         let allowed_headers = request
             .headers()
             .get(header::ACCESS_CONTROL_REQUEST_HEADERS)

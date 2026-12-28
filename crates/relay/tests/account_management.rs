@@ -57,6 +57,69 @@ fn credential() -> Value {
 }
 
 #[tokio::test]
+async fn display_order_is_revisioned_persistent_and_independent_of_scheduling() {
+    let (dir, state, app) = setup().await;
+    let a = account(&state, "first").await;
+    let b = account(&state, "second").await;
+    let revision = rev(&state);
+    let path = "/api/accounts/order";
+    for ids in [
+        vec![],
+        vec![a],
+        vec![a, a],
+        vec![b, Uuid::new_v4()],
+        vec![a, codex_relay::operations::DESKTOP_ACCOUNT],
+    ] {
+        let (status, _) = call(
+            &app,
+            path,
+            Some(json!({"revision":revision,"accountIds":ids})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let (status, saved) = call(
+        &app,
+        path,
+        Some(json!({"revision":revision,"accountIds":[b,a]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved, json!({"revision":revision+1,"accountOrder":[b,a]}));
+    let (status, _) = call(
+        &app,
+        path,
+        Some(json!({"revision":revision,"accountIds":[a,b]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    drop((app, state));
+    let state = AdminState::new_with_network(4317, dir.path().join("accounts"), None, vec![])
+        .await
+        .unwrap();
+    let app = router(state.clone(), dir.path().join("web"));
+    let (_, list) = call(&app, "/api/overview?view=accounts", None).await;
+    assert_eq!(list["operations"]["accountOrder"], json!([b, a]));
+    assert_eq!(list["operations"]["accounts"][0]["id"], a.to_string());
+    let c = account(&state, "third").await;
+    let (_, deleted) = call(
+        &app,
+        "/api/accounts/batch",
+        Some(json!({"revision":rev(&state),"action":"delete","accountIds":[a]})),
+    )
+    .await;
+    assert_eq!(deleted["status"], "completed");
+    assert_eq!(state.operations.snapshot()["accountOrder"], json!([b]));
+    let (status, _) = call(
+        &app,
+        path,
+        Some(json!({"revision":rev(&state),"accountIds":[c,b]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn account_multi_group_policy_batch_and_export() {
     let (_dir, state, app) = setup().await;
     let id = account(&state, "shared").await;
@@ -139,6 +202,34 @@ async fn account_multi_group_policy_batch_and_export() {
             call(&app, "/api/accounts/batch", Some(body)).await.0,
             StatusCode::UNPROCESSABLE_ENTITY
         );
+        assert_eq!(state.operations.snapshot(), before);
+    }
+}
+
+#[tokio::test]
+async fn invalid_account_capacity_is_rejected_before_any_policy_or_batch_change() {
+    let (_dir, state, app) = setup().await;
+    let id = account(&state, "shared").await;
+    let path = format!("/api/accounts/{id}/policy");
+    let before = state.operations.snapshot();
+    let revision = rev(&state);
+    for limit in [0, 31] {
+        let policy = json!({"revision":revision,"groupIds":[DEFAULT_GROUP],"enabled":false,"maxConcurrency":limit});
+        let (status, error) = call(&app, &path, Some(policy)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["error"]["message"], "账户并发上限无效。");
+        for body in [
+            json!({"revision":revision,"action":"configure","accountIds":[id],"maxConcurrency":limit}),
+            json!({"revision":revision,"action":"import","items":[
+                {"note":"","autoName":false,"name":"first"},
+                {"note":"","autoName":false,"name":"second","maxConcurrency":limit}
+            ]}),
+        ] {
+            assert_eq!(
+                call(&app, "/api/accounts/batch", Some(body)).await.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
         assert_eq!(state.operations.snapshot(), before);
     }
 }
@@ -275,6 +366,55 @@ async fn batch_delete_skips_busy_account_and_keeps_other_results() {
     assert_eq!(result["items"][1]["status"], "succeeded");
     assert_eq!(state.profiles.metadata().await.len(), 1);
     drop(lease);
+}
+#[tokio::test]
+async fn backup_does_not_wait_for_active_or_queued_requests_at_capacity() {
+    let (_dir, state, app) = setup().await;
+    let id = account(&state, "busy").await;
+    let other = account(&state, "idle").await;
+    let document = credential();
+    state
+        .profiles
+        .import_credentials(id, document.clone())
+        .await
+        .unwrap();
+    let ops = &state.operations;
+    ops.set_global(rev(&state), 1).unwrap();
+    let key = ops
+        .create_api_key(
+            serde_json::from_value(json!({
+                "name":"client", "groupIds":[DEFAULT_GROUP]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let access = ops.authenticate_api_key(&key.secret).unwrap();
+    let active = ops.acquire_client(id, &access).await.unwrap();
+    let mut waiting = Box::pin(ops.acquire_client(id, &access));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+
+    let (status, backup) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        call(
+            &app,
+            "/api/accounts/export",
+            Some(json!({"accountIds":[id,other]})),
+        ),
+    )
+    .await
+    .expect("backup must complete before the active request finishes");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        backup["items"][0]["document"]["tokens"]["access_token"],
+        document["access_token"]
+    );
+    assert_eq!(backup["items"][1]["name"], "idle");
+    let snapshot = ops.snapshot();
+    assert_eq!(snapshot["active"], 1);
+    assert_eq!(snapshot["queued"], 1);
+    active.complete(Ok(())).unwrap();
+    waiting.await.unwrap().complete(Ok(())).unwrap();
+    assert_eq!(ops.snapshot()["active"], 0);
 }
 #[tokio::test]
 async fn credential_import_export_is_roundtrippable_and_results_contain_no_secret() {

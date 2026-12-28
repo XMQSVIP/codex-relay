@@ -1,4 +1,5 @@
 //! Durable credential binding, desktop reuse and authenticated provider lookup.
+pub(super) mod official;
 use super::Profiles;
 use crate::oauth::{self, Identity};
 use crate::{
@@ -9,6 +10,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+
+mod logout;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,18 +86,6 @@ impl Profiles {
             .transpose()
             .map(Option::flatten)
     }
-    pub async fn logout_credentials(&self, id: uuid::Uuid) -> Result<()> {
-        self.require_source(id, "isolated").await?;
-        self.stop(id).await?;
-        let slot = self.slot(id).await?;
-        let _worker = slot.lock().await;
-        self.reset_binding_for_login(id).await?;
-        match tokio::fs::remove_file(self.home(id).join("auth.json")).await {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
-        }
-    }
     pub async fn is_oauth(&self, id: uuid::Uuid) -> Result<bool> {
         Ok(self.source(id).await? == "isolated")
     }
@@ -166,6 +157,12 @@ impl Profiles {
         )
     }
     pub async fn link_desktop(&self, id: uuid::Uuid) -> Result<Value> {
+        if self.official_settings(id).is_some() {
+            return Err(Error::new(
+                "INVALID_INPUT",
+                "B 方案使用独立 OAuth 登录，不能绑定本机桌面凭据。",
+            ));
+        }
         self.require_source(id, "isolated").await?;
         self.require_no_login(id)?;
         self.stop(id).await?;

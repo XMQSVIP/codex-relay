@@ -14,7 +14,11 @@ pub(super) struct Connection {
 
 #[derive(Clone)]
 pub struct Request {
+    // Assigned by the relay after parsing. Never part of the model input or reuse identity.
+    pub(super) request_id: Option<uuid::Uuid>,
     pub(crate) body_bytes: usize,
+    pub(crate) official_identity: Option<super::affinity::identity::Identity>,
+    pub(crate) official_connection: std::sync::Weak<super::Store>,
     pub(super) original: std::sync::Arc<Value>,
     pub(super) routing_cache_key: Option<[u8; 32]>,
     pub(crate) client_session: Option<[u8; 32]>,
@@ -26,6 +30,8 @@ pub struct Request {
     pub(crate) native_observation: std::sync::Arc<crate::profiles::continuations::Observation>,
     pub model: String,
     pub input: Vec<Value>,
+    // The resolved ledger may end with input inherited from previous_response_id.
+    pub(super) has_new_input: bool,
     pub stream: bool,
     pub store: bool,
     pub previous: Option<String>,
@@ -38,7 +44,7 @@ pub struct Request {
     pub tool_choice: Value,
     pub parallel_tool_calls: Option<bool>,
     pub reasoning: Value,
-    reasoning_context_all_turns: bool,
+    pub(crate) reasoning_context_all_turns: bool,
     pub(super) effort_defaulted: bool,
     pub text: Value,
     pub metadata: Value,
@@ -50,6 +56,7 @@ pub struct Request {
     pub compact: bool,
     pub(crate) compact_endpoint: bool,
     pub(super) replayable: bool,
+    pub(super) replayed_reasoning: bool,
     pub(crate) omitted: super::replay::Omitted,
     // Transient wire options for explicit compaction; never sent to app-server or storage.
     pub(crate) compaction_body: Option<Value>,
@@ -183,6 +190,37 @@ pub(super) fn validate_reasoning_content(value: &Value) -> Result<()> {
 }
 
 impl Request {
+    pub(crate) fn can_steer(&self) -> bool {
+        self.control.is_some()
+    }
+    pub(crate) fn stop_requested(&self) -> bool {
+        self.control
+            .as_ref()
+            .is_some_and(|c| c.interrupt_requested())
+    }
+    pub(crate) fn steering_channel(
+        &self,
+    ) -> Option<tokio::sync::mpsc::Receiver<super::SteerCommand>> {
+        self.control.as_ref().map(|c| c.steering_channel())
+    }
+    pub(crate) fn commit_step(
+        &self,
+        output: &[Value],
+        items: Vec<Value>,
+        limits: Vec<super::RequestLimit>,
+    ) {
+        if let Some(control) = &self.control {
+            control.commit_step(output, items, limits);
+        }
+    }
+    pub(crate) fn upstream_interrupts(
+        &self,
+    ) -> Option<tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<Result<()>>>> {
+        let control = self.control.as_ref()?;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        control.interrupt_channel(tx);
+        Some(rx)
+    }
     pub(crate) fn client_disconnected(&self) -> bool {
         self.connection.as_ref().is_some_and(|connection| {
             connection.client.is_cancelled() && !connection.stop.is_cancelled()
@@ -270,6 +308,18 @@ impl Request {
         };
         let body_bytes = crate::media::json_size(&v)?;
         let top_level_tools = super::tool_catalog::parse_owned(v["tools"].take())?;
+        // Normalization drops status on reasoning and tool outputs. Check the
+        // replayed turn before those fields disappear from the native input.
+        let replayed_reasoning = replayable
+            && v["previous_response_id"].is_null()
+            && v["input"].as_array().is_some_and(|items| {
+                items.last().is_some_and(|last| last["type"] == "reasoning")
+                    && items
+                        .iter()
+                        .rev()
+                        .take_while(|item| item["role"] != "user")
+                        .all(|item| item["status"].is_null() || item["status"] == "completed")
+            });
         let input = normalize_input(v["input"].take())?;
         let compact = input
             .iter()
@@ -355,9 +405,12 @@ impl Request {
             ));
         }
         Ok(Self {
+            request_id: None,
             body_bytes,
             original,
             routing_cache_key,
+            official_identity: None,
+            official_connection: Default::default(),
             client_session: None,
             scoped_fork: false,
             identity,
@@ -368,6 +421,7 @@ impl Request {
             model,
             video_ids,
             layout: Layout::select(&tools, &top_level_tools, &input, &tool_choice),
+            has_new_input: !input.is_empty(),
             input,
             stream: boolean(&v, "stream", false)?,
             store: false,
@@ -390,6 +444,7 @@ impl Request {
             subagent_kind,
             compact: compact || metadata_compact,
             replayable,
+            replayed_reasoning,
             omitted: Default::default(),
             compact_endpoint: false,
             compaction_body,
@@ -425,10 +480,7 @@ impl Request {
         !matches!(self.layout, Layout::Standard)
     }
     pub(super) fn repeated_catalog(&self, item: &Value) -> bool {
-        self.isolated_tools()
-            && item["type"] == "additional_tools"
-            && item["role"] == "developer"
-            && item["tools"].as_array().map(Vec::as_slice) == Some(self.declared_tools())
+        self.layout.represents(item, self.declared_tools())
     }
     pub(super) fn output_tool_identity(
         &self,
@@ -595,12 +647,19 @@ impl Request {
     pub fn json_object(&self) -> bool {
         self.text["format"]["type"] == "json_object"
     }
+    pub(super) fn codex_turn(&self) -> bool {
+        self.client_metadata
+            .as_ref()
+            .is_some_and(|m| m["request_kind"] == "turn")
+    }
     pub fn apply_turn(&self, params: &mut Value) {
         if let Some(program) = &self.cyber_access_program {
             params["cyberAccessProgram"] = json!(program);
         }
-        if let Some(metadata) = &self.client_metadata {
-            params["responsesapiClientMetadata"] = metadata.clone();
+        // Never forward the caller's arbitrary metadata map. Native supplies
+        // its own account, device and turn identities.
+        if self.codex_turn() {
+            params["responsesapiClientMetadata"] = json!({"request_kind":"turn"});
         }
         if let Some(tier) = &self.service_tier {
             // Native "auto" inherits the configured tier; other values override it.
@@ -620,7 +679,10 @@ impl Request {
             }
         }
         if self.text["format"]["type"] == "json_schema" {
-            params["outputSchema"] = self.text["format"]["schema"].clone();
+            params["outputSchema"] = self.guardian_contract().map_or_else(
+                || self.text["format"]["schema"].clone(),
+                |contract| contract.native_schema.clone(),
+            );
         }
     }
 }
@@ -1046,8 +1108,9 @@ mod tests {
         assert!(validate_history(&[note]).is_err());
     }
     #[test]
-    fn native_turn_excludes_client_device_ids_without_dropping_custom_tags() {
+    fn native_turn_allows_only_the_protocol_turn_marker() {
         let turn = json!({
+            "request_kind":"turn", "user_id":"private", "email":"private", "unknown":"private",
             "installation_id":"client", "installationId":"client", "X-Codex-Installation-Id":"client",
             "device_id":"client", "deviceId":"client", "device-id":"client", "X-Device-ID":"client",
             "x-codex-device-id":"client", "oai-device-id":"client", " DEVICE_ID ":"client",
@@ -1065,20 +1128,36 @@ mod tests {
         request.apply_turn(&mut params);
         assert_eq!(
             params["responsesapiClientMetadata"],
-            json!({"root_turn_id":"root", "custom_tag":"ok", "device_type":"desktop"})
+            json!({"request_kind":"turn"})
         );
     }
 
     #[test]
-    fn metadata_maps_only_public_turn_entries_and_cyber_is_explicit() {
+    fn arbitrary_request_kind_is_not_a_turn_marker() {
+        for kind in [
+            json!("turn-private"),
+            json!({"user_id":"private"}),
+            json!(123),
+        ] {
+            let request = Request::parse(json!({
+                "model":"m", "input":"hi", "client_metadata":{
+                    "x-codex-turn-metadata": json!({"request_kind":kind}).to_string()
+                }
+            }))
+            .unwrap();
+            let mut params = json!({});
+            request.apply_turn(&mut params);
+            assert!(params.get("responsesapiClientMetadata").is_none());
+        }
+    }
+
+    #[test]
+    fn arbitrary_turn_entries_are_omitted_and_cyber_is_explicit() {
         let request=Request::parse(json!({"model":"m","input":"hi","access_programs":{"cyber":"daybreak_blue"},"client_metadata":{"secret":"MUST_NOT_COPY","x-codex-turn-metadata":"{\"session_id\":\"spoof\",\"custom_tag\":\"ok\"}"},"max_output_tokens":5})).unwrap();
         let mut params = json!({});
         request.apply_turn(&mut params);
         assert_eq!(params["cyberAccessProgram"], "daybreakBlue");
-        assert_eq!(
-            params["responsesapiClientMetadata"],
-            json!({"custom_tag":"ok"})
-        );
+        assert!(params.get("responsesapiClientMetadata").is_none());
         assert!(
             !serde_json::to_string(&request.parameter_handling)
                 .unwrap()

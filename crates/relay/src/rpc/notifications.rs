@@ -1,5 +1,6 @@
 //! The shared RPC reader must never wait for a slow client. Only active
 //! subscribers allocate backlog space, and each has its own loss counter.
+use super::item_ids::{InjectionStamps, ItemId, MAX_IDS};
 use crate::error::Error;
 use serde_json::Value;
 use std::{
@@ -19,6 +20,11 @@ const MIN_EVENTS: usize = 8;
 
 #[derive(Default)]
 struct Backlog {
+    parked: Weak<tokio::sync::Notify>,
+    // Opt-in, thread-local and separate from the event queue. Synthetic
+    // injection echoes never wake a receiver or displace real notifications.
+    injected_ids: Option<Vec<ItemId>>,
+    injection_stamps: Option<InjectionStamps>,
     entries: VecDeque<(Arc<Value>, usize)>,
     bytes: usize,
     lost: u64,
@@ -42,6 +48,25 @@ pub(crate) struct Receiver {
 }
 
 impl Sender {
+    pub(super) fn injected_item(&self, item: &Value, turn: &str) {
+        for subscriber in self.0.lock().unwrap().iter() {
+            let Some(backlog) = subscriber.backlog.upgrade() else {
+                continue;
+            };
+            let mut backlog = backlog.lock().unwrap();
+            if matches!(item["type"].as_str(), Some("message" | "compaction")) {
+                if let Some(stamps) = &mut backlog.injection_stamps {
+                    stamps.observe(item, turn);
+                }
+            } else if let Some(ids) = &mut backlog.injected_ids
+                && ids.len() < MAX_IDS
+                && let Some(id) = ItemId::read(item)
+            {
+                ids.push(id);
+            }
+        }
+    }
+
     pub(super) fn subscribe(&self) -> Receiver {
         Receiver::new(Arc::downgrade(&self.0), MAX_EVENTS)
     }
@@ -65,6 +90,9 @@ impl Sender {
                 queue.lost += 1;
             }
             queue.entries.push_back((event.clone(), bytes));
+            if wake && let Some(parked) = queue.parked.upgrade() {
+                parked.notify_one();
+            }
             queue.bytes += bytes;
             drop(queue);
             if wake {
@@ -78,6 +106,37 @@ impl Sender {
 }
 
 impl Receiver {
+    // The turn guard must keep its original receiver (including terminal
+    // evidence). Signal the parked owner without creating a second backlog.
+    pub(crate) fn wake_parked(&self, signal: &Arc<tokio::sync::Notify>) {
+        let mut queue = self.backlog.lock().unwrap();
+        queue.parked = Arc::downgrade(signal);
+        if !queue.entries.is_empty() || queue.lost != 0 {
+            signal.notify_one();
+        }
+    }
+
+    pub(crate) fn capture_injected_ids(&mut self) {
+        self.backlog.lock().unwrap().injected_ids = Some(Vec::new());
+    }
+
+    pub(crate) fn capture_injection_stamps(&mut self, stamps: InjectionStamps) {
+        self.backlog.lock().unwrap().injection_stamps = Some(stamps);
+    }
+
+    pub(crate) fn take_injection_stamps(&mut self) -> Option<InjectionStamps> {
+        self.backlog.lock().unwrap().injection_stamps.take()
+    }
+
+    pub(crate) fn take_injected_ids(&mut self) -> Vec<ItemId> {
+        self.backlog
+            .lock()
+            .unwrap()
+            .injected_ids
+            .take()
+            .unwrap_or_default()
+    }
+
     fn new(subscribers: Weak<Subscribers>, capacity: usize) -> Self {
         let backlog = Arc::new(Mutex::new(Backlog::default()));
         let (signal, ready) = mpsc::channel(1);
@@ -164,6 +223,23 @@ impl Sender {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn parked_monitor_wakes_for_queued_and_future_events_without_consuming_them() {
+        use futures_util::FutureExt;
+        let (sender, mut receiver) = channel(1);
+        sender.send(json!("queued")).unwrap();
+        let signal = Arc::new(tokio::sync::Notify::new());
+        receiver.wake_parked(&signal);
+        assert!(signal.notified().now_or_never().is_some());
+        assert_eq!(receiver.try_recv().unwrap(), "queued");
+        assert!(signal.notified().now_or_never().is_none());
+        sender.send(json!("stale")).unwrap();
+        sender.send(json!("terminal")).unwrap();
+        assert!(signal.notified().now_or_never().is_some());
+        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Lagged(1))));
+        assert_eq!(receiver.try_recv().unwrap(), "terminal");
+    }
 
     #[tokio::test]
     async fn byte_pressure_is_local_and_reports_loss_before_the_remaining_events() {

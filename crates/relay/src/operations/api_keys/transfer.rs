@@ -19,7 +19,6 @@ pub struct BackupKey {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     fallback_group_ids: Vec<Uuid>,
     models: Vec<String>,
-    #[serde(default)]
     denied_models: Vec<String>,
     state: String,
     created_at: u64,
@@ -93,8 +92,16 @@ impl Operations {
         let now = crate::now_ms();
         // Validate before writing. Errors identify the row, never its credential.
         for (index, key) in input.backup.keys.iter().enumerate() {
+            if !valid_secret(&key.secret) {
+                return Err(Error::new(
+                    "INVALID_INPUT",
+                    &format!(
+                        "第 {} 项密钥须为 16–512 个字符，仅支持英文字母、数字和 -._~+/，末尾可带 =。",
+                        index + 1
+                    ),
+                ));
+            }
             if !valid_name(&key.name)
-                || !valid_secret(&key.secret)
                 || !valid_model_list(&key.denied_models)
                 || !valid_model_list(&key.models)
                 || !["active", "paused"].contains(&key.state.as_str())
@@ -105,7 +112,7 @@ impl Operations {
                 return Err(Error::new(
                     "INVALID_INPUT",
                     &format!(
-                        "第 {} 项密钥格式或配置无效，请检查名称、完整密钥、模型、状态、时间和并发上限。",
+                        "第 {} 项密钥格式或配置无效，请检查名称、模型、状态、时间和并发上限。",
                         index + 1
                     ),
                 ));

@@ -19,7 +19,21 @@ pub(super) async fn save(
     let owner = state.clone();
     state
         .tasks
-        .spawn(async move { owner.profiles.transport_settings(Some(input)).await })
+        .spawn(async move {
+            let ids = if input.enabled {
+                input.account_ids.clone()
+            } else {
+                Vec::new()
+            };
+            let saved = {
+                let _setup = owner.account_setup.lock().await;
+                owner.profiles.transport_settings(Some(input)).await?
+            };
+            for id in ids {
+                owner.profiles.retire_idle_native_for_b(id).await;
+            }
+            Ok(saved)
+        })
         .await
         .map_err(|_| Error::new("IO_ERROR", "传输设置保存失败。"))?
         .map(Json)

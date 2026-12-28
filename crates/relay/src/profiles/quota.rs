@@ -64,6 +64,11 @@ impl Profiles {
                 )
                 .map(|_| None);
         }
+        if let Some(settings) = self.official_settings(id) {
+            return self
+                .official_quota(id, ops, expected, reset, &settings)
+                .await;
+        }
         let isolated = self.is_oauth(id).await?;
         let installation = crate::installation::read_with_refresh().await?;
         let dir = self.inspection_directory()?;

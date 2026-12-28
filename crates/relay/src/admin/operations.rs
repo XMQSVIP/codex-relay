@@ -92,7 +92,7 @@ pub(super) async fn clear_request_history(
     Json(input): Json<ClearRequestHistory>,
 ) -> Result<Json<Value>> {
     if !input.confirmed {
-        return Err(Error::new("INVALID_INPUT", "请先确认清空所有请求记录。"));
+        return Err(Error::new("INVALID_INPUT", "请先确认清空请求历史记录。"));
     }
     let deleted = state.operations.clear_request_history()?;
     Ok(Json(json!({"deleted":deleted})))
@@ -260,6 +260,24 @@ pub(super) async fn delete_group(
     state.operations.delete_group(id, input.revision)?;
     Ok(Json(json!({"ok":true})))
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct AccountOrderInput {
+    revision: u64,
+    account_ids: Vec<uuid::Uuid>,
+}
+pub(super) async fn account_order(
+    State(state): State<Arc<AdminState>>,
+    Json(input): Json<AccountOrderInput>,
+) -> Result<Json<Value>> {
+    let revision = state
+        .operations
+        .set_account_order(input.revision, &input.account_ids)?;
+    Ok(Json(
+        json!({"revision":revision,"accountOrder":input.account_ids}),
+    ))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct AccountPolicyInput {

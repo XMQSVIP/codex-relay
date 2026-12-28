@@ -1,4 +1,4 @@
-//! Resolve credentials without claiming a conversation or displacing a shared host.
+//! Snapshot candidates without claiming a conversation or displacing a shared host.
 use super::super::{Profiles, siwc::Access, standalone::HttpAuth, warm};
 use crate::{
     account_location::Location,
@@ -20,7 +20,9 @@ impl Profiles {
         history: &[Value],
         location: Option<&Location>,
         siwc: Option<&Access>,
+        check: &mut crate::responses::reuse::CompactionCheck,
     ) -> Result<(Option<HttpAuth>, Option<CompactionHint>)> {
+        check.record("disabled");
         if !crate::native_cache::enabled() {
             return Ok((None, None));
         }
@@ -39,8 +41,7 @@ impl Profiles {
         let proxy = self.account_proxy(job.account);
         let oauth = self.is_oauth(job.account).await?;
         let route = warm::digest(&job.provider.route_identity())?;
-        // Image capability affects app-server startup, but both hosts can read
-        // credentials. Neither will receive the compaction payload via RPC.
+        // Either kind of host can supply credentials without claiming a thread.
         let key = |images| {
             let base = warm::response_key(&install, &proxy, images, &job.model, oauth, location)?;
             Access::key(siwc, base)
@@ -48,10 +49,11 @@ impl Profiles {
         let keys = [key(false)?, key(true)?];
         let mut auth = None;
         let mut sessions = Vec::new();
+        let mut retained = Vec::new();
         for slot in slots {
             // Acquire the activity lease under the slot lock, before a concurrent
             // exclusive selection can decide that this process is idle.
-            let (backend, activity, cwd, snapshots) = {
+            let (backend, activity, cwd, snapshots, waiting) = {
                 let Ok(worker) = slot.try_lock() else {
                     continue;
                 };
@@ -71,17 +73,21 @@ impl Profiles {
                 }) else {
                     continue;
                 };
-                let snapshots =
+                let (snapshots, waiting) =
                     if state.route == Some(route) && request.native_compaction_candidate() {
-                        state.sessions.clone()
+                        (
+                            state.sessions.clone(),
+                            state.retained.keys().copied().collect(),
+                        )
                     } else {
-                        Vec::new()
+                        (Vec::new(), Vec::new())
                     };
                 (
                     backend.clone(),
                     activity,
                     state.directory.path().to_path_buf(),
                     snapshots,
+                    waiting,
                 )
             };
             if !backend.alive().await {
@@ -89,6 +95,7 @@ impl Profiles {
             }
             installation::check_worker(&install, Some(&backend.installation))?;
             sessions.extend(snapshots);
+            retained.extend(waiting);
             if siwc.is_some() {
                 continue;
             }
@@ -100,8 +107,22 @@ impl Profiles {
                 activity: Some(activity),
             });
         }
-        // Hash potentially large inputs only once, outside all selection locks.
-        let hint = Session::compaction_hint(&sessions, &job.access, request, history)?;
+        // Compare idle and parked sessions together: a match must be unique
+        // across both pools. Hash large inputs outside all selection locks.
+        let parked = self
+            .continuations
+            .compaction_entries(job.account, &retained);
+        let candidates = sessions.iter().chain(parked.iter().map(|e| &e.session));
+        let hint = Session::compaction_hint(candidates, &job.access, request, history, check)?
+            .filter(|hint| {
+                parked.iter().all(|e| {
+                    uuid::Uuid::try_parse(&e.session.thread) != Ok(hint.thread)
+                        || e.can_hint_compaction()
+                })
+            });
+        if hint.is_none() && check.reason == "matched" {
+            check.record("pending_unavailable");
+        }
         Ok((auth, hint))
     }
 }

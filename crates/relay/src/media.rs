@@ -249,6 +249,7 @@ pub(crate) fn history_has(history: &[Value], kind: &str) -> bool {
         let parts = match item["type"].as_str() {
             Some("message") | None => &item["content"],
             Some("function_call_output" | "custom_tool_call_output") => &item["output"],
+            Some("image_generation_call") => return kind == "input_image",
             Some("computer_call_output") => {
                 return kind == "input_image" && item["output"]["type"] == "computer_screenshot";
             }

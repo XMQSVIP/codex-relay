@@ -11,6 +11,9 @@ pub struct Error {
     pub message: String,
     #[serde(skip)]
     pub(crate) retry_after: Option<u64>,
+    /// Only for verified upstream input errors. Never carry a provider's raw body.
+    #[serde(skip)]
+    pub(crate) invalid_request: Option<(StatusCode, Option<&'static str>)>,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 impl Error {
@@ -19,6 +22,7 @@ impl Error {
             code: code.into(),
             message: message.into(),
             retry_after: None,
+            invalid_request: None,
         }
     }
 }

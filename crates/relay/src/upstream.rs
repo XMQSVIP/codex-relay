@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 mod bindings;
 mod passthrough;
 mod requirements;
-pub(crate) use bindings::{bind_search, search_account, search_native_mode};
+pub(crate) use bindings::{bind_search, check_native_search, search_account, search_native_mode};
 pub(crate) mod chat_test;
 pub(crate) mod dispatch;
 mod transport;
@@ -106,10 +106,22 @@ fn validate_base_url(value: &str) -> Result<String> {
     Ok(url.as_str().trim_end_matches('/').into())
 }
 impl Config {
+    pub(crate) fn clear_api_key(&mut self) {
+        self.api_key.clear();
+        self.generation = uuid::Uuid::new_v4();
+    }
+    pub(crate) fn has_api_key(&self) -> bool {
+        !self.api_key.is_empty()
+    }
     pub fn view(&self) -> Value {
-        json!({"baseUrl":self.base_url,"transport":self.transport,"hasApiKey":!self.api_key.is_empty()})
+        json!({"baseUrl":self.base_url,"transport":self.transport,"hasApiKey":self.has_api_key()})
     }
     pub(super) fn backup(&self) -> Result<Backup> {
+        if !self.has_api_key() {
+            return Err(invalid(
+                "请先补填上游 API 密钥，或取消勾选未配置密钥的账户后再导出。",
+            ));
+        }
         self.authorization()?;
         Ok(Backup {
             base_url: self.base_url.clone(),
@@ -161,13 +173,9 @@ pub(crate) async fn refresh_models(
             {
                 return;
             }
-            if let Ok((_, caps, _)) = state
+            if let Ok((_, caps)) = state
                 .profiles
-                .inspect_upstream(
-                    id,
-                    crate::profiles::RouteCheck::Access,
-                    state.shutdown.child_token(),
-                )
+                .inspect_upstream(id, state.shutdown.child_token())
                 .await
             {
                 let _ = state.operations.publish_capabilities(id, caps);
@@ -193,6 +201,7 @@ pub(crate) async fn read_json(mut response: reqwest::Response) -> Result<Value> 
 pub(crate) fn summary(value: &Value, first: Option<u64>) -> crate::streaming::StreamSummary {
     crate::streaming::StreamSummary {
         model_started_at: None,
+        first_model_activity_at: None,
         response_model: crate::streaming::reported_model(&value["model"]),
         response_service_tier: value["service_tier"]
             .as_str()

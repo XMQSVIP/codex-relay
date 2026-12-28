@@ -3,7 +3,7 @@ use super::super::{
     Request, compaction, continuation, invalid, native_compaction_requires_transport, reuse,
     service_tier,
 };
-use super::PreparedTurn;
+use super::{PreparedTurn, input_echoes::InputEchoes, tool_echoes::ToolEchoes};
 use crate::{
     error::{Error, Result},
     provider::Provider,
@@ -14,9 +14,16 @@ use std::{borrow::Cow, path::Path};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+fn eligible_for_preconnect(request: &Request) -> bool {
+    request.subagent_kind.is_none()
+        && !request.scoped_fork
+        && request.previous.is_none()
+        && request.isolated_tools()
+}
+
 /// Only split off a losslessly representable *new* user message. Projected
 /// video, client metadata, tool results and prior turns belong to history.
-pub(super) fn take_media_turn<'a>(
+pub(super) fn take_user_turn<'a>(
     items: &mut Vec<Cow<'a, Value>>,
     last: Option<&Value>,
 ) -> Option<Vec<TurnInput<'a>>> {
@@ -31,15 +38,11 @@ pub(super) fn take_media_turn<'a>(
         return None;
     }
     let parts = message["content"].as_array()?;
-    if !parts
-        .iter()
-        .any(|p| matches!(p["type"].as_str(), Some("input_image" | "input_audio")))
-    {
-        return None;
-    }
     // Large historical items already have a chunked path with bounded echo
     // handling. Don't turn those into unbounded turn/start notifications.
-    if crate::media::json_size(message).ok()? > crate::rpc::MAX_BYTES - 65536 {
+    const MAX_INPUT: usize = crate::rpc::MAX_BYTES - 65536;
+    let bytes = crate::media::json_size(message).ok()?;
+    if bytes > MAX_INPUT {
         return None;
     }
     let mut remaining_chars = 1usize << 20; // app-server MAX_USER_INPUT_TEXT_CHARS
@@ -67,22 +70,38 @@ pub(super) fn take_media_turn<'a>(
             _ => return None,
         });
     }
+    // A blank turn can be interpreted as a request to continue without input.
+    if input
+        .iter()
+        .all(|part| matches!(part, TurnInput::Text {text, ..} if text.trim().is_empty()))
+    {
+        return None;
+    }
+    // Native text parts add text_elements. Check the encoded input too when
+    // that per-part overhead could push a segmented message over the limit.
+    if bytes + parts.len() * r#","text_elements":[]"#.len() > MAX_INPUT
+        && crate::media::json_size(&input).ok()? > MAX_INPUT
+    {
+        return None;
+    }
     items.pop();
     Some(input)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn prepare_turn(
+pub(super) async fn prepare_turn<'a>(
     rpc: &Rpc,
     provider: &Provider,
     cwd: &Path,
     request: &Request,
-    history: &[Value],
+    ledger: reuse::History<'a>,
     outgoing: &mpsc::Sender<Value>,
     cancel: &CancellationToken,
-    mut timing: Option<&mut crate::execution::PreflightTiming>,
+    mut timing: Option<&mut crate::execution::PreflightTiming<'_>>,
     reuse: &mut Option<reuse::Reuse<'_>>,
-) -> Result<PreparedTurn> {
+    prefix: Option<&mut super::super::RebuildPrefix>,
+) -> Result<PreparedTurn<'a>> {
+    let history = ledger.items();
     if cancel.is_cancelled() {
         return Err(Error::new("REQUEST_CANCELLED", "请求已取消。"));
     }
@@ -94,7 +113,11 @@ pub(super) async fn prepare_turn(
         result = service_tier::verify(rpc, request, history) => result?,
     }
     rpc.enable_client_tools();
-    let previous = reuse.as_mut().and_then(|reuse| reuse.session.take());
+    let mut previous = reuse.as_mut().and_then(|reuse| reuse.session.take());
+    let mut wire_prefix = previous
+        .as_mut()
+        .map(|s| std::mem::take(&mut s.wire))
+        .unwrap_or_default();
     let tracker = reuse
         .as_ref()
         .and_then(|r| r.continuation.as_ref())
@@ -132,25 +155,33 @@ pub(super) async fn prepare_turn(
     if let Some(previous) = &previous {
         if previous.model_changed(request) {
             turn_params["model"] = json!(request.model);
+            wire_prefix.injected_effort = None;
         }
         previous.apply_turn_defaults(request, &mut turn_params);
     }
     let offset = match (&previous, &reuse) {
-        (Some(previous), Some(reuse)) => previous.continuation(reuse.access, request, history)?,
+        (Some(previous), Some(reuse)) => ledger.continuation(reuse.access, request, previous)?,
         _ => None,
     };
     let replies = previous
         .as_ref()
         .filter(|s| !s.calls.is_empty())
         .and_then(|s| continuation::replies(request, s, history, offset?));
-    let tool_echoes: std::collections::HashSet<String> = previous
-        .as_ref()
-        .map(|s| s.calls.iter().map(|c| c.id.clone()).collect())
-        .unwrap_or_default();
     let incoming = reuse
         .as_mut()
         .and_then(|r| r.continuation.as_mut())
         .and_then(|c| c.incoming.take());
+    let mut input_echoes = previous
+        .as_ref()
+        .filter(|s| !s.calls.is_empty())
+        .map(|session| {
+            let results = offset
+                .filter(|_| incoming.is_some())
+                .and_then(|start| history.get(start..));
+            let mut echoes = ToolEchoes::new(&session.calls, results);
+            echoes.skip_repeated_catalogs(request);
+            InputEchoes::Tools(echoes)
+        });
     let can_keep_tools = crate::native_cache::enabled()
         && request.reuse_allowed
         && reuse.as_ref().is_some_and(|r| r.continuation.is_some());
@@ -197,11 +228,7 @@ pub(super) async fn prepare_turn(
         // path is disjoint from continuation matching and input injection.
         let mut ready = None;
         if can_keep_tools
-            && request.subagent_kind.is_none()
-            && std::env::var("BRIDGE_NATIVE_PRECONNECT").as_deref() == Ok("1")
-            && history
-                .first()
-                .is_some_and(|item| item["type"] == "additional_tools")
+            && eligible_for_preconnect(request)
             && let (Some(tracker), Some(reuse)) = (&tracker, reuse.as_mut())
             && let Some(template) =
                 crate::profiles::resources::Template::new(reuse.access, provider, &params)
@@ -263,27 +290,87 @@ pub(super) async fn prepare_turn(
             .ok_or_else(|| invalid("原生线程缺少标识。"))?
             .to_owned()
     };
-    let (notifications, resumed_waiting) = match incoming {
-        Some(waiting) => (None, Some(waiting)),
-        None => (Some(rpc.subscribe_thread(&thread)), None),
-    };
+    let mut notifications = incoming.is_none().then(|| rpc.subscribe_thread(&thread));
+    let capture_prefix = can_keep_tools
+        && request.client_session.is_some()
+        && request.isolated_tools()
+        && native_context.checkpoint().is_none()
+        && prefix.is_none();
+    if capture_prefix && let Some(events) = &mut notifications {
+        events.capture_injected_ids();
+    }
     if let Some(tracker) = &tracker {
         tracker.bind(&thread)?;
     }
     if let Some(timing) = &mut timing {
         timing.mark("thread_start");
     }
-    let mut media_input = None;
-    let injection = if resumed_waiting.is_none() {
-        let mut items = request.native_input(history, offset);
-        media_input = take_media_turn(&mut items, history.last());
+    let mut user_input = None;
+    let (injection, resumed_waiting) = if let Some(mut waiting) = incoming {
+        if waiting.guard.thread != thread {
+            return Err(invalid("续聊线程不匹配。"));
+        }
+        let batch = replies.ok_or_else(|| invalid("工具结果与待处理回调不匹配。"))?;
+        let injection = if batch.trailing.is_empty() {
+            Default::default()
+        } else {
+            // Active-turn injection queues input for the step following the tool
+            // results. Wait for its receipt before letting any callback unblock it.
+            if !waiting.unchanged() {
+                return Err(Error::new(
+                    "NATIVE_TURN_UNAVAILABLE",
+                    "原生待答轮次已结束或上下文已变化，未追加消息。",
+                ));
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(Error::new("REQUEST_CANCELLED", "请求已取消。")),
+                _ = outgoing.closed() => return Err(Error::new("STREAM_CONSUMER_CLOSED", "客户端已断开。")),
+                result = compaction::inject(rpc, &thread, batch.trailing) => result?,
+            }
+        };
+        (injection, Some((waiting, batch.answers)))
+    } else {
+        let mut items = if let Some(prefix) = prefix {
+            let mut items = request.native_input(history, Some(prefix.cut));
+            items.insert(0, Cow::Owned(prefix.item.take()));
+            items
+        } else {
+            request.native_input(history, offset)
+        };
+        if request.has_new_input {
+            user_input = take_user_turn(&mut items, history.last());
+        }
+        // Subsequent turns can append user input or fulfill live callbacks,
+        // but never replace this thread's original injected history.
+        if capture_prefix && offset.is_none() {
+            wire_prefix.injected_items = items.len();
+            if reuse
+                .as_ref()
+                .is_some_and(|r| r.defaults.openai_item_metadata && r.defaults.use_responses_lite)
+                && let Some(events) = &mut notifications
+                && let Some(stamps) = crate::rpc::item_ids::InjectionStamps::missing(&items)
+            {
+                events.capture_injection_stamps(stamps);
+            }
+            wire_prefix.injected_effort = turn_params["effort"]
+                .as_str()
+                .filter(|effort| crate::responses::standard_effort(effort))
+                .filter(|_| {
+                    items
+                        .iter()
+                        .any(|item| item["type"] == "configuration_update")
+                })
+                .map(Into::into);
+        }
+        if user_input.is_some() {
+            input_echoes = history.last().map(InputEchoes::User);
+        }
         items.extend(
             rpc.location_search_item(&request.tools, request.tool_choice == "none")
                 .map(std::borrow::Cow::Owned),
         );
-        compaction::inject(rpc, &thread, items).await?
-    } else {
-        Default::default()
+        (compaction::inject(rpc, &thread, items).await?, None)
     };
     if let Some(timing) = &mut timing {
         timing.mark_history(injection.items, injection.batches, injection.rpc_time);
@@ -291,19 +378,11 @@ pub(super) async fn prepare_turn(
     turn_params["threadId"] = json!(thread);
     if let Some(timing) = &mut timing {
         timing.mark("turn_parameters");
-        if resumed_waiting.is_some() {
-            timing.submitted_as("native_tool_results_submit");
-        } else {
-            timing.submitted();
-        }
+        timing.submitted(resumed_waiting.is_some());
     }
     let model_started_at = std::sync::atomic::AtomicU64::new(0);
     let resumed = resumed_waiting.is_some();
-    let turn_guard = if let Some(mut waiting) = resumed_waiting {
-        if waiting.guard.thread != thread {
-            return Err(invalid("续聊线程不匹配。"));
-        }
-        let replies = replies.ok_or_else(|| invalid("工具结果与待处理回调不匹配。"))?;
+    let turn_guard = if let Some((mut waiting, replies)) = resumed_waiting {
         // Claiming only establishes ownership at that instant. Catalog discovery
         // and live settings can await while native completion/output is queued.
         if !waiting.unchanged() {
@@ -387,7 +466,7 @@ pub(super) async fn prepare_turn(
         waiting.guard
     } else {
         let turn = rpc
-            .start_responses_turn(turn_params, media_input, || {
+            .start_responses_turn(turn_params, user_input, || {
                 if cancel.is_cancelled() {
                     Err(Error::new("REQUEST_CANCELLED", "请求已取消。"))
                 } else if outgoing.is_closed() {
@@ -425,15 +504,38 @@ pub(super) async fn prepare_turn(
         control.activate(rpc, &thread, &turn);
     }
     Ok(PreparedTurn {
+        wire_prefix,
         model_started_at: model_started_at.load(std::sync::atomic::Ordering::Relaxed),
         guard: turn_guard,
         directory,
         native_context,
         tracker,
-        tool_echoes,
+        input_echoes,
         can_keep_tools,
         default_effort,
         default_summary,
         default_service_tier,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn preconnect_requires_independent_fixed_catalogs() {
+    let mut request = Request::parse(json!({"model":"m","input":"hello"})).unwrap();
+    assert!(eligible_for_preconnect(&request));
+    request.previous = Some("resp_1".into());
+    assert!(!eligible_for_preconnect(&request));
+    request.previous = None;
+    request.subagent_kind = Some("review".into());
+    assert!(!eligible_for_preconnect(&request));
+    request.subagent_kind = None;
+    request.scoped_fork = true;
+    assert!(!eligible_for_preconnect(&request));
+    let tool = json!({"type":"function","name":"echo","parameters":{"type":"object"}});
+    let fixed = Request::parse(json!({"model":"m","input":"hello","tools":[tool]})).unwrap();
+    assert!(eligible_for_preconnect(&fixed));
+    let search =
+        Request::parse(json!({"model":"m","input":"hello","tools":[{"type":"web_search"}]}))
+            .unwrap();
+    assert!(!eligible_for_preconnect(&search));
 }

@@ -78,7 +78,7 @@ pub(super) fn sources(
     Ok(ids)
 }
 
-pub(super) fn function(name: &str) -> Value {
+pub(crate) fn function(name: &str) -> Value {
     let length = json!({"type":"integer","minimum":1});
     let offset = json!({"type":"integer","minimum":0});
     json!({"type":"function","name":name,
@@ -178,7 +178,7 @@ fn validate_read(value: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn arguments(item: &Value) -> Value {
+pub(crate) fn arguments(item: &Value) -> Value {
     Value::Object(
         READ_FIELDS
             .iter()
@@ -187,7 +187,7 @@ pub(super) fn arguments(item: &Value) -> Value {
     )
 }
 
-pub(super) fn call(request: &Request, call_id: &str, mut args: Value) -> Result<Value> {
+pub(crate) fn call(request: &Request, call_id: &str, mut args: Value) -> Result<Value> {
     let bad = || {
         Error::new(
             "UPSTREAM_INVALID_RESPONSE",
@@ -406,7 +406,7 @@ impl<'a> Reads<'a> {
     }
 }
 
-pub(super) fn content(out: &Value) -> Value {
+pub(crate) fn content(out: &Value) -> Value {
     if out.is_string() {
         return out.clone();
     }
@@ -418,7 +418,11 @@ pub(super) fn content(out: &Value) -> Value {
         parts.push(
             json!({"type":"input_text","text":format!("Frame at {} s",frame["timestamp_seconds"])}),
         );
-        parts.push(json!({"type":"input_image","image_url":frame["image_url"]}));
+        let mut image = json!({"type":"input_image","image_url":frame["image_url"]});
+        if frame["detail"] == "original" {
+            image["detail"] = json!("original");
+        }
+        parts.push(image);
     }
     if let Some(audio) = out["audio"].as_object() {
         parts.push(json!({"type":"input_text","text":format!("Audio starting at {} s",audio["start_seconds"])}));

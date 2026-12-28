@@ -50,7 +50,7 @@ try {
   const operations = await api('/api/operations');
   const account = operations.accounts.find(a => a.id === values.account);
   assert(account?.route);
-  key = await api('/api/api-keys', { name: 'macOS lifecycle acceptance (temporary)', groupId: account.groupIds[0], models: [account.route.model], maxConcurrency: 1 });
+  key = await api('/api/api-keys', { name: 'macOS lifecycle acceptance (temporary)', groupIds: [account.groupIds[0]], models: [account.route.model], maxConcurrency: 1 });
   async function session() {
     const socket = new WebSocket(base.replace('http:', 'ws:') + '/v1/native', { headers: { authorization: `Bearer ${key.secret}` } });
     activeSocket = socket;

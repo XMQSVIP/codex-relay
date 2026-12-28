@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 fn summary(input: u64, cached: Option<u64>) -> StreamSummary {
     StreamSummary {
         model_started_at: None,
+        first_model_activity_at: None,
         response_model: None,
         response_service_tier: None,
         thread_id: "thread".into(),
@@ -44,7 +45,7 @@ fn cache_usage_is_weighted_persisted_and_does_not_treat_missing_data_as_zero() {
     let key = ops
         .create_api_key(
             serde_json::from_value::<ApiKeyCreate>(
-                json!({"name":"cache test","groupId":DEFAULT_GROUP}),
+                json!({"name":"cache test","groupIds":[DEFAULT_GROUP]}),
             )
             .unwrap(),
         )
@@ -110,8 +111,10 @@ fn cache_usage_is_weighted_persisted_and_does_not_treat_missing_data_as_zero() {
     assert_eq!(client["summary"]["reasoningKnownRequests"], 2);
     let other = ops
         .create_api_key(
-            serde_json::from_value::<ApiKeyCreate>(json!({"name":"other","groupId":DEFAULT_GROUP}))
-                .unwrap(),
+            serde_json::from_value::<ApiKeyCreate>(
+                json!({"name":"other","groupIds":[DEFAULT_GROUP]}),
+            )
+            .unwrap(),
         )
         .unwrap();
     let access = ops.authenticate_api_key(&other.secret).unwrap();

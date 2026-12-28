@@ -53,6 +53,7 @@ test('rolling metrics distinguish local rejection from upstream limits and show 
   const recent = page.getByLabel('近 24 小时调度指标');
   await expect(recent).toContainText('1 次');
   await expect(recent).toContainText('50.0%');
+  await expect(recent).toContainText('平均模型首响');
   await expect(recent).toContainText('200 ms');
   await expect(page.locator('.account-insights')).toContainText('模型 blocked-model 暂不可用');
   await expect(page.locator('.account-insights')).toContainText('80.5 / 100');

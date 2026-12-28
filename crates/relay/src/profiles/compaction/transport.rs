@@ -29,14 +29,6 @@ pub(in crate::profiles) fn session(job: &RequestJob, request: &Request) -> Resul
     ))
 }
 
-fn compaction_metadata(request: &Request) -> Option<Value> {
-    let raw = request.compaction_body.as_ref()?["client_metadata"]["x-codex-turn-metadata"]
-        .as_str()
-        .filter(|s| s.len() <= 16 * 1024)?;
-    let value: Value = serde_json::from_str(raw).ok()?;
-    (value["request_kind"] == "compaction").then_some(value)
-}
-
 pub(super) fn native_scope(request: &Request, hint: Option<uuid::Uuid>) -> Option<WireScope> {
     // A matched thread has no internal checkpoint, so its native window starts
     // at zero even when the client's local window number is already higher.
@@ -57,43 +49,32 @@ pub(super) fn prepare(
     options: &mut Value,
     account: HeaderMap,
     scope: Option<WireScope>,
+    lite: bool,
+    incoming: Option<&crate::responses::affinity::identity::Headers>,
 ) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
     headers.insert(
         "x-codex-exclude-stream-fields",
         HeaderValue::from_static("delta.sequence_number,reasoning.added.encrypted_content"),
     );
-    headers.insert("x-codex-exclude", HeaderValue::from_static("tools"));
+    headers.insert(
+        "x-codex-exclude",
+        HeaderValue::from_static("tools,usage.attribution"),
+    );
     headers.insert(
         "x-codex-beta-features",
         HeaderValue::from_static("remote_compaction_v2"),
     );
 
-    let source = compaction_metadata(request).unwrap_or_default();
+    let (number, mut details) = incoming
+        .unwrap_or(&Default::default())
+        .compaction_metadata(request.compaction_body.as_ref().unwrap_or(&Value::Null));
     let mut turn = json!({"request_kind":"compaction", "turn_id":job.request_id});
     let mut metadata = json!({"turn_id":job.request_id});
     if let Some(originator) = account.get("originator").and_then(|v| v.to_str().ok()) {
         metadata["originator"] = json!(originator);
     }
-    // Only keep known protocol values. In particular never infer a manual
-    // trigger for a client's automatic compaction.
-    let mut details = json!({"implementation":"responses_compaction_v2"});
-    for (key, allowed) in [
-        ("trigger", &["manual", "auto"][..]),
-        ("reason", &["user_requested", "context_window_exceeded"][..]),
-        (
-            "phase",
-            &["standalone_turn", "pre_turn", "mid_turn", "post_turn"][..],
-        ),
-        ("strategy", &["memento"][..]),
-    ] {
-        if let Some(value) = source["compaction"][key]
-            .as_str()
-            .filter(|v| allowed.contains(v))
-        {
-            details[key] = json!(value);
-        }
-    }
+    details["implementation"] = json!("responses_compaction_v2");
     turn["compaction"] = details;
     let (ids, number, cache_hint) = if let Some(scope) = scope {
         if let Some(window) = scope.context_window {
@@ -105,9 +86,6 @@ pub(super) fn prepare(
             true,
         )
     } else {
-        let number = source["window_number"]
-            .as_u64()
-            .filter(|n| *n <= u32::MAX as u64);
         (
             session(job, request)?.map(|id| (id.clone(), id)),
             number,
@@ -143,6 +121,12 @@ pub(super) fn prepare(
     headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     headers.extend(account);
+    const LITE: &str = "x-openai-internal-codex-responses-lite";
+    if lite {
+        headers.insert(LITE, HeaderValue::from_static("true"));
+    } else {
+        headers.remove(LITE);
+    }
     Ok(headers)
 }
 
@@ -198,6 +182,8 @@ mod tests {
             &mut body.options,
             HeaderMap::new(),
             native_scope(&request, Some(Uuid::new_v4())),
+            false,
+            None,
         )
         .unwrap();
         assert_eq!(headers["thread-id"], id);
@@ -223,6 +209,50 @@ mod tests {
     }
 
     #[test]
+    fn compaction_keeps_only_protocol_details_from_header_or_body() {
+        let expected = json!({"trigger":"auto","reason":"context_limit","phase":"mid_turn",
+            "strategy":"memento","implementation":"responses_compaction_v2"});
+        let mut details = expected.clone();
+        details["extra"] = json!("private");
+        let turn = json!({"request_kind":"compaction", "compaction": details,
+            "installation_id":"private", "sandbox":"private", "root_turn_id":"private"})
+        .to_string();
+        for (header, body) in [(true, false), (false, true), (true, true)] {
+            let mut input = json!({"model":"m", "input":[{"role":"user","content":"test"}]});
+            let mut incoming = HeaderMap::new();
+            if header {
+                incoming.insert("x-codex-turn-metadata", turn.parse().unwrap());
+            }
+            if body {
+                input["client_metadata"] = json!({"x-codex-turn-metadata":turn});
+            }
+            let identity = affinity::identity::Headers::parse(&incoming);
+            let request = Request::parse_with_headers(input, identity).unwrap();
+            assert!(request.compact);
+            let mut options = json!({});
+            let headers = prepare(
+                &job(),
+                &request,
+                &mut options,
+                HeaderMap::new(),
+                None,
+                false,
+                Some(&identity),
+            )
+            .unwrap();
+            let raw = headers["x-codex-turn-metadata"].to_str().unwrap();
+            assert_eq!(options["client_metadata"]["x-codex-turn-metadata"], raw);
+            assert_eq!(
+                serde_json::from_str::<Value>(raw).unwrap()["compaction"],
+                expected
+            );
+            assert!(!raw.contains("private"));
+            assert_eq!(headers["x-codex-exclude"], "tools,usage.attribution");
+            assert!(!headers.contains_key("x-openai-internal-codex-responses-lite"));
+        }
+    }
+
+    #[test]
     fn native_window_comes_from_the_matched_worker_not_the_client() {
         let mut request = Request::parse(json!({"model":"m", "input":[{"type":"compaction_trigger"}],
             "prompt_cache_key":"client", "client_metadata":{"thread_id":"client",
@@ -236,9 +266,12 @@ mod tests {
             &mut options,
             HeaderMap::new(),
             native_scope(&request, Some(id)),
+            true,
+            None,
         )
         .unwrap();
         assert_eq!(headers["session-id"], id.to_string());
+        assert_eq!(headers["x-openai-internal-codex-responses-lite"], "true");
         assert_eq!(headers["thread-id"], id.to_string());
         assert_eq!(headers["x-codex-window-id"], format!("{id}:0"));
         assert_eq!(options["prompt_cache_key"], json!(id));
@@ -270,6 +303,10 @@ mod tests {
             HeaderValue::from_static("Bearer synthetic"),
         );
         account.insert("originator", HeaderValue::from_static("app-server"));
+        account.insert(
+            "x-openai-internal-codex-responses-lite",
+            HeaderValue::from_static("true"),
+        );
         let mut options = json!({});
         let headers = prepare(
             &job(),
@@ -277,6 +314,8 @@ mod tests {
             &mut options,
             account,
             native_scope(&request, Some(Uuid::new_v4())),
+            false,
+            None,
         )
         .unwrap();
         assert_eq!(headers["authorization"], "Bearer synthetic");
@@ -288,6 +327,7 @@ mod tests {
             "thread-id",
             "x-codex-window-id",
             "x-codex-routing-hint",
+            "x-openai-internal-codex-responses-lite",
         ] {
             assert!(!headers.contains_key(name));
         }

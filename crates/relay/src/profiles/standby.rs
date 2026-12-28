@@ -26,6 +26,10 @@ impl Profiles {
     }
 
     pub(crate) async fn has_ready_response(&self, id: Uuid, ops: &Operations) -> bool {
+        if self.official_settings(id).is_some() {
+            self.retire_idle_native_for_b(id).await;
+            return !ops.needs_official_catalog(id, super::oauth::official::account::GENERATION);
+        }
         // Standby maintenance must never evict a parked tool callback.
         if self.inference.lock().unwrap().retained.contains_key(&id) {
             return true;
@@ -82,6 +86,9 @@ impl Profiles {
         let provider = ops
             .configured_provider(id)
             .ok_or_else(|| Error::new("INFERENCE_DISABLED", "账户尚未配置模型路由。"))?;
+        if let Some(settings) = self.official_settings(id) {
+            return self.official_catalog(id, ops, &provider, &settings).await;
+        }
         let _preparation = self.response_preparation(id).await;
         let installation = installation::read_with_refresh().await?;
         let oauth = self.is_oauth(id).await?;

@@ -184,7 +184,6 @@ impl Operations {
         .map_err(storage)?;
         tx.commit().map_err(storage)?;
         inner.settings = next;
-        inner.changed.notify_waiters();
         Ok(deleted)
     }
 }

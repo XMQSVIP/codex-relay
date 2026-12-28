@@ -28,7 +28,7 @@ async fn desktop_history_effort_is_recorded_before_native_dispatch() {
         .operations
         .create_api_key(
             serde_json::from_value::<ApiKeyCreate>(
-                json!({"name":"effort caller","groupId":DEFAULT_GROUP}),
+                json!({"name":"effort caller","groupIds":[DEFAULT_GROUP]}),
             )
             .unwrap(),
         )
@@ -96,7 +96,7 @@ async fn request_service_tier_snapshots_forced_and_client_fast_mode() {
             .operations
             .create_api_key(
                 serde_json::from_value::<ApiKeyCreate>(
-                    json!({"name":"tier caller","groupId":DEFAULT_GROUP,"fastMode":forced}),
+                    json!({"name":"tier caller","groupIds":[DEFAULT_GROUP],"fastMode":forced}),
                 )
                 .unwrap(),
             )
@@ -154,7 +154,7 @@ async fn subagent_sources_are_recorded_before_rejection_without_guessing_from_ua
         .operations
         .create_api_key(
             serde_json::from_value::<ApiKeyCreate>(
-                json!({"name":"agent caller","groupId":DEFAULT_GROUP}),
+                json!({"name":"agent caller","groupIds":[DEFAULT_GROUP]}),
             )
             .unwrap(),
         )
@@ -310,6 +310,7 @@ fn both_model_settlement_paths_exclude_preparation_but_preserve_total_first_resp
         .unwrap();
         let summary = StreamSummary {
             model_started_at: Some((start + 650) as u64),
+            first_model_activity_at: None,
             response_model: Some("actual-model".into()),
             response_service_tier: Some("default".into()),
             thread_id: "thread".into(),
@@ -363,7 +364,7 @@ async fn request_key_names_survive_key_rename_deletion_and_restart() {
     let key = ops
         .create_api_key(
             serde_json::from_value::<ApiKeyCreate>(
-                json!({"name":"Original key","groupId":DEFAULT_GROUP}),
+                json!({"name":"Original key","groupIds":[DEFAULT_GROUP]}),
             )
             .unwrap(),
         )
@@ -408,7 +409,7 @@ async fn http_requests_record_reasoning_effort_and_bounded_user_agent_before_rou
         .operations
         .create_api_key(
             serde_json::from_value::<ApiKeyCreate>(
-                json!({"name":"HTTP caller","groupId":DEFAULT_GROUP}),
+                json!({"name":"HTTP caller","groupIds":[DEFAULT_GROUP]}),
             )
             .unwrap(),
         )
@@ -421,6 +422,7 @@ async fn http_requests_record_reasoning_effort_and_bounded_user_agent_before_rou
             Some(json!(true)),
         ),
         (None, None, None),
+        (None, Some("disabled"), None),
         (Some("x".repeat(700)), Some("none"), Some(json!(false))),
         (Some(String::new()), Some("minimal"), Some(Value::Null)),
     ] {
@@ -453,6 +455,10 @@ async fn http_requests_record_reasoning_effort_and_bounded_user_agent_before_rou
             .unwrap();
         assert_eq!(record["model"], "test-model");
         assert_eq!(
+            record["originalReasoningEffort"],
+            json!(effort.filter(|e| *e == "none"))
+        );
+        assert_eq!(
             record["reasoningEffort"],
             effort.filter(|e| *e != "none").unwrap_or("low")
         );
@@ -461,6 +467,7 @@ async fn http_requests_record_reasoning_effort_and_bounded_user_agent_before_rou
             stream.and_then(|s| s.as_bool()).unwrap_or(false)
         );
         assert_eq!(record["keyName"], "HTTP caller");
+        assert!(record.get("client").is_none());
         match agent {
             Some(agent) if agent.len() > 512 => {
                 assert_eq!(record["userAgent"], format!("{}…", "x".repeat(512)))
@@ -475,7 +482,7 @@ async fn http_requests_record_reasoning_effort_and_bounded_user_agent_before_rou
         );
         assert!(!data.to_string().contains(&key.secret));
     }
-    assert_eq!(stats(&state.operations)["summary"]["total"], 4);
+    assert_eq!(stats(&state.operations)["summary"]["total"], 5);
 }
 
 #[test]
@@ -485,12 +492,16 @@ fn model_latency_never_falls_back_to_admission_and_survives_failed_results() {
     let db = Connection::open(temp.path().join("operations.sqlite3")).unwrap();
     for legacy in [false, true] {
         for outcome in ["completed", "failed", "cancelled"] {
-            for (submitted, first, expected) in [
-                (None, Some(750), None),
-                (Some(600), None, None),
-                (Some(750), Some(750), Some(0)),
-                (Some(800), Some(750), None),
-                (Some(650), Some(750), Some(100)),
+            for (submitted, activity, first, expected) in [
+                (None, Some(700), Some(750), None),
+                (Some(600), None, None, None),
+                (Some(750), None, Some(750), Some(0)),
+                (Some(800), None, Some(750), None),
+                (Some(650), None, Some(750), Some(100)),
+                (Some(600), Some(600), Some(750), Some(0)),
+                (Some(600), Some(650), Some(750), Some(50)),
+                (Some(600), Some(650), None, Some(50)),
+                (Some(600), Some(550), Some(750), None),
             ] {
                 let lease = ops
                     .begin(None, None, "inference", "responses", true)
@@ -504,6 +515,7 @@ fn model_latency_never_falls_back_to_admission_and_survives_failed_results() {
                 .unwrap();
                 let summary = StreamSummary {
                     model_started_at: submitted.map(|n| (start + n) as u64),
+                    first_model_activity_at: activity.map(|n| (start + n) as u64),
                     first_delta_at: first.map(|n| (start + n) as u64),
                     outcome: outcome.into(),
                     error_code: (outcome != "completed").then(|| "REQUEST_CANCELLED".into()),
@@ -566,7 +578,7 @@ async fn model_mapping_survives_queue_dispatch_cancellation_and_restart() {
     ops.set_global(rev(), 1).unwrap();
     let key = ops
         .create_api_key(
-            serde_json::from_value(json!({"name":"test","groupId":DEFAULT_GROUP})).unwrap(),
+            serde_json::from_value(json!({"name":"test","groupIds":[DEFAULT_GROUP]})).unwrap(),
         )
         .unwrap();
     let access = ops.authenticate_api_key(&key.secret).unwrap();

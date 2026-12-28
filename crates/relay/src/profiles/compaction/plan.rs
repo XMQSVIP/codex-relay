@@ -121,7 +121,7 @@ impl Profiles {
                         response.headers(),
                     );
                 }
-                read(response, &outgoing, &cancel, &mut observed)
+                read(response, &outgoing, &cancel, &mut observed, job.request_id)
                     .await
                     .map_err(super::super::siwc::request_error)?;
                 Ok(())
@@ -132,7 +132,7 @@ impl Profiles {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break Err(cancelled()),
-                    _ = checks.tick() => if let Err(err) = validate() { break Err(err); },
+                    _ = checks.tick() => if let Err(err) = self.require_private_siwc() { break Err(err); },
                     result = &mut work => break result,
                 }
             }

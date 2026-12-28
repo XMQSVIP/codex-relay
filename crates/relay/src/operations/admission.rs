@@ -19,6 +19,14 @@ mod tests;
 // the number of slots. The pending entry owns its charge on all exit paths.
 const QUEUE_BYTE_LIMIT: usize = 256 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompactionTrigger {
+    Auto,
+    Manual,
+    Unknown,
+}
+
 #[derive(Clone, Default)]
 pub struct RoutingRequest {
     pub id: Uuid,
@@ -26,17 +34,18 @@ pub struct RoutingRequest {
     /// Client-supplied ID only when a mapping changed it. Routing uses `model`.
     pub original_model: Option<String>,
     pub streaming: bool,
-    /// Journal explicit compression separately without changing the scheduling class.
-    pub compaction: bool,
+    /// A separate compaction request need not be manually triggered.
+    pub compaction: Option<CompactionTrigger>,
     pub endpoint: Option<String>,
     pub client_transport: Option<String>,
+    pub original_reasoning_effort: Option<String>,
     pub reasoning_effort: Option<String>,
     pub service_tier: Option<String>,
     pub user_agent: Option<String>,
     pub subagent_kind: Option<String>,
     pub features: Vec<Feature>,
     pub class: super::RequestClass,
-    pub soft_affinity: Option<[u8; 32]>,
+    pub soft_affinity: Option<super::SoftAffinity>,
     pub parent_affinity: Option<[u8; 32]>,
 }
 
@@ -44,6 +53,8 @@ pub struct RoutingRequest {
 // has no account decision. Write both together when the waiter is admitted.
 pub(super) fn routing_snapshot(
     original_model: Option<&str>,
+    original_reasoning_effort: Option<&str>,
+    compaction: Option<CompactionTrigger>,
     decision: Option<&super::scheduler::Decision>,
 ) -> Option<String> {
     #[derive(serde::Serialize)]
@@ -51,13 +62,24 @@ pub(super) fn routing_snapshot(
     struct Snapshot<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         original_model: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        original_reasoning_effort: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        compaction_trigger: Option<CompactionTrigger>,
         #[serde(flatten)]
         decision: Option<&'a super::scheduler::Decision>,
     }
 
-    (original_model.is_some() || decision.is_some()).then(|| {
+    let compaction_trigger = compaction.filter(|t| *t != CompactionTrigger::Unknown);
+    (original_model.is_some()
+        || original_reasoning_effort.is_some()
+        || compaction_trigger.is_some()
+        || decision.is_some())
+    .then(|| {
         serde_json::to_string(&Snapshot {
+            original_reasoning_effort,
             original_model,
+            compaction_trigger,
             decision,
         })
         .expect("finite scheduling scores")
@@ -118,21 +140,23 @@ fn first_recovery<'a>(
     result
 }
 
-// Isolated model probes and client requests each use one shared slot.
-// Account-wide operations stay exclusive, including maintenance while paused.
-#[derive(Clone, Copy, PartialEq)]
+// Diagnostics participate in maintenance exclusion without using client capacity.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Slot {
     Shared,
     Exclusive,
     Maintenance,
+    Diagnostic,
+    PausedDiagnostic,
 }
+
 impl Slot {
-    pub(super) fn regular(client: Option<&ClientAccess>) -> Self {
-        if client.is_some() {
-            Self::Shared
-        } else {
-            Self::Exclusive
-        }
+    pub(super) fn counts_toward_limit(self) -> bool {
+        !matches!(self, Self::Diagnostic | Self::PausedDiagnostic)
+    }
+
+    pub(super) fn exclusive(self) -> bool {
+        !matches!(self, Self::Shared | Self::Diagnostic)
     }
 }
 
@@ -142,7 +166,7 @@ impl Operations {
             .active
             .values()
             .filter(|a| {
-                a.limited
+                a.slot.is_some_and(Slot::counts_toward_limit)
                     && account.is_none_or(|id| a.account == Some(id))
                     && group.is_none_or(|id| a.group == Some(id))
             })
@@ -166,7 +190,7 @@ impl Operations {
                 "账户代理正在切换，等待恢复。",
             ));
         }
-        if slot != Slot::Maintenance
+        if !matches!(slot, Slot::Maintenance | Slot::PausedDiagnostic)
             && (account.is_some_and(|a| !a.enabled) || group.is_some_and(|g| !g.enabled))
         {
             return Some(Error::new("ROUTE_DISABLED", "账户或分组已暂停。"));
@@ -177,15 +201,16 @@ impl Operations {
                 "原生版本正在切换，等待恢复。",
             ));
         }
-        if global_full {
+        if slot.counts_toward_limit() && global_full {
             return Some(Error::new("CONCURRENCY_LIMIT", "已达到全局并发上限。"));
         }
         // 登录、凭据导入和实例维护改变整个账户；它们与客户端推理互斥，不能按普通并发叠加。
         if account.is_some_and(|a| {
             inner.active.values().any(|active| {
-                active.limited
-                    && active.account == Some(a.id)
-                    && (slot != Slot::Shared || active.exclusive)
+                active.account == Some(a.id)
+                    && active
+                        .slot
+                        .is_some_and(|held| slot.exclusive() || held.exclusive())
             })
         }) {
             return Some(Error::new(
@@ -193,16 +218,17 @@ impl Operations {
                 "等待账户维护或现有请求完成。",
             ));
         }
-        if account.is_some_and(|a| {
-            Self::active_count(inner, Some(a.id), None) >= a.max_concurrency as usize
-        }) {
+        if slot.counts_toward_limit()
+            && account.is_some_and(|a| {
+                Self::active_count(inner, Some(a.id), None) >= a.max_concurrency as usize
+            })
+        {
             return Some(Error::new("CONCURRENCY_LIMIT", "已达到账户并发上限。"));
         }
         None
     }
-    pub(super) fn shared_account_slot_available(inner: &Inner, a: &AccountPolicy) -> bool {
-        // The scanner checks the global limit once for the entire batch.
-        Self::denial(inner, Some(a), None, Slot::Shared, false).is_none()
+    pub(super) fn diagnostic_available(inner: &Inner, a: &AccountPolicy) -> bool {
+        Self::denial(inner, Some(a), None, Slot::Diagnostic, false).is_none()
     }
     fn has_unwarned_alternative(
         inner: &Inner,
@@ -299,11 +325,21 @@ impl Operations {
                 .as_ref()
                 .is_some_and(|e| e.code == "CONCURRENCY_LIMIT")
             {
+                // A fallback group can recover before the selected group's slot frees up.
+                let earliest = waiting
+                    .as_ref()
+                    .and_then(|w| w.recovery_at)
+                    .into_iter()
+                    .chain(choice.recovery_at)
+                    .min();
                 if waiting
                     .as_ref()
                     .is_none_or(|w| choice.cooldown.map(|c| c.until) < w.cooldown.map(|c| c.until))
                 {
                     waiting = Some(choice);
+                }
+                if let Some(w) = &mut waiting {
+                    w.recovery_at = earliest;
                 }
             } else if unavailable.is_none() {
                 unavailable = Some(choice);
@@ -370,6 +406,7 @@ impl Operations {
         }
         let mut rejection = None;
         let mut cooldown = None;
+        let mut recovery_at = None;
         let model = routing.map(|r| r.model.as_str());
         let mut capacity_blocked = false;
         let mut busy_home = false;
@@ -437,7 +474,13 @@ impl Operations {
                         return false;
                     }
                     capacity_blocked = false;
-                    routing.is_none() || runtime::available(inner, a, model)
+                    if routing.is_none() || runtime::available(inner, a, model) {
+                        return true;
+                    }
+                    if let Some(at) = runtime::recovery_at(inner, a, model) {
+                        recovery_at = Some(at.min(recovery_at.unwrap_or(at)));
+                    }
+                    false
                 })
                 .collect();
             if let (Some(request), Some(access)) = (routing, client) {
@@ -520,11 +563,11 @@ impl Operations {
             capacity_blocked = rejection.is_some();
         }
         if client.is_some()
-            && account
-                .as_ref()
-                .is_some_and(|a| !runtime::available(inner, a, model))
             && rejection.is_none()
+            && let Some(a) = &account
+            && !runtime::available(inner, a, model)
         {
+            recovery_at = runtime::recovery_at(inner, a, model);
             rejection = Some(Error::new("CONCURRENCY_LIMIT", "账户暂时受限，等待恢复。"));
         }
         let key_full = limited
@@ -549,6 +592,7 @@ impl Operations {
         }
         Ok(Selection {
             cooldown,
+            recovery_at,
             busy_home,
             key_expiry: key.and_then(|k| k.expires_at),
             capacity_blocked,
@@ -563,9 +607,10 @@ impl Operations {
         Self::next_waiter(inner).map(|p| p.id)
     }
     pub(super) fn next_waiter(inner: &Inner) -> Option<&Pending> {
-        if inner.pending.is_empty() || Self::global_full(inner) {
+        if inner.pending.is_empty() {
             return None;
         }
+        let global_full = Self::global_full(inner);
         let now = tokio::time::Instant::now();
         // A full key cannot become eligible again within this lock acquisition.
         let mut full = std::collections::HashSet::new();
@@ -574,13 +619,18 @@ impl Operations {
         // Key permissions and scheduling scores are never reused for admission.
         let mut blocked = std::collections::HashSet::new();
         for p in &inner.pending {
-            if p.deadline <= now || p.client.as_ref().is_some_and(|c| full.contains(&c.key_id)) {
+            // Chats waiting on maintenance can resume even at full capacity.
+            if (global_full && p.slot.counts_toward_limit())
+                || p.deadline <= now
+                || p.client.as_ref().is_some_and(|c| full.contains(&c.key_id))
+            {
                 continue;
             }
             let route = (
                 p.account,
                 p.group,
                 p.client.is_none(),
+                p.slot,
                 p.routing.as_ref().map(|r| (r.class, r.features.as_slice())),
             );
             // Two otherwise identical primary routes may have different fallback groups.
@@ -595,7 +645,7 @@ impl Operations {
                 true,
                 p.client.as_ref(),
                 p.routing.as_ref(),
-                Slot::regular(p.client.as_ref()),
+                p.slot,
             ) else {
                 continue;
             };
@@ -767,7 +817,15 @@ impl Operations {
             super::RequestClass::ImageGeneration => "images.generations",
             super::RequestClass::ImageEdit => "images.edits",
             super::RequestClass::Search => "web.search",
-            _ if request.compaction => "responses.compact",
+            super::RequestClass::Multimodal
+                if request
+                    .endpoint
+                    .as_deref()
+                    .is_some_and(crate::profiles::cloud::endpoint) =>
+            {
+                "codex.media"
+            }
+            _ if request.compaction.is_some() => "responses.compact",
             _ => "responses",
         };
         match self.enter(
@@ -801,7 +859,7 @@ impl Operations {
         if (limited
             || matches!(
                 action,
-                "quota_reset" | "quota_reset_auto" | "subscription_refresh"
+                "quota_reset" | "quota_reset_auto" | "subscription_refresh" | "export_credentials"
             ))
             && inner.draining
         {
@@ -819,12 +877,18 @@ impl Operations {
         let trace = (kind == "diagnostic" && action == "model_trace")
             .then(|| super::model_trace::admission(&inner, account_id))
             .transpose()?;
-        let slot = if maintenance {
+        let slot = if trace.is_some() || (kind == "diagnostic" && action == "chat_test") {
+            if maintenance {
+                Slot::PausedDiagnostic
+            } else {
+                Slot::Diagnostic
+            }
+        } else if maintenance {
             Slot::Maintenance
-        } else if trace.is_some() {
+        } else if client.is_some() {
             Slot::Shared
         } else {
-            Slot::regular(client.as_ref())
+            Slot::Exclusive
         };
         let mut selected = Self::select(
             &inner,
@@ -845,7 +909,11 @@ impl Operations {
         {
             return Err(Error::new("BUSY", "原生版本正在切换，请稍后重试。"));
         }
-        if limited && selected.rejection.is_none() && Self::first_eligible(&inner).is_some() {
+        if limited
+            && slot.counts_toward_limit()
+            && selected.rejection.is_none()
+            && Self::first_eligible(&inner).is_some()
+        {
             selected.rejection = Some(Error::new(
                 "CONCURRENCY_LIMIT",
                 "等待先进入队列的可执行请求。",
@@ -856,7 +924,7 @@ impl Operations {
         if trace.as_ref().is_some_and(|probe| probe.automatic)
             && let Some(error) = selected.rejection.take()
         {
-            inner.runtime.model_trace.waiting_for_capacity = true;
+            inner.runtime.model_trace.waiting_for_maintenance = true;
             return Err(error);
         }
         let now = tokio::time::Instant::now();
@@ -962,7 +1030,7 @@ impl Operations {
                         .or_else(||trace.as_ref().map(|probe|probe.reasoning_effort.as_deref().unwrap_or("default"))),
                     request.and_then(|r|r.user_agent.as_deref()),
                     request.map(|r|r.streaming),
-                    routing_snapshot(request.and_then(|r| r.original_model.as_deref()), scheduling.as_ref()),
+                    routing_snapshot(request.and_then(|r| r.original_model.as_deref()), request.and_then(|r| r.original_reasoning_effort.as_deref()), request.and_then(|r| r.compaction), scheduling.as_ref()),
                     request.and_then(|r|r.subagent_kind.as_deref()),
                     request.and_then(|r|r.service_tier.as_deref()),
                     request.and_then(|r|r.endpoint.as_deref()),
@@ -993,6 +1061,7 @@ impl Operations {
                 account: account_id,
                 group: group_id,
                 client,
+                slot,
                 deadline,
                 affinity_until,
                 started,
@@ -1037,9 +1106,8 @@ impl Operations {
             Active {
                 account: account_id,
                 group: group_id,
-                limited,
+                slot: limited.then_some(slot),
                 key_id,
-                exclusive: limited && slot != Slot::Shared,
                 stale_proxy: false,
             },
         );

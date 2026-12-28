@@ -6,6 +6,10 @@ pub(crate) async fn report(limit_mib: u32) -> Value {
     let verified = installation.as_ref().is_some_and(|i| {
         i.app_server_sha256 == "1103e9e09c71fa2cd0afd6d8f3b9a2d63174fe8efd7cb5bd09f1cb14ef58a098"
     });
+    let encrypted_history = format!(
+        "Opaque content replayed from the client; durable key/account/provider/model fingerprints with {}-day sliding retention; no response bodies persisted",
+        crate::operations::Operations::RESPONSE_BINDING_TTL_MS / 86_400_000
+    );
     let capabilities = [
         (
             "standaloneImages",
@@ -57,11 +61,7 @@ pub(crate) async fn report(limit_mib: u32) -> Value {
             "native",
             "History retained; latest reasoning effort applied to turn/start",
         ),
-        (
-            "encryptedHistory",
-            "adapted",
-            "Opaque content replayed from the client; durable key/account/provider/model fingerprints with 30-day sliding retention; no response bodies persisted",
-        ),
+        ("encryptedHistory", "adapted", encrypted_history.as_str()),
         (
             "compaction",
             "adapted",
@@ -120,7 +120,7 @@ pub(crate) async fn report(limit_mib: u32) -> Value {
         (
             "clientMetadata",
             "adapted",
-            "Only unprotected x-codex-turn-metadata strings map to responsesapiClientMetadata",
+            "Only request_kind=turn maps to responsesapiClientMetadata; custom tags stay local",
         ),
         (
             "cyberAccessProgram",

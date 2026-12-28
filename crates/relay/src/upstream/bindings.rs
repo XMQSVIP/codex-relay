@@ -20,6 +20,10 @@ pub(super) struct Binding {
     pub pending_request: Option<Uuid>,
     #[serde(default)]
     pub native_tools: bool,
+    // The worker can expire before the route. Keep only a digest of normalized
+    // search settings and the output budget, never the query or its results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_options: Option<String>,
 }
 fn storage(_: rusqlite::Error) -> Error {
     Error::new("RESPONSE_STORAGE", "上游响应绑定存储失败。")
@@ -81,6 +85,25 @@ pub(super) fn lookup_route(
         Ok(found)
     })
 }
+
+// Only the initial routing decision counts. GET, DELETE and the pre-send
+// ownership check all use lookup_route directly or through lookup_scoped.
+pub(super) fn continuation_route(
+    ops: &Operations,
+    access: &ClientAccess,
+    id: &str,
+    prefix: &'static str,
+) -> Result<Option<(Uuid, Binding)>> {
+    let route = lookup_route(ops, access, id, prefix)?;
+    if crate::service_log::debug_enabled() {
+        crate::service_log::debug(format_args!(
+            "{}",
+            serde_json::json!({"event":"response_binding_id_lookup", "kind":prefix, "matched":route.is_some()})
+        ));
+    }
+    Ok(route)
+}
+
 pub(super) fn save(
     ops: &Operations,
     access: &ClientAccess,
@@ -123,19 +146,26 @@ fn save_scoped(
     ops.with_response_owner(access, |db| {
         let tx=db.transaction().map_err(storage)?;
         let now=crate::now_ms() as i64;
-        let existing:Option<String>=tx.query_row(
-            "SELECT binding FROM response_affinities WHERE owner=?1 AND group_id=?2 AND fingerprint=?3 AND expires>?4",
-            params![owner,group,fingerprint,now],|r|r.get(0)).optional().map_err(storage)?;
-        if let Some(existing)=existing {
+        let expires = now + Operations::RESPONSE_BINDING_TTL_MS;
+        let existing:Option<(String, i64)>=tx.query_row(
+            "SELECT binding,expires FROM response_affinities WHERE owner=?1 AND group_id=?2 AND fingerprint=?3 AND expires>?4",
+            params![owner,group,fingerprint,now],|r|Ok((r.get(0)?, r.get(1)?))).optional().map_err(storage)?;
+        if let Some((existing, previous_expiry))=existing {
+            // A changed pending job, transport or provider must still be published immediately.
+            if existing == serialized && previous_expiry > expires - Operations::BINDING_RENEW_INTERVAL_MS && previous_expiry <= expires {
+                return Ok(());
+            }
             let old:Binding=serde_json::from_str(&existing)?;
-            if old.account!=binding.account || old.model!=binding.model || !old.provider.same_route(&binding.provider) || (scope=="search" && old.native_tools!=binding.native_tools) {
+            let search_changed = scope == "search" && (old.native_tools != binding.native_tools
+                || (old.search_options.is_some() && old.search_options != binding.search_options));
+            if old.account!=binding.account || old.model!=binding.model || !old.provider.same_route(&binding.provider) || search_changed {
                 return Err(Error::new("RESPONSE_CHAIN_MISMATCH","上游返回了已属于其他账户或配置的响应标识。"));
             }
         }
         tx.execute("INSERT INTO response_affinities(owner,group_id,model,fingerprint,account,binding,expires)
             VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(owner,group_id,model,fingerprint)
             DO UPDATE SET binding=excluded.binding,account=excluded.account,expires=excluded.expires",
-            params![owner,group,binding.model,fingerprint,binding.account.to_string(),serialized,now+30*86_400_000]).map_err(storage)?;
+            params![owner,group,binding.model,fingerprint,binding.account.to_string(),serialized,expires]).map_err(storage)?;
         if Operations::binding_budget_exceeded(&tx,budget,now).map_err(storage)? {
             return Err(Error::new("RESPONSE_STORAGE_FULL","账户绑定存储容量已满。"));
         }
@@ -148,7 +178,7 @@ pub(crate) fn search_account(
     id: &str,
     model: &str,
 ) -> Result<Option<(Uuid, Uuid)>> {
-    let binding = lookup_route(ops, access, id, "search")?;
+    let binding = continuation_route(ops, access, id, "search")?;
     if let Some((group, binding)) = &binding {
         if binding.model != model {
             return Err(Error::new(
@@ -172,7 +202,7 @@ pub(crate) fn bind_search(
     account: Uuid,
     model: &str,
     provider: &Provider,
-    native_tools: bool,
+    search_options: Option<String>,
 ) -> Result<()> {
     // 首次发送前原子绑定；并发首请求选中不同账号时拒绝后者，避免污染搜索引用。
     // 独立前缀与 Key/分组隔离，既不存查询内容，也不会与 Responses ID 冲突。
@@ -186,7 +216,8 @@ pub(crate) fn bind_search(
             model: model.into(),
             provider: provider.clone(),
             websocket: false,
-            native_tools,
+            native_tools: search_options.is_some(),
+            search_options,
         },
         "search",
     )
@@ -197,6 +228,33 @@ pub(crate) fn search_native_mode(
     id: &str,
 ) -> Result<Option<bool>> {
     Ok(lookup_scoped(ops, access, id, "search")?.map(|b| b.native_tools))
+}
+pub(crate) fn check_native_search(
+    ops: &Operations,
+    access: &ClientAccess,
+    id: &str,
+    options: &str,
+) -> Result<bool> {
+    let Some(binding) = lookup_scoped(ops, access, id, "search")? else {
+        return Ok(false);
+    };
+    if !binding.native_tools {
+        return Err(Error::new(
+            "RESPONSE_CHAIN_MISMATCH",
+            "搜索会话已绑定直连路径。",
+        ));
+    }
+    if binding
+        .search_options
+        .as_deref()
+        .is_some_and(|s| s != options)
+    {
+        return Err(Error::new(
+            "SEARCH_SESSION_EXPIRED",
+            "搜索设置或输出预算已变化，请使用新的搜索 id。",
+        ));
+    }
+    Ok(true)
 }
 // A GET can observe completion, but it never generates tokens of its own.
 // Re-read the binding under the same authorization/transaction boundary as
@@ -302,7 +360,7 @@ mod tests {
         let key = ops
             .create_api_key(
                 serde_json::from_value(json!({
-                    "name":"binding owner", "groupId":crate::operations::DEFAULT_GROUP
+                    "name":"binding owner", "groupIds":[crate::operations::DEFAULT_GROUP]
                 }))
                 .unwrap(),
             )
@@ -321,10 +379,36 @@ mod tests {
                 provider: provider.clone(),
                 websocket: false,
                 native_tools: false,
+                search_options: None,
             };
+            let started = crate::now_ms() as i64;
             save_scoped(&ops, &access, "same-response", &binding, scope).unwrap();
+            let expires: i64 = ops
+                .with_response_db(|db| {
+                    db.query_row(
+                        "SELECT expires FROM response_affinities WHERE fingerprint=?1",
+                        [format!("{scope}:same-response")],
+                        |row| row.get(0),
+                    )
+                    .map_err(storage)
+                })
+                .unwrap();
+            let ttl = 15 * 86_400_000_i64;
+            assert!((started + ttl..=crate::now_ms() as i64 + ttl).contains(&expires));
+            let changes = || ops.with_response_db(|db| Ok(db.total_changes())).unwrap();
+            let before = changes();
+            save_scoped(&ops, &access, "same-response", &binding, scope).unwrap();
+            assert_eq!(changes(), before);
             binding.provider.model = "new-native-default".into();
             save_scoped(&ops, &access, "same-response", &binding, scope).unwrap();
+            assert_eq!(
+                lookup_scoped(&ops, &access, "same-response", scope)
+                    .unwrap()
+                    .unwrap()
+                    .provider
+                    .model,
+                "new-native-default"
+            );
             for changed in [
                 Binding {
                     model: "other-model".into(),

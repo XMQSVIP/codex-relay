@@ -280,7 +280,7 @@ async fn socket_session(
         };
         let s=start_params(&start)?;
         if !access.allows(&s.model){return Err(Error::new("MODEL_NOT_ALLOWED","此密钥未授权该模型。"));}
-        let lease=tokio::select! { _=cancel.cancelled()=>return Err(Error::new("STREAM_CANCELLED","会话已取消。")), r=state.operations.acquire_inference(&access,crate::operations::RoutingRequest{id:context.id,original_model,model:s.model.clone(),streaming:true,compaction:false,endpoint:context.endpoint.clone(),client_transport:Some("ws".into()),reasoning_effort:None,service_tier:None,user_agent:context.user_agent.clone(),subagent_kind:context.subagent_kind.clone(),features:s.features.clone(),class:crate::operations::RequestClass::NativeSession,soft_affinity:None,parent_affinity:None})=>r? };
+        let lease=tokio::select! { _=cancel.cancelled()=>return Err(Error::new("STREAM_CANCELLED","会话已取消。")), r=state.operations.acquire_inference(&access,crate::operations::RoutingRequest{id:context.id,original_model,original_reasoning_effort:None,model:s.model.clone(),streaming:true,compaction:None,endpoint:context.endpoint.clone(),client_transport:Some("ws".into()),reasoning_effort:None,service_tier:None,user_agent:context.user_agent.clone(),subagent_kind:context.subagent_kind.clone(),features:s.features.clone(),class:crate::operations::RequestClass::NativeSession,soft_affinity:None,parent_affinity:None})=>r? };
         let access = lease.dispatched_access(access);
         let account=lease.account_id.ok_or_else(invalid)?;
         let provider=lease.provider.clone().ok_or_else(invalid)?;
@@ -598,6 +598,7 @@ pub(crate) async fn run_with_turn_check(
     }
     Ok(StreamSummary {
         model_started_at: None,
+        first_model_activity_at: None,
         response_model,
         response_service_tier: None,
         thread_id: thread,

@@ -16,7 +16,7 @@ pub(super) struct HttpAuth {
     pub oauth: bool,
     pub proxy: crate::app_server_proxy::ProxyConfig,
     // A borrowed process is needed only while resolving the authenticated route.
-    pub activity: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+    pub activity: Option<crate::backend::ActivityLease>,
 }
 
 impl Profiles {
@@ -157,13 +157,10 @@ impl Profiles {
             send(client, url, headers).await
         };
         tokio::pin!(work);
-        let mut checks = tokio::time::interval(std::time::Duration::from_secs(1));
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => break Err(cancelled()),
-                result = &mut work => break result,
-                _ = checks.tick() => if let Err(error) = job.revalidate(ops) { break Err(error); }
-            }
+        tokio::select! {
+            _ = cancel.cancelled() => Err(cancelled()),
+            error = ops.active_route_lost(job, None) => Err(error),
+            result = &mut work => result,
         }
     }
 }

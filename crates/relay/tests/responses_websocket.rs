@@ -37,7 +37,7 @@ async fn subagent_labels_are_scoped_to_each_websocket_request() {
         .operations
         .create_api_key(
             serde_json::from_value::<ApiKeyCreate>(
-                json!({"name":"subagent ws","groupId":DEFAULT_GROUP}),
+                json!({"name":"subagent ws","groupIds":[DEFAULT_GROUP]}),
             )
             .unwrap(),
         )
@@ -96,6 +96,7 @@ async fn subagent_labels_are_scoped_to_each_websocket_request() {
                 .find(|r| r["model"] == model)
                 .unwrap();
             assert_eq!(row["subagentKind"], json!(kind.or(header)));
+            assert!(row.get("client").is_none());
             assert_eq!(row["reasoningEffort"], expected_effort);
             let content = state
                 .operations
@@ -232,6 +233,16 @@ async fn prewarm_lanes_replay_errors_and_key_isolation_without_native_or_desktop
             .get(&state.operations.authenticate_api_key(&key).unwrap(), id)
             .is_err()
     );
+    // Sequential names must not exhaust the live lane limit. Unpinning the
+    // original lane must still allow the ID-based continuation below.
+    for i in 0..35 {
+        let name = format!("serial-{i}");
+        socket.send(Message::Text(json!({"type":"response.create","model":"alias","stream_id":name,"generate":false,"input":"ping"}).to_string().into())).await.unwrap();
+        assert_eq!(receive(&mut socket).await["type"], "response.created");
+        let completed = receive(&mut socket).await;
+        assert_eq!(completed["type"], "response.completed");
+        assert_eq!(completed["stream_id"], name);
+    }
     // A live connection retains its owned history after an authorized group move.
     let target = state
         .operations

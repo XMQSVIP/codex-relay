@@ -218,6 +218,7 @@ export function AccountDetails({
                 disabled={
                   disabled ||
                   !data.operations.storageHealthy ||
+                  !!policy?.deleting ||
                   !!policy?.active ||
                   !!policy?.queued
                 }
@@ -228,16 +229,16 @@ export function AccountDetails({
           {!native && !direct ? (
             <div className="panel detail-form" hidden={currentSection !== 'login'}>
               <OAuthAccount
-                siwc={siwc}
-                id={account.id}
+                account={account}
+                revision={data.operations.revision}
                 token={token}
                 policy={policy}
-                credentialSource={account.credentialSource}
                 disabled={disabled}
                 onChange={reload}
                 showLoginOptions={showLoginOptions}
                 loginResult={
                   <AccountLogin
+                    key={account.credentialSource ? 'configured' : 'empty'}
                     siwc={siwc}
                     id={account.id}
                     token={token}
@@ -251,62 +252,7 @@ export function AccountDetails({
           ) : null}
           <div className="account-detail-section" hidden={currentSection !== 'access'}>
             {policy ? (
-              <div className="account-environment-settings">
-                <section className="panel detail-form" id="account-proxy">
-                  <ProxySettings
-                    key={account.id}
-                    value={policy.proxy ?? { mode: 'auto', url: '' }}
-                    status={policy.proxyStatus}
-                    revision={data.operations.revision}
-                    disabled={disabled || !data.operations.storageHealthy || !!policy.deleting}
-                    save={saveProxy}
-                  />
-                </section>
-                {!direct ? (
-                  <LocationSettings
-                    visible={currentSection === 'access'}
-                    key={account.id}
-                    id={account.id}
-                    token={token}
-                    value={policy.location ?? defaultLocation}
-                    status={policy.locationStatus}
-                    restart={policy.proxyStatus}
-                    revision={data.operations.revision}
-                    disabled={disabled || !data.operations.storageHealthy || !!policy.deleting}
-                    reload={reload}
-                  />
-                ) : null}
-              </div>
-            ) : null}
-            <div className="account-control-settings">
-              <section className="panel detail-form">
-                <AccountAccess
-                  apiKey={direct}
-                  id={account.id}
-                  token={token}
-                  policy={policy}
-                  groupEnabled={group?.enabled ?? true}
-                  keyGroupId={group?.id}
-                  revision={data.operations.revision}
-                  disabled={disabled || !data.operations.storageHealthy}
-                  canEnable={
-                    direct
-                      ? !!account.upstream?.hasApiKey
-                      : !!policy?.route || native || !!account.credentialSource || !!account.account
-                  }
-                  activationHelp={
-                    direct ? undefined : (
-                      <AccountActivationHelp
-                        account={account}
-                        configured={!!policy?.route}
-                        installationReady={data.installationReady}
-                      />
-                    )
-                  }
-                  onChange={reload}
-                />
-              </section>
-              {policy ? (
+              <div className="account-settings-column">
                 <section className="panel detail-form account-scheduling-card">
                   <div className="section-heading">
                     <h2>
@@ -337,6 +283,61 @@ export function AccountDetails({
                     />
                   </div>
                 </section>
+                {!direct ? (
+                  <LocationSettings
+                    visible={currentSection === 'access'}
+                    key={account.id}
+                    id={account.id}
+                    token={token}
+                    value={policy.location ?? defaultLocation}
+                    status={policy.locationStatus}
+                    restart={policy.proxyStatus}
+                    revision={data.operations.revision}
+                    disabled={disabled || !data.operations.storageHealthy || !!policy.deleting}
+                    reload={reload}
+                  />
+                ) : null}
+              </div>
+            ) : null}
+            <div className="account-settings-column">
+              <section className="panel detail-form">
+                <AccountAccess
+                  apiKey={direct}
+                  id={account.id}
+                  token={token}
+                  policy={policy}
+                  groupEnabled={group?.enabled ?? true}
+                  keyGroupId={group?.id}
+                  revision={data.operations.revision}
+                  disabled={disabled || !data.operations.storageHealthy}
+                  canEnable={
+                    direct
+                      ? !!account.upstream?.hasApiKey
+                      : !!policy?.route || native || !!account.credentialSource || !!account.account
+                  }
+                  activationHelp={
+                    direct && account.upstream?.hasApiKey ? undefined : (
+                      <AccountActivationHelp
+                        account={account}
+                        configured={!!policy?.route}
+                        installationReady={data.installationReady}
+                      />
+                    )
+                  }
+                  onChange={reload}
+                />
+              </section>
+              {policy ? (
+                <section className="panel detail-form" id="account-proxy">
+                  <ProxySettings
+                    key={account.id}
+                    value={policy.proxy ?? { mode: 'auto', url: '' }}
+                    status={policy.proxyStatus}
+                    revision={data.operations.revision}
+                    disabled={disabled || !data.operations.storageHealthy || !!policy.deleting}
+                    save={saveProxy}
+                  />
+                </section>
               ) : null}
             </div>
           </div>
@@ -355,7 +356,7 @@ export function AccountDetails({
                 </p>
               ) : direct ? (
                 <p className="helper">
-                  请求参数与能力由上游处理。连接与用量可在接入测试和请求记录中查看。
+                  请求参数与能力由上游处理。可在“运行信息”中打开“测试对话”，在请求记录中查看用量。
                 </p>
               ) : policy?.route ? (
                 <CapabilityStatus

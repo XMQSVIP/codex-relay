@@ -67,6 +67,65 @@ mod tests {
     }
 
     #[test]
+    fn hosted_arguments_reject_duplicate_keys_before_start() {
+        let r = request();
+        let mut output = Output::new(&r);
+        let mut event = call();
+        event["params"]["item"]["arguments"] =
+            json!(r#"{"search_query":[{"q":"a","q":"PRIVATE"}]}"#);
+        let err = output.consume(&event, &r).unwrap_err();
+        assert!(err.message.contains("web.run") && err.message.contains("重复"));
+        assert!(!err.message.contains("PRIVATE"));
+        assert!(!output.has_pending_native_tools() && output.items().is_empty());
+    }
+
+    #[test]
+    fn serial_client_limit_does_not_count_hosted_calls_but_ids_remain_unique() {
+        let r = Request::parse(
+            json!({"model":"m","input":"search","parallel_tool_calls":false,
+            "tools":[{"type":"web_search"},{"type":"function","name":"echo"}]}),
+        )
+        .unwrap();
+        let client = |id: &str| {
+            json!({"method":"rawResponseItem/completed","params":{"item":{
+                "type":"function_call","name":"echo","call_id":id,"arguments":"{}"
+            }}})
+        };
+        for hosted_first in [true, false] {
+            let mut output = Output::new(&r);
+            let requests = if hosted_first {
+                [call(), client("client")]
+            } else {
+                [client("client"), call()]
+            };
+            for event in requests {
+                output.consume(&event, &r).unwrap();
+            }
+            output.consume(&completed(), &r).unwrap();
+            output.consume(&result(), &r).unwrap();
+            assert!(output.has_calls() && !output.has_pending_native_tools());
+            assert!(
+                output
+                    .consume(&client("extra"), &r)
+                    .unwrap_err()
+                    .message
+                    .contains("parallel_tool_calls")
+            );
+            assert_eq!(output.items().len(), 2);
+        }
+        let mut output = Output::new(&r);
+        output.consume(&call(), &r).unwrap();
+        assert!(
+            output
+                .consume(&client("search"), &r)
+                .unwrap_err()
+                .message
+                .contains("重复")
+        );
+        assert!(!output.has_calls());
+    }
+
+    #[test]
     fn native_search_waits_for_execution_and_output_in_either_order() {
         for reversed in [false, true] {
             let r = request();

@@ -19,7 +19,7 @@ async fn images_routes_authenticate_and_record_rejections_instead_of_static_405(
         .operations
         .create_api_key(
             serde_json::from_value::<ApiKeyCreate>(
-                json!({"name":"image caller","groupId":DEFAULT_GROUP}),
+                json!({"name":"image caller","groupIds":[DEFAULT_GROUP]}),
             )
             .unwrap(),
         )
@@ -86,7 +86,7 @@ async fn mapped_image_rejections_keep_the_request_id_and_exclude_the_prompt() {
     let key = ops
         .create_api_key(
             serde_json::from_value(json!({
-                "name":"limited", "groupId": DEFAULT_GROUP, "models":["alias"]
+                "name":"limited", "groupIds": [DEFAULT_GROUP], "models":["alias"]
             }))
             .unwrap(),
         )

@@ -186,7 +186,7 @@ export function LocalConnection({
       <p className="helper">
         自动使用本机 Codex 当前的账户或提供方配置。检测配置不会发送模型请求。
         {operations.modelTrace.schedule.enabled
-          ? '已开启自动降智检测，账户启动后会依次发送 3 个请求，消耗上游额度。并发已满时顺延。'
+          ? '已开启自动降智检测，账户启动后会依次发送 3 个请求，消耗上游额度。检测不占用推理并发名额。'
           : null}
       </p>
       {chooseExisting ? (

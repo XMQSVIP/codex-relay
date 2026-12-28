@@ -4,9 +4,67 @@ use crate::{
     backend::Backend,
     error::{Error, Result},
 };
+use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use std::sync::{Arc, Mutex as SyncMutex};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;
+
+type WorkerGuard = OwnedMutexGuard<Option<Arc<Backend>>>;
+
+#[derive(Default)]
+struct SlotWait {
+    ready: Option<WorkerGuard>,
+    pending: FuturesUnordered<BoxFuture<'static, Option<WorkerGuard>>>,
+}
+
+impl SlotWait {
+    async fn pool<'a, T>(&mut self, pools: &'a Mutex<T>) -> tokio::sync::MutexGuard<'a, T> {
+        if let Ok(guard) = pools.try_lock() {
+            return guard;
+        }
+        // Never wait on the pool while owning a slot.
+        self.ready = None;
+        pools.lock().await
+    }
+
+    fn try_slot(&mut self, slot: &Slot) -> Option<WorkerGuard> {
+        if self
+            .ready
+            .as_ref()
+            .is_some_and(|guard| Arc::ptr_eq(WorkerGuard::mutex(guard), slot))
+        {
+            return self.ready.take();
+        }
+        if let Ok(worker) = slot.clone().try_lock_owned() {
+            return Some(worker);
+        }
+        let slot = slot.clone();
+        self.pending
+            .push(Box::pin(async move { Some(slot.lock_owned().await) }));
+        None
+    }
+
+    fn busy(&self, backend: &Backend) -> bool {
+        // Subscribe before probing. A queued writer would block tool continuations.
+        let released = backend.response_activity.changed();
+        if backend.response_activity.try_write().is_ok() {
+            return false;
+        }
+        self.pending.push(Box::pin(async move {
+            released.await;
+            None
+        }));
+        true
+    }
+
+    async fn wait(&mut self) {
+        // Retain the winning guard for the rescan. Dropping it and then calling
+        // try_lock can pass the slot between queued waiters without making progress.
+        self.ready = None;
+        self.ready = self.pending.next().await.flatten();
+        self.pending.clear();
+    }
+}
 
 pub(super) struct Stopping {
     registry: Arc<SyncMutex<InferenceRegistry>>,
@@ -43,18 +101,17 @@ impl Profiles {
         continuation: impl Fn(&Backend) -> Result<bool>,
     ) -> Result<(Slot, OwnedMutexGuard<Option<Arc<Backend>>>)> {
         let primary = self.slot(account).await?;
+        let mut waiting = SlotWait::default();
         loop {
-            let mut pools = self.response_slots.lock().await;
+            let mut pools = waiting.pool(&self.response_slots).await;
             let pool = pools
                 .entry(account)
                 .or_insert_with(|| vec![primary.clone()]);
             let reuse_only = crate::installation::reuse_only(installation);
             let mut compatible = None;
             let mut idle = None;
-            let mut preparing = None;
             for slot in pool.iter() {
-                let Ok(worker) = slot.clone().try_lock_owned() else {
-                    preparing.get_or_insert_with(|| slot.clone());
+                let Some(worker) = waiting.try_slot(slot) else {
                     continue;
                 };
                 if let Some(backend) = worker.as_ref() {
@@ -95,7 +152,7 @@ impl Profiles {
                         }
                         continue;
                     }
-                    if backend.response_activity.try_write().is_err() {
+                    if waiting.busy(backend) {
                         continue;
                     }
                 }
@@ -122,16 +179,7 @@ impl Profiles {
             // Retained callbacks must not occupy every generation until their TTL.
             // Cancel waiting work under resource pressure; active siblings keep their leases.
             self.continuations.cancel_oldest(account)?;
-            // Shared preparation is serialized per account. Locked slots here
-            // belong to exclusive sessions or cleanup, not a duplicate startup.
-            if let Some(slot) = preparing {
-                let worker = slot.lock().await;
-                drop(worker);
-                continue;
-            }
-            // Only cleanup or an already admitted sibling can occupy the last
-            // slot here. The caller's cancellation also covers this wait.
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            waiting.wait().await;
         }
     }
 
@@ -150,6 +198,7 @@ impl Profiles {
                 token.cancel();
             }
         }
+        self.official_pool.retire(account);
         Ok(Stopping {
             registry: self.inference.clone(),
             account,
@@ -163,8 +212,9 @@ impl Profiles {
         continuation: impl Fn(&Backend) -> Result<bool>,
     ) -> Result<(Slot, OwnedMutexGuard<Option<Arc<Backend>>>)> {
         let primary = self.slot(account).await?;
+        let mut waiting = SlotWait::default();
         loop {
-            let mut pools = self.response_slots.lock().await;
+            let mut pools = waiting.pool(&self.response_slots).await;
             let pool = pools
                 .entry(account)
                 .or_insert_with(|| vec![primary.clone()]);
@@ -173,11 +223,11 @@ impl Profiles {
             // Shared requests release the slot during execution. Its lock alone
             // does not permit an exclusive caller to stop or replace that host.
             for slot in pool.iter() {
-                let Ok(worker) = slot.clone().try_lock_owned() else {
+                let Some(worker) = waiting.try_slot(slot) else {
                     continue;
                 };
                 if let Some(backend) = worker.as_ref() {
-                    if backend.response_activity.try_write().is_err() {
+                    if waiting.busy(backend) {
                         continue;
                     }
                     if continuation(backend)? {
@@ -207,10 +257,7 @@ impl Profiles {
             // Revoke a parked turn under pressure without holding its slot.
             // Cleanup and active siblings must drain before exclusive selection.
             self.continuations.cancel_oldest(account)?;
-            // Both activity leases and slot locks can become available. Rescan
-            // all slots rather than waiting behind one long conversation; the
-            // caller's cancellation covers this wait.
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            waiting.wait().await;
         }
     }
 }
@@ -603,6 +650,80 @@ mod tests {
                 .unwrap(),
         );
         assert!(profiles.inference.lock().unwrap().active.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shared_selection_observes_the_second_slot_before_the_first_unlocks() {
+        let directory = tempfile::tempdir().unwrap();
+        let profiles = Profiles::open(directory.path().join("accounts"))
+            .await
+            .unwrap();
+        let id = profiles.create("shared selection").await.unwrap().id;
+        let (_, first) = profiles.response_slot(id, 2, |_| Ok(false)).await.unwrap();
+        let (available, second) = profiles.response_slot(id, 2, |_| Ok(false)).await.unwrap();
+        let installation = Backend::test_backend().installation.clone();
+        let waiting =
+            profiles.shared_response_slot(id, 2, &[1; 32], 0, None, &installation, |_| Ok(false));
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        drop(second);
+        let (slot, guard) = tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&available, &slot));
+        drop((first, guard));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn activity_release_wakes_selection_without_blocking_more_readers_or_polling() {
+        let directory = tempfile::tempdir().unwrap();
+        let profiles = Profiles::open(directory.path().join("accounts"))
+            .await
+            .unwrap();
+        let id = profiles.create("lease release").await.unwrap().id;
+        let slot = profiles.slot(id).await.unwrap();
+        let backend = Arc::new(Backend::test_backend());
+        *slot.lock().await = Some(backend.clone());
+        let active = backend.response_activity.clone().read_owned().await;
+        let waiting = profiles.response_slot(id, 1, |_| Ok(false));
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        let sibling = backend.response_activity.clone().try_read_owned().unwrap();
+        drop(active);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        drop(sibling);
+        assert!(matches!(
+            futures_util::poll!(&mut waiting),
+            std::task::Poll::Ready(Ok(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn concurrent_waiters_keep_their_place_on_the_released_slot() {
+        let directory = tempfile::tempdir().unwrap();
+        let profiles = Profiles::open(directory.path().join("accounts"))
+            .await
+            .unwrap();
+        let id = profiles.create("slot contention").await.unwrap().id;
+        let (_, occupied) = profiles.response_slot(id, 1, |_| Ok(false)).await.unwrap();
+        let first = profiles.response_slot(id, 1, |_| Ok(false));
+        let second = profiles.response_slot(id, 1, |_| Ok(false));
+        tokio::pin!(first, second);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        drop(occupied);
+        let (slot, guard) = tokio::time::timeout(std::time::Duration::from_secs(1), first)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(futures_util::poll!(&mut second).is_pending());
+        drop(guard);
+        let (next, _) = tokio::time::timeout(std::time::Duration::from_secs(1), second)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&slot, &next));
     }
 
     #[tokio::test]

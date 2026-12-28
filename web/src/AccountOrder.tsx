@@ -1,21 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import type { PointerEvent } from 'react';
 import { GripVertical } from 'lucide-react';
-import type { Account } from './api';
+import { api, type Account, type AccountOrder } from './api';
 import { useToast } from './Toast';
 import './account-order.css';
-
-const storageKey = 'codex-relay.account-order.v1';
-
-function readOrder(): string[] {
-  try {
-    const value: unknown = JSON.parse(localStorage.getItem(storageKey) ?? '[]');
-    if (Array.isArray(value) && value.every((id) => typeof id === 'string')) return value;
-  } catch {
-    /* Storage can be unavailable or contain invalid data. */
-  }
-  return [];
-}
 
 // Resolve IDs against the latest overview so polling can add, remove or rename
 // accounts without retaining stale account data.
@@ -33,17 +21,50 @@ function ordered(accounts: Account[], ids: string[]) {
   return result.concat([...remaining.values()]);
 }
 
-export function useAccountOrder(accounts: Account[]) {
-  const [order, setOrder] = useState(readOrder);
+export function useAccountOrder(
+  accounts: Account[],
+  snapshot: AccountOrder,
+  token: string,
+  reload: () => Promise<void>,
+) {
+  const [draft, setDraft] = useState<string[] | null>(null);
+  const [saved, setSaved] = useState<AccountOrder | null>(null);
+  const pending = useRef<string[] | null>(null);
   const notify = useToast();
-  useEffect(() => {
-    const sync = (event: StorageEvent) => {
-      if (event.key === storageKey || event.key === null) setOrder(readOrder());
-    };
-    window.addEventListener('storage', sync);
-    return () => window.removeEventListener('storage', sync);
-  }, []);
-  const sortedAccounts = ordered(accounts, order);
+  const current = saved && saved.revision > snapshot.revision ? saved : snapshot;
+  const sortedAccounts = ordered(accounts, draft ?? current.accountOrder);
+
+  async function save(ids: string[]) {
+    setDraft(ids);
+    const writing = pending.current !== null;
+    pending.current = ids;
+    if (writing) return;
+    // Serialize writes and collapse rapid moves into the latest complete order.
+    let revision = current.revision;
+    try {
+      while (pending.current) {
+        const accountIds: string[] = pending.current;
+        const result = await api<AccountOrder>(token, '/accounts/order', { revision, accountIds });
+        setSaved(result);
+        revision = result.revision;
+        if (pending.current === accountIds) pending.current = null;
+      }
+    } catch (error) {
+      pending.current = null;
+      notify(
+        error instanceof Error ? '账户排序保存失败：' + error.message : '账户排序保存失败。',
+        'error',
+      );
+    } finally {
+      setDraft(null);
+    }
+    try {
+      await reload();
+    } catch {
+      notify('无法刷新账户列表，请稍后核对排序。', 'error');
+    }
+  }
+
   function move(visible: Account[], source: number, destination: number) {
     if (source === destination || destination < 0 || destination >= visible.length) return;
     // Only reorder the visible slots. A hidden account keeps its original rank.
@@ -52,12 +73,7 @@ export function useAccountOrder(accounts: Account[]) {
     ids.splice(destination, 0, ...ids.splice(source, 1));
     let next = 0;
     const updated = sortedAccounts.map((item) => (slots.has(item.id) ? ids[next++] : item.id));
-    setOrder(updated);
-    try {
-      localStorage.setItem(storageKey, JSON.stringify(updated));
-    } catch {
-      notify('浏览器无法保存顺序，本次调整仅在当前页面生效。', 'error');
-    }
+    void save(updated);
   }
   return { sortedAccounts, move };
 }

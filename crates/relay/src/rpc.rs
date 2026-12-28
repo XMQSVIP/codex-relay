@@ -231,6 +231,7 @@ mod attestation;
 mod auth_refresh;
 mod dispatch;
 mod host_callbacks;
+pub(crate) mod item_ids;
 mod matching;
 pub(crate) mod notifications;
 mod preparation;

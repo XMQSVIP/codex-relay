@@ -1,4 +1,4 @@
-//! Explicit caller-provided subagent labels, used only for request observability.
+//! Explicit caller labels for observability and format compatibility, never authorization.
 use axum::http::HeaderMap;
 use serde_json::Value;
 

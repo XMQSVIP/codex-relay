@@ -62,7 +62,10 @@ test('single-account export downloads credentials directly and can import the fi
 test('batch export restores only supported import fields and displays partial results', async ({
   page,
 }, testInfo) => {
-  await mockConsole(page);
+  const state = await mockConsole(page);
+  state.data.accounts[1].state = 'generating';
+  state.data.operations.accounts[1].active = 1;
+  state.data.operations.active = 1;
   const exported = {
     ...backup,
     items: [
@@ -108,6 +111,7 @@ test('batch export restores only supported import fields and displays partial re
   await page.getByRole('checkbox', { name: '选择所有匹配账户' }).check();
   await page.getByRole('button', { name: '更多', exact: true }).click();
   await page.getByRole('button', { name: '导出账户备份', exact: true }).click();
+  await expect(page.getByRole('dialog')).toContainText('有请求正在执行或排队时也可导出');
   const downloadEvent = page.waitForEvent('download');
   await page.getByRole('button', { name: '确认下载账户备份' }).click();
   const download = await downloadEvent;
@@ -116,6 +120,14 @@ test('batch export restores only supported import fields and displays partial re
   expect(JSON.parse(await readFile(path, 'utf8'))).toEqual(exported);
   await page.getByRole('button', { name: '导入账户备份', exact: true }).click();
   const dialog = page.getByRole('dialog');
+  const help = dialog.getByRole('button', { name: '导入账户备份说明' });
+  const instructions = dialog.getByText('恢复列表中“导出账户备份”生成的 JSON');
+  await expect(instructions).toBeHidden();
+  await help.click();
+  await expect(instructions).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(instructions).toBeHidden();
+  await expect(dialog).toBeVisible();
   await dialog.getByLabel('账户备份文件', { exact: true }).setInputFiles(path);
   await expect(dialog.getByLabel('备份预览')).toContainText('可导入 3 个账户');
   await expect(dialog).toContainText('API Key 配置 · 包含上游密钥');
@@ -234,6 +246,7 @@ test('invalid, oversized and credential-only files are rejected before any reque
     ['{broken', 'JSON 格式无效'],
     [JSON.stringify(credential), '单账户凭据'],
     [JSON.stringify({ ...backup, version: 2 }), '版本为 1'],
+    [JSON.stringify({ ...backup, items: [{ ...entry, maxConcurrency: 31 }] }), '并发配置无效'],
     [JSON.stringify({ ...backup, items: [{ ...entry, groupIds: undefined, groupId }] }), '分组'],
     [JSON.stringify({ ...backup, items: [{ ...entry, groupIds: undefined }] }), '分组'],
     [JSON.stringify({ ...backup, items: Array(33).fill(entry) }), '1–32'],

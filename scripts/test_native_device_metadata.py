@@ -20,7 +20,7 @@ def capture(headers, body):
         "matching_session": session == headers["thread-id"] == turn["thread_id"] == turn["session_id"]
                             == metadata["thread_id"] == metadata["session_id"] == body["prompt_cache_key"],
         "session": session,
-        "tag": turn.get("custom_tag"),
+        "request_kind": turn.get("request_kind"),
     }
 
 
@@ -29,10 +29,12 @@ def check(work, base, account, a, b, request, unblock, wire):
         unblock(marker)
         turn = {name: PRIVATE + marker for name in (
             "device_id", "deviceId", "installation_id", "installationId", "x-codex-installation-id",
-            "session_id", "thread_id", "window_id", "turn_id")}
-        turn["custom_tag"] = marker
+            "session_id", "thread_id", "window_id", "turn_id", "root_turn_id",
+            "custom_tag", "user_id", "email", "unknown_field")}
+        turn["request_kind"] = "turn"
         body = {"model": "gpt-6.1-sol", "input": marker,
-                "client_metadata": {"x-codex-turn-metadata": json.dumps(turn)}}
+                "metadata": {"user_id": PRIVATE + marker},
+                "client_metadata": {"user_id": PRIVATE + marker, "x-codex-turn-metadata": json.dumps(turn)}}
         if websocket:
             script = Path(__file__).with_name("test_native_cache_websocket.mjs")
             subprocess.run(["node", str(script), base, key, "device-metadata", json.dumps(body)],
@@ -40,6 +42,7 @@ def check(work, base, account, a, b, request, unblock, wire):
         else:
             result = request("/v1/responses", body, key)
             assert result["status"] == "completed"
+            assert result["metadata"] == body["metadata"]
 
     send("concurrency-A", a)
     send("concurrency-B", b, websocket=True)
@@ -50,7 +53,7 @@ def check(work, base, account, a, b, request, unblock, wire):
     pids = [json.loads(line)["nativeProcessId"] for line in (work / "gateway.log").read_text(encoding="utf-8").splitlines()
             if '"event":"request_preflight"' in line]
     assert len(pids) == 3 and all(pids) and pids[0] == pids[1] != pids[2], pids
-    assert [row["tag"] for row in wire] == ["concurrency-A", "concurrency-B", "concurrency-C"]
+    assert len(wire) == 3 and all(row["request_kind"] == "turn" for row in wire)
     assert not any(row["client_id_forwarded"] for row in wire), "client identity reached the model provider"
     assert all(row["matching_turn"] and row["matching_installation"] and row["matching_session"] for row in wire)
     assert wire[0]["installation"] and len({row["installation"] for row in wire}) == 1

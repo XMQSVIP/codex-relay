@@ -26,13 +26,196 @@ fn output() -> Value {
 }
 
 #[test]
-fn interrupted_prefix_requires_same_owner_identity_settings_and_complete_items() {
+fn changed_client_summary_is_scoped_and_never_replaces_exact_matching() {
+    if !crate::native_cache::enabled() {
+        return;
+    }
+    let owner = access();
+    let mut req = request("turn");
+    req.client_session = Some([1; 32]);
+    let make = |items: &[Value]| {
+        Session::new(
+            "thread".into(),
+            "fixture".into(),
+            &owner,
+            &req,
+            items,
+            &[output()],
+        )
+        .unwrap()
+    };
+    let first = make(&req.input);
+    let summary = json!({"type":"compaction","id":"cmp_old","encrypted_content":"old"});
+    let old = make(std::slice::from_ref(&summary));
+    let mut history = vec![json!({"type":"compaction","id":"cmp_new","encrypted_content":"new"})];
+    let current = make(&history);
+    let reject = |owner: &ClientAccess, req: &Request, items: &[Value], sessions: &[&Session]| {
+        let mut matcher = Matcher::new(owner, req, items);
+        for session in sessions {
+            assert!(!matcher.accepts(session).unwrap());
+        }
+        matcher.reason()
+    };
+    assert_eq!(
+        reject(&owner, &req, &history, &[&first]),
+        "client_compaction"
+    );
+    assert_eq!(reject(&owner, &req, &history, &[&old]), "client_compaction");
+    assert_eq!(
+        reject(&owner, &req, &history, &[&first, &current, &old]),
+        "history_not_extended"
+    );
+    assert_eq!(reject(&access(), &req, &history, &[&old]), "no_candidate");
+    let mut other = request("turn");
+    other.client_session = Some([2; 32]);
+    assert_eq!(reject(&owner, &other, &history, &[&old]), "no_candidate");
+    other.client_session = req.client_session;
+    other.scoped_fork = true;
+    assert_eq!(
+        reject(&owner, &other, &history, &[&old]),
+        "history_not_extended"
+    );
+    let mut recovering = old.clone();
+    recovering.require_exact_continuation();
+    assert_eq!(
+        reject(&owner, &req, &history, &[&recovering]),
+        "history_not_extended"
+    );
+    history[0]["encrypted_content"] = json!("old");
+    assert_eq!(
+        reject(&owner, &req, &history, &[&old]),
+        "history_not_extended"
+    );
+    history[0] = summary;
+    history.extend([output(), req.input[0].clone()]);
+    let mut matcher = Matcher::new(&owner, &req, &history);
+    assert!(!matcher.accepts(&current).unwrap());
+    assert!(matcher.accepts(&old).unwrap());
+    assert_eq!(matcher.reason(), "matched_not_acquired");
+}
+
+#[test]
+fn removed_audio_is_detected_before_new_tool_results_even_if_total_audio_grows() {
+    if !crate::native_cache::enabled() {
+        return;
+    }
+    let owner = access();
+    let mut req = request("turn");
+    req.client_session = Some([3; 32]);
+    let audio = json!({"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAAAA=="});
+    let prior = json!({"type":"custom_tool_call_output","call_id":"old","output":[{"type":"input_text","text":"note"},audio]});
+    let call = json!({"type":"custom_tool_call","call_id":"next","name":"play","input":"a"});
+    let make = |prior: &Value| {
+        let mut session = Session::new(
+            "thread".into(),
+            "fixture".into(),
+            &owner,
+            &req,
+            std::slice::from_ref(prior),
+            std::slice::from_ref(&call),
+        )
+        .unwrap();
+        session.calls.push(super::super::continuation::Call {
+            id: "next".into(),
+            rpc_id: "rpc".into(),
+            name: "play".into(),
+            namespace: None,
+            custom: true,
+            arguments: [0; 32],
+        });
+        session
+    };
+    let old = make(&prior);
+    let mut history = vec![
+        prior,
+        call.clone(),
+        json!({"type":"custom_tool_call_output","call_id":"unexpected","output":[audio,audio]}),
+    ];
+    let reject = |items: &[Value], sessions: &[&Session]| {
+        let mut matcher = Matcher::new(&owner, &req, items);
+        for s in sessions {
+            assert!(!matcher.accepts(s).unwrap());
+        }
+        matcher.reason()
+    };
+    assert_eq!(reject(&history, &[&old]), "tool_results_mismatch");
+    history[0]["output"].as_array_mut().unwrap().pop();
+    assert_eq!(reject(&history[..1], &[&old]), "client_audio_trimmed");
+    assert_eq!(reject(&history, &[&old]), "client_audio_trimmed");
+    let current = make(&history[0]);
+    assert_eq!(reject(&history, &[&old, &current]), "tool_results_mismatch");
+    assert_eq!(reject(&history, &[&current, &old]), "tool_results_mismatch");
+    history[0]["call_id"] = json!("unrelated");
+    assert_eq!(reject(&history, &[&old]), "tool_results_mismatch");
+}
+
+#[test]
+fn audio_budget_edit_cannot_reuse_a_compacted_prefix_or_hide_an_exact_match() {
+    if !crate::native_cache::enabled() {
+        return;
+    }
+    let owner = access();
+    let mut req = request("turn");
+    req.client_session = Some([7; 32]);
+    let mut history = vec![
+        req.input[0].clone(),
+        json!({"type":"custom_tool_call","call_id":"clip","name":"play","input":"a"}),
+        json!({"type":"custom_tool_call_output","call_id":"clip","output":[
+            {"type":"input_text","text":"result"},
+            {"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAAAA=="}]}),
+        json!({"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"opaque1"}),
+        json!({"type":"reasoning","id":"rs_2","summary":[],"encrypted_content":"opaque2"}),
+    ];
+    let make = |h: &[Value]| {
+        Session::new(
+            "thread".into(),
+            "fixture".into(),
+            &owner,
+            &req,
+            h,
+            &[output()],
+        )
+        .unwrap()
+    };
+    let mut old = make(&history);
+    old.native_checkpoint = Some([1; 32]);
+    // The official client drops the audio part and subsequent reasoning records.
+    history[2]["output"].as_array_mut().unwrap().pop();
+    history.truncate(3);
+    let current = make(&history);
+    history.push(output());
+    history.push(req.input[0].clone());
+    let mut matcher = Matcher::new(&owner, &req, &history);
+    assert!(!matcher.accepts(&old).unwrap());
+    assert_eq!(matcher.reason(), "history_shortened_after_compaction");
+    assert_eq!(matcher.continuation(&current).unwrap(), Some(4));
+    assert_eq!(matcher.reason(), "matched_not_acquired");
+    let other = access();
+    let mut foreign = Matcher::new(&other, &req, &history);
+    assert!(!foreign.accepts(&old).unwrap());
+    assert_eq!(foreign.reason(), "no_candidate");
+    // Keeping the old length while deleting audio must fail the full digest too.
+    history.splice(
+        3..3,
+        [
+            json!({"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"opaque1"}),
+            json!({"type":"reasoning","id":"rs_2","summary":[],"encrypted_content":"opaque2"}),
+        ],
+    );
+    let mut changed = Matcher::new(&owner, &req, &history);
+    assert!(!changed.accepts(&old).unwrap());
+    assert_eq!(changed.reason(), "history_changed");
+}
+
+#[test]
+fn interrupted_prefix_allows_only_an_explicit_effort_change_with_complete_history() {
     if !crate::native_cache::enabled() {
         return;
     }
     let owner = access();
     let mut first = request("start");
     first.client_session = Some([1; 32]);
+    first.reasoning["effort"] = json!("medium");
     let mut session = Session::new(
         "native".into(),
         "fixture".into(),
@@ -45,6 +228,7 @@ fn interrupted_prefix_requires_same_owner_identity_settings_and_complete_items()
     session.require_exact_continuation();
     let mut next = request("continue");
     next.client_session = first.client_session;
+    next.reasoning["effort"] = json!("medium");
     let user = json!({"role":"user", "content":"continue"});
     let history =
         super::super::request::normalize_input(json!([first.input[0], output(), user])).unwrap();
@@ -52,6 +236,12 @@ fn interrupted_prefix_requires_same_owner_identity_settings_and_complete_items()
         session.continuation(key, request, items).unwrap()
     };
     assert_eq!(matches(&owner, &next, &history), Some(2));
+    next.reasoning["effort"] = json!("high");
+    assert_eq!(matches(&owner, &next, &history), Some(2));
+    let mut turn = json!({});
+    next.apply_turn(&mut turn);
+    session.apply_turn_defaults(&next, &mut turn);
+    assert_eq!(turn["effort"], "high");
     assert_eq!(matches(&access(), &next, &history), None);
     assert_eq!(matches(&owner, &next, &history[..2]), None);
     let mut changed = history.clone();
@@ -60,11 +250,64 @@ fn interrupted_prefix_requires_same_owner_identity_settings_and_complete_items()
     let mut changed = history.clone();
     changed[0]["content"][0]["text"] = json!("edited");
     assert_eq!(matches(&owner, &next, &changed), None);
-    next.client_session = Some([2; 32]);
-    assert_eq!(matches(&owner, &next, &history), None);
-    next.client_session = first.client_session;
-    next.reasoning["effort"] = json!("high");
-    assert_eq!(matches(&owner, &next, &history), None);
+    for change in [
+        (|r: &mut Request| r.client_session = Some([2; 32])) as fn(&mut Request),
+        |r| r.client_session = None,
+        |r| r.scoped_fork = true,
+        |r| r.effort_defaulted = true,
+        |r| r.reasoning["effort"] = Value::Null,
+        |r| r.reasoning["summary"] = json!("auto"),
+        |r| r.service_tier = Some("priority".into()),
+        |r| r.model = "other".into(),
+        |r| r.instructions = Some("changed".into()),
+        |r| r.text["format"] = json!({"type":"json_schema","schema":{"type":"object"}}),
+    ] {
+        let mut modified = next.clone();
+        change(&mut modified);
+        assert_eq!(matches(&owner, &modified, &history), None);
+    }
+    session.calls.push(crate::responses::continuation::Call {
+        id: "call".into(),
+        rpc_id: "1".into(),
+        name: "echo".into(),
+        namespace: None,
+        custom: false,
+        arguments: [1; 32],
+    });
+    let mut matcher = Matcher::new(&owner, &next, &history);
+    assert!(!matcher.accepts(&session).unwrap());
+    assert_eq!(matcher.reason(), "no_candidate");
+}
+
+#[test]
+fn only_an_identified_same_session_can_report_a_settings_change() {
+    if !crate::native_cache::enabled() {
+        return;
+    }
+    let key = access();
+    for (old, new, reason) in [
+        (Some([1; 32]), Some([2; 32]), "no_candidate"),
+        (None, None, "no_candidate"),
+        (Some([1; 32]), Some([1; 32]), "settings_changed"),
+    ] {
+        let mut first = request("first");
+        first.client_session = old;
+        let session = Session::new(
+            "t".into(),
+            "dir".into(),
+            &key,
+            &first,
+            &first.input,
+            &[output()],
+        )
+        .unwrap();
+        let mut next = request("next");
+        next.client_session = new;
+        next.instructions = Some("updated".into());
+        let mut matcher = Matcher::new(&key, &next, &next.input);
+        assert!(!matcher.accepts(&session).unwrap());
+        assert_eq!(matcher.reason(), reason);
+    }
 }
 
 #[test]
@@ -99,6 +342,61 @@ fn steered_transcript_requires_the_exact_addition_before_the_reply() {
 }
 
 #[test]
+fn ledger_diagnostics_preserve_the_digest_and_locate_only_a_unique_history() {
+    if !crate::native_cache::enabled() {
+        return;
+    }
+    let owner = access();
+    let mut rows: Vec<_> = (0..95)
+        .map(|i| json!({"role":"user","content":format!("row {i}")}))
+        .collect();
+    rows.push(json!({"type":"compaction_trigger"}));
+    let mut r=Request::parse(json!({"input":rows,"model":"m","client_metadata":{"thread_id":"client"},"prompt_cache_key":"client"})).unwrap();
+    super::super::affinity::apply(&mut r, Default::default());
+    let prior = &r.input[..95];
+    let verify = transcript::fingerprint(prior, &[], false, false).unwrap();
+    let session = Session::new(
+        Uuid::new_v4().to_string(),
+        "fixture".into(),
+        &owner,
+        &r,
+        prior,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(verify.exact, session.prefix);
+    let mut report = CompactionCheck::default();
+    assert!(
+        Session::compaction_hint([&session], &owner, &r, &r.input, &mut report)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(report.reason, "matched");
+    for (i, range) in [(0, (0, 32)), (32, (32, 64)), (94, (64, 95))] {
+        let mut changed = r.input.clone();
+        changed[i]["content"][0]["text"] = json!("different");
+        assert!(
+            Session::compaction_hint([&session], &owner, &r, &changed, &mut report)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(report.reason, "history");
+        assert_eq!(report.history_difference, Some(range));
+        for (sessions, key) in [
+            (vec![&session, &session], owner.clone()),
+            (vec![&session], access()),
+        ] {
+            assert!(
+                Session::compaction_hint(sessions, &key, &r, &changed, &mut report)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(report.history_difference.is_none());
+        }
+    }
+}
+
+#[test]
 fn explicit_compaction_can_only_hint_one_exact_idle_transcript() {
     if !crate::native_cache::enabled() {
         return;
@@ -125,12 +423,18 @@ fn explicit_compaction_can_only_hint_one_exact_idle_transcript() {
     let compact = parse(json!([first.input[0],output(),{"type":"compaction_trigger"}]));
     session.use_responses_lite = true;
     let lookup = |s: &Session, access: &ClientAccess, r: &Request| {
-        Session::compaction_hint(std::slice::from_ref(s), access, r, &r.input)
-            .unwrap()
-            .map(|h| {
-                assert!(h.use_responses_lite);
-                h.thread
-            })
+        Session::compaction_hint(
+            std::slice::from_ref(s),
+            access,
+            r,
+            &r.input,
+            &mut Default::default(),
+        )
+        .unwrap()
+        .map(|h| {
+            assert!(h.use_responses_lite);
+            h.thread
+        })
     };
     assert_eq!(lookup(&session, &owner, &compact), Some(thread));
     let mut endpoint = compact.clone();
@@ -157,9 +461,15 @@ fn explicit_compaction_can_only_hint_one_exact_idle_transcript() {
     let mut second = session.clone();
     second.thread = Uuid::new_v4().to_string();
     assert!(
-        Session::compaction_hint(&[session.clone(), second], &owner, &compact, &compact.input)
-            .unwrap()
-            .is_none()
+        Session::compaction_hint(
+            &[session.clone(), second],
+            &owner,
+            &compact,
+            &compact.input,
+            &mut Default::default()
+        )
+        .unwrap()
+        .is_none()
     );
     for mutate in [
         (|r: &mut Request| r.model = "other".into()) as fn(&mut Request),
@@ -189,6 +499,145 @@ fn explicit_compaction_can_only_hint_one_exact_idle_transcript() {
         arguments: [0; 32],
     });
     assert!(lookup(&changed, &owner, &compact).is_none());
+}
+
+#[test]
+fn tool_close_diagnostics_require_the_same_route_owner_prefix_and_batch() {
+    let owner = access();
+    let account = Uuid::new_v4();
+    let provider: crate::provider::Provider = serde_json::from_value(json!({"id":"synthetic","model":"m","baseUrl":"http://127.0.0.1:1/v1","auth":"none","requiredHeaders":[],"forwardHeaders":[],"mcpServers":[]})).unwrap();
+    let req = Request::parse(
+        json!({"model":"m","input":"first","tools":[{"type":"function","name":"echo"}]}),
+    )
+    .unwrap();
+    let calls = ["a", "b"]
+        .map(|id| json!({"type":"function_call","name":"echo","call_id":id,"arguments":"{}"}));
+    let mut parked =
+        Session::new("t".into(), "dir".into(), &owner, &req, &req.input, &calls).unwrap();
+    for id in ["a", "b"] {
+        parked.calls.push(crate::responses::continuation::Call {
+            id: id.into(),
+            rpc_id: json!(id).to_string(),
+            name: "echo".into(),
+            namespace: None,
+            custom: false,
+            arguments: [0; 32],
+        });
+    }
+    let expected = parked.closed_tool_key(account, &provider).unwrap();
+    let mut history = req.input.clone();
+    history.extend(calls);
+    history.extend(
+        ["b", "a"].map(|id| json!({"type":"function_call_output","call_id":id,"output":"ok"})),
+    );
+    let lookup = |key: &ClientAccess, host, items: &[Value]| {
+        Matcher::new(key, &req, items).closed_tool_key(host, &provider)
+    };
+    assert_eq!(lookup(&owner, account, &history), Some(expected));
+    assert_ne!(lookup(&access(), account, &history), Some(expected));
+    assert_ne!(lookup(&owner, Uuid::new_v4(), &history), Some(expected));
+    assert_ne!(lookup(&owner, account, &history[..4]), Some(expected));
+    for (index, field, changed) in [
+        (1, "arguments", "changed"),
+        (3, "type", "custom_tool_call_output"),
+        (4, "call_id", "b"),
+    ] {
+        let mut invalid = history.clone();
+        invalid[index][field] = json!(changed);
+        assert_ne!(lookup(&owner, account, &invalid), Some(expected));
+    }
+    let mut changed = provider.clone();
+    changed.base_url.push_str("/other");
+    assert_ne!(parked.closed_tool_key(account, &changed), Some(expected));
+}
+
+#[test]
+fn compaction_requires_one_complete_unedited_pending_tool_batch() {
+    if !crate::native_cache::enabled() {
+        return;
+    }
+    let owner = access();
+    let parse = |input: Value| {
+        let mut r = Request::parse(json!({"model":"m", "input":input,
+            "tools":[{"type":"function","name":"echo"}],
+            "client_metadata":{"thread_id":"client"},"prompt_cache_key":"client"}))
+        .unwrap();
+        super::super::affinity::apply(&mut r, Default::default());
+        r
+    };
+    let first = parse(json!("before tools"));
+    let calls = ["a", "b"]
+        .map(|id| json!({"type":"function_call","name":"echo","call_id":id,"arguments":"{}"}));
+    let thread = Uuid::new_v4();
+    let mut parked = Session::new(
+        thread.to_string(),
+        "dir".into(),
+        &owner,
+        &first,
+        &first.input,
+        &calls,
+    )
+    .unwrap();
+    for id in ["a", "b"] {
+        parked.calls.push(crate::responses::continuation::Call {
+            id: id.into(),
+            rpc_id: json!(id).to_string(),
+            name: "echo".into(),
+            namespace: None,
+            custom: false,
+            arguments: [0; 32],
+        });
+    }
+    let compact = parse(json!([first.input[0], calls[0], calls[1],
+        {"type":"function_call_output","call_id":"b","output":"two"},
+        {"type":"function_call_output","call_id":"a","output":"one"},
+        {"type":"compaction_trigger"}]));
+    let lookup = |s: &Session, r: &Request| {
+        Session::compaction_hint([s], &owner, r, &r.input, &mut Default::default()).unwrap()
+    };
+    assert_eq!(lookup(&parked, &compact).unwrap().thread, thread);
+    let mut endpoint = compact.clone();
+    endpoint.input.pop();
+    endpoint.compact_endpoint = true;
+    assert_eq!(lookup(&parked, &endpoint).unwrap().thread, thread);
+    let idle = Session::new(
+        Uuid::new_v4().to_string(),
+        "dir".into(),
+        &owner,
+        &first,
+        &endpoint.input,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        Session::compaction_hint(
+            [&parked, &idle],
+            &owner,
+            &compact,
+            &compact.input,
+            &mut Default::default()
+        )
+        .unwrap()
+        .is_none()
+    );
+    for mutate in [
+        (|r: &mut Request| {
+            r.input.remove(3);
+        }) as fn(&mut Request),
+        |r| r.input[3]["call_id"] = json!("a"),
+        |r| r.input[3]["call_id"] = json!("unknown"),
+        |r| r.input[3]["type"] = json!("custom_tool_call_output"),
+        |r| r.input[2]["arguments"] = json!("{\"edited\":true}"),
+        |r| r.input[0]["content"][0]["text"] = json!("edited"),
+        |r| r.input.insert(5, r.input[0].clone()),
+        |r| r.instructions = Some("edited".into()),
+    ] {
+        let mut invalid = compact.clone();
+        mutate(&mut invalid);
+        assert!(lookup(&parked, &invalid).is_none());
+    }
+    parked.native_checkpoint = Some([7; 32]);
+    assert!(lookup(&parked, &compact).is_none());
 }
 
 #[test]
@@ -227,7 +676,7 @@ fn compaction_inherits_only_missing_effort_on_one_exact_child_branch() {
     let high = open("one", "high");
     let sibling = open("two", "high");
     let query = |sessions: &[Session], r: &Request| {
-        Session::compaction_hint(sessions, &owner, r, &r.input).unwrap()
+        Session::compaction_hint(sessions, &owner, r, &r.input, &mut Default::default()).unwrap()
     };
     let compact = parse("one", "parent", Value::Null, true);
     let found = query(&[sibling.clone(), high.clone()], &compact).unwrap();
@@ -324,6 +773,60 @@ fn namespace_description_tails_participate_in_reuse_and_resource_accounting() {
                 .is_empty()
         );
     }
+}
+
+#[test]
+fn selection_reservation_and_submission_share_only_the_immutable_prefix() {
+    let owner = access();
+    let first = Request::parse(json!({"model":"m","input":"long history ".repeat(16384)})).unwrap();
+    let session = Session::new(
+        "native".into(),
+        "fixture".into(),
+        &owner,
+        &first,
+        &first.input,
+        &[output()],
+    )
+    .unwrap();
+    let next = Request::parse(
+        json!({"model":"m","input":[first.input[0],output(),{"role":"user","content":"next"}]}),
+    )
+    .unwrap();
+    let selected = || {
+        let mut plan = ReservationPlan::new(&owner, &next, &next.input);
+        assert!(plan.matcher.accepts(&session).unwrap());
+        assert!(plan.bytes(None, Some(&session)).unwrap() < 1024);
+        plan.matcher.into_history()
+    };
+    let before = transcript::FINGERPRINTS.get();
+    let resolved = next.with_history(&next.input).unwrap();
+    assert_eq!(
+        selected()
+            .continuation(&owner, &resolved, &session)
+            .unwrap(),
+        Some(2)
+    );
+    assert_eq!(transcript::FINGERPRINTS.get() - before, 1);
+    assert_eq!(
+        selected()
+            .continuation(&access(), &resolved, &session)
+            .unwrap(),
+        None
+    );
+    let mut changed = session.clone();
+    changed.prefix[0] ^= 1;
+    assert_eq!(
+        selected()
+            .continuation(&owner, &resolved, &changed)
+            .unwrap(),
+        None
+    );
+    let mut altered = resolved;
+    altered.instructions = Some("changed".into());
+    assert_eq!(
+        selected().continuation(&owner, &altered, &session).unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -453,7 +956,7 @@ fn logical_threads_isolate_identical_histories_and_unsafe_sessions_cannot_be_cla
 }
 
 #[test]
-fn desktop_turn_metadata_is_forwarded_without_invalidating_session() {
+fn desktop_turn_metadata_is_filtered_without_invalidating_session() {
     let expected = crate::native_cache::enabled().then_some(2);
     let access = access();
     let previous = request("turn-1");
@@ -486,8 +989,8 @@ fn desktop_turn_metadata_is_forwarded_without_invalidating_session() {
     let mut params = json!({});
     next.apply_turn(&mut params);
     assert_eq!(
-        params["responsesapiClientMetadata"]["root_turn_id"],
-        "turn-2"
+        params["responsesapiClientMetadata"],
+        json!({"request_kind":"turn"})
     );
     next.client_metadata = None;
     assert_eq!(
@@ -996,6 +1499,109 @@ fn identical_catalog_can_be_appended_in_place_but_a_replacement_rebuilds() {
                 next.native_input(&next.input, offset),
                 next.native_input(&next.input, None)[2..]
             );
+        }
+    }
+}
+
+#[test]
+fn agent_mail_requires_unique_ids_full_prefix_and_a_user_turn() {
+    let owner = access();
+    let mut request = request("first");
+    request.client_session = Some([3; 32]);
+    let mut session = Session::new(
+        "t".into(),
+        "dir".into(),
+        &owner,
+        &request,
+        &request.input,
+        &[output()],
+    )
+    .unwrap();
+    let mail = json!({"type":"agent_message","id":"agent_1","author":"/root/worker","recipient":"/root",
+        "content":[{"type":"input_text","text":"update"}]});
+    let mut history = vec![
+        request.input[0].clone(),
+        output(),
+        mail.clone(),
+        json!({"type":"message","role":"user","content":"next"}),
+    ];
+    let matches = |items: &[Value]| session.continuation(&owner, &request, items).unwrap();
+    assert_eq!(
+        matches(&history),
+        crate::native_cache::enabled().then_some(2)
+    );
+    assert_eq!(
+        matches(&history[..3]),
+        None,
+        "mail alone must not start a turn"
+    );
+    for id in [Value::Null, json!(" "), json!("msg_fixture")] {
+        let mut bad = history.clone();
+        bad[2]["id"] = id;
+        assert_eq!(matches(&bad), None);
+    }
+    let mut bad = history.clone();
+    bad[1].as_object_mut().unwrap().remove("id");
+    assert_eq!(matches(&bad), None, "mail cannot use ID-less text fallback");
+    history[3]["id"] = mail["id"].clone();
+    assert_eq!(matches(&history), None);
+    history[3].as_object_mut().unwrap().remove("id");
+    session.require_exact_continuation();
+    assert_eq!(
+        session.continuation(&owner, &request, &history).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn replay_accepts_only_null_tool_result_defaults() {
+    let owner = access();
+    let request = request("first");
+    for custom in [false, true] {
+        let (call, result) = if custom {
+            (
+                json!({"type":"custom_tool_call","call_id":"c","name":"run","input":"text"}),
+                json!({"type":"custom_tool_call_output","call_id":"c","output":"done"}),
+            )
+        } else {
+            (
+                json!({"type":"function_call","call_id":"c","name":"run","arguments":"{}"}),
+                json!({"type":"function_call_output","call_id":"c","output":"done"}),
+            )
+        };
+        let mut history = vec![request.input[0].clone(), call, result];
+        let session = Session::new(
+            "t".into(),
+            "dir".into(),
+            &owner,
+            &request,
+            &history,
+            &[output()],
+        )
+        .unwrap();
+        history.extend([
+            output(),
+            json!({"type":"message","role":"user","content":"next"}),
+        ]);
+        for key in ["id", "name", "namespace"] {
+            history[2][key] = Value::Null;
+        }
+        let matches = |items: &[Value]| session.continuation(&owner, &request, items).unwrap();
+        assert_eq!(
+            matches(&history),
+            crate::native_cache::enabled().then_some(4)
+        );
+        for key in [
+            "id",
+            "name",
+            "namespace",
+            "call_id",
+            "output",
+            "encrypted_content",
+        ] {
+            let mut changed = history.clone();
+            changed[2][key] = json!("different");
+            assert_eq!(matches(&changed), None, "{key}");
         }
     }
 }

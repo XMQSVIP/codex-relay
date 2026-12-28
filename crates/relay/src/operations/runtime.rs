@@ -236,16 +236,32 @@ pub(super) fn finished(inner: &mut Inner, lease: &super::Lease, success: bool, c
     }
 }
 
-// When recovery depends on wall time, retain the original short fallback.
-pub(super) fn recovering(inner: &Inner) -> bool {
-    inner.runtime.isolation.values().any(|s| s.timed())
-        || inner.runtime.health.values().any(|h| h.until.is_some())
-        || inner
-            .runtime
-            .rate_limits
-            .values()
-            .any(|s| s.until().is_some())
-        || inner.runtime.quotas.values().any(|q| q.blocked)
+// Only a route actually blocked by time needs an early wake. Timer events
+// never grant capacity: the waiter repeats the full admission check.
+pub(super) fn recovery_at(
+    inner: &Inner,
+    account: &AccountPolicy,
+    model: Option<&str>,
+) -> Option<tokio::time::Instant> {
+    let health = inner.runtime.health.get(&account.id).and_then(|h| h.until);
+    let isolation = inner
+        .runtime
+        .isolation
+        .get(&account.id)
+        .and_then(|s| s.until(model));
+    let rate = super::rate_limit::current(inner, account).and_then(|s| s.until());
+    let quota = super::quota::current(inner, account)
+        .filter(|q| q.blocked)
+        .and_then(super::quota::probe_due)
+        .and_then(|at| {
+            tokio::time::Instant::now()
+                .checked_add(Duration::from_millis(at.saturating_sub(crate::now_ms())))
+        });
+    health
+        .max(isolation)
+        .max(rate)
+        .max(quota)
+        .filter(|at| *at > tokio::time::Instant::now())
 }
 pub(super) fn available(inner: &Inner, account: &AccountPolicy, model: Option<&str>) -> bool {
     let now = tokio::time::Instant::now();
@@ -368,6 +384,77 @@ pub(super) fn disabled_requirements(
 }
 
 impl Operations {
+    pub(crate) fn transport_accounts(
+        &self,
+        access: &super::ClientAccess,
+        configured: &[Uuid],
+        model: Option<&str>,
+    ) -> Vec<(Uuid, Provider)> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .settings
+            .accounts
+            .iter()
+            .filter(|a| a.enabled && !a.deleting && configured.contains(&a.id))
+            .filter_map(|a| {
+                let route = a.route.as_ref()?;
+                let model = model.unwrap_or(&route.model);
+                (access
+                    .scopes()
+                    .any(|s| s.allows_here(model) && a.belongs_to(s.group_id))
+                    && available(&inner, a, Some(model)))
+                .then(|| (a.id, route.clone()))
+            })
+            .collect()
+    }
+    pub(crate) fn transport_model_options(
+        &self,
+        account: Uuid,
+        provider: &Provider,
+        model: &str,
+        ultra: bool,
+        effort: Option<&str>,
+    ) -> bool {
+        let key = fingerprint(provider);
+        let inner = self.inner.lock().unwrap();
+        inner
+            .runtime
+            .catalogs
+            .get(&account)
+            .filter(|c| c.provider == key && !c.is_stale())
+            .and_then(|c| {
+                c.models
+                    .iter()
+                    .find(|m| m["model"] == model || m["id"] == model)
+            })
+            .is_some_and(|m| {
+                (!ultra
+                    || m["serviceTiers"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|v| v["id"] == "ultrafast")))
+                    && effort.is_none_or(|e| {
+                        m["supportedReasoningEfforts"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(|v| v["reasoningEffort"] == e))
+                    })
+            })
+    }
+    pub(crate) fn transport_modality(
+        &self,
+        account: Uuid,
+        provider: &Provider,
+        model: &str,
+        feature: Feature,
+    ) -> Option<bool> {
+        let key = fingerprint(provider);
+        let inner = self.inner.lock().unwrap();
+        inner
+            .runtime
+            .catalogs
+            .get(&account)
+            .filter(|c| c.provider == key)?
+            .supports(feature, model)
+    }
     pub fn record_native_health(
         &self,
         account: Uuid,
@@ -507,13 +594,24 @@ impl Operations {
     pub(crate) fn invalidate_native_catalogs(&self, sha: &str) {
         let mut inner = self.inner.lock().unwrap();
         for catalog in inner.runtime.catalogs.values_mut() {
-            if catalog.installation != "api-key" && catalog.installation != sha {
+            if catalog.installation != "api-key"
+                && !catalog.installation.starts_with("official:")
+                && catalog.installation != sha
+            {
                 catalog.invalidate();
             }
         }
         inner.changed.notify_waiters();
     }
 
+    pub(crate) fn needs_official_catalog(&self, id: Uuid, version: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.runtime.catalogs.get(&id).is_none_or(|c| {
+            c.installation != version
+                || crate::now_ms().saturating_sub(c.checked_at)
+                    >= if c.stale { 60_000 } else { 45 * 60_000 }
+        })
+    }
     pub(crate) fn needs_native_catalog(&self, id: Uuid, sha: &str) -> bool {
         let inner = self.inner.lock().unwrap();
         inner.runtime.catalogs.get(&id).is_none_or(|catalog| {

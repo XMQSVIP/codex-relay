@@ -47,7 +47,7 @@ for (const width of [1440, 390]) {
     const first = state.records[0];
     Object.assign(first, {originalModel: 'A', model: 'B', responseModel: 'B'});
     state.records.push(
-      { ...first, id: 'rerouted', originalModel: 'client-alias', model: 'vendor/target', responseModel: 'vendor/actual', serviceTier: 'priority' },
+      { ...first, id: 'rerouted', originalReasoningEffort: 'none', reasoningEffort: 'low', originalModel: 'client-alias', model: 'vendor/target', responseModel: 'vendor/actual', serviceTier: 'priority' },
       { ...first, id: 'direct', originalModel: null, responseModel: 'actual' },
       { ...first, id: 'pending', status: 'queued', responseModel: null },
     );
@@ -60,6 +60,7 @@ for (const width of [1440, 390]) {
     const sourceBox = await cells.nth(0).locator('strong').boundingBox();
     expect((await target.boundingBox())!.y).toBeGreaterThanOrEqual(sourceBox!.y + sourceBox!.height);
     await expect(cells.nth(0).locator('.record-response-model')).toHaveCount(0);
+    await expect(page.locator('.record-effort').nth(1)).toHaveText('none → low');
     await expect(cells.nth(1).locator('strong')).toHaveText('client-alias');
     await expect(cells.nth(1).locator('.record-mapped-model')).toHaveText('映射后模型：vendor/target');
     await expect(cells.nth(1).locator('.record-fast-mode')).toBeVisible();
@@ -72,6 +73,7 @@ for (const width of [1440, 390]) {
     await cells.nth(1).screenshot({path: info.outputPath('mapping-cell.png')});
     await page.getByRole('button', {name: '查看请求详情 rerouted', exact: true}).click();
     const dialog = page.getByRole('dialog');
+    await expect(dialog.getByText('none → low', {exact: true})).toBeVisible();
     await expect(dialog.locator('.request-detail-heading')).toContainText('client-alias → vendor/target');
     const field = (label: string) => dialog.locator('.request-fields > div').filter({has: page.getByText(label,{exact:true})}).locator('dd');
     await expect(field('原始请求模型')).toHaveText('client-alias');

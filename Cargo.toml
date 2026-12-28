@@ -27,3 +27,18 @@ debug = true
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# Cargo ignores dependency workspaces' source overrides. Use the two upstream
+# WebSocket repositories at the same commits as Codex for proxy and deflate support.
+[patch.crates-io]
+tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "7a920470d62138955446b64220c7609e46ad770e" }
+tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "e19950ef7828cb311e6d51a6bedcebf0192e055c" }
+
+[workspace.dependencies]
+codex-api = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
+codex-attachment-store = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
+codex-utils-audio = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
+codex-utils-image = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
+codex-client = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
+codex-protocol = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }
+codex-http-client = { git = "https://github.com/openai/codex.git", rev = "cc8ab2ea5654c15673ca3095fee461c88429a0c3" }

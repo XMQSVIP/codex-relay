@@ -1,6 +1,51 @@
 use super::*;
 
 #[tokio::test]
+async fn paused_key_releases_the_lease_before_http_headers_arrive() {
+    let f = Fixture::new("http-sse").await;
+    let access = f.state.operations.authenticate_api_key(&f.key).unwrap();
+    let gate = Arc::new(HandshakeGate::default());
+    *f.upstream.http_headers.lock().unwrap() = Some(gate.clone());
+    let pending = f.json(
+        "/v1/responses",
+        json!({"model":"test-model","input":"hold headers"}),
+    );
+    tokio::pin!(pending);
+    let timeout = std::time::Duration::from_secs(3);
+    tokio::select! {
+        ready = tokio::time::timeout(timeout, gate.entered.notified()) => ready.unwrap(),
+        _ = &mut pending => panic!("the upstream hasn't sent headers yet"),
+    }
+    assert_eq!(f.state.operations.snapshot()["active"], 1);
+    f.state
+        .operations
+        .update_api_key(
+            access.key_id,
+            codex_relay::operations::ApiKeyUpdate {
+                revision: 1,
+                state: Some("paused".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (status, body) = tokio::time::timeout(timeout, pending).await.unwrap();
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], "INVALID_API_KEY");
+    assert_eq!(f.state.operations.snapshot()["active"], 0);
+    gate.resume.notify_one();
+    assert_eq!(
+        f.upstream
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _, _)| p.ends_with("/responses"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn deepseek_responses_http_keeps_root_path_instructions_and_automatic_cache_usage() {
     let f = Fixture::with_base_path("http-sse", "").await;
     let upstream = json!({

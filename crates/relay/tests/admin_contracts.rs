@@ -17,11 +17,15 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 async fn call(app: &axum::Router, path: &str, body: Option<Value>) -> Value {
+    call_method(app, if body.is_some() { "POST" } else { "GET" }, path, body).await
+}
+
+async fn call_method(app: &axum::Router, method: &str, path: &str, body: Option<Value>) -> Value {
     let response = app
         .clone()
         .oneshot(
             Request::builder()
-                .method(if body.is_some() { "POST" } else { "GET" })
+                .method(method)
                 .uri(path)
                 .header("host", "127.0.0.1:4317")
                 .header("origin", "http://127.0.0.1:4317")
@@ -321,8 +325,17 @@ async fn management_responses_cover_console_contract_variants() {
         ).unwrap();
     }
     db.execute(
-        "UPDATE requests SET reasoning_output_tokens=8,first_delta_ms=200,first_response_ms=250,wait_ms=50,scheduling=?1 WHERE input_tokens=100",
-        [json!({"originalModel":"client-alias"}).to_string()],
+        "UPDATE requests SET reasoning_effort='low',reasoning_output_tokens=8,first_delta_ms=200,first_response_ms=250,wait_ms=50,scheduling=?1 WHERE input_tokens=100",
+        [json!({"originalModel":"client-alias","originalReasoningEffort":"none","nativeExecution":{
+            "thread":"rebuilt","reason":"history_shortened_after_compaction","autoCompaction":false,
+            "compactionUnfinished":true,
+            "rebuild":{"historyItems":24,"injectedItems":23,"hasAudio":true,"hasImages":false}
+        }}).to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE requests SET action='responses.compact',upstream_transport='http',scheduling=?1 WHERE input_tokens=0",
+        [json!({"directReason":"API Key 账户使用上游直连","compactionTrigger":"auto"}).to_string()],
     )
     .unwrap();
     let metrics = call(
@@ -395,7 +408,7 @@ async fn management_responses_cover_console_contract_variants() {
     let created = call(
         &app,
         "/api/api-keys",
-        Some(json!({"name":"console-fixture","groupId":DEFAULT_GROUP})),
+        Some(json!({"name":"console-fixture","groupIds":[DEFAULT_GROUP]})),
     )
     .await;
     let edited_key = call(&app,
@@ -440,7 +453,13 @@ async fn management_responses_cover_console_contract_variants() {
         assert_eq!(data["view"], view);
         assert_eq!(data["version"], overview["version"]);
         assert_eq!(data["accountCount"], 4);
-        for key in ["draining", "storageHealthy", "revision", "queued"] {
+        for key in [
+            "draining",
+            "storageHealthy",
+            "revision",
+            "queued",
+            "hasEnabledDegradedAccount",
+        ] {
             assert_eq!(data["operations"][key], overview["operations"][key]);
         }
         if view == "accounts" {
@@ -484,6 +503,12 @@ async fn management_responses_cover_console_contract_variants() {
             assert!(data.get("accounts").is_none());
         }
         if view == "history" {
+            let bindings = &data["operations"]["responseBindings"];
+            assert_eq!(bindings["historyCount"], 0);
+            assert_eq!(bindings["sessionCount"], 0);
+            for kind in ["itemId", "reference", "encrypted"] {
+                assert_eq!(bindings["lookups"][kind], json!({"checked":0,"matched":0}));
+            }
             assert_eq!(
                 data["operations"]["responseBindings"],
                 overview["operations"]["responseBindings"]
@@ -582,6 +607,53 @@ async fn management_responses_cover_console_contract_variants() {
         "items":[{"note":"","autoName":false,"name":"Duplicate contract account","source":"isolated","document":exported["document"],"groupIds":[DEFAULT_GROUP],"maxConcurrency":3}]
     }))).await;
     assert_eq!(imported["items"][0]["code"], "DUPLICATE_ACCOUNT");
+    let clear = call_method(
+        &app,
+        "DELETE",
+        &format!("/api/accounts/{id}/credentials"),
+        Some(json!({"revision":state.operations.snapshot()["revision"]})),
+    )
+    .await;
+    assert_eq!(clear["remote"], "notRequested");
+    // Refuse discovery at a local proxy. The relay must report the partial
+    // result without keeping the session or exposing a credential.
+    let siwc_id = siwc["id"].as_str().unwrap();
+    let path = root.join(siwc_id).join("siwc.json");
+    let registration = json!({"client_id":"contract-app","subject":"test","host":"test","session":{
+        "access_token":"synthetic-at","refresh_token":"synthetic-rt","scope":"test",
+        "expires":0,"refreshing":false,"generation":Uuid::new_v4()
+    }});
+    codex_relay::oauth::save(&path, &registration)
+        .await
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    state
+        .operations
+        .set_account_proxy(
+            siwc_id.parse().unwrap(),
+            state.operations.snapshot()["revision"].as_u64().unwrap(),
+            serde_json::from_value(json!({"mode":"custom","url":proxy})).unwrap(),
+        )
+        .unwrap();
+    let reject = tokio::spawn(async move {
+        drop(listener.accept().await.unwrap());
+    });
+    let logout = call(
+        &app,
+        &format!("/api/accounts/{siwc_id}/logout"),
+        Some(json!({"revision":state.operations.snapshot()["revision"]})),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), reject)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(logout["remote"], "siwcUnconfirmed");
+    let saved = codex_relay::oauth::load(&path).await.unwrap();
+    assert!(saved["session"].is_null());
+    assert_eq!(saved["client_id"], "contract-app");
+    assert!(!logout.to_string().contains("synthetic"));
     let logs = call(&app, "/api/settings/service-log", None).await;
     assert_eq!(logs["level"], "INFO");
     let mut update = json!({"revision":0,"settings":{"level":"DEBUG","fileMiB":5,"backups":1,"retentionDays":3}});
@@ -644,7 +716,24 @@ async fn management_responses_cover_console_contract_variants() {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))
     );
+    let current = state.operations.snapshot();
+    let order: Vec<_> = current["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .filter(|a| a["id"] != codex_relay::operations::DESKTOP_ACCOUNT.to_string())
+        .map(|a| a["id"].clone())
+        .collect();
+    let order_saved = call(
+        &app,
+        "/api/accounts/order",
+        Some(json!({"revision":current["revision"],"accountIds":order})),
+    )
+    .await;
+    assert_eq!(order_saved["accountOrder"], json!(order));
     let corpus = json!({
+        "orderSaved":order_saved,
         "modelCatalog": model_catalog,
         "accountMetrics":metrics,
         "consoleViews":console_views,
@@ -677,6 +766,7 @@ async fn management_responses_cover_console_contract_variants() {
         "affinitySettings": [{"name":"default","value":affinity_default},{"name":"changed","value":affinity_changed}],
         "accountBackup":backup,
         "accountImport":imported,
+        "accountExits":[{"name":"clear","value":clear},{"name":"siwc","value":logout}],
         "accounts": overview["accounts"],
         "quotas": quotas,
         "requestPage":page,

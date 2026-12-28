@@ -15,12 +15,15 @@ use uuid::Uuid;
 
 const TTL: Duration = Duration::from_secs(30);
 const REPEAT_WINDOW: Duration = Duration::from_secs(60);
-const MAX_SPARES: usize = 4;
+const MAX_SPARES: usize = 32;
+const MIN_AVAILABLE_BYTES: u64 = 1024 * 1024 * 1024;
 static ACCOUNTS: std::sync::Mutex<Vec<Uuid>> = std::sync::Mutex::new(Vec::new());
 
 struct Permit(Uuid);
 impl Permit {
     fn try_new(account: Uuid) -> Option<Self> {
+        // Only an active worker with repeated demand reaches this point.
+        // Unique holders bound the pool by both demand and the process cap.
         let mut accounts = ACCOUNTS.lock().unwrap();
         if accounts.len() >= MAX_SPARES || accounts.contains(&account) {
             return None;
@@ -172,7 +175,24 @@ impl Profiles {
         account: Uuid,
         slot: &Slot,
         backend: &Arc<Backend>,
+        template: Template,
+    ) {
+        self.preconnect_with_memory(
+            account,
+            slot,
+            backend,
+            template,
+            crate::responses::available_memory,
+        );
+    }
+
+    fn preconnect_with_memory(
+        &self,
+        account: Uuid,
+        slot: &Slot,
+        backend: &Arc<Backend>,
         mut template: Template,
+        available: fn() -> Option<u64>,
     ) {
         let Ok(current) = slot.try_lock() else { return };
         if !current.as_ref().is_some_and(|b| Arc::ptr_eq(b, backend)) {
@@ -203,10 +223,17 @@ impl Profiles {
         tokio::spawn(async move {
             let _registration = registration;
             let _activity = activity;
-            let dir = tempfile::Builder::new()
-                .prefix("conversation-")
-                .tempdir_in(&root);
-            let Ok(dir) = dir else {
+            // Sample only after demand and budget checks, outside all locks.
+            // No directory or RPC is needed when memory is scarce or unknown.
+            let dir = available()
+                .filter(|&bytes| bytes >= MIN_AVAILABLE_BYTES)
+                .and_then(|_| {
+                    tempfile::Builder::new()
+                        .prefix("conversation-")
+                        .tempdir_in(&root)
+                        .ok()
+                });
+            let Some(dir) = dir else {
                 if let Some(w) = backend.response_worker.lock().unwrap().as_mut() {
                     w.resources.discard_unstarted(token);
                 }
@@ -217,7 +244,7 @@ impl Profiles {
             let result = tokio::select! {
                 biased;
                 _=cancel.cancelled()=>return, // account shutdown owns the process
-                result=backend.rpc.start_responses_thread(template.params)=>result,
+                result=backend.rpc.preconnect_responses_thread(template.params)=>result,
             };
             let started = match result {
                 Ok(started) => started,

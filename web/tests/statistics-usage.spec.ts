@@ -11,7 +11,8 @@ test('usage rankings show all matching tokens and API key request counts in desc
   const keys = page.getByRole('region', { name: '用量排行', exact: true });
   await expect(keys.locator('tbody tr')).toHaveCount(2);
   const keyRow = keys.locator('tbody tr').first();
-  await expect(keyRow.getByRole('rowheader')).toContainText('高用量密钥');
+  await expect(keyRow.getByRole('rowheader')).toHaveText('高用量密钥');
+  await expect(keyRow.getByRole('link')).toHaveAttribute('href', /keyId=30000000-0000-0000-0000-000000000002/);
   await expect(keyRow.locator('td').first().locator('strong')).toHaveText('2');
   await expect(keyRow.locator('td').first().locator('small')).toHaveText('3.2%');
   await expect(keys.locator('tbody tr').nth(1).locator('td').first().locator('strong')).toHaveText('61');
@@ -23,6 +24,7 @@ test('usage rankings show all matching tokens and API key request counts in desc
   await keys.getByRole('button', { name: '账户', exact: true }).click();
   const accountRow = keys.locator('tbody tr').first();
   await expect(accountRow.getByRole('rowheader')).toContainText('高用量账户');
+  await expect(accountRow.getByRole('rowheader').locator('small')).toHaveAttribute('title', oauthId);
   await expect(accountRow.locator('td').first().locator('strong')).toHaveText('2');
   await expect(accountRow.locator('td').last()).toContainText('11K');
   await expect(accountRow.locator('td').last()).toContainText('1 / 2 次用量已知');
@@ -127,7 +129,14 @@ for (const width of [375, 800, 801, 1280, 1440, 1920]) for (const theme of ['lig
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
     const scroll = keys.getByRole('region', { name: 'API 密钥用量，可滚动', exact: true });
     if (width >= 1440) expect(await scroll.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
-    const readout = page.locator('.usage-trend-readout dd');
+    const tooltip = page.getByRole('tooltip');
+    await expect(tooltip).toBeHidden();
+    await page.locator('.usage-trend-targets button').first().focus();
+    await expect(tooltip).toBeVisible();
+    const bounds = await tooltip.boundingBox();
+    expect(bounds!.x).toBeGreaterThanOrEqual(0);
+    expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width);
+    const readout = tooltip.locator('dd');
     await expect(readout).toHaveCount(5);
     expect(await readout.evaluateAll(values => values.every(value =>
       value.clientHeight <= Math.ceil(parseFloat(getComputedStyle(value).lineHeight))
@@ -236,17 +245,44 @@ test('all trends are visible together, cover all records and support keyboard in
   for (const label of ['模型请求', '总 Token', '缓存命中率']) await expect(page.getByRole('img', { name: `${label}趋势`, exact: true })).toBeVisible();
   await expect(page.locator('.usage-series-line')).toHaveCount(4);
   const queries = state.statisticsQueries.length;
+  const tooltip = chart.getByRole('tooltip');
+  const trend = page.locator('.usage-trend');
+  const height = (await trend.boundingBox())!.height;
+  await expect(tooltip).toBeHidden();
+  await chart.getByRole('button', { name: /25 次模型请求，3,125 Token/ }).hover();
+  await expect(tooltip.locator('dd')).toHaveText(['2,500', '625', '200', '1,250', '50%']);
+  expect((await trend.boundingBox())!.height).toBe(height);
+  await page.getByRole('heading', { name: '用量趋势' }).hover();
+  await expect(tooltip).toBeHidden();
   await chart.getByRole('button').first().focus();
   await page.keyboard.press('End');
   await expect(chart.getByRole('button').last()).toBeFocused();
   await expect(page.locator('.usage-trend-readout')).toContainText('次模型请求');
   await chart.getByRole('button', { name: /25 次模型请求，3,125 Token/ }).focus();
   await expect(page.locator('.usage-trend-readout dd')).toHaveText(['2,500', '625', '200', '1,250', '50%']);
+  await page.keyboard.press('Escape');
+  await expect(tooltip).toBeHidden();
   expect(state.statisticsQueries.length).toBe(queries);
   await page.getByText('查看时段数据', { exact: true }).click();
   const table = page.getByRole('region', { name: '时段用量数据，可横向滚动', exact: true });
   await expect(table.locator('tbody tr')).toHaveCount(24);
   await expect(table.locator('tbody tr').filter({ hasText: '2,500' })).toContainText('1,250');
+});
+
+test.describe('touch trend inspection', () => {
+  test.use({ hasTouch: true, viewport: { width: 375, height: 812 } });
+
+  test('tap shows the selected period until tapping outside the chart', async ({ page }) => {
+    await mockConsole(page);
+    await page.goto('/?view=statistics');
+    const trend = page.locator('.usage-trend');
+    const tooltip = trend.getByRole('tooltip');
+    await trend.getByRole('button', { name: /1 次模型请求，125 Token/ }).tap();
+    await expect(tooltip).toBeInViewport({ ratio: 1 });
+    await expect(tooltip.locator('dd').first()).toHaveText('100');
+    await trend.locator('.usage-trend-dates').tap();
+    await expect(tooltip).toBeHidden();
+  });
 });
 
 test('unknown token periods are distinct from known zero and empty periods', async ({ page }) => {
@@ -262,6 +298,7 @@ test('unknown token periods are distinct from known zero and empty periods', asy
   Object.assign(state.records[0], { inputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, cachedInputTokens: 0 });
   await page.getByRole('button', { name: '刷新用量统计', exact: true }).click();
   await expect(total).toHaveText('0');
+  await page.locator('.usage-trend-targets button[tabindex="0"]').focus();
   await expect(page.locator('.usage-trend-targets .is-unknown')).toHaveCount(0);
   await expect(page.locator('.usage-trend-readout dd')).toHaveText(['0', '0', '0', '0', '未知']);
 });

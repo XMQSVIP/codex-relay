@@ -35,13 +35,15 @@ test('live scheduling capacity remains global across historical and account filt
   await expect(page.locator('.usage-coverage')).toContainText('当前范围没有模型请求');
   await expect(scheduling.getByRole('progressbar', { name: '全局并发占用' })).toHaveAttribute('aria-valuetext', '2 / 8');
   await expect(scheduling.locator('.usage-scheduling-counts dd')).toHaveText(['8', '6', '3']);
-  await expect(scheduling.locator('.usage-scheduling-mode dd')).toHaveText(['手动设置', '15']);
+  await expect(scheduling.locator('.usage-scheduling-mode dd')).toHaveText('手动设置');
+  await expect(scheduling).not.toContainText('账户总容量');
+  await expect(scheduling).not.toContainText('全局实时值');
   Object.assign(state.data.operations, { active: 0, queued: 0, globalLimitAuto: true });
   state.data.operations.accounts.forEach(account => { account.maxConcurrency = 0; });
   await page.getByRole('button', { name: '刷新状态', exact: true }).click();
   await expect(scheduling.getByRole('progressbar')).toHaveAttribute('aria-valuetext', '0 / 0');
   await expect(scheduling.locator('.usage-scheduling-counts dd')).toHaveText(['0', '0', '0']);
-  await expect(scheduling.locator('.usage-scheduling-mode dd').first()).toHaveText('随账户容量调整');
+  await expect(scheduling.locator('.usage-scheduling-mode dd')).toHaveText('随账户容量调整');
   await scheduling.getByRole('link', { name: '管理账户与并发', exact: true }).click();
   await expect(page).toHaveURL(/view=accounts/);
 });
@@ -58,6 +60,10 @@ test('model first response keeps zero and unknown distinct without subtracting u
   await page.getByRole('button', { name: '刷新用量统计', exact: true }).click();
   await expect(page.locator('.usage-response-latency b')).toHaveText(['1.5 s', '—']);
   await expect(page.locator('.usage-performance')).toContainText('模型首响 —');
+  Object.assign(source, { firstResponseMs: null, firstDeltaMs: 350 });
+  await page.getByRole('button', { name: '刷新用量统计', exact: true }).click();
+  await expect(page.locator('.usage-response-latency b')).toHaveText(['—', '350 ms']);
+  await expect(page.locator('.usage-response-latency').last()).toHaveAttribute('title', /推理或回复开始/);
 });
 
 test('compact filters apply to visible model success and failure counts and return keyboard focus', async ({ page }) => {

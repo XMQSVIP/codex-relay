@@ -1,14 +1,135 @@
 //! Collect one response boundary without releasing or transferring the native turn.
 use super::super::{Request, continuation, invalid, send, tool_catalog};
-use super::{PreparedTurn, TurnOutput};
+use super::{PreparedTurn, TurnOutput, input_echoes::InputEchoes};
 use crate::{
     error::{Error, Result},
     rpc::Rpc,
 };
 use serde_json::Value;
-use std::{collections::HashSet, time::Duration};
-use tokio::sync::mpsc;
+use std::{collections::HashSet, sync::LazyLock, time::Duration};
+use tokio::{sync::mpsc, time::Instant};
 use tokio_util::sync::CancellationToken;
+
+mod exec_feedback;
+use exec_feedback::Feedback;
+
+const CALLBACK_GRACE: Duration = Duration::from_secs(5);
+
+static OUTPUT_IDLE_TIMEOUT: LazyLock<Option<Duration>> = LazyLock::new(|| {
+    output_idle_timeout(
+        std::env::var("BRIDGE_NATIVE_OUTPUT_IDLE_SECS")
+            .ok()
+            .as_deref(),
+    )
+});
+
+fn output_idle_timeout(value: Option<&str>) -> Option<Duration> {
+    value
+        .and_then(|s| s.parse().ok())
+        .filter(|s| (30..=1800).contains(s))
+        .map(Duration::from_secs)
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Initial,
+    Reasoning,
+    Tool,
+    Message,
+    AfterInterimMessage,
+    Finishing,
+}
+
+impl Phase {
+    fn observe(self, method: &str, p: &Value) -> Self {
+        match (method, p["item"]["type"].as_str()) {
+            ("item/started", Some("dynamicToolCall")) => Self::Tool,
+            ("item/started" | "rawResponseItem/completed", Some("reasoning")) => Self::Reasoning,
+            ("item/reasoning/textDelta" | "item/reasoning/summaryTextDelta", _)
+                if p["delta"].as_str().is_some_and(|s| !s.is_empty()) =>
+            {
+                Self::Reasoning
+            }
+            ("item/started", Some("agentMessage")) => Self::Message,
+            ("item/agentMessage/delta", _)
+                if p["delta"].as_str().is_some_and(|s| !s.is_empty()) =>
+            {
+                Self::Message
+            }
+            // Raw events also echo user and developer input before any model activity.
+            ("rawResponseItem/completed", Some("message")) if p["item"]["role"] == "assistant" => {
+                // A finished progress update may precede silent reasoning or a tool call.
+                // Require explicit, non-empty interim output before extending the wait.
+                let item = &p["item"];
+                if matches!(
+                    item["phase"].as_str(),
+                    Some("commentary" | "partial_answer")
+                ) && (item["status"].is_null() || item["status"] == "completed")
+                    && item["content"].as_array().is_some_and(|parts| {
+                        parts.iter().any(|part| {
+                            part["type"] == "output_text"
+                                && part["text"].as_str().is_some_and(|s| !s.is_empty())
+                        })
+                    })
+                {
+                    Self::AfterInterimMessage
+                } else {
+                    Self::Message
+                }
+            }
+            ("rawResponse/completed", _) => Self::Finishing,
+            _ => self,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Initial => "等待首个有效输出",
+            Self::Reasoning => "等待推理后续输出",
+            Self::Tool => "等待工具调用完成",
+            Self::Message => "等待消息后续输出",
+            Self::AfterInterimMessage => "等待中间消息后的下一步输出",
+            Self::Finishing => "等待原生轮次结束",
+        }
+    }
+}
+
+// Each phase gets its budget once per output gap. Repeated or alternating
+// status events cannot extend the deadline indefinitely.
+#[derive(Default)]
+struct IdleWindow {
+    progress: Option<Instant>,
+    reasoning: Option<Instant>,
+    tool: Option<Instant>,
+    message: Option<Instant>,
+    finishing: Option<Instant>,
+}
+
+impl IdleWindow {
+    fn deadline(&mut self, progress: Instant, phase: Phase) -> (Instant, Duration) {
+        if let Some(limit) = *OUTPUT_IDLE_TIMEOUT {
+            return (progress + limit, limit);
+        }
+        if self.progress != Some(progress) {
+            *self = Self {
+                progress: Some(progress),
+                ..Self::default()
+            };
+        }
+        let (start, seconds) = match phase {
+            Phase::Initial => (progress, 300),
+            // Seeing a reasoning marker after an interim message must not buy a second window.
+            Phase::Reasoning | Phase::AfterInterimMessage => {
+                (*self.reasoning.get_or_insert_with(Instant::now), 1200)
+            }
+            Phase::Tool => (*self.tool.get_or_insert_with(Instant::now), 600),
+            Phase::Message => (*self.message.get_or_insert_with(Instant::now), 300),
+            Phase::Finishing => (*self.finishing.get_or_insert_with(Instant::now), 300),
+        };
+        let limit = Duration::from_secs(seconds);
+        (start + limit, limit)
+    }
+}
 
 // Inspect before Output::interrupted discards unfinished items. No callbacks,
 // hidden input (including an unexpected abort marker), or hosted tool state
@@ -40,12 +161,72 @@ fn interrupt_safe_event(method: &str, p: &Value, turn: &str) -> bool {
 // receipt alone cannot tell us which items entered the native transcript.
 #[derive(Default)]
 pub(super) struct Transcript {
+    pub wire_step: Option<super::reuse::WireStep>,
     pub safe: bool,
     pub response_finished: bool,
+    pub initial_timeout: bool,
+    saw_output_event: bool,
     budget_items: HashSet<[u8; 32]>,
 }
 
+// Both the live stream and disconnect cleanup must consume the same evidence.
+// Preserve Output's duplicate-ID checks for non-assistant input messages.
+fn consume_echo(
+    echoes: &mut Option<InputEchoes<'_>>,
+    event: &Value,
+    turn: &str,
+    output: &mut super::events::Output,
+    request: &Request,
+) -> Result<bool> {
+    let Some(echoes) = echoes else {
+        return Ok(false);
+    };
+    let params = &event["params"];
+    let handled = echoes.consume(event["method"].as_str().unwrap_or_default(), params, turn);
+    if handled && let InputEchoes::Tools(tools) = echoes {
+        tools.skip_repeated_catalogs(request);
+    }
+    if handled
+        && matches!(
+            params["item"]["type"].as_str(),
+            Some("message" | "agent_message")
+        )
+    {
+        output.register_finished(&params["item"])?;
+    }
+    Ok(handled)
+}
+
 impl Transcript {
+    // A callback result or a sealed assistant item can arrive while draining
+    // the interrupt. Collect exactly the same evidence on both paths. The
+    // step is committed only if the resulting session can be retained.
+    fn observe_echo(
+        &mut self,
+        echoes: &mut Option<InputEchoes<'_>>,
+        event: &Value,
+        turn: &str,
+        output: &mut super::events::Output,
+        request: &Request,
+    ) -> Result<bool> {
+        let ready = echoes.as_ref().is_none_or(InputEchoes::confirmed);
+        let echo = consume_echo(echoes, event, turn, output, request)?;
+        if let Some(step) = &mut self.wire_step {
+            if echo && matches!(echoes, Some(InputEchoes::Confirmed)) {
+                step.confirm_user_echo();
+            }
+            let verified = echo && echoes.as_ref().is_some_and(InputEchoes::verifiable);
+            step.observe(
+                event["method"].as_str().unwrap_or_default(),
+                &event["params"],
+                turn,
+                ready,
+                verified,
+            );
+        }
+        Ok(echo)
+    }
+
     fn observe(
         &mut self,
         method: &str,
@@ -53,6 +234,19 @@ impl Transcript {
         turn: &str,
         tracker: Option<&crate::profiles::resources::Tracker>,
     ) -> Result<()> {
+        // Confirmed input echoes are consumed separately. A late item, even
+        // an unfinished delta discarded on interrupt, rules out an exact retry.
+        if method.starts_with("item/")
+            || matches!(
+                method,
+                "rawResponseItem/completed" | "rawResponse/completed"
+            )
+        {
+            self.saw_output_event = true;
+            if self.initial_timeout {
+                self.safe = false;
+            }
+        }
         if method == "rawResponse/completed" {
             self.response_finished = true;
         } else {
@@ -69,15 +263,17 @@ impl Transcript {
         Ok(())
     }
 
-    pub(super) async fn disconnect(
+    pub(super) async fn drain_interrupt(
         &mut self,
         guard: &mut continuation::TurnGuard,
         request: &Request,
         output: &mut super::events::Output,
         tracker: Option<&crate::profiles::resources::Tracker>,
+        native_context: &mut super::reuse::Context,
+        input_echoes: &mut Option<InputEchoes<'_>>,
     ) -> Option<continuation::Terminal> {
         guard
-            .cleanup_observed(|thread, turn, event| {
+            .cleanup_observed(Some(native_context), |thread, turn, event| {
                 let p = &event["params"];
                 let Some(method) = event["method"].as_str() else {
                     return false;
@@ -88,6 +284,11 @@ impl Transcript {
                     || matches!(method, "thread/closed" | "bridge/callbackRejected")
                 {
                     return false;
+                }
+                match self.observe_echo(input_echoes, event, turn, output, request) {
+                    Ok(true) => return input_echoes.as_ref().is_some_and(InputEchoes::verifiable),
+                    Err(_) => return false,
+                    Ok(false) => {}
                 }
                 self.observe(method, p, turn, tracker).is_ok()
                     && self.safe
@@ -102,14 +303,14 @@ pub(super) async fn collect(
     request: &Request,
     outgoing: &mpsc::Sender<Value>,
     cancel: &CancellationToken,
-    prepared: &mut PreparedTurn,
+    prepared: &mut PreparedTurn<'_>,
     state: &mut TurnOutput,
 ) -> Result<()> {
     let PreparedTurn {
         guard,
         native_context,
         tracker,
-        tool_echoes,
+        input_echoes,
         can_keep_tools,
         ..
     } = prepared;
@@ -117,6 +318,8 @@ pub(super) async fn collect(
     let turn = guard.turn.as_str();
     let notifications = guard.events.as_mut().unwrap();
     let can_keep_tools = *can_keep_tools;
+    let track_callbacks = can_keep_tools || request.is_custom_tool(Some("functions"), "exec");
+    let mut feedback = Feedback::Available;
     let TurnOutput {
         output,
         steering,
@@ -125,17 +328,34 @@ pub(super) async fn collect(
         clean_interrupt,
         transcript,
     } = state;
-    transcript.safe =
-        crate::native_cache::enabled() && !request.json_object() && tool_echoes.is_empty();
+    transcript.safe = crate::native_cache::enabled() && !request.json_object();
 
+    let mut phase = Phase::Initial;
+    let mut window = IdleWindow::default();
     let mut response_boundary = false;
     let mut callback_deadline = None;
     for event in output.created() {
         send(outgoing, event, cancel).await?;
     }
-    let deadline = tokio::time::sleep(Duration::from_secs(1800));
-    tokio::pin!(deadline);
+    let idle = tokio::time::sleep_until(window.deadline(output.last_progress_at, phase).0);
+    tokio::pin!(idle);
     loop {
+        let (effective, stage) = if native_context.unfinished() {
+            (Phase::Finishing, "等待原生压缩完成")
+        } else if output.has_pending_native_tools() {
+            (Phase::Finishing, "等待原生工具结果")
+        } else if !callbacks.is_empty() || output.has_calls() {
+            (Phase::Finishing, "等待工具调用响应结束")
+        } else {
+            (phase, phase.label())
+        };
+        let (expires, idle_timeout) = window.deadline(output.last_progress_at, effective);
+        // Shorter phases must take effect immediately. Longer deadlines can
+        // be rechecked on wakeup without resetting the timer for each token.
+        if expires < idle.deadline() {
+            idle.as_mut().reset(expires);
+        }
+        let ready = feedback.ready(callbacks)?;
         let event = tokio::select! {
             // Cancellation can race an already queued terminal event. Observe
             // it first; cleanup still consumes that event to confirm the turn.
@@ -143,16 +363,36 @@ pub(super) async fn collect(
             _ = cancel.cancelled() => return Err(Error::new("REQUEST_CANCELLED", "请求已取消。")),
             _ = outgoing.closed() => return Err(Error::new("STREAM_CONSUMER_CLOSED", "客户端已断开。")),
             _ = rpc.closed() => return Err(Error::new("RPC_CLOSED", "原生后端已断开。")),
-            _ = &mut deadline => return Err(Error::new("UPSTREAM_TIMEOUT", "原生请求超过 30 分钟。")),
+            _ = &mut idle => {
+                if expires <= Instant::now() {
+                    transcript.initial_timeout = matches!(effective, Phase::Initial)
+                        && !transcript.saw_output_event;
+                    return Err(Error::new("UPSTREAM_TIMEOUT", &format!(
+                        "原生请求连续 {} 秒没有有效输出，已超时。超时阶段为{stage}。中转站未自动重发请求。",
+                        idle_timeout.as_secs()
+                    )));
+                }
+                idle.as_mut().reset(expires);
+                continue;
+            }
             _ = async {
                 if let Some(at) = callback_deadline {
                     tokio::time::sleep_until(at).await;
                 } else {
                     std::future::pending::<()>().await;
                 }
-            } => return Ok(()),
+            } => return feedback.timeout(),
             event = notifications.recv() => {
                 event.map_err(crate::rpc::notifications::stream_error)?
+            }
+            sent = exec_feedback::answer(rpc, request, ready, outgoing, cancel) => {
+                sent?;
+                // Validation feedback is native-only history. A later client
+                // turn must rebuild from its own visible transcript.
+                native_context.invalidate();
+                feedback = Feedback::Sent { echo: callbacks.pop().map(|c| c.id) };
+                callback_deadline = None;
+                continue;
             }
         };
         let method = event["method"].as_str().unwrap_or("");
@@ -183,22 +423,35 @@ pub(super) async fn collect(
         if method == "turn/completed" {
             *turn_ended = true;
         }
+        if p["turnId"] == turn {
+            phase = phase.observe(method, p);
+        }
         native_context.observe(method, p, output.has_calls() || !callbacks.is_empty())?;
-        if request.control.is_some() {
+        if native_context.checkpoint().is_some() {
+            transcript.wire_step = None;
+        }
+        if let Some(step) = &mut transcript.wire_step
+            && matches!(input_echoes, Some(InputEchoes::User(_)))
+            && step.before_user_echo(method, p, turn)
+        {
+            transcript.observe(method, p, turn, tracker.as_ref())?;
+            continue;
+        }
+        let echo = transcript.observe_echo(input_echoes, &event, turn, output, request)?;
+        // The initial turn/start userMessage is not an in-flight turn/steer.
+        // Keep observing callbacks and unexpected input as before.
+        if request.control.is_some()
+            && (!echo || matches!(input_echoes, Some(InputEchoes::Tools(_))))
+        {
             steering.observe(method, p, turn);
         }
-        if method == "rawResponseItem/completed"
-            && matches!(
-                p["item"]["type"].as_str(),
-                Some("function_call_output" | "custom_tool_call_output")
-            )
-            && p["item"]["call_id"]
-                .as_str()
-                .is_some_and(|id| tool_echoes.remove(id))
-        {
+        if echo {
             continue;
         }
         transcript.observe(method, p, turn, tracker.as_ref())?;
+        if feedback.observe(method, p, turn)? {
+            continue;
+        }
         if method == "item/tool/call"
             && request
                 .client_tool_identity(p["namespace"].as_str(), p["tool"].as_str().unwrap_or(""))
@@ -210,7 +463,7 @@ pub(super) async fn collect(
                 p["tool"].as_str().unwrap_or(""),
             ));
         }
-        if method == "item/tool/call" && can_keep_tools {
+        if method == "item/tool/call" && track_callbacks {
             if p["turnId"] != turn {
                 return Err(invalid("原生工具回调轮次不匹配。"));
             }
@@ -222,8 +475,29 @@ pub(super) async fn collect(
                 return Err(invalid("原生返回重复工具回调。"));
             }
             callbacks.push(callback);
+            // A validated callback can arrive before its raw output item.
+            output.record_model_activity();
         }
-        for value in output.consume(&event, request)? {
+        let values = match output.consume(&event, request) {
+            Ok(values) => values,
+            Err(error) => {
+                if matches!(feedback, Feedback::Available)
+                    && p["turnId"] == turn
+                    && let Some((call_id, arguments)) = output.rejected_exec.take()
+                {
+                    feedback = Feedback::Waiting {
+                        call_id,
+                        arguments,
+                        error,
+                        boundary: false,
+                    };
+                    callback_deadline = Some(Instant::now() + CALLBACK_GRACE);
+                    continue;
+                }
+                return Err(error);
+            }
+        };
+        for value in values {
             send(outgoing, value, cancel).await?;
         }
         // A Responses request ends at the upstream response boundary when tools
@@ -237,7 +511,7 @@ pub(super) async fn collect(
         if output.has_pending_native_tools() {
             callback_deadline = None;
         } else if response_boundary && callback_deadline.is_none() {
-            callback_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+            callback_deadline = Some(Instant::now() + CALLBACK_GRACE);
         }
         if (response_boundary
             && !output.has_pending_native_tools()
@@ -270,6 +544,9 @@ pub(super) async fn collect(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 #[test]
 fn interrupt_rejects_hidden_input_and_even_unfinished_tools() {

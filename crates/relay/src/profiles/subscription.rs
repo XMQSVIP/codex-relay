@@ -48,6 +48,11 @@ impl Profiles {
         if self.is_siwc(id).await? {
             return Err(super::siwc::unsupported());
         }
+        if let Some(settings) = self.official_settings(id) {
+            return self
+                .official_subscription(id, ops, expected, manual, &settings)
+                .await;
+        }
         let isolated = self.is_oauth(id).await?;
         let installation = crate::installation::read_with_refresh().await?;
         let directory = self.inspection_directory()?;
@@ -166,7 +171,7 @@ async fn subscription_client(
         .map_err(|_| invalid())
 }
 
-async fn fetch_subscription(
+pub(super) async fn fetch_subscription(
     client: &reqwest::Client,
     base: &str,
     token: &str,

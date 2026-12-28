@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { validAccountConcurrency } from './accountConcurrency';
 import { effortLabels, traceEffortLabels } from './reasoning';
 
 export const accessConfigSchema = z.strictObject({
@@ -96,6 +97,14 @@ export const groupKeysSchema = z.strictObject({
 });
 export type GroupKeys = z.infer<typeof groupKeysSchema>;
 export const groupMembersUpdatedSchema = z.strictObject({ ok: z.literal(true) });
+export const accountOrderSchema = z.strictObject({
+  revision: z.number().int().positive(),
+  accountOrder: z
+    .array(z.uuid())
+    .max(32)
+    .refine((ids) => new Set(ids).size === ids.length),
+});
+export type AccountOrder = z.infer<typeof accountOrderSchema>;
 
 export const modelMappingsSchema = z
   .array(
@@ -240,6 +249,21 @@ export const accountSchema = z.object({
   clients: z.array(runtimeClientSchema).optional(),
 });
 
+export const accountExitSchema = z.strictObject({
+  ok: z.literal(true),
+  recorded: z.boolean(),
+  warning: z.string().nullable(),
+  remote: z.enum([
+    'notRequested',
+    'nativeUnavailable',
+    'nativeAccepted',
+    'nativeFailed',
+    'siwcRevoked',
+    'siwcUnconfirmed',
+  ]),
+});
+export type AccountExit = z.infer<typeof accountExitSchema>;
+
 export const accountQuotaSchema = z.object({
   status: z.enum(['unknown', 'supported', 'unsupported', 'error']),
   checkedAt: z.number().nullable().optional(),
@@ -317,6 +341,8 @@ export const requestRecordSchema = z.object({
   endpoint: z.string().nullable(),
   clientTransport: z.enum(['ws', 'sse', 'http']).nullable(),
   upstreamTransport: z.enum(['ws', 'sse', 'http', 'native']).nullable(),
+  directReason: z.string().min(1).nullable(),
+  compactionTrigger: z.enum(['auto', 'manual']).nullable(),
   id: z.string(),
   startedAt: z.number(),
   kind: z.string(),
@@ -345,11 +371,28 @@ export const requestRecordSchema = z.object({
   keyId: z.string().nullable().optional(),
   model: z.string().nullable().optional(),
   originalModel: modelId.nullable(),
+  originalReasoningEffort: z.string().nullable(),
   responseModel: z.string().nullable().optional(),
   inputTokens: z.number().nullable().optional(),
   outputTokens: z.number().nullable().optional(),
   reasoningOutputTokens: z.number().nullable(),
   cachedInputTokens: z.number().nullable().optional(),
+  nativeExecution: z
+    .object({
+      thread: z.enum(['new', 'reused', 'rebuilt']),
+      reason: z.string(),
+      autoCompaction: z.boolean(),
+      compactionUnfinished: z.literal(true).optional(),
+      rebuild: z
+        .object({
+          historyItems: z.number().int().nonnegative(),
+          injectedItems: z.number().int().nonnegative(),
+          hasAudio: z.boolean(),
+          hasImages: z.boolean(),
+        })
+        .optional(),
+    })
+    .nullable(),
   nativeThreadId: z.string().nullable().optional(),
   nativeTurnId: z.string().nullable().optional(),
   modelOutcome: z.string().nullable().optional(),
@@ -483,6 +526,7 @@ export const requestPageSchema = statisticsSchema
   .extend({ summary: statisticsSchema.shape.summary.pick({ total: true }) });
 export type RequestPage = z.infer<typeof requestPageSchema>;
 
+const accountConcurrency = z.number().refine(validAccountConcurrency);
 export const accountBackupSchema = z.object({
   format: z.literal('codex-relay-accounts'),
   version: z.literal(1),
@@ -496,7 +540,7 @@ export const accountBackupSchema = z.object({
         source: z.string(),
         groupIds: z.array(z.string()).min(1).max(64),
         groupNames: z.array(z.string()),
-        maxConcurrency: z.number(),
+        maxConcurrency: accountConcurrency,
         requiresReconnect: z.boolean(),
         document: z.record(z.string(), z.unknown()).nullable(),
         upstream: z
@@ -601,6 +645,7 @@ const members = group.extend({ active: z.number(), queued: z.number(), memberCou
 const status = z.strictObject({
   revision: z.number(),
   queued: z.number(),
+  hasEnabledDegradedAccount: z.boolean(),
   storageHealthy: z.boolean(),
   draining: z.boolean(),
 });
@@ -679,7 +724,7 @@ const nativeHealthSchema = z.object({
   referenceScore: z.number().min(0).max(1).nullable(),
   blockedModels: z.array(z.object({ model: z.string(), retryAt: z.number() })),
   rateLimitFailures: z.number().int().nonnegative(),
-  recoveryConcurrency: z.number().int().min(1).max(256).nullable(),
+  recoveryConcurrency: accountConcurrency.nullable(),
   lastVerifiedAt: z.number().nullable(),
 });
 export type NativeHealth = z.infer<typeof nativeHealthSchema>;
@@ -687,6 +732,12 @@ export const connectionOperationsSchema = capacity.extend({
   modelMappings: modelMappingsSchema,
   modelTrace: modelTraceSchema,
 });
+const bindingLookups = z
+  .object({
+    checked: z.number().int().nonnegative(),
+    matched: z.number().int().nonnegative(),
+  })
+  .refine(({ checked, matched }) => matched <= checked);
 export const consoleOverviewSchema = z.discriminatedUnion('view', [
   base.extend({
     view: z.literal('accounts'),
@@ -698,6 +749,7 @@ export const consoleOverviewSchema = z.discriminatedUnion('view', [
       https: z.string().nullable(),
     }),
     operations: capacity.extend({
+      accountOrder: accountOrderSchema.shape.accountOrder,
       modelMappings: modelMappingsSchema,
       modelTrace: modelTraceSchema,
       groups: z.array(members),
@@ -710,7 +762,7 @@ export const consoleOverviewSchema = z.discriminatedUnion('view', [
           active: z.number(),
           queued: z.number(),
           enabled: z.boolean(),
-          maxConcurrency: z.number(),
+          maxConcurrency: accountConcurrency,
         }),
       ),
     }),
@@ -727,7 +779,7 @@ export const consoleOverviewSchema = z.discriminatedUnion('view', [
           queued: z.number(),
           deleting: z.boolean(),
           active: z.number(),
-          maxConcurrency: z.number(),
+          maxConcurrency: accountConcurrency,
         }),
       ),
     }),
@@ -760,8 +812,15 @@ export const consoleOverviewSchema = z.discriminatedUnion('view', [
           z.union([
             z.object({ error: z.string() }),
             z.object({
-              count: z.number(),
-              bytes: z.number(),
+              count: z.number().int().nonnegative(),
+              sessionCount: z.number().int().nonnegative(),
+              historyCount: z.number().int().nonnegative(),
+              lookups: z.object({
+                encrypted: bindingLookups,
+                itemId: bindingLookups,
+                reference: bindingLookups,
+              }),
+              bytes: z.number().int().nonnegative(),
               maxBytes: z.number(),
               ttlSeconds: z.number(),
             }),

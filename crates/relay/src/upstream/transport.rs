@@ -825,7 +825,7 @@ mod tests {
             let key = ops
                 .create_api_key(
                     serde_json::from_value::<ApiKeyCreate>(
-                        json!({"name":"caller","groupId":DEFAULT_GROUP}),
+                        json!({"name":"caller","groupIds":[DEFAULT_GROUP]}),
                     )
                     .unwrap(),
                 )
@@ -834,6 +834,7 @@ mod tests {
             let binding = Binding {
                 pending_request: None,
                 native_tools: false,
+                search_options: None,
                 account,
                 model: "test".into(),
                 provider: config.provider(),
@@ -1012,6 +1013,7 @@ mod tests {
             let binding = Binding {
                 pending_request: None,
                 native_tools: false,
+                search_options: None,
                 account: Uuid::new_v4(),
                 model: "test".into(),
                 provider: config.provider(),

@@ -1,4 +1,4 @@
-//! A desktop client sends its complete initial catalog as the first history item.
+//! Desktop clients can send the initial tool catalog in several leading items.
 //! In an isolated thread app-server renders the registration itself, exactly once.
 use super::{Identity, functions, history, identities, member_name};
 use serde_json::{Value, json};
@@ -19,6 +19,45 @@ fn fixed_function(tool: &Value) -> bool {
 }
 
 impl Layout {
+    // The catalog is already normalized. A later declaration can be omitted
+    // only if its groups and members are an ordered subset, including schemas
+    // and descriptions. Never infer equivalence from a name or an item ID.
+    pub(in crate::responses) fn represents(&self, item: &Value, tools: &[Value]) -> bool {
+        if matches!(self, Self::Standard)
+            || item["type"] != "additional_tools"
+            || item["role"] != "developer"
+            || !item.as_object().is_some_and(|fields| {
+                fields
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "type" | "role" | "id" | "tools"))
+            })
+        {
+            return false;
+        }
+        let Some(batch) = item["tools"].as_array() else {
+            return false;
+        };
+        if batch == tools {
+            return true;
+        }
+        if !matches!(self, Self::Desktop(_)) || batch.is_empty() {
+            return false;
+        }
+        let mut groups = tools.iter();
+        batch.iter().all(|part| {
+            let Some(group) = groups.find(|g| g["name"] == part["name"]) else {
+                return false;
+            };
+            if part["type"] != "namespace" || part["description"] != group["description"] {
+                return false;
+            }
+            let mut members = group["tools"].as_array().unwrap().iter();
+            part["tools"].as_array().is_some_and(|subset| {
+                !subset.is_empty() && subset.iter().all(|tool| members.any(|t| t == tool))
+            })
+        })
+    }
+
     pub(in crate::responses) fn select(
         tools: &[Value],
         top_level: &[Value],
@@ -28,30 +67,21 @@ impl Layout {
         if choice != "auto" {
             return Self::Standard;
         }
-        let first = history
-            .first()
-            .filter(|item| item["type"] == "additional_tools");
-        // The native fixed catalog cannot accept injected declarations. Elide
-        // only a full copy already in effect at the beginning of the ledger.
-        // Changed, partial, late-only and search declarations keep their order.
-        if first.is_none() && tools != top_level {
+        let leading = history
+            .iter()
+            .take_while(|item| item["type"] == "additional_tools")
+            .count();
+        // Do not move a tool ahead of a message, compaction or tool result.
+        // Only the top-level catalog and contiguous prefix are in effect from
+        // the start. The complete client ledger still participates in reuse.
+        if tools != top_level && !initial_catalog_matches(tools, top_level, &history[..leading]) {
             return Self::Standard;
         }
-        if history.iter().any(|item| {
-            item["type"] == "tool_search_output"
-                || (item["type"] == "additional_tools"
-                    && item["tools"].as_array().map(Vec::as_slice) != Some(tools))
-        }) {
-            return Self::Standard;
-        }
-        if tools.iter().all(|tool| {
+        let layout = if tools.iter().all(|tool| {
             fixed_function(tool) && tool["name"].as_str().is_some_and(|name| name.len() <= 64)
         }) {
-            return Self::Standalone;
-        }
-        // SDKs can put the same functions namespace in top-level tools.
-        // Preserve the established supplement contract for long descriptions.
-        if first.is_none()
+            Self::Standalone
+        } else if leading == 0
             && tools.iter().any(|tool| {
                 tool["description"].as_str().is_some_and(|s| {
                     s.chars()
@@ -60,10 +90,45 @@ impl Layout {
                 })
             })
         {
+            // Preserve the supplement for long top-level namespace descriptions.
+            Self::Standard
+        } else {
+            Desktop::from_catalog(tools).map_or(Self::Standard, Self::Desktop)
+        };
+        if history.iter().any(|item| {
+            item["type"] == "tool_search_output"
+                || (item["type"] == "additional_tools" && !layout.represents(item, tools))
+        }) {
             return Self::Standard;
         }
-        Desktop::from_catalog(tools).map_or(Self::Standard, Self::Desktop)
+        layout
     }
+}
+
+fn initial_catalog_matches(tools: &[Value], top_level: &[Value], prefix: &[Value]) -> bool {
+    let Some(first) = prefix.first() else {
+        return false;
+    };
+    if first["tools"].as_array().map(Vec::as_slice) == Some(tools) {
+        return true;
+    }
+    if !top_level.is_empty() || prefix.len() < 2 || tools.iter().any(|t| t["type"] != "namespace") {
+        return false;
+    }
+    // Compare the exact member sequence without copying the nested catalog.
+    // Only adjacent fragments of the same namespace may form one group.
+    fn members(group: &Value) -> impl Iterator<Item = (&Value, &Value)> {
+        group["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|tool| (&group["name"], tool))
+    }
+    prefix
+        .iter()
+        .flat_map(|item| item["tools"].as_array().into_iter().flatten())
+        .flat_map(members)
+        .eq(tools.iter().flat_map(members))
 }
 
 pub(in crate::responses) struct Desktop {
@@ -105,7 +170,7 @@ impl Desktop {
     pub(in crate::responses) fn native(&self, tools: &[Value]) -> Vec<Value> {
         let mut flat = Vec::with_capacity(self.members.len());
         for group in tools {
-            let mut batch = functions(group["tools"].as_array().unwrap());
+            let mut batch = functions(group["tools"].as_array().unwrap(), group["name"].as_str());
             // Carry the group description once, without expanding it per member.
             if let Some(description) = group["description"].as_str().filter(|s| !s.is_empty()) {
                 let first = &mut batch[0];

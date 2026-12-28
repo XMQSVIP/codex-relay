@@ -18,6 +18,7 @@ import {
 import { UsageOverview } from './UsageOverview';
 import { UsageTrend } from './UsageTrend';
 import { UsageScheduling } from './UsageScheduling';
+import { SettingHelp } from './SettingHeading';
 import { RequestFilters } from './RequestFilters';
 import { StatisticsFilters } from './statistics/StatisticsFilters';
 import { RequestPagination } from './statistics/RequestPagination';
@@ -48,6 +49,7 @@ export function StatisticsPage({
   };
   const [filtersOpen, setFiltersOpen] = useState(false);
   const filtersId = useId();
+  const recordsTitleId = useId();
   const filtersToggle = useRef<HTMLButtonElement>(null);
   const notify = useToast();
   const [keyName, setKeyName] = useQueryState('keyName', '');
@@ -132,11 +134,7 @@ export function StatisticsPage({
   };
   const recordsCleared = (deleted: number) => {
     invalidateRecords();
-    notify(
-      deleted
-        ? `已删除全部 ${number.format(deleted)} 条请求记录，历史用量统计已清空。`
-        : '暂无请求记录可清空。',
-    );
+    notify(deleted ? `已删除 ${number.format(deleted)} 条历史记录。` : '暂无已结束的请求可清空。');
     setPage(1);
   };
   const s = data?.summary;
@@ -146,28 +144,102 @@ export function StatisticsPage({
     start.setDate(start.getDate() - days + 1);
     return localDate(start);
   };
+  const refreshButton = (
+    <button
+      className="toolbar-icon statistics-refresh"
+      type="button"
+      disabled={loading}
+      onClick={refresh}
+      aria-label={mode === 'summary' ? '刷新用量统计' : '刷新请求记录'}
+      title={mode === 'summary' ? '刷新用量统计' : `刷新请求记录（每 ${refreshSeconds} 秒更新）`}
+    >
+      {mode === 'records' ? <span className="update-indicator" aria-hidden="true" /> : null}
+      <RefreshCw size={18} className={loading ? 'spin' : ''} aria-hidden="true" />
+    </button>
+  );
+  const dateFields = (
+    <>
+      <label>
+        <span className="visually-hidden">开始日期</span>
+        <input type="date" name="startDate" defaultValue={startDate} max={today} required />
+      </label>
+      {mode === 'records' ? <span aria-hidden="true">至</span> : null}
+      <label>
+        <span className="visually-hidden">结束日期</span>
+        <input type="date" name="endDate" defaultValue={endDate} max={today} required />
+      </label>
+    </>
+  );
+  const dateForm = (
+    <form
+      className="date-range"
+      aria-label="筛选日期"
+      key={`${startDate}:${endDate}`}
+      onSubmit={(event) => {
+        event.preventDefault();
+        const values = new FormData(event.currentTarget);
+        applyDates(String(values.get('startDate')), String(values.get('endDate')));
+      }}
+    >
+      {mode === 'records' ? (
+        <div className="records-date-inputs" role="group" aria-label="日期范围">
+          {dateFields}
+        </div>
+      ) : (
+        dateFields
+      )}
+      <button className="button secondary" type="submit" aria-label="筛选日期">
+        {mode === 'records' ? '筛选' : '筛选日期'}
+      </button>
+      {mode === 'summary' ? (
+        <button
+          ref={filtersToggle}
+          type="button"
+          className={`button secondary statistics-filter-button ${hasFilters ? 'has-filters' : ''}`}
+          aria-expanded={filtersOpen}
+          aria-controls={filtersId}
+          aria-label={
+            hasFilters
+              ? `筛选，${[groupId, accountId, kind, status, ...Object.values(extra)].filter(Boolean).length} 项已应用`
+              : '筛选'
+          }
+          onClick={() => setFiltersOpen((value) => !value)}
+        >
+          <Settings2 size={15} aria-hidden="true" />
+          筛选
+          {hasFilters ? (
+            <span className="count" aria-hidden="true">
+              {[groupId, accountId, kind, status, ...Object.values(extra)].filter(Boolean).length}
+            </span>
+          ) : null}
+        </button>
+      ) : (
+        <button
+          className="text-button"
+          type="button"
+          onClick={(event) => {
+            event.currentTarget.form?.reset();
+            applyDates(today, today, true);
+          }}
+        >
+          今天
+        </button>
+      )}
+    </form>
+  );
   return (
     <div className="ops-layout statistics-layout">
-      <header className="statistics-heading">
-        <div className="statistics-update">
-          <p>
-            <span className="update-indicator" aria-hidden="true" />每 {refreshSeconds} 秒更新
-            <span className="metadata-divider" />
-            保留 {ops.retentionDays} 天
-          </p>
-          <button
-            className="toolbar-icon statistics-refresh"
-            type="button"
-            disabled={loading}
-            onClick={refresh}
-            aria-label={mode === 'summary' ? '刷新用量统计' : '刷新请求记录'}
-            title={mode === 'summary' ? '刷新用量统计' : '刷新请求记录'}
-          >
-            <RefreshCw size={18} className={loading ? 'spin' : ''} aria-hidden="true" />
-          </button>
-        </div>
-        <div className="statistics-heading-actions">
-          {mode === 'summary' ? (
+      {mode === 'summary' ? (
+        <header className="statistics-heading">
+          <div className="statistics-update">
+            <p>
+              <span className="update-indicator" aria-hidden="true" />每 {refreshSeconds} 秒更新
+              <span className="metadata-divider" />
+              保留 {ops.retentionDays} 天
+            </p>
+            {refreshButton}
+          </div>
+          <div className="statistics-heading-actions">
             <div className="usage-switch date-presets" role="group" aria-label="快捷日期">
               {([1, 7, 30] as const).map((days) => (
                 <button
@@ -180,69 +252,10 @@ export function StatisticsPage({
                 </button>
               ))}
             </div>
-          ) : null}
-          <form
-            className="date-range"
-            aria-label="筛选日期"
-            key={`${startDate}:${endDate}`}
-            onSubmit={(event) => {
-              event.preventDefault();
-              const values = new FormData(event.currentTarget);
-              applyDates(String(values.get('startDate')), String(values.get('endDate')));
-            }}
-          >
-            <label>
-              <span className="visually-hidden">开始日期</span>
-              <input type="date" name="startDate" defaultValue={startDate} max={today} required />
-            </label>
-            <label>
-              <span className="visually-hidden">结束日期</span>
-              <input type="date" name="endDate" defaultValue={endDate} max={today} required />
-            </label>
-            <button className="button secondary" type="submit">
-              筛选日期
-            </button>
-            {mode === 'summary' ? (
-              <button
-                ref={filtersToggle}
-                type="button"
-                className={`button secondary statistics-filter-button ${hasFilters ? 'has-filters' : ''}`}
-                aria-expanded={filtersOpen}
-                aria-controls={filtersId}
-                aria-label={
-                  hasFilters
-                    ? `筛选，${[groupId, accountId, kind, status, ...Object.values(extra)].filter(Boolean).length} 项已应用`
-                    : '筛选'
-                }
-                onClick={() => setFiltersOpen((value) => !value)}
-              >
-                <Settings2 size={15} aria-hidden="true" />
-                筛选
-                {hasFilters ? (
-                  <span className="count" aria-hidden="true">
-                    {
-                      [groupId, accountId, kind, status, ...Object.values(extra)].filter(Boolean)
-                        .length
-                    }
-                  </span>
-                ) : null}
-              </button>
-            ) : null}
-            {mode === 'records' ? (
-              <button
-                className="text-button"
-                type="button"
-                onClick={(event) => {
-                  event.currentTarget.form?.reset();
-                  applyDates(today, today, true);
-                }}
-              >
-                今天
-              </button>
-            ) : null}
-          </form>
-        </div>
-      </header>
+            {dateForm}
+          </div>
+        </header>
+      ) : null}
       {dateError || error ? (
         <div className="message error" role="alert">
           {dateError || error}
@@ -375,13 +388,18 @@ export function StatisticsPage({
       {mode === 'records' ? (
         <section className="panel records-panel">
           <div className="section-heading records-heading">
-            <h2
-              className="records-title"
-              tabIndex={0}
-              title="首响与总耗时包含排队时间，模型首响不含本地排队和提交前准备；点击详情查看完整记录。"
-            >
-              请求记录 <span className="count">{pageData?.summary.total ?? 0} 条</span>
-            </h2>
+            <div className="records-title">
+              <h2 id={recordsTitleId}>
+                <span className="visually-hidden">请求记录</span>
+                <span className="count">{pageData?.summary.total ?? 0} 条</span>
+              </h2>
+              <SettingHelp id={recordsTitleId} title="请求记录">
+                <p>请求记录保留 {ops.retentionDays} 天。</p>
+                <p>
+                  首响与总耗时包含排队时间，模型首响不含本地排队和提交前准备。点击详情查看完整记录。
+                </p>
+              </SettingHelp>
+            </div>
             <RequestFilters
               fields={[
                 { key: 'keyName', label: '密钥名称', value: keyName },
@@ -438,7 +456,9 @@ export function StatisticsPage({
               clear={clearFilters}
             />
 
+            {dateForm}
             <div className="records-heading-actions">
+              {refreshButton}
               <RequestPagination
                 page={page}
                 pageSize={pageSize}
@@ -451,8 +471,6 @@ export function StatisticsPage({
               />
               <ClearRequestRecords
                 token={token}
-                active={ops.active}
-                queued={ops.queued}
                 disabled={ops.draining}
                 onCleared={recordsCleared}
               />

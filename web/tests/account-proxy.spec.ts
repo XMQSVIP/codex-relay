@@ -117,6 +117,21 @@ test('proxy settings fit desktop and mobile viewports', async ({ page }, testInf
     await page.setViewportSize({ width, height: 1000 });
     await expect(page.getByRole('button', { name: '保存代理', exact: true })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    const [scheduling, location, activation, proxy] = await Promise.all(
+      ['账户调度', '时区与搜索位置', '账户启用', '账户代理'].map(name =>
+        page.getByRole('heading', { name, exact: true }).evaluate(el => {
+          const { x, y } = el.getBoundingClientRect();
+          return { x, y };
+        })),
+    );
+    expect(scheduling.y).toBeLessThan(location.y);
+    expect(activation.y).toBeLessThan(proxy.y);
+    if (width > 1100) {
+      expect(scheduling.x).toBeLessThan(activation.x);
+      expect(location.x).toBeLessThan(proxy.x);
+    } else {
+      expect(location.y).toBeLessThan(activation.y);
+    }
     if (width === 390) await expect(page.locator('.sidebar')).toBeHidden();
     await page.screenshot({ path: testInfo.outputPath(`account-proxy-${width}.png`), fullPage: true, animations: 'disabled' });
   }

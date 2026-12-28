@@ -13,12 +13,11 @@ fn media_projection_never_splits_metadata_or_promotes_a_previous_message() {
     let message = json!({"type":"message","role":"user","content":[{"type":"input_image","image_url":"url"}]});
     let mut items = vec![Cow::Borrowed(&message)];
     assert!(
-        prepare::take_media_turn(&mut items, Some(&json!({"type":"additional_tools"}))).is_none()
+        prepare::take_user_turn(&mut items, Some(&json!({"type":"additional_tools"}))).is_none()
     );
     assert_eq!(items.len(), 1);
     assert_eq!(
-        serde_json::to_value(prepare::take_media_turn(&mut items, Some(&message)).unwrap())
-            .unwrap(),
+        serde_json::to_value(prepare::take_user_turn(&mut items, Some(&message)).unwrap()).unwrap(),
         json!([{"type":"image","url":"url"}])
     );
     assert!(items.is_empty());
@@ -38,12 +37,68 @@ fn media_projection_never_splits_metadata_or_promotes_a_previous_message() {
     large["content"][0]["image_url"] = Value::String("a".repeat(crate::rpc::MAX_BYTES));
     for original in [&marked, &annotated, &long, &large] {
         let mut items = vec![Cow::Borrowed(original)];
-        assert!(prepare::take_media_turn(&mut items, Some(original)).is_none());
+        assert!(prepare::take_user_turn(&mut items, Some(original)).is_none());
         assert_eq!(items, [Cow::Borrowed(original)]);
     }
+    // Text expansion can overflow the native event budget even when the
+    // unprojected user message fits it.
+    let mut segmented = message.clone();
+    segmented["content"]
+        .as_array_mut()
+        .unwrap()
+        .extend(vec![json!({"type":"input_text","text":"x"}); 4096]);
+    let space = crate::rpc::MAX_BYTES - 65536 - crate::media::json_size(&segmented).unwrap();
+    segmented["content"][0]["image_url"] = Value::String("a".repeat(space));
+    let mut items = vec![Cow::Borrowed(&segmented)];
+    assert!(prepare::take_user_turn(&mut items, Some(&segmented)).is_none());
+    assert_eq!(items.len(), 1);
     let mut projected = vec![Cow::Owned(message.clone())];
-    assert!(prepare::take_media_turn(&mut projected, Some(&message)).is_none());
+    assert!(prepare::take_user_turn(&mut projected, Some(&message)).is_none());
     assert_eq!(projected.len(), 1);
+}
+
+#[test]
+fn live_text_is_lossless_and_only_promotes_the_latest_plain_message() {
+    use std::borrow::Cow;
+    let request = Request::parse(json!({"model":"m","input":[
+        {"role":"user","content":"earlier"},
+        {"role":"user","content":[{"type":"input_text","text":" a "},{"type":"input_text","text":"继续"}]}
+    ]})).unwrap();
+    let mut items = request.native_input(&request.input, None);
+    let input = prepare::take_user_turn(&mut items, request.input.last()).unwrap();
+    assert_eq!(
+        serde_json::to_value(input).unwrap(),
+        json!([
+            {"type":"text","text":" a ","text_elements":[]},
+            {"type":"text","text":"继续","text_elements":[]}
+        ])
+    );
+    assert_eq!(items, [Cow::Borrowed(&request.input[0])]);
+    let plain = &request.input[1];
+    for (key, value) in [
+        ("id", json!("msg_1")),
+        ("status", json!("completed")),
+        (
+            "internal_chat_message_metadata_passthrough",
+            json!({"turn_id":"old"}),
+        ),
+        ("content", json!([])),
+        ("content", json!([{"type":"input_text","text":"  "}])),
+        (
+            "content",
+            json!([{"type":"input_text","text":"test","annotations":[]}]),
+        ),
+    ] {
+        let mut item = plain.clone();
+        item[key] = value;
+        let mut items = vec![Cow::Borrowed(&item)];
+        assert!(prepare::take_user_turn(&mut items, Some(&item)).is_none());
+        assert_eq!(items, [Cow::Borrowed(&item)]);
+    }
+    let inherited =
+        Request::parse(json!({"model":"m","input":[],"previous_response_id":"resp_prior"}))
+            .unwrap();
+    assert!(!inherited.has_new_input);
 }
 
 #[tokio::test]
@@ -270,13 +325,31 @@ async fn namespace_supplements_are_injected_once_per_native_thread() {
                 .iter()
                 .filter(|f| f["method"] == "thread/inject_items")
                 .collect();
-            assert_eq!(injected.len(), 2);
+            assert_eq!(injected.len(), usize::from(embedded || !disabled));
+            if let Some(injection) = injected.first() {
+                let items = &injection["params"]["items"];
+                assert_eq!(
+                    items.to_string().matches("FULL_TAIL").count(),
+                    usize::from(!disabled)
+                );
+                assert_eq!(items.as_array().unwrap().len(), 1);
+                assert_eq!(items[0]["type"], "additional_tools");
+                if disabled {
+                    assert_eq!(items[0]["tools"], json!([]));
+                }
+            }
+            let inputs: Vec<_> = frames
+                .iter()
+                .filter(|f| f["method"] == "turn/start")
+                .map(|f| &f["params"]["input"])
+                .collect();
             assert_eq!(
-                injected[0].to_string().matches("FULL_TAIL").count(),
-                usize::from(!disabled)
+                json!(inputs),
+                json!([
+                    [{"type":"text","text":"first","text_elements":[]}],
+                    [{"type":"text","text":"next","text_elements":[]}]
+                ])
             );
-            assert!(!injected[1].to_string().contains("FULL_TAIL"));
-            assert_eq!(injected[1]["params"]["items"].as_array().unwrap().len(), 1);
         }
     }
 }
@@ -420,7 +493,7 @@ async fn cancellation_respects_the_native_turn_submission_boundary() {
                 }
             }
         });
-        let request = Request::parse(json!({"model":"m","input":"test"})).unwrap();
+        let request = Request::parse(json!({"model":"m","input":[{"role":"developer","content":"history"},{"role":"user","content":"test"}]})).unwrap();
         let provider = Provider {
             execution: Default::default(),
             id: "p".into(),
@@ -902,15 +975,94 @@ async fn model_first_response_excludes_preparation_but_includes_turn_ack_wait() 
     server.await.unwrap();
 }
 
-async fn disconnect_peer(
+#[test]
+fn reasoning_replay_requires_a_complete_identifiable_text_turn() {
+    let body = json!({"model":"m", "input":[
+        {"role":"user","content":"first"},
+        {"type":"configuration_update","reasoning":{"effort":"high"}},
+        {"role":"assistant","id":"msg_a","content":"checking"},
+        {"type":"custom_tool_call","name":"exec","call_id":"c","input":"test"},
+        {"type":"custom_tool_call_output","call_id":"c","output":[{"type":"input_text","text":"done"}]},
+        {"type":"reasoning","id":"rs_retry","summary":[],"encrypted_content":"cipher"}
+    ]});
+    let accepts = |v| {
+        let req = Request::parse(v).unwrap();
+        super::super::request::validate_history(&req.input).is_ok()
+            && recoverable_input(&req, &req.input)
+    };
+    assert!(accepts(body.clone()));
+    for (path, value) in [
+        ("/input/5/id", json!("msg_a")),
+        ("/input/5/id", Value::Null),
+        ("/input/5/encrypted_content", json!(" ")),
+        (
+            "/input/4/output",
+            json!([{"type":"encrypted_content","encrypted_content":"cipher"}]),
+        ),
+        ("/input/2/role", json!("developer")),
+    ] {
+        let mut changed = body.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert!(!accepts(changed), "{path}");
+    }
+    for index in 0..6 {
+        if index == 1 {
+            continue;
+        }
+        let mut changed = body.clone();
+        changed["input"][index]["status"] = json!("incomplete");
+        assert!(!accepts(changed), "{index}");
+    }
+    let mut partial = body.clone();
+    partial["input"].as_array_mut().unwrap().remove(4);
+    assert!(!accepts(partial));
+    let mut linked = body.clone();
+    linked["previous_response_id"] = json!("resp_prior");
+    assert!(!accepts(linked));
+    let mut omitted = Request::parse(body).unwrap();
+    omitted
+        .omitted
+        .omit_test_item(omitted.input.last().unwrap());
+    assert!(!recoverable_input(&omitted, &omitted.input));
+}
+
+fn interrupt_fixture() -> (Provider, crate::operations::ClientAccess) {
+    let provider = Provider {
+        execution: Default::default(),
+        id: "p".into(),
+        model: "m".into(),
+        base_url: "http://127.0.0.1/v1".into(),
+        auth: "api-key".into(),
+        forward_headers: vec![],
+        required_headers: vec![],
+        mcp_servers: vec![],
+    };
+    let owner = crate::operations::ClientAccess {
+        alternatives: vec![],
+        group_models: vec![],
+        denied_models: vec![],
+        fast_mode: false,
+        key_id: uuid::Uuid::new_v4(),
+        group_id: uuid::Uuid::new_v4(),
+        models: vec![],
+    };
+    (provider, owner)
+}
+
+async fn interrupt_peer(
     peer: tokio::io::DuplexStream,
     case: &'static str,
     raw: Value,
+    send_partial: bool,
 ) -> tokio::io::WriteHalf<tokio::io::DuplexStream> {
     let (read, mut write) = tokio::io::split(peer);
     let mut lines = BufReader::new(read).lines();
     let mut starts = 0;
     let mut interrupts = 0;
+    let compact = |method: &str, turn: &str| {
+        json!({"method":method,"params":{"threadId":"thread","turnId":turn,
+            "item":{"type":"contextCompaction","id":"new"}}})
+    };
     while let Some(line) = lines.next_line().await.unwrap() {
         let frame: Value = serde_json::from_str(&line).unwrap();
         let ack = json!({"id":frame["id"],"result":{}});
@@ -923,11 +1075,40 @@ async fn disconnect_peer(
             "turn/start" => {
                 starts += 1;
                 events[0]["result"] = json!({"turn":{"id":"turn"}});
-                events.push(json!({"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"turn","itemId":"msg","delta":"partial"}}));
+                let input = &frame["params"]["input"];
+                if !input.as_array().unwrap().is_empty() {
+                    assert_eq!(
+                        input,
+                        &json!([{"type":"text","text":"first","text_elements":[]}])
+                    );
+                    let text = if case == "changed_input" {
+                        "altered"
+                    } else {
+                        "first"
+                    };
+                    events.push(json!({"method":"rawResponseItem/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"message","id":"raw_user","role":"user","content":[{"type":"input_text","text":text}]}}}));
+                    for method in ["item/started", "item/completed"] {
+                        if case != "missing_input" || method != "item/completed" {
+                            events.push(json!({"method":method,"params":{"threadId":"thread","turnId":"turn","item":{"type":"userMessage","id":"user","content":input}}}));
+                        }
+                    }
+                }
+                if matches!(case, "fresh_compaction" | "split_compaction") {
+                    events.push(compact("item/started", "turn"));
+                }
+                if case == "fresh_compaction" {
+                    events.push(compact("item/completed", "turn"));
+                }
+                if send_partial {
+                    events.push(json!({"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"turn","itemId":"msg","delta":"partial"}}));
+                }
             }
             "turn/interrupt" => {
                 interrupts += 1;
                 events.clear();
+                if case == "late_delta" {
+                    events.push(json!({"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"turn","itemId":"msg","delta":"late"}}));
+                }
                 let item = match case {
                     "sealed" | "completed" => Some(raw.clone()),
                     "hidden" => Some(json!({"type":"message","role":"developer","content":[]})),
@@ -942,6 +1123,17 @@ async fn disconnect_peer(
                 }
                 if case == "compaction" {
                     events.push(json!({"method":"thread/compacted","params":{"threadId":"thread","turnId":"turn"}}));
+                }
+                if matches!(
+                    case,
+                    "late_compaction" | "foreign_completion" | "unfinished_compaction"
+                ) {
+                    events.push(compact("item/started", "turn"));
+                }
+                if matches!(case, "late_compaction" | "split_compaction") {
+                    events.push(compact("item/completed", "turn"));
+                } else if case == "foreign_completion" {
+                    events.push(compact("item/completed", "another"));
                 }
                 let status = match case {
                     "completed" => "completed",
@@ -979,12 +1171,171 @@ async fn disconnect_peer(
 }
 
 #[tokio::test(start_paused = true)]
-async fn disconnected_turn_reuses_only_proven_history_and_stays_cancelled() {
+async fn confirmed_explicit_interrupt_keeps_the_injection_boundary_but_not_the_delta() {
+    if !crate::native_cache::enabled() {
+        return;
+    }
+    let (client, peer) = tokio::io::duplex(65536);
+    let (read, write) = tokio::io::split(client);
+    let rpc = Rpc::from_io(read, write);
+    let server = tokio::spawn(interrupt_peer(peer, "stopped", Value::Null, true));
+    let (provider, owner) = interrupt_fixture();
+    let directory = tempfile::tempdir().unwrap();
+    let mut request = Request::parse(json!({"model":"m","input":[
+        {"role":"developer","content":"prior"}, {"role":"user","content":"first"}]}))
+    .unwrap();
+    request.client_session = Some([1; 32]);
+    let control = request.control.get_or_insert_default().clone();
+    let mut session = None;
+    let mut continuation = continuation::Continuation::default();
+    let (tx, mut rx) = mpsc::channel(16);
+    let work = run_profiled(
+        &rpc,
+        &provider,
+        directory.path(),
+        &request,
+        &request.input,
+        tx,
+        CancellationToken::new(),
+        None,
+        Some(reuse::Reuse {
+            access: &owner,
+            session: &mut session,
+            continuation: Some(&mut continuation),
+            defaults: Default::default(),
+        }),
+    );
+    let stop = async {
+        while let Some(event) = rx.recv().await {
+            if event["type"] == "response.output_text.delta" {
+                control.interrupt().await.unwrap();
+            }
+        }
+    };
+    let (result, ()) = tokio::join!(work, stop);
+    let _write = server.await.unwrap();
+    let summary = result.unwrap();
+    assert!(summary.interrupt_acknowledged && summary.cleanup_confirmed);
+    let session = session.unwrap();
+    assert_eq!(session.wire.injected_items, 1);
+    assert_eq!(
+        session
+            .continuation(&owner, &request, &request.input)
+            .unwrap(),
+        None
+    );
+    let mut next = request.input.clone();
+    next.push(
+        json!({"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}),
+    );
+    assert_eq!(
+        session.continuation(&owner, &request, &next).unwrap(),
+        Some(2)
+    );
+    rpc.close();
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_confirmed_silent_timeout_accepts_an_identical_client_retry() {
     if !crate::native_cache::enabled() {
         return;
     }
     for case in [
+        "silent",
+        "partial",
+        "missing_ack",
+        "rejected",
+        "completed",
+        "timeout",
+        "late_delta",
+        "sealed",
+        "hidden",
+        "tool",
+        "late_compaction",
+        "missing_input",
+        "changed_input",
+        "anonymous",
+    ] {
+        let (client, peer) = tokio::io::duplex(65536);
+        let (read, write) = tokio::io::split(client);
+        let rpc = Rpc::from_io(read, write);
+        let reply = json!({"type":"message","role":"assistant","id":"msg","content":[{"type":"output_text","text":"late"}]});
+        let server = tokio::spawn(interrupt_peer(peer, case, reply, case == "partial"));
+        let (provider, owner) = interrupt_fixture();
+        let directory = tempfile::tempdir().unwrap();
+        let mut request = Request::parse(json!({"model":"m","input":"first"})).unwrap();
+        request.client_session = (case != "anonymous").then_some([1; 32]);
+        let mut session = None;
+        let mut continuation = continuation::Continuation::default();
+        let (tx, mut rx) = mpsc::channel(16);
+        let summary = run_profiled(
+            &rpc,
+            &provider,
+            directory.path(),
+            &request,
+            &request.input,
+            tx,
+            CancellationToken::new(),
+            None,
+            Some(reuse::Reuse {
+                access: &owner,
+                session: &mut session,
+                continuation: Some(&mut continuation),
+                defaults: Default::default(),
+            }),
+        )
+        .await
+        .unwrap();
+        let _write = server.await.unwrap();
+        assert_eq!(summary.outcome, "failed", "{case}");
+        assert_eq!(
+            summary.error_code.as_deref(),
+            Some("UPSTREAM_TIMEOUT"),
+            "{case}"
+        );
+        assert_eq!(summary.cleanup_confirmed, case != "timeout", "{case}");
+        assert!(!summary.interrupt_acknowledged && continuation.waiting.is_none());
+        let mut terminal = None;
+        while let Some(event) = rx.recv().await {
+            terminal = Some(event);
+        }
+        assert_eq!(terminal.unwrap()["type"], "response.failed", "{case}");
+        assert_eq!(session.is_some(), case == "silent", "{case}");
+        if let Some(session) = session {
+            let matches = |r: &Request| session.continuation(&owner, r, &r.input).unwrap();
+            assert_eq!(matches(&request), Some(1));
+            let mut changed = request.clone();
+            changed.reasoning["effort"] = json!("high");
+            assert_eq!(matches(&changed), None);
+            let mut edited = request.clone();
+            edited.input[0]["content"][0]["text"] = json!("different");
+            assert_eq!(matches(&edited), None);
+            let mut other = request.clone();
+            other.client_session = Some([2; 32]);
+            assert_eq!(matches(&other), None);
+            let (_, other_owner) = interrupt_fixture();
+            assert_eq!(
+                session
+                    .continuation(&other_owner, &request, &request.input)
+                    .unwrap(),
+                None
+            );
+            request.input.extend(edited.input);
+            assert_eq!(matches(&request), Some(1));
+        }
+        rpc.close();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnected_turn_reuses_only_proven_history_and_stays_cancelled() {
+    if !crate::native_cache::enabled() {
+        return;
+    }
+    for (case, checkpoint, replay) in [
         "stopped",
+        "changed_input",
+        "missing_input",
         "completed",
         "sealed",
         "missing_ack",
@@ -992,46 +1343,71 @@ async fn disconnected_turn_reuses_only_proven_history_and_stays_cancelled() {
         "hidden",
         "tool",
         "compaction",
+        "fresh_compaction",
+        "split_compaction",
+        "late_compaction",
+        "foreign_completion",
+        "unfinished_compaction",
         "failed",
         "timeout",
         "administrative",
         "anonymous",
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|case| {
+        [
+            (case, None, false),
+            (case, Some([9; 32]), false),
+            (case, None, true),
+        ]
+    })
+    // A replay ending in reasoning has no live user input to corrupt.
+    .filter(|(case, _, replay)| !replay || !matches!(*case, "changed_input" | "missing_input"))
+    {
         let (client, peer) = tokio::io::duplex(65536);
         let (read, write) = tokio::io::split(client);
         let rpc = Rpc::from_io(read, write);
         let reply = json!({"type":"message","role":"assistant","id":"msg","content":[{"type":"output_text","text":"partial and final"}]});
-        let server = tokio::spawn(disconnect_peer(peer, case, reply.clone()));
+        let server = tokio::spawn(interrupt_peer(peer, case, reply.clone(), true));
         let stop = CancellationToken::new();
         let client = stop.child_token();
         let cancel = client.child_token();
-        let mut request = Request::parse(json!({"model":"m","input":"first"})).unwrap();
+        let mut request = if replay {
+            Request::parse(json!({"model":"m", "input":[
+                {"role":"user","content":"first"},
+                {"type":"reasoning","id":"rs_retry","summary":[],"encrypted_content":"cipher"}
+            ]}))
+            .unwrap()
+        } else {
+            Request::parse(json!({"model":"m","input":"first"})).unwrap()
+        };
+        // A WebSocket warmup can supply a previous ID without prior output.
+        if case == "compaction" && checkpoint.is_none() {
+            request.previous = Some("resp_prewarm".into());
+        }
         request.client_session = (case != "anonymous").then_some([1; 32]);
         request.connection = Some(super::super::request::Connection {
             stop: stop.clone(),
             client: client.clone(),
         });
-        let provider = Provider {
-            execution: Default::default(),
-            id: "p".into(),
-            model: "m".into(),
-            base_url: "http://127.0.0.1/v1".into(),
-            auth: "api-key".into(),
-            forward_headers: vec![],
-            required_headers: vec![],
-            mcp_servers: vec![],
-        };
-        let owner = crate::operations::ClientAccess {
-            alternatives: vec![],
-            group_models: vec![],
-            denied_models: vec![],
-            fast_mode: false,
-            key_id: uuid::Uuid::new_v4(),
-            group_id: uuid::Uuid::new_v4(),
-            models: vec![],
-        };
+        let (provider, owner) = interrupt_fixture();
         let directory = tempfile::tempdir().unwrap();
-        let mut session = None;
+        // Run the same races after a previously confirmed native compaction.
+        let mut session = checkpoint.map(|digest| {
+            let prior = Request::parse(json!({"model":"m","input":"before compaction"})).unwrap();
+            let mut inherited = reuse::Session::new(
+                "thread".into(),
+                directory.path().into(),
+                &owner,
+                &request,
+                &prior.input,
+                &[],
+            )
+            .unwrap();
+            inherited.native_checkpoint = Some(digest);
+            request.input.splice(..0, prior.input);
+            inherited
+        });
         let mut continuation = continuation::Continuation::default();
         let (tx, mut rx) = mpsc::channel::<Value>(16);
         let drop_client = async move {
@@ -1047,6 +1423,8 @@ async fn disconnected_turn_reuses_only_proven_history_and_stays_cancelled() {
             }
             panic!("no streamed delta");
         };
+        let context = crate::execution::RequestContext::default();
+        let mut timing = crate::execution::PreflightTiming::new(&context);
         let work = run_profiled(
             &rpc,
             &provider,
@@ -1055,7 +1433,7 @@ async fn disconnected_turn_reuses_only_proven_history_and_stays_cancelled() {
             &request.input,
             tx,
             cancel,
-            None,
+            Some(&mut timing),
             Some(reuse::Reuse {
                 access: &owner,
                 session: &mut session,
@@ -1065,35 +1443,92 @@ async fn disconnected_turn_reuses_only_proven_history_and_stays_cancelled() {
         );
         let (result, ()) = tokio::join!(work, drop_client);
         let summary = result.unwrap();
+        let native = context.native_execution.get().unwrap();
+        assert_eq!(
+            native.thread,
+            if replay {
+                "rebuilt"
+            } else if checkpoint.is_some() {
+                "reused"
+            } else {
+                "new"
+            }
+        );
+        assert_eq!(
+            native.auto_compaction,
+            matches!(
+                case,
+                "fresh_compaction" | "compaction" | "late_compaction" | "split_compaction"
+            ),
+            "{case}"
+        );
         assert_eq!(summary.outcome, "cancelled", "{case}");
         assert!(!summary.interrupt_acknowledged);
         assert_eq!(summary.cleanup_confirmed, case != "timeout", "{case}");
         assert!(continuation.waiting.is_none());
         let eligible = matches!(case, "completed" | "sealed" | "stopped");
-        assert_eq!(session.is_some(), eligible, "{case}");
+        assert_eq!(
+            session.is_some(),
+            eligible,
+            "{case}, inherited: {}",
+            checkpoint.is_some()
+        );
         assert_eq!(continuation.can_recover_disconnect, eligible, "{case}");
         if case == "completed" {
             assert_eq!(summary.usage.unwrap().total_tokens, 12);
         }
         if let Some(s) = session {
+            assert_eq!(s.native_checkpoint, checkpoint, "{case}");
+            if replay {
+                assert_eq!(s.wire.injected_items, request.input.len(), "{case}");
+            }
+            assert_eq!(
+                s.continuation(&owner, &request, &request.input).unwrap(),
+                None
+            );
             let next = Request::parse(json!({"model":"m","input":"next"})).unwrap();
-            let mut history = vec![request.input[0].clone(), next.input[0].clone()];
+            let mut history = request.input.clone();
+            let offset = history.len();
+            history.extend(next.input);
             let matches = |items: &[Value]| s.continuation(&owner, &request, items).unwrap();
-            if case == "stopped" {
-                assert_eq!(matches(&history), Some(1));
-                history.insert(1, reply);
-                assert_eq!(matches(&history), None);
-            } else {
+            if case != "stopped" {
                 assert_eq!(
                     matches(&history),
                     None,
                     "unseen final item must prevent reuse"
                 );
-                history.insert(1, reply);
-                assert_eq!(matches(&history), Some(2));
-                history[1].as_object_mut().unwrap().remove("id");
-                assert_eq!(matches(&history), None);
+                history.insert(offset, reply.clone());
             }
+            assert_eq!(matches(&history), Some(history.len() - 1));
+            if replay {
+                for field in ["id", "encrypted_content"] {
+                    let mut modified = history.clone();
+                    modified[1][field] = json!("different");
+                    assert_eq!(matches(&modified), None, "{field}");
+                }
+                let mut other = owner.clone();
+                other.key_id = uuid::Uuid::new_v4();
+                assert_eq!(s.continuation(&other, &request, &history).unwrap(), None);
+                let mut changed = request.clone();
+                changed.client_session = Some([2; 32]);
+                assert_eq!(s.continuation(&owner, &changed, &history).unwrap(), None);
+                assert_eq!(matches(&history[..history.len() - 1]), None);
+            }
+            let mut changed = request.clone();
+            changed.reasoning["effort"] = json!("high");
+            let higher_effort = |items: &[Value]| s.continuation(&owner, &changed, items).unwrap();
+            assert_eq!(higher_effort(&history), Some(history.len() - 1), "{case}");
+            let mut edited = history.clone();
+            edited[0]["content"][0]["text"] = json!("edited");
+            assert_eq!(matches(&edited), None);
+            assert_eq!(higher_effort(&edited), None);
+            if case == "stopped" {
+                history.insert(offset, reply);
+            } else {
+                history[offset].as_object_mut().unwrap().remove("id");
+            }
+            assert_eq!(matches(&history), None);
+            assert_eq!(higher_effort(&history), None);
         }
         let _write = server.await.unwrap();
         rpc.close();

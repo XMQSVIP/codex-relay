@@ -41,10 +41,7 @@ struct PasswordHash {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Stored {
     password: Option<PasswordHash>,
-    // Existing files without this field retain their previous local-only behavior.
-    #[serde(default)]
     allow_public_access: bool,
-    #[serde(default)]
     user_agent_allowlist: Allowlist,
 }
 impl Default for Stored {
@@ -398,13 +395,25 @@ mod defaults_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("admin-access.json");
         assert!(Access::open(path.clone()).await.unwrap().public());
-        for (settings, expected) in [
-            (json!({"password":null,"allowPublicAccess":false}), false),
-            (json!({"password":null,"allowPublicAccess":true}), true),
-            (json!({"password":null}), false),
-        ] {
-            tokio::fs::write(&path, settings.to_string()).await.unwrap();
+        for expected in [false, true] {
+            let settings = Stored {
+                allow_public_access: expected,
+                ..Stored::default()
+            };
+            tokio::fs::write(&path, serde_json::to_vec(&settings).unwrap())
+                .await
+                .unwrap();
             assert_eq!(Access::open(path.clone()).await.unwrap().public(), expected);
+        }
+        for field in ["allowPublicAccess", "userAgentAllowlist"] {
+            let mut settings = serde_json::to_value(Stored::default()).unwrap();
+            settings.as_object_mut().unwrap().remove(field);
+            tokio::fs::write(&path, settings.to_string()).await.unwrap();
+            assert!(Access::open(path.clone()).await.is_err());
+            assert_eq!(
+                tokio::fs::read_to_string(&path).await.unwrap(),
+                settings.to_string()
+            );
         }
     }
 }

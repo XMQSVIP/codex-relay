@@ -43,4 +43,3 @@ CREATE TRIGGER response_key_revoke AFTER UPDATE OF state ON api_keys
     DELETE FROM response_affinities WHERE owner=OLD.id;
 END;
 CREATE TABLE account_reset_automation (account_id TEXT PRIMARY KEY, document TEXT NOT NULL);
-PRAGMA user_version=7;

@@ -46,7 +46,7 @@ fn desktop_diagnostics_are_hidden_before_history_pagination_and_aggregation() {
     ops.register_accounts(&[(account, "account".into())])
         .unwrap();
     for (kind, action) in [
-        ("diagnostic", "connection_test"),
+        ("diagnostic", "verify_feature"),
         ("management", "start"),
         ("native_check", "account_check"),
     ] {
@@ -98,7 +98,7 @@ fn desktop_diagnostics_are_hidden_before_history_pagination_and_aggregation() {
     }
     let diagnostic = stats(json!({"kind": "diagnostic"}));
     assert_eq!(diagnostic["summary"]["total"], 1);
-    assert_eq!(diagnostic["records"][0]["action"], "connection_test");
+    assert_eq!(diagnostic["records"][0]["action"], "verify_feature");
     let failed = stats(json!({"status": "failed"}));
     assert_eq!(failed["summary"]["total"], 0);
     assert!(failed["records"].as_array().unwrap().is_empty());

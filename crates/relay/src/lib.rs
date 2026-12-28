@@ -1,5 +1,7 @@
 /// Set only by the portable build that also installs the transport hooks.
-pub const OFFICIAL_TRANSPORT_VERSION: Option<&str> = None;
+pub const OFFICIAL_TRANSPORT_VERSION: Option<&str> = Some(env!("BRIDGE_OFFICIAL_BUILD_VERSION"));
+mod documents;
+pub use documents::run_document_worker;
 pub mod account_location;
 pub mod admin;
 mod admin_access;

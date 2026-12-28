@@ -109,14 +109,11 @@ try {
     const { revision } = await admin('/api/operations');
     await admin(`/api/accounts/${values.account}/route`, { revision, enabled: true });
     pass('OAuth access: enabled; automatic probes follow the server settings');
-    report.requestedTurns++;
-    await admin(`/api/accounts/${values.account}/connection-test`, { model: values.model });
-    pass('Optional connection test: native real inference verified');
   }
   const operations = await admin('/api/operations');
   const account = operations.accounts?.find(a => a.id === values.account);
   assert(account?.route, 'Selected account needs enabled OAuth access.');
-  key = await admin('/api/api-keys', { name: 'macOS real OAuth acceptance (temporary)', groupId: account.groupIds[0], models: [values.model], maxConcurrency: 1 });
+  key = await admin('/api/api-keys', { name: 'macOS real OAuth acceptance (temporary)', groupIds: [account.groupIds[0]], models: [values.model], maxConcurrency: 1 });
   if (!values['skip-text'] && !values['only-native']) {
   const plain = await jsonResponse({ input: 'Reply exactly BRIDGE_MAC_OK.', store: false });
   assert(text(plain).includes('BRIDGE_MAC_OK'));

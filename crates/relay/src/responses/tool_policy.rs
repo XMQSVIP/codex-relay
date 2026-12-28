@@ -64,13 +64,12 @@ pub(super) fn instructions(r: &Request, out: &mut String, use_responses_lite: bo
         return;
     }
     // Core forces parallel_tool_calls=false on Responses Lite. Do not repeat
-    // that setting in the prompt. Output::call_id still enforces it locally.
-    match r.parallel_tool_calls {
-        Some(false) if !use_responses_lite => out.push_str(
+    // that setting in the prompt. Output::client_call_id still enforces it locally.
+    // Permission to use multiple tools is not a request to change native scheduling.
+    if r.parallel_tool_calls == Some(false) && !use_responses_lite {
+        out.push_str(
             "\nMake at most one client tool call in this response. Wait for its result before the next call.",
-        ),
-        Some(true) => out.push_str("\nYou may call independent client tools in parallel."),
-        _ => {}
+        );
     }
 }
 fn member<'a>(tools: &'a [Value], ns: Option<&str>, name: &str) -> Option<&'a Value> {
@@ -85,7 +84,12 @@ fn member<'a>(tools: &'a [Value], ns: Option<&str>, name: &str) -> Option<&'a Va
         .iter()
         .find(|t| t["type"] == "function" && t["name"] == name)
 }
-pub(super) fn check_arguments(r: &Request, ns: Option<&str>, name: &str, text: &str) -> Result<()> {
+pub(super) fn check_arguments(
+    r: &Request,
+    ns: Option<&str>,
+    name: &str,
+    parse: impl FnOnce() -> Result<Value>,
+) -> Result<()> {
     if let Some(tool) = member(&r.tools, ns, name).filter(|t| t["strict"] == true) {
         let err = || {
             Error::new(
@@ -93,7 +97,7 @@ pub(super) fn check_arguments(r: &Request, ns: Option<&str>, name: &str, text: &
                 "strict 函数参数不符合声明的 JSON Schema，未交付执行。",
             )
         };
-        let args: Value = serde_json::from_str(text).map_err(|_| err())?;
+        let args = parse()?;
         // No remote/file resolvers are compiled into this validator.
         let validator = jsonschema::options()
             .offline()
@@ -145,7 +149,8 @@ mod tests {
         assert_eq!(instructions(&request, false), "keep caller text");
         request.tool_choice = json!("auto");
         request.parallel_tool_calls = Some(true);
-        assert!(instructions(&request, true).contains("in parallel"));
+        assert_eq!(instructions(&request, true), "keep caller text");
+        assert_eq!(instructions(&request, false), "keep caller text");
         request.tools.clear();
         assert_eq!(instructions(&request, false), "keep caller text");
     }

@@ -1,5 +1,6 @@
 //! Stable local routing digests. Native thread reuse has separate, stricter validation.
 use super::Request;
+use crate::operations::SoftAffinity;
 use serde_json::Value;
 pub(crate) mod identity;
 pub(super) type CompactionBranch = ([u8; 32], Option<[u8; 32]>);
@@ -29,13 +30,23 @@ pub(crate) fn parent(
     crate::profiles::warm::digest(&("native-session-v1", parent)).ok()
 }
 
+fn session_hint(identity: identity::Identity) -> Option<SoftAffinity> {
+    let digest = crate::profiles::warm::digest(&("native-session-v1", identity.own?)).ok()?;
+    // A derived fork or a child with only a borrowed identity is not an explicit thread.
+    Some(if identity.reusable && !identity.scoped_fork {
+        SoftAffinity::Conversation(digest)
+    } else {
+        SoftAffinity::Model(digest)
+    })
+}
+
 // Compaction can prefer its own account, but must not inherit a parent or
 // create an association based on a shared cache hint or a short prefix.
-pub(crate) fn compaction_routing(identity: identity::Identity) -> Option<[u8; 32]> {
+pub(crate) fn compaction_routing(identity: identity::Identity) -> Option<SoftAffinity> {
     if !crate::native_cache::enabled() || !identity.reusable {
         return None;
     }
-    crate::profiles::warm::digest(&("native-session-v1", identity.own?)).ok()
+    session_hint(identity)
 }
 
 /// A routing hint, never authorization to reuse a native conversation.
@@ -43,20 +54,22 @@ pub(crate) fn routing(
     context: &crate::execution::RequestContext,
     request: &Request,
     history: &[Value],
-) -> Option<[u8; 32]> {
+) -> Option<SoftAffinity> {
     if !crate::native_cache::enabled() {
-        return continuation(request, history);
+        return continuation(request, history).map(SoftAffinity::Model);
     }
     let identity = request.identity.resolve(context.identity_headers);
     if request.compact {
         return compaction_routing(identity);
     }
-    if let Some(explicit) = identity.own {
-        return crate::profiles::warm::digest(&("native-session-v1", explicit)).ok();
+    if identity.own.is_some() {
+        return session_hint(identity);
     }
     if let Some(hint) = request.routing_cache_key {
         // A cache hint cannot masquerade as a parent's explicit identity.
-        return crate::profiles::warm::digest(&("native-cache-hint-v1", hint)).ok();
+        return crate::profiles::warm::digest(&("native-cache-hint-v1", hint))
+            .ok()
+            .map(SoftAffinity::Model);
     }
     let first = history
         .iter()
@@ -74,6 +87,7 @@ pub(crate) fn routing(
         settings: super::reuse::thread_settings(request).ok()?,
     })
     .ok()
+    .map(SoftAffinity::Model)
 }
 
 fn digest<'a>(request: &Request, history: impl IntoIterator<Item = &'a Value>) -> Option<[u8; 32]> {
@@ -153,12 +167,44 @@ pub(super) fn completed(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_explicit_independent_identities_get_conversation_affinity() {
+        if !crate::native_cache::enabled() {
+            return;
+        }
+        let context = crate::execution::RequestContext::default();
+        let hint = |metadata: Value, model: &str| {
+            let request = Request::parse(json!({
+                "model":model, "input":"hello", "client_metadata":metadata
+            }))
+            .unwrap();
+            routing(&context, &request, &request.input).unwrap()
+        };
+        for metadata in [
+            json!({"thread_id":"thread"}),
+            json!({"session_id":"session"}),
+            json!({"thread_id":"child", "parent_thread_id":"parent"}),
+        ] {
+            let first = hint(metadata.clone(), "first");
+            assert!(matches!(first, SoftAffinity::Conversation(_)));
+            assert_eq!(first, hint(metadata, "second"));
+        }
+        for metadata in [
+            json!({}),
+            json!({"thread_id":"parent", "parent_thread_id":"parent"}),
+            json!({"session_id":"one", "conversation_id":"two"}),
+        ] {
+            assert!(matches!(hint(metadata, "first"), SoftAffinity::Model(_)));
+        }
+    }
+
     #[test]
     fn compact_follows_only_the_callers_own_explicit_identity() {
         let context = crate::execution::RequestContext::default();
         let normal =
             Request::parse(json!({"model":"m","input":"hello","thread_id":"client"})).unwrap();
-        let mut body = json!({"model":"m","input":[{"type":"compaction_trigger"}],
+        let mut body = json!({"model":"other","input":[{"type":"compaction_trigger"}],
             "prompt_cache_key":"client"});
         let hint = |value: &Value| {
             let r = Request::parse(value.clone()).unwrap();
@@ -188,6 +234,10 @@ mod tests {
                 json!({"model":"m","input":"different history","prompt_cache_key":"explicit-key"}),
             )
             .unwrap();
+            assert!(matches!(
+                routing(&context, &keyed, &keyed.input),
+                Some(SoftAffinity::Model(_))
+            ));
             assert_eq!(
                 routing(&context, &keyed, &keyed.input),
                 routing(&context, &keyed_next, &keyed_next.input)
@@ -204,6 +254,10 @@ mod tests {
                 }),
                 ..Default::default()
             };
+            assert!(matches!(
+                routing(&header_context, &keyed, &keyed.input),
+                Some(SoftAffinity::Conversation(_))
+            ));
             assert_eq!(
                 routing(&header_context, &keyed, &keyed.input),
                 routing(&header_context, &keyed_next, &keyed_next.input)

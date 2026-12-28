@@ -1,7 +1,8 @@
 //! app-server executes these functions itself. Only emit a completed hosted
 //! item once both the execution event and the internal function output arrive.
-use super::{Output, Request, images, protocol, search};
+use super::{Output, Request, calls, images, protocol, search};
 use crate::error::{Error, Result};
+use crate::responses::tool_arguments;
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,11 +45,22 @@ impl Output {
         &mut self,
         tool: Tool,
         raw: &Value,
+        r: &Request,
         out: &mut Vec<Value>,
     ) -> Result<()> {
-        let arguments = raw["arguments"].as_str().ok_or_else(protocol)?;
-        if !serde_json::from_str::<Value>(arguments).is_ok_and(|value| value.is_object()) {
-            return Err(protocol());
+        let name = match tool {
+            Tool::Search => "web.run",
+            Tool::Image => "image_gen.imagegen",
+        };
+        let rejected = |reason| calls::reject_arguments(r, raw, name, reason);
+        let arguments = raw["arguments"]
+            .as_str()
+            .ok_or_else(|| rejected("arguments 缺失或不是字符串"))?;
+        if !tool_arguments::parse(arguments)
+            .map_err(|error| rejected(error.reason()))?
+            .is_object()
+        {
+            return Err(rejected("arguments 必须是 JSON 对象"));
         }
         let call = self.call_id(raw)?.to_owned();
         let index = self.items.len();
@@ -73,7 +85,7 @@ impl Output {
             },
         );
         self.bytes += arguments.len();
-        self.first.get_or_insert(crate::now_ms());
+        self.record_output();
         out.push(
             self.event(
                 json!({"type":"response.output_item.added","output_index":index,"item":item}),
@@ -138,6 +150,7 @@ impl Output {
                 json!({"type":"response.output_item.done","output_index":index,"item":item}),
             ),
         );
+        self.record_output();
         Ok(())
     }
 }

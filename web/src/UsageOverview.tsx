@@ -1,7 +1,7 @@
 import { Activity, Coins, Gauge } from 'lucide-react';
 import type { Statistics } from './api';
 import { TokenCount } from './TokenCount';
-import { formatDuration } from './RequestRecords';
+import { formatDuration, modelFirstResponseHint } from './RequestRecords';
 import { UsageSparkline, cacheRate } from './UsageTrend';
 
 const number = new Intl.NumberFormat('zh-CN');
@@ -54,10 +54,7 @@ export function UsageOverview({ data, loading }: { data: Statistics | null; load
             <span className="usage-response-latency" title="从进入调度到首个有效输出，包含排队时间">
               平均首响 <b>{formatDuration(summary?.averageFirstResponseMs)}</b>
             </span>
-            <span
-              className="usage-response-latency"
-              title="从提交模型请求到首个有效输出，不含本地排队和提交前准备时间"
-            >
+            <span className="usage-response-latency" title={modelFirstResponseHint}>
               平均模型首响 <b>{formatDuration(summary?.averageModelFirstResponseMs)}</b>
             </span>
           </div>

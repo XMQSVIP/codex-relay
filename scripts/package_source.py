@@ -101,7 +101,10 @@ def main():
         # Windows does not preserve Unix executable bits for macOS launchers.
         mode = 0o755 if path.suffix in {".command", ".sh"} or path.stat().st_mode & stat.S_IXUSR else 0o644
         entries.append((name, path.read_bytes(), mode))
-    required = {"Cargo.toml", "Cargo.lock", "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml",
+    required = {"experiments/official-transport/upgrade.mjs",
+                "crates/relay/src/profiles/oauth/official/original_models.rs",
+                "experiments/official-transport/upstream.json", "crates/relay/build.rs",
+                "Cargo.toml", "Cargo.lock", "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml",
                 "crates/relay/src/platform.rs", "crates/relay/src/platform/macos.rs",
                 "web/src/App.tsx", "scripts/Start-Relay.ps1", "启动中转站.cmd",
                 "docs/WINDOWS-DEVELOPMENT.md", "docs/MACOS-DEVELOPMENT.md",

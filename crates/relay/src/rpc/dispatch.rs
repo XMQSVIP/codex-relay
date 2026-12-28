@@ -63,10 +63,26 @@ impl Rpc {
                     return Ok(());
                 }
                 self.reject_client_callback(id, method, &message["params"]["threadId"])?;
-            } else if !input_echo(
+            } else if input_echo(
                 method,
                 message["params"]["turnId"].as_str().unwrap_or_default(),
             ) {
+                let p = &message["params"];
+                if matches!(
+                    p["item"]["type"].as_str(),
+                    Some(
+                        "additional_tools"
+                            | "function_call"
+                            | "function_call_output"
+                            | "message"
+                            | "compaction"
+                    )
+                ) && let Some(thread) = p["threadId"].as_str()
+                    && let Some(channel) = self.inner.thread_events.lock().unwrap().get(thread)
+                {
+                    channel.injected_item(&p["item"], p["turnId"].as_str().unwrap_or_default());
+                }
+            } else {
                 // A long history can echo thousands of items before turn/start
                 // returns. Only live events belong in the collector's backlog.
                 self.publish_sized(message, text.len());

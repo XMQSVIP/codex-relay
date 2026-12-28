@@ -39,6 +39,22 @@ pub(crate) fn release(manager: &Manager, selected: &str) -> Installation {
         "appServerExecutable":executable,"appServerVersion":format!("codex-cli {selected}"),"appServerSha256":hash})).unwrap()
 }
 
+#[tokio::test]
+async fn first_activation_does_not_infer_a_rollback_from_downloads() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = manager(root.path());
+    release(&manager, "0.167.0");
+    release(&manager, "0.168.0");
+    let current = release(&manager, "0.166.0");
+    let shutdown = CancellationToken::new();
+    let run = manager.begin(Action::Activate, &shutdown).await.unwrap();
+    manager.activate(&run, &current).unwrap();
+    manager.record_activation(&run, &current).unwrap();
+    run.finish(Ok("activated".into()));
+    assert!(manager.pending_cleanup().is_empty());
+    assert!(!retention::rolled_back(&manager.root, "0.166.0", [0, 167, 0]).unwrap());
+}
+
 #[test]
 fn rejects_unstable_versions_and_untrusted_packages() {
     for value in [

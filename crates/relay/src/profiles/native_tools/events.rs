@@ -24,7 +24,7 @@ struct Output {
     text: Vec<String>,
     calls: std::collections::HashMap<String, Call>,
     usage: Option<Usage>,
-    failed: bool,
+    failure: Option<Error>,
 }
 impl Output {
     fn consume(&mut self, event: &Value, image: bool) -> Result<()> {
@@ -79,9 +79,9 @@ impl Output {
                         return Err(invalid("官方搜索工具结果重复或无效。"));
                     }
                     call.output_received = true;
-                    if crate::search::native_output_failed(item) {
+                    if let Some(error) = crate::search::native_output_error(item) {
                         // Drain the turn to retain confirmed usage for all model steps.
-                        self.failed = true;
+                        self.failure.get_or_insert(error);
                         return Ok(());
                     }
                     if let Some(s) = item["output"].as_str() {
@@ -114,7 +114,10 @@ impl Output {
                 }
                 if image && item["type"] == "imageGeneration" {
                     if item["status"] != "completed" {
-                        self.failed = true;
+                        self.failure = Some(Error::new(
+                            "UPSTREAM_REQUEST_FAILED",
+                            "官方图片工具执行失败，未重发请求。",
+                        ));
                         return Ok(());
                     }
                     let encoded = item["result"]
@@ -175,14 +178,8 @@ impl Output {
         Ok(())
     }
     fn finish(self, image: bool) -> Result<Value> {
-        if !image && self.failed {
-            return Err(invalid("官方搜索工具执行失败，未重发请求。"));
-        }
-        if self.failed {
-            return Err(Error::new(
-                "UPSTREAM_REQUEST_FAILED",
-                "官方图片工具执行失败，未重发请求。",
-            ));
+        if let Some(error) = self.failure {
+            return Err(error);
         }
         if image {
             if self.images.len() != 1 {
@@ -238,7 +235,7 @@ pub(super) async fn collect(
         // future is dropped by cancellation/timeout in the owning tool request.
         *usage = output.usage.clone();
         consumed?;
-        if image && (output.failed || !output.images.is_empty()) {
+        if image && (output.failure.is_some() || !output.images.is_empty()) {
             // The caller stops and joins this exclusive native process before
             // settling the image lease. No model follow-up is needed for delivery.
             return output.finish(true);
@@ -343,7 +340,8 @@ mod tests {
         }
         assert_eq!(output.text, ["real search"]);
         let error = output.finish(false).unwrap_err();
-        assert_eq!(error.code, "NATIVE_TOOL_PROTOCOL");
+        assert_eq!(error.code, "UPSTREAM_UNAVAILABLE");
+        assert!(error.message.contains("HTTP 503"));
         assert!(!error.message.contains("PRIVATE_DETAILS"));
     }
 

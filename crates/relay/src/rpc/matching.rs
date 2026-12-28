@@ -78,8 +78,13 @@ impl Rpc {
         })
     }
 
-    pub(crate) async fn start_responses_thread(&self, params: Value) -> Result<Value> {
-        self.response_start().await?.send(params).await
+    pub(crate) async fn preconnect_responses_thread(&self, params: Value) -> Result<Value> {
+        ResponseStart {
+            rpc: self,
+            _permit: self.try_start_permit()?,
+        }
+        .send(params)
+        .await
     }
 
     /// Check readiness at the wire boundary, including any automatic context

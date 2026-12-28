@@ -837,18 +837,56 @@ async fn service_stop_requires_admin_is_idempotent_and_blocks_new_mutations() {
         .await
         .unwrap();
     let app = router(state, dir.path().join("web"));
-    for (token, origin, expected) in [
-        ("wrong", "http://127.0.0.1:4317", StatusCode::FORBIDDEN),
-        ("stop-test", "https://evil.invalid", StatusCode::FORBIDDEN),
-        ("stop-test", "http://127.0.0.1:4317", StatusCode::ACCEPTED),
-        ("stop-test", "http://127.0.0.1:4317", StatusCode::ACCEPTED),
+    for (path, token, origin, expected) in [
+        (
+            "restart",
+            "wrong",
+            "http://127.0.0.1:4317",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "restart",
+            "stop-test",
+            "https://evil.invalid",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "stop",
+            "wrong",
+            "http://127.0.0.1:4317",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "stop",
+            "stop-test",
+            "https://evil.invalid",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "stop",
+            "stop-test",
+            "http://127.0.0.1:4317",
+            StatusCode::ACCEPTED,
+        ),
+        (
+            "stop",
+            "stop-test",
+            "http://127.0.0.1:4317",
+            StatusCode::ACCEPTED,
+        ),
+        (
+            "restart",
+            "stop-test",
+            "http://127.0.0.1:4317",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
     ] {
         let response = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/service/stop")
+                    .uri(format!("/api/service/{path}"))
                     .header("host", "127.0.0.1:4317")
                     .header("origin", origin)
                     .header("authorization", format!("Bearer {token}"))
@@ -912,4 +950,138 @@ async fn disabled_guard_diagnostics_fail_before_admission_or_desktop_start() {
     assert!(error.message.contains("guard-diagnostics"));
     let error = codex_relay::desktop::launch(0, 0, false).await.unwrap_err();
     assert_eq!(error.code, "PORT_CONFLICT");
+}
+
+#[tokio::test]
+async fn service_restart_replaces_process_on_same_port_and_then_stops() {
+    use std::time::Duration;
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("web")).unwrap();
+    std::fs::write(temp.path().join("web/index.html"), "test").unwrap();
+    let port = codex_relay::backend::unused_port().await.unwrap();
+    let launch = |port: u16| {
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_codex-relay"))
+            .args([
+                "serve",
+                "--port",
+                &port.to_string(),
+                "--web-dir",
+                "web",
+                "--launcher-logs",
+            ])
+            .current_dir(temp.path())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let mut server = launch(port);
+    let original = server.id().unwrap();
+    let pid_path = temp.path().join(if cfg!(windows) {
+        ".cache/rust-admin.pid".to_string()
+    } else {
+        format!(".cache/launcher-{port}.pid")
+    });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let base = format!("http://127.0.0.1:{port}/api");
+    for (action, expected) in [("restart", "restarting"), ("stop", "stopping")] {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if client
+                    .get(format!("{base}/session"))
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status().is_success())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let pid = std::fs::read_to_string(&pid_path)
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        if action == "restart" {
+            assert_eq!(pid, original);
+            let mut duplicate = launch(codex_relay::backend::unused_port().await.unwrap());
+            assert!(
+                !tokio::time::timeout(Duration::from_secs(5), duplicate.wait())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .success()
+            );
+        } else {
+            assert_ne!(pid, original);
+        }
+        let response = client
+            .post(format!("{base}/service/{action}"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap()["state"],
+            expected
+        );
+        if action == "restart" {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(10), server.wait())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(temp.path().join("data/relay.lock"))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while fs2::FileExt::try_lock_exclusive(&lock).is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn restart_helper_aborts_on_uncommitted_pipe_without_opening_data() {
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::AsyncReadExt;
+    let temp = tempfile::tempdir().unwrap();
+    let mut helper = tokio::process::Command::new(env!("CARGO_BIN_EXE_codex-relay"))
+        .args([
+            "restart-helper",
+            &std::process::id().to_string(),
+            "--",
+            "--print-port",
+        ])
+        .current_dir(temp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    assert_eq!(helper.stdout.as_mut().unwrap().read_u8().await.unwrap(), 1);
+    drop(helper.stdin.take());
+    assert!(
+        !tokio::time::timeout(Duration::from_secs(5), helper.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    assert!(!temp.path().join("data").exists());
 }

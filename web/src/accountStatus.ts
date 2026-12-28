@@ -52,18 +52,19 @@ export function accountStatus(
     return result('不承接 API', '桌面连接仅用于调试', 'debug');
   if (!policy) return result('状态待同步', '请刷新账户状态', 'pending');
   if (policy.deleting) return result('正在删除', '等待账户清理完成', 'pending', 'warning');
+  if (!policy.route && !hasCredentials(account))
+    return result(
+      '待配置',
+      account.source === 'api-key' ? '请先补填上游 API 密钥' : '请先登录或导入凭据',
+      'pending',
+    );
   if (!policy.enabled)
     return result(
       policy.active ? '停用中' : '已停用',
       policy.active ? '不接收新请求，当前任务完成后停止实例' : '不接收新请求，配置与凭据已保留',
       'disabled',
     );
-  if (!policy.route)
-    return result(
-      '待配置',
-      hasCredentials(account) ? '启用后可接收客户端请求' : '请先登录或导入凭据',
-      'pending',
-    );
+  if (!policy.route) return result('待配置', '启用后可接收客户端请求', 'pending');
   if (!group?.enabled) return result('分组已暂停', '在“分组与接入”恢复分组', 'paused');
   if (policy.proxyStatus?.state === 'failed')
     return result('代理切换失败', '请在账户代理设置中重试，配置已保留', 'limited', 'temporary');

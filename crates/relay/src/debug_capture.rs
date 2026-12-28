@@ -237,7 +237,9 @@ pub(crate) async fn middleware(
     request: Request,
     next: Next,
 ) -> Response {
-    if request.method() != axum::http::Method::POST {
+    if request.method() != axum::http::Method::POST
+        || crate::profiles::cloud::endpoint(request.uri().path())
+    {
         return next.run(request).await;
     }
     let Some(context) = request

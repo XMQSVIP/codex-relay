@@ -1,6 +1,6 @@
 import { useToast } from './Toast';
 import { useId, useState } from 'react';
-import { ChevronDown, KeyRound, SlidersHorizontal } from 'lucide-react';
+import { KeyRound, SlidersHorizontal } from 'lucide-react';
 import { api } from './api';
 import type { AccountPolicy } from './api';
 import { AccountActivationSwitch } from './AccountActivationSwitch';
@@ -32,11 +32,10 @@ export function AccountAccess({
   activationHelp?: ReactNode;
 }) {
   const prefix = useId();
-  const [model, setModel] = useState('');
   const [pending, setPending] = useState('');
   const notify = useToast();
   const busy = disabled || !!pending;
-  const diagnosticBusy = busy || !!policy?.active || !!policy?.queued;
+  const refreshDisabled = busy || !!policy?.active || !!policy?.queued;
   const enabled = !!policy?.route && policy.enabled;
   const activationPending = pending === 'enable' || pending === 'disable' ? pending : null;
   const routeStatus =
@@ -123,7 +122,7 @@ export function AccountAccess({
               <button
                 type="button"
                 className="button secondary"
-                disabled={diagnosticBusy}
+                disabled={refreshDisabled}
                 onClick={() =>
                   void run(
                     'refresh',
@@ -157,53 +156,10 @@ export function AccountAccess({
           <p className="helper">所有所属分组均已暂停，恢复任一分组后即可接收该组的新请求。</p>
         ) : null}
         <p className="helper">
-          如已开启自动降智检测，账户启动后会依次发送 3 个请求，消耗上游额度。并发已满时顺延。
+          如已开启自动降智检测，账户启动后会依次发送 3
+          个请求，消耗上游额度。检测不占用推理并发名额。
           {policy?.route ? '同分组已有 API Key 可继续使用。' : ''}
         </p>
-
-        <details className="account-extra account-connection-test">
-          <summary>
-            <ChevronDown size={15} aria-hidden="true" />
-            测试连接（可选）
-          </summary>
-          <div className="account-diagnostic-body">
-            <div className="account-field">
-              <label htmlFor={`${prefix}-model`}>{apiKey ? '测试模型' : '测试模型（选填）'}</label>
-              <input
-                id={`${prefix}-model`}
-                value={model}
-                onChange={(event) => setModel(event.target.value)}
-                maxLength={128}
-                placeholder={apiKey ? '输入上游模型 ID' : (policy?.route?.model ?? '原生默认模型')}
-                disabled={diagnosticBusy}
-                aria-describedby={`${prefix}-model-help`}
-              />
-              <p id={`${prefix}-model-help`} className="helper">
-                {apiKey
-                  ? '必填，仅用于这次测试，不限制客户端选择。'
-                  : '仅用于这次测试，不限制客户端选择。留空使用原生默认模型。'}
-              </p>
-            </div>
-            <p className="helper account-usage-note">
-              测试会发送一次真实模型请求并消耗账户用量，不改变接入状态。
-            </p>
-            <button
-              type="button"
-              className="button secondary"
-              disabled={diagnosticBusy || !policy || (apiKey && !model.trim())}
-              onClick={() =>
-                void run(
-                  'test',
-                  'connection-test',
-                  { ...(model.trim() ? { model: model.trim() } : {}) },
-                  '连接测试通过，账户启用状态未改变。',
-                )
-              }
-            >
-              {pending === 'test' ? '正在测试连接…' : '测试连接'}
-            </button>
-          </div>
-        </details>
       </div>
     </section>
   );

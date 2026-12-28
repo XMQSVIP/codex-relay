@@ -133,7 +133,7 @@ impl RequestLimit {
 }
 
 #[cfg(target_os = "macos")]
-fn available_memory() -> Option<u64> {
+pub(crate) fn available_memory() -> Option<u64> {
     use std::sync::OnceLock;
     static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
     // Keep one send right for the process. Older kernels may return only
@@ -165,7 +165,7 @@ fn available_memory() -> Option<u64> {
 }
 
 #[cfg(windows)]
-fn available_memory() -> Option<u64> {
+pub(crate) fn available_memory() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut info = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
@@ -180,7 +180,7 @@ fn available_memory() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn available_memory() -> Option<u64> {
+pub(crate) fn available_memory() -> Option<u64> {
     use std::fs::read_to_string;
     let mut available = read_to_string("/proc/meminfo")
         .ok()?
@@ -211,7 +211,7 @@ fn available_memory() -> Option<u64> {
 }
 
 #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
-fn available_memory() -> Option<u64> {
+pub(crate) fn available_memory() -> Option<u64> {
     None
 }
 

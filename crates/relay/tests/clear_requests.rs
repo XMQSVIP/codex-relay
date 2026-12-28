@@ -61,7 +61,7 @@ async fn clearing_requires_admin_and_confirmation_and_removes_all_history_and_us
         &token,
         "POST",
         "/api/api-keys",
-        json!({"name":"keep key","groupId":codex_relay::operations::DEFAULT_GROUP}),
+        json!({"name":"keep key","groupIds":[codex_relay::operations::DEFAULT_GROUP]}),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -179,6 +179,12 @@ async fn clearing_does_not_remove_running_or_queued_journals_or_cancel_work() {
         .set_global(state.operations.snapshot()["revision"].as_u64().unwrap(), 1)
         .unwrap();
     let app = router(state.clone(), temp.path().join("web"));
+    state
+        .operations
+        .begin(None, None, "diagnostic", "finished", true)
+        .unwrap()
+        .complete(Ok(()))
+        .unwrap();
     let held = state
         .operations
         .begin(None, None, "diagnostic", "held", true)
@@ -201,21 +207,28 @@ async fn clearing_does_not_remove_running_or_queued_journals_or_cancel_work() {
         json!({"confirmed":true}),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(body["error"]["code"], "BUSY");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["deleted"], 1);
     let stats = state.operations.statistics(query()).unwrap();
+    assert_eq!(stats["summary"]["total"], 2);
     assert_eq!(stats["summary"]["running"], 1);
     assert_eq!(stats["summary"]["queued"], 1);
+    assert_eq!(state.operations.clear_request_history().unwrap(), 0);
     held.complete(Ok(())).unwrap();
     let admitted = waiting.await.unwrap().unwrap();
-    assert_eq!(
-        state.operations.clear_request_history().unwrap_err().code,
-        "BUSY"
-    );
+    assert_eq!(state.operations.clear_request_history().unwrap(), 1);
     admitted.complete(Ok(())).unwrap();
-    assert_eq!(state.operations.clear_request_history().unwrap(), 2);
+    let stats = state.operations.statistics(query()).unwrap();
+    assert_eq!(stats["summary"]["succeeded"], 1);
+    assert_eq!(stats["records"][0]["action"], "waiting");
+    assert_eq!(state.operations.clear_request_history().unwrap(), 1);
     assert_eq!(state.operations.snapshot()["active"], 0);
     assert_eq!(state.operations.snapshot()["queued"], 0);
+    state.operations.start_shutdown().unwrap();
+    assert_eq!(
+        state.operations.clear_request_history().unwrap_err().code,
+        "SERVICE_DRAINING"
+    );
 }
 
 #[test]

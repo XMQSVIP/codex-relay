@@ -70,10 +70,10 @@ test('refresh keeps the draft and blocks saving over another body limit change',
   await expect(save).toBeDisabled();
 });
 
-for (const width of [390, 999, 1024, 1440]) {
+for (const width of [390, 999, 1024, 1280, 1440, 1920]) {
   test(`body limit controls fit at ${width}px`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 960 });
-    await page.emulateMedia({ colorScheme: width === 1440 ? 'dark' : 'light' });
+    await page.emulateMedia({ colorScheme: width >= 1440 ? 'dark' : 'light' });
     await mockConsole(page);
     await page.goto('/?view=settings');
     const section = page.getByRole('region', { name: '请求体大小上限' });
@@ -98,9 +98,17 @@ for (const width of [390, 999, 1024, 1440]) {
     expect(update.x).toBeGreaterThanOrEqual(trace.x);
     expect(update.x + update.width).toBeLessThanOrEqual(trace.x + trace.width);
     expect(update.y + update.height).toBeLessThanOrEqual(trace.y + trace.height);
-    expect(mapping.y).toBeGreaterThanOrEqual(trace.y + trace.height - 1);
-    expect(mapping.x).toBeCloseTo(limit.x, 0);
-    expect(mapping.x + mapping.width).toBeCloseTo(trace.x + trace.width, 0);
+    if (width >= 1280) {
+      const capacity = (await page.getByRole('region', { name: '服务总并发' }).boundingBox())!;
+      expect(mapping.x).toBeCloseTo(trace.x + trace.width, 0);
+      expect(mapping.width).toBeCloseTo(trace.width, 0);
+      expect(mapping.y).toBeCloseTo(capacity.y, 0);
+      expect(mapping.y + mapping.height).toBeCloseTo(trace.y + trace.height, 0);
+    } else {
+      expect(mapping.y).toBeGreaterThanOrEqual(trace.y + trace.height - 1);
+      expect(mapping.x).toBeCloseTo(limit.x, 0);
+      expect(mapping.x + mapping.width).toBeCloseTo(trace.x + trace.width, 0);
+    }
     const description = (await mappings.locator('.connection-setting-description').boundingBox())!;
     expect((await mappings.locator('.mapping-editor').boundingBox())!.y).toBeGreaterThanOrEqual(
       description.y + description.height - 1,

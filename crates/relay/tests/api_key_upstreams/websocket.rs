@@ -826,7 +826,7 @@ async fn revoking_or_deleting_a_key_retires_only_its_cached_sockets() {
         let owner = ops.authenticate_api_key(&f.key).unwrap().key_id;
         let other = ops
             .create_api_key(
-                serde_json::from_value(json!({"name":"other","groupId":DEFAULT_GROUP})).unwrap(),
+                serde_json::from_value(json!({"name":"other","groupIds":[DEFAULT_GROUP]})).unwrap(),
             )
             .unwrap();
         let request = json!({"model":"test-model","input":"hello"});

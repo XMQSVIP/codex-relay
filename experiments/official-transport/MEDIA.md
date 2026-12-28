@@ -6,7 +6,7 @@
 
 ## 上传原视频或声音状态
 
-1. `POST /v1/openai/backend-api/files`：`{"file_name":"clip.mp4","file_size":12345,"use_case":"codex"}`。填实际字节数，可加 `codex_model`；未指定时按账户默认模型分配。Sound 续写状态文件改用相应文件名，并加 `"codex_connector_id":"connector_openai_audiogen","codex_action_name":"extend_audio"`。
+1. `POST /v1/openai/backend-api/files`：`{"file_name":"clip.mp4","file_size":12345,"use_case":"codex"}`。向上游申请上传地址时使用通用文件名 `media`，保留已识别的音视频扩展名，例如 `media.mp4`。填实际字节数，可加 `codex_model`；未指定时按账户默认模型分配。Sound 续写状态文件改用相应文件名，并加 `"codex_connector_id":"connector_openai_audiogen","codex_action_name":"extend_audio"`。
 2. 客户端按上游返回的 `upload_url` 和存储服务要求上传文件字节。**不要向签名 URL 发送中转 Key 或 OAuth 凭据**，也不要记录这个地址。此段数据不经过中转站。
 3. `POST /v1/openai/backend-api/files/{file_id}/uploaded`，正文 `{}`。`status=retry` 时稍后再确认，`success` 后用返回的 `download_url` 和同一 `file_id` 调用工具。服务只保存确认地址的摘要。不要使用其他来源的 URL。
 
@@ -31,6 +31,7 @@
 ## Live
 
 - `POST /v1/realtime/calls`（也可 `POST /v1/live` 或 `POST /v1/realtime`），发送 `{"sdp":"<完整 SDP offer>","session":{"model":"gpt-live-1-codex"}}`；也可用 `application/sdp` 或 `text/plain` 发送原始 offer。未指定模型或使用 `gpt-realtime` 系列别名时按 `gpt-live-1-codex` 校验权限。返回 SDP answer 与相对地址 `Location: /v1/realtime/calls/{id}`。
+- 创建通话的 HTTP 请求会移除 `session.id`、`session.metadata`、`session.client_metadata` 和其他已知调用方身份字段。此过滤不处理 SDP、会话指令、后续 WebSocket 控制消息或 WebRTC 媒体。
 - 使用同一 Key 对 Location 发起 WebSocket 升级，可选 `/v1/live/{id}` 或 `/v1/realtime?call_id={id}`。每通电话只允许一条控制连接，下行客户端发送 JSON 文本消息。WebRTC 媒体由客户端与上游协商，中转站不处理麦克风、音频编码或媒体流。
 - 用完后 `POST /v1/realtime/calls/{id}/hangup`，正文 `{}`。不要把关闭控制连接当作已挂断。
 

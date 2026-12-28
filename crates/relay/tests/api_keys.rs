@@ -275,7 +275,7 @@ fn optional_scope_and_permanent_key_survive_restart_and_remain_revocable() {
     let temp = tempfile::tempdir().unwrap();
     let ops = Operations::open(temp.path()).unwrap();
     let request: ApiKeyCreate =
-        serde_json::from_value(serde_json::json!({"name":"permanent","groupId":DEFAULT_GROUP}))
+        serde_json::from_value(serde_json::json!({"name":"permanent","groupIds":[DEFAULT_GROUP]}))
             .unwrap();
     let key = ops.create_api_key(request).unwrap();
     assert!(key.key.models.is_empty());
@@ -524,4 +524,36 @@ fn ordered_group_authorizations_are_persistent_revisioned_and_portable() {
         ops.authenticate_api_key(&created.secret).unwrap().group_id,
         DEFAULT_GROUP
     );
+}
+
+#[test]
+fn outdated_key_formats_are_rejected_without_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let ops = Operations::open(dir.path()).unwrap();
+    let key = ops.create_api_key(input(DEFAULT_GROUP)).unwrap();
+    drop(ops);
+    let db = rusqlite::Connection::open(dir.path().join("operations.sqlite3")).unwrap();
+    for (secret, prefix) in [
+        (
+            format!("cr_live_{}", "a".repeat(64)),
+            "cr_live_aaaaaaaa…aaaa".to_string(),
+        ),
+        (key.secret, format!("{}…", &key.key.prefix[..11])),
+    ] {
+        db.execute(
+            "UPDATE api_keys SET secret=?1,prefix=?2",
+            [&secret, &prefix],
+        )
+        .unwrap();
+        assert_eq!(
+            Operations::open(dir.path()).err().unwrap().code,
+            "DATABASE_SCHEMA"
+        );
+        let stored: (String, String) = db
+            .query_row("SELECT secret,prefix FROM api_keys", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(stored, (secret, prefix));
+    }
 }

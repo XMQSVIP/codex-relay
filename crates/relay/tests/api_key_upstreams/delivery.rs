@@ -120,7 +120,7 @@ async fn first_sse_terminal_wins_even_when_output_storage_or_trailers_fail() {
         if storage_error {
             inject(
                 &f,
-                "CREATE TRIGGER reject_output BEFORE INSERT ON response_affinities WHEN NEW.fingerprint LIKE 'id:%' BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+                "CREATE TRIGGER reject_output BEFORE INSERT ON response_history WHEN substr(NEW.fingerprint,1,1)=x'01' BEGIN SELECT RAISE(ABORT,'fixture'); END;",
             );
         }
         let terminal = json!({"response":response("resp_saved")});

@@ -48,7 +48,7 @@ async fn setup(admit: bool) -> (tempfile::TempDir, Arc<AdminState>, String, Rout
         .operations
         .create_api_key(
             serde_json::from_value::<ApiKeyCreate>(
-                json!({"name":"test caller","groupId":DEFAULT_GROUP}),
+                json!({"name":"test caller","groupIds":[DEFAULT_GROUP]}),
             )
             .unwrap(),
         )

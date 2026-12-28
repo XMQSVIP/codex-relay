@@ -49,11 +49,17 @@ async fn roundtrip(mode: &'static str, count: usize) {
                     out.push(json!({"id":frame["id"],"result":{}}));
                 }
                 Some("turn/start") => {
+                    assert_eq!(
+                        frame["params"]["input"],
+                        json!([{
+                            "type":"text", "text":format!("question-{turns}"), "text_elements":[]
+                        }])
+                    );
                     turns += 1;
                     out.push(json!({"id":frame["id"],"result":{"turn":{"id":"turn"}}}));
                     if turns == 1 {
                         out.push(compaction("item/started", "turn", "pre"));
-                        if !matches!(mode, "unfinished" | "cancelled") {
+                        if !matches!(mode, "unfinished" | "cancelled" | "over_limit") {
                             out.push(compaction(
                                 "item/completed",
                                 if mode == "wrong-turn" {
@@ -71,6 +77,9 @@ async fn roundtrip(mode: &'static str, count: usize) {
                     }
                     if mode == "cancelled" {
                         // Leave the compaction in progress until the caller cancels.
+                    } else if mode == "over_limit" {
+                        out.push(json!({"method":"turn/completed","params":{"threadId":"thread",
+                            "turn":{"id":"turn","status":"failed","error":{"codexErrorInfo":"contextWindowExceeded"}}}}));
                     } else if mode == "closed" {
                         out.push(json!({"method":"thread/closed","params":{"threadId":"thread"}}));
                     } else {
@@ -124,9 +133,14 @@ async fn roundtrip(mode: &'static str, count: usize) {
     let mut checkpoint = None;
     for index in 0..count {
         history.push(json!({"role":"user","content":format!("question-{index}")}));
-        let mut request = Request::parse(json!({"model":"m","input":history})).unwrap();
+        let mut request = Request::parse(json!({"model":"m","input":history,"client_metadata":{
+            "x-codex-turn-metadata":json!({"request_kind":"turn"}).to_string()
+        }}))
+        .unwrap();
         request.client_session = Some([1; 32]);
         let (tx, mut rx) = tokio::sync::mpsc::channel(128);
+        let context = crate::execution::RequestContext::default();
+        let mut timing = crate::execution::PreflightTiming::new(&context);
         let summary = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             super::super::run_profiled(
@@ -137,7 +151,7 @@ async fn roundtrip(mode: &'static str, count: usize) {
                 &request.input,
                 tx,
                 cancel.clone(),
-                None,
+                Some(&mut timing),
                 Some(Reuse {
                     defaults: Default::default(),
                     access: &owner,
@@ -150,7 +164,16 @@ async fn roundtrip(mode: &'static str, count: usize) {
         .unwrap()
         .unwrap();
         assert!(summary.cleanup_confirmed);
-        if mode == "closed" {
+        let native = context.native_execution.get().unwrap();
+        if mode == "over_limit" {
+            assert_eq!(
+                summary.error_code.as_deref(),
+                Some("UPSTREAM_CONTEXT_LENGTH_EXCEEDED")
+            );
+            assert!(summary.error_message.unwrap().contains("自动压缩期间"));
+            assert!(native.compaction_unfinished);
+            assert!(!native.auto_compaction);
+        } else if mode == "closed" {
             assert_eq!(summary.outcome, "failed");
             assert_eq!(summary.error_code.as_deref(), Some("NATIVE_THREAD_CLOSED"));
         } else if mode == "cancelled" {
@@ -162,6 +185,7 @@ async fn roundtrip(mode: &'static str, count: usize) {
         }
         while let Some(event) = rx.recv().await {
             if event["type"] == "response.completed" {
+                assert_eq!(event["response"]["usage"], Value::Null, "turn {index}");
                 history.extend(event["response"]["output"].as_array().unwrap().clone());
             }
         }
@@ -242,15 +266,10 @@ async fn roundtrip(mode: &'static str, count: usize) {
         interrupts,
         usize::from(matches!(mode, "closed" | "cancelled"))
     );
-    assert_eq!(injections.len(), count);
-    for (index, items) in injections.iter().enumerate() {
-        assert_eq!(
-            items.as_array().unwrap().len(),
-            1,
-            "old client history must never be reinjected after compaction"
-        );
-        assert_eq!(items[0]["content"][0]["text"], format!("question-{index}"));
-    }
+    assert!(
+        injections.is_empty(),
+        "old client history must never be reinjected after compaction"
+    );
     rpc.close();
 }
 
@@ -267,6 +286,7 @@ async fn client_ledger_survives_pre_and_post_turn_compaction_without_replaying_h
 async fn unconfirmed_compaction_or_closed_thread_never_enters_the_reuse_pool() {
     for mode in [
         "unfinished",
+        "over_limit",
         "wrong-turn",
         "wrong-item",
         "closed",

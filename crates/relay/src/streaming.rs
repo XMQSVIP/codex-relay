@@ -123,6 +123,9 @@ pub struct StreamSummary {
     /// Submission to the model transport (native: app-server submission boundary).
     #[serde(skip)]
     pub model_started_at: Option<u64>,
+    /// First observed model activity, which can precede deliverable output.
+    #[serde(skip)]
+    pub first_model_activity_at: Option<u64>,
     pub response_model: Option<String>,
     /// Actual tier explicitly reported by the upstream, never the requested tier.
     pub response_service_tier: Option<String>,
@@ -144,7 +147,8 @@ pub struct StreamSummary {
 }
 impl StreamSummary {
     pub(crate) fn model_first_response_ms(&self) -> Option<i64> {
-        self.first_delta_at
+        self.first_model_activity_at
+            .or(self.first_delta_at)
             .zip(self.model_started_at)
             .and_then(|(first, started)| first.checked_sub(started))
             .map(|ms| ms.min(i64::MAX as u64) as i64)
@@ -173,6 +177,7 @@ mod tests {
         let value = serde_json::to_value(summary).unwrap();
         assert_eq!(value["responseModel"], "actual-model");
         assert!(value.get("guard").is_none());
+        assert!(value.get("firstModelActivityAt").is_none());
     }
 
     #[test]

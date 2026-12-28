@@ -88,10 +88,10 @@ impl Profiles {
                     .filter_map(std::sync::Weak::upgrade)
                     .collect();
                 let mut matches = std::collections::HashMap::new();
-                let mut matcher = responses::reuse::Matcher::new(&job.access, request, history);
+                let matcher = &mut plan.matcher;
                 let retained = if crate::native_cache::enabled() {
                     self.continuations
-                        .find(job.account, &mut matcher, |backend, saved| {
+                        .find(job.account, matcher, |backend, saved| {
                             let old = &backend.installation;
                             // Only a matching, still-owned tool reply may finish on an
                             // older generation. Recompute every other startup setting.
@@ -117,7 +117,6 @@ impl Profiles {
                     matches.insert(backend.pid, matcher.matching_sessions(sessions)?);
                 }
                 timing.native_reuse_reason = matcher.reason();
-                drop(matcher);
                 timing.mark("session_match");
                 let preparation = tokio::select! {
                     _ = cancel.cancelled() => return Err(cancelled()),
@@ -263,6 +262,19 @@ impl Profiles {
                     }
                     session
                 };
+                let identity = if crate::native_cache::enabled() && request.reuse_allowed {
+                    request.client_session.map(|id| {
+                        warm::digest(&json!({
+                            "identity": id,
+                            "key": job.access.key_id,
+                            "model": job.model,
+                            "account": job.account,
+                            "route": job.provider.route_identity(),
+                        }))
+                    }).transpose()?
+                } else {
+                    None
+                };
                 let mut reservation = if crate::native_cache::enabled() {
                     let previous = session.as_ref().or_else(|| {
                         retained
@@ -271,27 +283,20 @@ impl Profiles {
                             .map(|e| &e.session)
                     });
                     let bytes = plan.bytes(Some(&backend.rpc), previous)?;
-                    let identity = if request.reuse_allowed {
-                        request.client_session.map(|id| {
-                            warm::digest(&json!({
-                                "identity": id,
-                                "key": job.access.key_id,
-                                "model": job.model,
-                                "account": job.account,
-                                "route": job.provider.route_identity(),
-                            }))
-                        }).transpose()?
-                    } else {
-                        None
-                    };
-                    let token = backend
-                        .response_worker
-                        .lock()
-                        .unwrap()
-                        .as_mut()
-                        .unwrap()
-                        .resources
+                    if previous.is_none() && let Some(reason) = self.continuations.close_reason(|| {
+                        plan.matcher.closed_tool_key(job.account, &job.provider)
+                    }) {
+                        timing.native_reuse_reason = reason;
+                    }
+                    let mut state = backend.response_worker.lock().unwrap();
+                    let state = state.as_mut().unwrap();
+                    let token = state.resources
                         .reserve(previous.map(|s| s.thread.as_str()), bytes, identity)?;
+                    if let Some(id) = identity {
+                        timing.native_reuse_reason = state.take_close_reason(
+                            id, previous.is_some(), timing.native_reuse_reason,
+                        );
+                    }
                     Some(super::resources::Reservation {
                         tracker: super::resources::Tracker {
                             backend: Arc::downgrade(&backend),
@@ -403,29 +408,59 @@ impl Profiles {
                     });
                 let mut quota_events = backend.rpc.subscribe_quota();
                 let mut quota_open = true;
+                let mut prefix_summary = None;
                 let mut result = {
-                    let work = responses::run_profiled(
-                        &backend.rpc,
-                        &provider,
-                        &cwd,
-                        request,
-                        history,
-                        outgoing.clone(),
-                        cancel.clone(),
-                        Some(&mut timing),
-                        Some(Reuse {
-                            access: &job.access,
-                            session: &mut session,
-                            defaults,
-                            continuation: if crate::native_cache::enabled() {
-                                Some(&mut continuation)
-                            } else {
-                                None
-                            },
-                        }),
-                    );
+                    let work = async {
+                        // The existing activity lease protects HTTP authentication.
+                        // Never compact the prefix of a live thread or tool callback.
+                        let prefix = if session.is_none()
+                            && continuation.incoming.is_none()
+                            && continuation.owner.is_some()
+                            && !provider.is_siwc()
+                            && let Some(cut) = request.rebuild_cut(history, &defaults)
+                        {
+                            let auth = super::standalone::HttpAuth {
+                                backend: backend.clone(),
+                                cwd: cwd.clone(),
+                                oauth,
+                                proxy: proxy.clone(),
+                                activity: None,
+                            };
+                            let result = self.compact_rebuild_prefix(
+                                job, ops, request, history, cut, defaults.use_responses_lite,
+                                auth, location.as_ref(), &cancel, &mut prefix_summary,
+                            ).await;
+                            if result.is_err() {
+                                continuation.cancelled_before_start = true;
+                            }
+                            timing.mark("http_prefix_compaction");
+                            result?
+                        } else {
+                            None
+                        };
+                        responses::run_with_history(
+                            &backend.rpc,
+                            &provider,
+                            &cwd,
+                            request,
+                            plan.matcher.into_history(),
+                            outgoing.clone(),
+                            cancel.clone(),
+                            Some(&mut timing),
+                            Some(Reuse {
+                                access: &job.access,
+                                session: &mut session,
+                                defaults,
+                                continuation: if crate::native_cache::enabled() {
+                                    Some(&mut continuation)
+                                } else {
+                                    None
+                                },
+                            }),
+                            prefix,
+                        ).await
+                    };
                     tokio::pin!(work);
-                    let mut checks = tokio::time::interval(std::time::Duration::from_secs(1));
                     loop {
                         tokio::select! {
                             result = &mut work => break result,
@@ -441,9 +476,6 @@ impl Profiles {
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => quota_open = false,
                                 _ => {},
                             },
-                            _ = checks.tick() => {
-                                if job.revalidate(ops).is_err() { cancel.cancel(); }
-                            }
                         }
                     }
                 };
@@ -510,6 +542,16 @@ impl Profiles {
                         if let Ok(summary) = &result {
                             clean &=
                                 super::resources::close_context(&backend, &slot, &summary.thread_id).await;
+                            if clean
+                                && let Some(id) = identity
+                                && let Some(state) = backend.response_worker.lock().unwrap().as_mut()
+                            {
+                                if summary.error_code.as_deref() == Some("UPSTREAM_TIMEOUT") {
+                                    state.record_close(id, warm::CloseReason::Timeout);
+                                } else if summary.interrupt_acknowledged || request.client_disconnected() {
+                                    state.record_close(id, warm::CloseReason::Interrupted);
+                                }
+                            }
                         } else if continuation.cancelled_before_start {
                             // No directory or native thread was created. Do not retire
                             // the host (or its unrelated tool waits) for this caller.
@@ -571,6 +613,16 @@ impl Profiles {
                     self.catalog_refresh
                         .schedule(job.account, &home, &workspace, credential, proxy.clone())
                         .await;
+                }
+                // A known HTTP charge survives rejection or cancellation before
+                // native generation produces its own accounting summary.
+                if let Err(error) = &result && let Some(mut summary) = prefix_summary {
+                    summary.outcome = if crate::execution::cancelled(&error.code) { "cancelled" } else { "failed" }.into();
+                    summary.error_code = Some(error.code.clone());
+                    summary.error_message = Some(error.message.clone());
+                    summary.item_ids.clear();
+                    summary.cleanup_confirmed = clean;
+                    return Ok(summary);
                 }
                 return result;
             }

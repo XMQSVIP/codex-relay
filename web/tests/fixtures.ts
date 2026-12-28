@@ -25,6 +25,22 @@ const manifest = readFileSync(new URL('../../crates/relay/Cargo.toml', import.me
 const relayVersion = /^version\s*=\s*"([^"]+)"/m.exec(manifest)?.[1] ?? '';
 if (!relayVersion) throw new Error('Missing Codex Relay package version');
 
+export const responseBindings = () => ({
+  count: 5,
+  sessionCount: 2,
+  historyCount: 3,
+  bytes: 1048576,
+  maxBytes: 1073741824,
+  ttlSeconds: 15 * 86400,
+  persistent: true as const,
+  bodiesStored: false as const,
+  lookups: {
+    encrypted: { checked: 4, matched: 3 },
+    itemId: { checked: 2, matched: 0 },
+    reference: { checked: 0, matched: 0 },
+  },
+});
+
 export const modelCatalog = (): ModelCatalog => ({
   models: ['test-model', 'second-model'].map((slug) => ({
     slug,
@@ -142,6 +158,7 @@ export function overview(count = 3): Overview {
     reports: {},
     operations: {
       revision: 1,
+      accountOrder: [],
       globalLimit: count * 5,
       globalLimitAuto: true,
       manualGlobalLimit: 5,
@@ -174,6 +191,9 @@ export function overview(count = 3): Overview {
         },
       },
       storageHealthy: true,
+      get hasEnabledDegradedAccount() {
+        return this.accounts.some((a) => a.enabled && a.route && a.modelTrace?.report?.warnings.length);
+      },
       draining: false,
       retentionDays: 30,
       groups: [
@@ -362,6 +382,7 @@ export function keyOperations(ops: Overview['operations']): KeyOperations {
     revision,
     queued,
     storageHealthy,
+    hasEnabledDegradedAccount: ops.hasEnabledDegradedAccount,
     draining,
     modelMappings: ops.modelMappings,
     groups: ops.groups.map(({ id, name, enabled, models, deniedModels }) => ({
@@ -390,10 +411,10 @@ export function keyOperations(ops: Overview['operations']): KeyOperations {
 
 function menuSnapshot(data: Overview, view: ConsoleView, selected: string | null) {
   const base = { view, version: data.version, accountCount: data.accounts.length };
-  const { groups, accounts, responseBindings, modelMappings, modelTrace, ...capacity } =
+  const { groups, accounts, accountOrder, responseBindings, modelMappings, modelTrace, ...capacity } =
     data.operations;
-  const { revision, queued, storageHealthy, draining } = capacity;
-  const status = { revision, queued, storageHealthy, draining };
+  const { revision, queued, storageHealthy, draining, hasEnabledDegradedAccount } = capacity;
+  const status = { revision, queued, storageHealthy, draining, hasEnabledDegradedAccount };
   const labels = groups.map(({ id, name }) => ({ id, name }));
   switch (view) {
     case 'accounts':
@@ -404,6 +425,7 @@ function menuSnapshot(data: Overview, view: ConsoleView, selected: string | null
         installationReady: !!data.installation,
         operations: {
           ...capacity,
+          accountOrder,
           groups,
           accounts: accounts.filter((a) => !selected || selected === a.id),
           modelMappings,
@@ -533,6 +555,8 @@ export async function mockConsole(
           endpoint: '/v1/responses',
           clientTransport: 'sse',
           upstreamTransport: 'native',
+          directReason: null,
+          compactionTrigger: null,
           model: 'test-model',
           inputTokens: 100,
           outputTokens: 25,
@@ -546,6 +570,8 @@ export async function mockConsole(
           reasoningEffort: 'default',
           userAgent: 'fixture-sdk/1.0',
           originalModel: null,
+          originalReasoningEffort: null,
+          nativeExecution: null,
         },
       ];
   const access: AccessConfig = {
@@ -730,7 +756,8 @@ export async function mockConsole(
         inferenceEnabled: !!data.accounts.length,
       });
     if (path === '/api-keys' && method === 'POST') {
-      const groupIds = body.groupIds ?? [body.groupId];
+      if ('groupId' in body || !Array.isArray(body.groupIds)) return reply({}, 422);
+      const groupIds = body.groupIds;
       const created = { ...key, ...body, groupIds, groupId: groupIds[0], id: crypto.randomUUID() };
       keys.unshift(created);
       return reply({ key: created, secret: created.secret }, 201);
@@ -747,9 +774,10 @@ export async function mockConsole(
         keys.splice(keys.indexOf(item), 1);
         return reply({ deleted: true });
       }
+      if ('groupId' in body || ('groupIds' in body && !Array.isArray(body.groupIds)))
+        return reply({}, 422);
       Object.assign(item, body, { revision: item.revision + 1 });
       if (body.groupIds) item.groupId = body.groupIds[0];
-      else if (body.groupId) item.groupIds = [body.groupId];
       return reply({ ...item, secret: undefined });
     }
     if (path === '/statistics') {
@@ -853,6 +881,12 @@ export async function mockConsole(
             ]
           : [],
       });
+    if (path === '/accounts/order' && method === 'POST') {
+      if (body.revision !== data.operations.revision)
+        return reply({ error: { code: 'CONFIG_CONFLICT', message: '账户配置已更新，请核对最新顺序后重试。' } }, 409);
+      data.operations.accountOrder = body.accountIds;
+      return reply({ revision: ++data.operations.revision, accountOrder: body.accountIds });
+    }
     if (path.startsWith('/accounts/') && path.includes('/model-trace')) {
       const policy = data.operations.accounts.find((a) => a.id === path.split('/')[2])!;
       policy.modelTrace!.running = path.endsWith('/cancel')
@@ -969,6 +1003,7 @@ export async function mockConsole(
         return reply(account);
       }
       if (path.endsWith('/upstream')) {
+        account.credentialSource = 'api-key';
         account.upstream = { baseUrl: body.baseUrl, transport: body.transport, hasApiKey: true };
         data.operations.revision++;
         return reply(account.upstream);
@@ -1020,6 +1055,43 @@ export async function mockConsole(
       if (path.endsWith('/proxy')) {
         policy.proxy = body.config;
         policy.proxyStatus = { state: policy.active ? 'switching' : 'applied' };
+      }
+      if (path.endsWith('/logout') || (path.endsWith('/credentials') && method === 'DELETE')) {
+        if (body.revision !== data.operations.revision)
+          return reply(
+            { error: { code: 'CONFIG_CONFLICT', message: '配置已更新，请刷新后重试。' } },
+            409,
+          );
+        if (
+          path.endsWith('/logout') &&
+          !['managed', 'native-login', 'siwc'].includes(account.credentialSource ?? '')
+        )
+          return reply(
+            { error: { code: 'INVALID_INPUT', message: '此账户不支持远程登出。' } },
+            400,
+          );
+        const remote =
+          method === 'DELETE'
+            ? 'notRequested'
+            : account.source === 'siwc'
+              ? 'siwcRevoked'
+              : 'nativeAccepted';
+        logins.delete(id);
+        account.credentialSource = null;
+        account.account = null;
+        account.planType = null;
+        account.subscription = null;
+        account.pid = null;
+        account.state = 'stopped';
+        if (account.upstream) account.upstream.hasApiKey = false;
+        policy.route = undefined;
+        data.operations.revision++;
+        return reply({
+          ok: true,
+          recorded: true,
+          warning: null,
+          remote,
+        } satisfies import('../contracts/admin').AccountExit);
       }
       if (path.endsWith('/credentials')) account.credentialSource = 'managed';
       if (path.endsWith('/login')) {
@@ -1198,6 +1270,7 @@ export async function mockConsole(
       data.operations.revision++;
       return reply(data.operations);
     }
+    if (path === '/service/restart') return reply({ state: 'restarting' }, 202);
     if (path === '/jobs' || path.startsWith('/desktop/') || path === '/service/stop')
       return reply({ ok: true });
     return reply(

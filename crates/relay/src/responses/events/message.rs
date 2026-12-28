@@ -39,7 +39,7 @@ impl Output {
         text.push_str(delta);
 
         self.deltas += 1;
-        self.first.get_or_insert(crate::now_ms());
+        self.record_output();
         out.push(self.event(json!({"type":"response.output_text.delta","item_id":self.items[index]["id"],"output_index":index,"content_index":0,"delta":delta,"logprobs":[]})));
         Ok(())
     }
@@ -71,12 +71,21 @@ impl Output {
             .iter()
             .map(|v| v["text"].as_str().unwrap())
             .collect::<String>();
-        if self.json_object && !serde_json::from_str::<Value>(&text).is_ok_and(|v| v.is_object()) {
+        let text = if let Some(contract) = self.guardian {
+            if !raw["status"].is_null() && raw["status"] != "completed" {
+                return Err(protocol());
+            }
+            contract.checked_text(text)?
+        } else if self.json_object
+            && !serde_json::from_str::<Value>(&text).is_ok_and(|v| v.is_object())
+        {
             return Err(Error::new(
                 "UPSTREAM_INVALID_RESPONSE",
                 "原生模型未返回有效 JSON 对象；json_object 校验失败。",
             ));
-        }
+        } else {
+            text
+        };
         let i = self.message(id, out)?;
         let prior = self.items[i]["content"][0]["text"]
             .as_str()

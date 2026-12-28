@@ -10,44 +10,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
-pub async fn text_roundtrip(
-    backend: &Backend,
-    provider: &Provider,
-    cwd: &Path,
-    cancel: CancellationToken,
-) -> Result<crate::streaming::StreamSummary> {
-    let request =
-        Request::parse(json!({"model":provider.model,"input":"Reply with OK.","store":false}))?;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-    let work = crate::responses::run(
-        &backend.rpc,
-        provider,
-        cwd,
-        &request,
-        &request.input,
-        tx,
-        cancel.clone(),
-    );
-    let combined = async { tokio::join!(work, async { while rx.recv().await.is_some() {} }) };
-    tokio::pin!(combined);
-    let (result, ()) = tokio::select! {result=&mut combined=>result,_=tokio::time::sleep(std::time::Duration::from_secs(90))=>{cancel.cancel();combined.await}};
-    let mut result = result?;
-    if result.outcome != "completed" || result.text_bytes == 0 {
-        result.outcome = "failed".into();
-        if result.error_code.is_none() {
-            result.error_code = Some("OAUTH_INFERENCE_UNVERIFIED".into());
-        }
-    }
-    Ok(result)
-}
-
-pub async fn run(
-    backend: &Backend,
-    provider: &Provider,
-    cwd: &Path,
-    feature: Feature,
-    cancel: CancellationToken,
-) -> Result<()> {
+pub(crate) fn probe_request(provider: &Provider, feature: Feature) -> Result<Request> {
     let image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFUlEQVR4nGNgYPhPIhrVMKph2GoAAJLb/wFh5Z4RAAAAAElFTkSuQmCC";
     let mut value = json!({"model":provider.model,"input":"Reply with OK.","store":false});
     match feature {
@@ -84,7 +47,55 @@ pub async fn run(
             value["tools"] = json!([{"type":"image_generation"}]);
         }
     }
-    let request = Request::parse(value)?;
+    Request::parse(value)
+}
+
+pub(crate) fn probe_followup(
+    provider: &Provider,
+    feature: Feature,
+    request: &Request,
+    items: &[Value],
+) -> Result<Option<Request>> {
+    let valid = items.iter().any(|v| match feature {
+        Feature::ImageInput | Feature::AudioInput => v["type"] == "message",
+        Feature::NamespacedTools => {
+            v["type"] == "function_call"
+                && v["namespace"] == "client"
+                && v["name"] == "bridge_check"
+        }
+        Feature::WebSearch => v["type"] == "web_search_call" && v["status"] == "completed",
+        Feature::ImageGeneration => {
+            v["type"] == "image_generation_call" && v["status"] == "completed"
+        }
+    });
+    if !valid {
+        return Err(Error::new(
+            "CAPABILITY_PROBE_INCONCLUSIVE",
+            "模型未产生所需的能力条目，保持关闭。",
+        ));
+    }
+    if feature == Feature::NamespacedTools {
+        let mut history = request.input.clone();
+        history.extend_from_slice(items);
+        for item in items.iter().filter(|v| v["type"] == "function_call") {
+            history.push(json!({"type":"function_call_output","call_id":item["call_id"],"output":"BRIDGE_CLIENT_TOOL_OK"}));
+        }
+        let follow = Request::parse(
+            json!({"model":provider.model,"input":history,"tools":request.tools,"tool_choice":"none","store":false}),
+        )?;
+        return Ok(Some(follow));
+    }
+    Ok(None)
+}
+
+pub async fn run(
+    backend: &Backend,
+    provider: &Provider,
+    cwd: &Path,
+    feature: Feature,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let request = probe_request(provider, feature)?;
     let deadline_cancel = cancel.clone();
     let deadline_task = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(120)).await;
@@ -139,33 +150,7 @@ pub async fn run(
     let items = response["output"]
         .as_array()
         .ok_or_else(|| Error::new("CAPABILITY_PROBE_FAILED", "验证没有输出。"))?;
-    let valid = items.iter().any(|v| match feature {
-        Feature::ImageInput | Feature::AudioInput => v["type"] == "message",
-        Feature::NamespacedTools => {
-            v["type"] == "function_call"
-                && v["namespace"] == "client"
-                && v["name"] == "bridge_check"
-        }
-        Feature::WebSearch => v["type"] == "web_search_call" && v["status"] == "completed",
-        Feature::ImageGeneration => {
-            v["type"] == "image_generation_call" && v["status"] == "completed"
-        }
-    });
-    if !valid {
-        return Err(Error::new(
-            "CAPABILITY_PROBE_INCONCLUSIVE",
-            "模型未产生所需的原生能力条目，保持关闭。",
-        ));
-    }
-    if feature == Feature::NamespacedTools {
-        let mut history = request.input.clone();
-        history.extend(items.clone());
-        for item in items.iter().filter(|v| v["type"] == "function_call") {
-            history.push(json!({"type":"function_call_output","call_id":item["call_id"],"output":"BRIDGE_CLIENT_TOOL_OK"}));
-        }
-        let follow = Request::parse(
-            json!({"model":provider.model,"input":history,"tools":request.tools,"tool_choice":"none","store":false}),
-        )?;
+    if let Some(follow) = probe_followup(provider, feature, &request, items)? {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(16);
         let work = crate::responses::run(
             &backend.rpc,

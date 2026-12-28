@@ -9,6 +9,8 @@ use uuid::Uuid;
 mod preconnect;
 pub(crate) use preconnect::Template;
 
+const MAX_DIRECTORIES: usize = 256;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum State {
     /// Capacity is reserved under exclusive selection, before native preparation.
@@ -40,6 +42,7 @@ struct Entry {
 }
 pub(crate) struct Ledger {
     entries: HashMap<Uuid, Entry>,
+    pressure: tokio::sync::watch::Sender<()>,
     spare: Option<preconnect::Spare>,
     recent_start: Option<([u8; 32], tokio::time::Instant)>,
     pub(super) limits: Limits,
@@ -58,6 +61,7 @@ impl Ledger {
     fn new(limits: Limits) -> Self {
         Self {
             entries: HashMap::new(),
+            pressure: tokio::sync::watch::channel(()).0,
             spare: None,
             recent_start: None,
             limits,
@@ -77,23 +81,43 @@ impl Ledger {
             .find(|e| e.thread.as_deref() == Some(thread))
     }
     pub(super) fn room(&self, thread: Option<&str>, bytes: usize) -> bool {
+        self.room_after(thread, bytes, 0, self.bytes())
+    }
+    fn room_after(&self, thread: Option<&str>, bytes: usize, removed: usize, used: usize) -> bool {
         if thread.is_some_and(|t| {
             self.by_thread(t)
                 .is_none_or(|e| !matches!(e.state, State::Idle | State::Waiting))
         }) {
             return false;
         }
-        !self.retire()
-            && (thread.and_then(|t| self.by_thread(t)).is_some()
-                || self.entries.len() < self.limits.threads)
+        let remaining = self.entries.len() - removed;
+        self.directories + removed < MAX_DIRECTORIES
+            && (thread.is_some() || remaining < self.limits.threads)
             // One oversized conversation may complete in an otherwise empty
             // host. It cannot admit siblings and is discarded after completion.
-            && (self.bytes().saturating_add(bytes) <= self.limits.bytes
-                || self.entries.is_empty()
-                || (self.entries.len() == 1 && thread.and_then(|t| self.by_thread(t)).is_some()))
+            && (used.saturating_add(bytes) <= self.limits.bytes
+                || remaining == usize::from(thread.is_some()))
+    }
+    // Simulate the real eviction order before closing even the first thread.
+    // A large waiting turn may leave too little room even with every idle
+    // sibling gone. Never count the continuation itself as reclaimable.
+    fn next_eviction(&self, offer: &Offer) -> Option<String> {
+        let thread = offer.thread.as_deref();
+        let mut used = self.bytes();
+        if self.room_after(thread, offer.bytes, 0, used) {
+            return None;
+        }
+        let victims = self.candidates(thread);
+        for (index, victim) in victims.iter().enumerate() {
+            used = used.checked_sub(self.by_thread(victim)?.bytes)?;
+            if self.room_after(thread, offer.bytes, index + 1, used) {
+                return victims.into_iter().next();
+            }
+        }
+        None
     }
     pub(super) fn retire(&self) -> bool {
-        self.directories >= 256
+        self.directories >= MAX_DIRECTORIES
     }
     pub(super) fn reserve(
         &mut self,
@@ -154,6 +178,15 @@ impl Ledger {
     pub(super) fn output(&mut self, token: Token, bytes: usize) {
         if let Some(e) = self.entry_mut(token) {
             e.bytes = e.bytes.saturating_add(bytes);
+            self.notify_pressure();
+        }
+    }
+    pub(super) fn watch_pressure(&self) -> tokio::sync::watch::Receiver<()> {
+        self.pressure.subscribe()
+    }
+    fn notify_pressure(&self) {
+        if self.pressure.receiver_count() != 0 && self.bytes() > self.limits.bytes {
+            self.pressure.send_replace(());
         }
     }
     pub(super) fn finish(
@@ -184,6 +217,7 @@ impl Ledger {
         } else {
             State::Closing
         };
+        self.notify_pressure();
         keep
     }
     pub(super) fn oversized(&self, thread: &str) -> bool {
@@ -193,7 +227,9 @@ impl Ledger {
     pub(super) fn expire_waiter(&self, thread: &str) -> bool {
         self.oversized(thread)
             || (self.bytes() > self.limits.bytes
-                && !self.entries.values().any(|e| e.state == State::Closing)
+                // trim_contexts gets first choice of idle victims. Recheck
+                // the actual remaining budget only after release confirms it.
+                && !self.entries.values().any(|e| matches!(e.state, State::Idle | State::Closing))
                 && self
                     .entries
                     .values()
@@ -229,6 +265,7 @@ impl Ledger {
                 self.spare = None;
             }
             self.directories += usize::from(entry.thread.is_some());
+            self.notify_pressure();
             true
         } else {
             false
@@ -377,50 +414,36 @@ impl super::Profiles {
         {
             return Ok(offers);
         }
+        let can_reclaim = |backend: &crate::backend::Backend| {
+            backend
+                .response_worker
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|s| s.resources.next_eviction(&offers[&backend.pid]).is_some())
+        };
         let chosen = candidates
             .iter()
-            .position(|(_, _, target, _)| *target)
+            .position(|(_, backend, target, _)| *target && can_reclaim(backend))
             .or_else(|| {
                 if candidates.iter().any(|(_, _, _, fits)| *fits) {
                     None
                 } else {
-                    candidates.iter().position(|(_, backend, _, _)| {
-                        backend
-                            .response_worker
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .is_some_and(|s| !s.resources.candidates(None).is_empty())
-                    })
+                    candidates
+                        .iter()
+                        .position(|(_, backend, _, _)| can_reclaim(backend))
                 }
             });
         if let Some(index) = chosen {
             let (slot, backend, _, _) = candidates.swap_remove(index);
-            let mut offer = offers.remove(&backend.pid).unwrap();
+            let offer = &offers[&backend.pid];
             loop {
                 let victim = {
                     let state = backend.response_worker.lock().unwrap();
-                    let Some(state) = state
+                    state
                         .as_ref()
                         .filter(|s| s.matches(key) && !s.resources.retire())
-                    else {
-                        break;
-                    };
-                    if state.resources.room(offer.thread.as_deref(), offer.bytes) {
-                        break;
-                    }
-                    state
-                        .resources
-                        .candidates(offer.thread.as_deref())
-                        .into_iter()
-                        .next()
-                        .or_else(|| {
-                            offer
-                                .thread
-                                .as_ref()
-                                .filter(|t| state.resources.candidates(None).contains(t))
-                                .cloned()
-                        })
+                        .and_then(|s| s.resources.next_eviction(offer))
                 };
                 let Some(victim) = victim else { break };
                 if !self
@@ -429,12 +452,7 @@ impl super::Profiles {
                 {
                     break;
                 }
-                if offer.thread.as_deref() == Some(&victim) {
-                    offer.thread = None;
-                    offer.bytes = plan.bytes(Some(&backend.rpc), None)?;
-                }
             }
-            offers.insert(backend.pid, offer);
         }
         Ok(offers)
     }
@@ -627,6 +645,65 @@ mod tests {
         assert!(l.room(None, 1));
     }
     #[test]
+    fn a_large_rebuild_cannot_flush_idle_siblings_while_the_old_turn_is_waiting() {
+        let mut l = Ledger::new(Limits {
+            threads: 7,
+            bytes: 128,
+        });
+        let old = l.reserve(None, 69, None).unwrap();
+        l.bind(old, "old").unwrap();
+        for n in 0..6 {
+            add(&mut l, &n.to_string(), None, 1);
+        }
+        let rebuild = Offer {
+            thread: None,
+            bytes: 69,
+        };
+        assert_eq!(l.next_eviction(&rebuild), None); // running
+        l.finish(old, true, true, true);
+        assert_eq!(l.next_eviction(&rebuild), None); // waiting
+        assert_eq!(l.candidates(None).len(), 6);
+        let old = l.closing("old").unwrap();
+        assert_eq!(l.next_eviction(&rebuild), None); // still charged
+        l.release(old);
+        assert!(l.room(None, rebuild.bytes));
+        assert_eq!(l.next_eviction(&rebuild), None);
+        assert_eq!(l.candidates(None).len(), 6);
+    }
+    #[test]
+    fn eviction_stops_at_capacity_and_protects_the_matched_thread() {
+        let mut l = Ledger::new(Limits {
+            threads: 4,
+            bytes: 100,
+        });
+        add(&mut l, "target", None, 30);
+        add(&mut l, "cold", None, 10);
+        add(&mut l, "hot", None, 20);
+        let active = l.reserve(None, 35, None).unwrap();
+        let mut offer = Offer {
+            thread: Some("target".into()),
+            bytes: 36,
+        };
+        assert_eq!(
+            l.next_eviction(&offer),
+            None,
+            "reserved bytes cannot be freed"
+        );
+        offer.bytes = 35;
+        assert_eq!(l.next_eviction(&offer).as_deref(), Some("cold"));
+        let cold = l.closing("cold").unwrap();
+        l.release(cold);
+        assert_eq!(l.next_eviction(&offer).as_deref(), Some("hot"));
+        l.output(active, 1);
+        assert_eq!(l.next_eviction(&offer), None, "recheck after each close");
+        offer.bytes = 14;
+        assert!(l.room(Some("target"), offer.bytes));
+        assert_eq!(l.next_eviction(&offer), None);
+        l.directories = MAX_DIRECTORIES - 1;
+        offer.bytes = 15;
+        assert_eq!(l.next_eviction(&offer), None, "would retire this host");
+    }
+    #[test]
     fn oversized_input_runs_alone_then_releases_only_after_close() {
         let mut l = Ledger::new(Limits {
             threads: 4,
@@ -664,6 +741,32 @@ mod tests {
         assert_eq!(l.candidates(Some("new")), vec!["unrelated", "slow"]);
     }
     #[test]
+    fn budget_pressure_wakes_waiters_and_rechecks_after_each_close() {
+        let mut ledger = Ledger::new(Limits {
+            threads: 3,
+            bytes: 10,
+        });
+        let first = ledger.reserve(None, 4, None).unwrap();
+        ledger.bind(first, "first").unwrap();
+        ledger.finish(first, true, true, true);
+        let next = ledger.reserve(None, 5, None).unwrap();
+        ledger.bind(next, "next").unwrap();
+        ledger.finish(next, true, true, true);
+        let changes = ledger.watch_pressure();
+        ledger.output(next, 1);
+        assert!(!changes.has_changed().unwrap());
+        ledger.output(next, 2);
+        assert!(changes.has_changed().unwrap());
+        assert!(ledger.expire_waiter("first"));
+        assert!(!ledger.expire_waiter("next"));
+        assert_eq!(ledger.closing("first"), Some(first));
+        assert!(!ledger.expire_waiter("next"));
+        assert!(ledger.release(first));
+        assert_eq!(ledger.bytes(), 8);
+        assert!(!ledger.expire_waiter("next"));
+    }
+
+    #[test]
     fn output_pressure_and_directory_limit() {
         let mut l = Ledger::new(Limits {
             threads: 1,
@@ -699,9 +802,13 @@ mod tests {
         assert!(!l.candidates(None).contains(&"active".to_owned()));
         l.output(active, 4);
         l.finish(active, true, true, true);
-        assert!(l.expire_waiter("active"));
+        assert!(!l.expire_waiter("active"));
         let a = l.closing("a").unwrap();
         assert!(!l.expire_waiter("active"));
         l.release(a);
+        assert!(!l.expire_waiter("active"));
+        let b = l.closing("b").unwrap();
+        l.release(b);
+        assert!(!l.expire_waiter("active"));
     }
 }

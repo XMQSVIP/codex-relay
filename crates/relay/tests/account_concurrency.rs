@@ -295,6 +295,27 @@ async fn manual_capacity_stays_fixed_and_switching_to_auto_wakes_waiters() {
 }
 
 #[test]
+fn invalid_saved_capacity_is_rejected_without_changing_it() {
+    let (temp, ops, _) = setup();
+    ops.set_global(revision(&ops), 256).unwrap();
+    assert_eq!(ops.snapshot()["globalLimit"], 256);
+    drop(ops);
+    let db = rusqlite::Connection::open(temp.path().join("operations.sqlite3")).unwrap();
+    for limit in [0, 31, 256] {
+        db.execute(
+            "UPDATE settings SET document=json_set(document, '$.accounts[0].maxConcurrency', ?1) WHERE id=1",
+            [limit],
+        ).unwrap();
+        assert_eq!(
+            Operations::open(temp.path()).err().unwrap().code,
+            "INVALID_INPUT"
+        );
+        let saved: i32 = db.query_row("SELECT json_extract(document, '$.accounts[0].maxConcurrency') FROM settings WHERE id=1", [], |row| row.get(0)).unwrap();
+        assert_eq!(saved, limit);
+    }
+}
+
+#[test]
 fn automatic_capacity_tracks_edits_deletion_restart_and_rejects_legacy_settings() {
     let temp = tempfile::tempdir().unwrap();
     let ops = Operations::open(temp.path()).unwrap();
@@ -304,26 +325,30 @@ fn automatic_capacity_tracks_edits_deletion_restart_and_rejects_legacy_settings(
         .unwrap()
         .complete(Ok(()))
         .unwrap();
-    let a = Uuid::new_v4();
-    let b = Uuid::new_v4();
-    ops.register_accounts(&[(a, "A".into()), (b, "B".into())])
-        .unwrap();
-    assert_eq!(ops.snapshot()["globalLimit"], 10);
-    limit(&ops, a, 256);
-    assert_eq!(ops.snapshot()["globalLimit"], 261);
+    let accounts: Vec<_> = (0..9)
+        .map(|i| (Uuid::new_v4(), format!("account-{i}")))
+        .collect();
+    ops.register_accounts(&accounts).unwrap();
+    assert_eq!(ops.snapshot()["globalLimit"], 45);
+    for (id, _) in &accounts {
+        limit(&ops, *id, 30);
+    }
+    // The automatic sum can still exceed the manual service limit.
+    assert_eq!(ops.snapshot()["globalLimit"], 270);
     ops.set_global(revision(&ops), 7).unwrap();
     drop(ops);
     let ops = Operations::open(temp.path()).unwrap();
     assert_eq!(ops.snapshot()["globalLimitAuto"], false);
     assert_eq!(ops.snapshot()["globalLimit"], 7);
     ops.set_global_auto(revision(&ops)).unwrap();
-    ops.begin_account_delete(b, revision(&ops)).unwrap();
-    assert_eq!(ops.snapshot()["globalLimit"], 256);
-    ops.finish_account_delete(b).unwrap();
+    let deleted = accounts[0].0;
+    ops.begin_account_delete(deleted, revision(&ops)).unwrap();
+    assert_eq!(ops.snapshot()["globalLimit"], 240);
+    ops.finish_account_delete(deleted).unwrap();
     drop(ops);
     let ops = Operations::open(temp.path()).unwrap();
     assert_eq!(ops.snapshot()["globalLimitAuto"], true);
-    assert_eq!(ops.snapshot()["globalLimit"], 256);
+    assert_eq!(ops.snapshot()["globalLimit"], 240);
     assert_eq!(ops.snapshot()["manualGlobalLimit"], 7);
     assert!(ops.set_global(0, 9).is_err());
     assert!(ops.set_global_auto(0).is_err());

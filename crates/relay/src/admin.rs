@@ -47,7 +47,7 @@ mod transport;
 
 pub use access::authorize;
 pub use diagnostics::{Job, ModelCatalog, run_job};
-pub use server::{serve, serve_with_network};
+pub use server::{RestartMode, serve, serve_configured, serve_with_network};
 
 use access::session;
 use accounts::{
@@ -66,11 +66,8 @@ use operations::{
     queue, request_content, set_concurrency, set_model_mappings, set_native_affinity, set_queue,
     set_request_body_limit, set_retention, statistics, update_group,
 };
-use routing::{
-    capabilities, check_account, check_group, set_features, set_route, test_connection,
-    verify_feature,
-};
-use server::stop_service;
+use routing::{capabilities, check_account, check_group, set_features, set_route, verify_feature};
+use server::{restart_service, stop_service};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -179,7 +176,8 @@ pub struct AdminState {
     installation_check: std::sync::Mutex<Option<(serde_json::Value, u64)>>,
     busy: AtomicBool,
     pub(crate) tasks: TaskTracker,
-    stop_requested: tokio_util::sync::CancellationToken,
+    restart_pipe: Mutex<Option<tokio::process::ChildStdin>>,
+    service_action: tokio::sync::watch::Sender<Option<server::ServiceAction>>,
     pub(crate) shutdown: tokio_util::sync::CancellationToken,
 }
 impl AdminState {
@@ -263,7 +261,8 @@ impl AdminState {
             installation_check: Default::default(),
             busy: AtomicBool::new(false),
             tasks: TaskTracker::new(),
-            stop_requested: tokio_util::sync::CancellationToken::new(),
+            restart_pipe: Mutex::new(None),
+            service_action: tokio::sync::watch::Sender::new(None),
             shutdown: tokio_util::sync::CancellationToken::new(),
         });
         Ok(state)
@@ -286,12 +285,14 @@ pub fn router(state: Arc<AdminState>, web: PathBuf) -> Router {
         .route("/native-runtime/settings", post(native_runtime::settings))
         .route("/native-runtime/cancel", post(native_runtime::cancel))
         .route("/service/stop", post(stop_service))
+        .route("/service/restart", post(restart_service))
         .route("/desktop/start", post(start_desktop))
         .route("/desktop/stop", post(stop_desktop))
         .route("/accounts", post(create_account))
         .route("/accounts/{id}/upstream", post(accounts::update_upstream))
         .route("/accounts/{id}/metadata", post(accounts::update_metadata))
         .route("/accounts/metrics", get(operations::account_metrics))
+        .route("/accounts/order", post(operations::account_order))
         .route(
             "/accounts/batch",
             post(batch::submit).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
@@ -329,6 +330,7 @@ pub fn router(state: Arc<AdminState>, web: PathBuf) -> Router {
         )
         .route("/accounts/{id}/login/callback", post(login_callback))
         .route("/accounts/{id}/login/cancel", post(cancel_login))
+        .route("/accounts/{id}/logout", post(accounts::logout_account))
         .route(
             "/accounts/{id}/credentials",
             post(import_token).delete(logout_credentials),
@@ -388,7 +390,6 @@ pub fn router(state: Arc<AdminState>, web: PathBuf) -> Router {
         .route("/accounts/{id}/policy", post(account_policy))
         .route("/accounts/{id}/check", post(check_account))
         .route("/accounts/{id}/route", post(set_route))
-        .route("/accounts/{id}/connection-test", post(test_connection))
         .route(
             "/accounts/{id}/chat-test",
             post(chat_test::start).layer(DefaultBodyLimit::max(24 * 1024 * 1024)),

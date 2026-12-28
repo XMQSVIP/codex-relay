@@ -9,6 +9,15 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
 
 impl Profiles {
+    pub(crate) async fn profile_metadata(&self, id: uuid::Uuid) -> Result<Profile> {
+        self.records
+            .lock()
+            .await
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+            .ok_or_else(|| Error::new("NOT_FOUND", "账户不存在。"))
+    }
     pub async fn metadata(&self) -> Vec<(uuid::Uuid, String)> {
         self.records
             .lock()
@@ -19,6 +28,7 @@ impl Profiles {
     }
     pub async fn open(root: PathBuf) -> Result<Self> {
         crate::native_cache::limits()?;
+        let continuations = Arc::new(super::continuations::Store::configured()?);
         tokio::fs::create_dir_all(&root).await?;
         platform::protect_directory(&root).await?;
         let mut records: Vec<Profile> = match tokio::fs::read(root.join("profiles.json")).await {
@@ -56,7 +66,8 @@ impl Profiles {
             standby_start_limit: tokio::sync::Semaphore::new(2),
             deletion: Mutex::new(()),
             inference: Default::default(),
-            continuations: Default::default(),
+            official_pool: Default::default(),
+            continuations,
             catalog_refresh: Default::default(),
             runtime_clients: Default::default(),
             logins: Default::default(),

@@ -169,8 +169,11 @@ export function ApiKeyTransfer({
             }}
           >
             <p className="helper">
-              选择导出的 JSON
-              文件或粘贴备份内容。保留原密钥、状态、模型权限、并发和有效期；重复密钥自动跳过。校验失败时整批不写入。
+              选择 JSON
+              备份文件或粘贴备份内容。保留原密钥及配置，重复密钥自动跳过。校验失败时整批不写入。
+            </p>
+            <p className="helper">
+              密钥无需固定前缀，长度为 16–512 个字符。支持英文字母、数字和 -._~+/，末尾可带 =。
             </p>
             {error ? (
               <p ref={errorBox} tabIndex={-1} className="message error" role="alert">

@@ -95,7 +95,9 @@ test('reasoning selection and both puzzle shortcuts send immediately without dup
 });
 
 test('selected account streams temporary multi-turn chat and clears on close', async ({ page }) => {
-  await mockConsole(page);
+  const state = await mockConsole(page);
+  state.data.operations.accounts[1].active = state.data.operations.accounts[1].maxConcurrency;
+  state.data.operations.active = state.data.operations.globalLimit;
   const bodies: { messages: { role: string; content: string }[] }[] = [];
   await page.route(`**/api/accounts/${oauthId}/chat-test`, async route => {
     bodies.push(route.request().postDataJSON());

@@ -2,18 +2,22 @@
 pub(crate) mod affinity;
 mod body;
 mod body_limit;
-pub(crate) use body_limit::{RequestLimit, RequestMemory};
+pub(crate) use body_limit::{RequestLimit, RequestMemory, available_memory};
 mod client_actions;
 mod compaction;
 mod compatibility;
 pub(crate) mod continuation;
 mod control;
+pub(crate) use control::SteerCommand;
 pub(crate) mod diagnostics;
 mod events;
 mod execute;
+mod guardian;
 mod tool_policy;
 pub use execute::run;
-pub(crate) use execute::run_profiled;
+pub(crate) use execute::{run_profiled, run_with_history};
+mod rebuild;
+pub(crate) use rebuild::RebuildPrefix;
 mod replay;
 pub(crate) use replay::{HistoryInput, ReplayOrigin};
 mod request;
@@ -26,8 +30,9 @@ mod service_tier;
 mod sse;
 pub(crate) use service_tier::{verify_audio, verify_model};
 mod storage;
+mod tool_arguments;
 mod tool_catalog;
-mod video;
+pub(crate) mod video;
 pub mod websocket;
 use crate::{
     admin::AdminState,
@@ -66,7 +71,7 @@ pub(crate) fn admission_reasoning_effort(
     store: &Store,
     access: &ClientAccess,
     value: &Value,
-) -> Option<String> {
+) -> (Option<String>, Option<String>) {
     let input = value["input"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let all_turns = value["reasoning"]["context"] == "all_turns";
     // Usually the latest control item is in this request; avoid copying the
@@ -88,10 +93,11 @@ pub(crate) fn admission_reasoning_effort(
         .and_then(|previous| previous.last_configuration())
         .map_or(input, std::slice::from_ref);
     let effort = request::effective_effort(&value["reasoning"], history, all_turns);
+    let supplied = effort.as_str().map(str::to_owned);
     if effort.is_null() || effort == "none" {
-        Some(DEFAULT_EFFORT.into())
+        (Some(DEFAULT_EFFORT.into()), supplied)
     } else {
-        effort.as_str().map(str::to_owned)
+        (supplied, None)
     }
 }
 // Only canonical, bounded Codex turn metadata can declare a metadata-only
@@ -107,12 +113,22 @@ pub(crate) fn metadata_compaction(value: &Value, headers: affinity::identity::He
     {
         return false;
     }
-    metadata.is_null()
-        || metadata
-            .as_str()
-            .filter(|raw| raw.len() <= 16 * 1024)
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .is_some_and(|turn| turn["request_kind"] == "compaction")
+    metadata.is_null() || compaction_turn(value).is_some()
+}
+
+// Local summarization uses the same request_kind as remote compaction, but
+// expects an assistant message. Only the explicit control item or dedicated
+// endpoint can override that choice. Older markers omit the implementation.
+fn remote_compaction_marker(turn: &Value) -> bool {
+    turn["request_kind"] == "compaction" && turn["compaction"]["implementation"] != "responses"
+}
+
+pub(crate) fn compaction_turn(value: &Value) -> Option<Value> {
+    value["client_metadata"]["x-codex-turn-metadata"]
+        .as_str()
+        .filter(|raw| raw.len() <= 16 * 1024)
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(remote_compaction_marker)
 }
 
 pub(crate) fn route_account(
@@ -210,7 +226,7 @@ pub(crate) fn native_compaction_requires_transport() -> Error {
 /// Request-local sizes only. Slot offers and the final reservation use the same
 /// immutable input, but the selected backend and its location may change.
 pub(crate) struct ReservationPlan<'a> {
-    access: &'a ClientAccess,
+    pub(crate) matcher: reuse::Matcher<'a>,
     request: &'a Request,
     history: &'a [Value],
     initial: Option<usize>,
@@ -224,7 +240,7 @@ impl<'a> ReservationPlan<'a> {
         history: &'a [Value],
     ) -> Self {
         Self {
-            access,
+            matcher: reuse::Matcher::new(access, request, history),
             request,
             history,
             initial: None,
@@ -252,7 +268,8 @@ impl<'a> ReservationPlan<'a> {
             }
             size
         };
-        // Pending tool results never inject history or search declarations.
+        // Only new turns inject search declarations. A tool continuation may
+        // also queue messages, already counted in base_bytes.
         if session.is_none_or(|s| s.calls.is_empty())
             && let Some(item) = rpc.and_then(|r| {
                 r.location_search_item(&self.request.tools, self.request.tool_choice == "none")
@@ -263,19 +280,24 @@ impl<'a> ReservationPlan<'a> {
         Ok(bytes)
     }
 
-    fn base_bytes(&self, session: Option<&reuse::Session>) -> Result<usize> {
+    fn base_bytes(&mut self, session: Option<&reuse::Session>) -> Result<usize> {
         let request = self.request;
         let offset = session
-            .map(|s| s.continuation(self.access, request, self.history))
+            .map(|s| self.matcher.continuation(s))
             .transpose()?
             .flatten();
         if let Some(session) = session.filter(|s| !s.calls.is_empty()) {
-            let replies =
-                continuation::replies(request, session, self.history, offset.unwrap_or(0))
-                    .ok_or_else(|| invalid("工具结果与待答线程不匹配。"))?;
-            return replies.iter().try_fold(0usize, |sum, (_, value)| {
-                Ok(sum.saturating_add(crate::media::json_size(value)?))
-            });
+            let batch = offset
+                .and_then(|offset| continuation::replies(request, session, self.history, offset))
+                .ok_or_else(|| invalid("工具结果与待答线程不匹配。"))?;
+            return batch
+                .answers
+                .iter()
+                .map(|(_, value)| value)
+                .chain(batch.trailing.iter().map(|item| item.as_ref()))
+                .try_fold(0usize, |sum, value| {
+                    Ok(sum.saturating_add(crate::media::json_size(value)?))
+                });
         }
         let items = request.native_input(self.history, offset);
         let initial = if session.is_none() {
@@ -467,6 +489,20 @@ async fn start_inner(
     context: crate::execution::RequestContext,
     cache: Option<Arc<Store>>,
 ) -> Result<(mpsc::Receiver<Value>, CancelOnDrop, String)> {
+    request.request_id = Some(context.id);
+    // HTTP may carry the review label only in headers. WS has already applied
+    // per-frame precedence. Neither source grants privileges to a native turn.
+    if request.subagent_kind.is_none() && context.subagent_kind.as_deref() == Some("guardian") {
+        request.subagent_kind = context.subagent_kind.clone();
+    }
+    request.official_identity = Some(
+        request
+            .identity
+            .resolve_for_transport(context.identity_headers, cache.is_some()),
+    );
+    if let Some(connection) = &cache {
+        request.official_connection = Arc::downgrade(connection);
+    }
     if crate::native_cache::enabled() {
         affinity::apply(&mut request, context.identity_headers);
         request.native_observation = context.native_observation.clone();
@@ -496,6 +532,15 @@ async fn start_inner(
     let keys = Store::routing_keys(&history);
     request::resolve_local_ids(&mut history)?;
     request::validate_history(&history)?;
+    let supplied = request::effective_effort(
+        &request.reasoning,
+        &history,
+        request.reasoning_context_all_turns,
+    );
+    let original_reasoning_effort = supplied
+        .as_str()
+        .filter(|_| supplied == "none")
+        .map(str::to_owned);
     request.resolve_client_history(&mut history)?;
     // A connection-local ID supplies an actual transcript and a required
     // source. It never permits cross-account checkpoint merging.
@@ -520,14 +565,19 @@ async fn start_inner(
         keys: &keys,
     }
     .resolve(mode, binding, context.admission.as_deref())?;
-    let compact_inputs = replay
-        .as_ref()
-        .is_some_and(replay::Replay::checkpoint_only)
-        .then_some(keys);
     if request.compact {
         request.parameter_handling = vec![
-            json!({"path":"*","action":"adapted","reason":"显式压缩使用原生账户认证发送一次 HTTP 请求。保留模型参数和工具定义，按密钥、分组、账户路由和模型隔离会话标识，不透传本地身份。"}),
+            json!({"path":"*","action":"adapted","reason":"客户端压缩使用账户认证提交一次请求。B 方案的流式压缩可在完整历史匹配时沿用上游 WebSocket，其余使用 HTTP。保留模型参数、工具定义和已识别的压缩选项，按密钥、分组、账户路由和模型隔离会话标识，不透传 metadata 或客户端自定义标签。"}),
         ];
+    } else if request.guardian_contract().is_some()
+        && let Some(note) = request
+            .parameter_handling
+            .iter_mut()
+            .find(|n| n["path"] == "text.format.strict")
+    {
+        note["action"] = json!("adapted");
+        note["reason"] =
+            json!("Guardian 可选字段在原生 RPC 中用可空字段表示，交付前按原始审批格式校验。");
     }
     let history_bytes = crate::media::json_size(&history)?;
     state
@@ -544,7 +594,11 @@ async fn start_inner(
                 model: request.model.clone(),
                 original_model: context.original_model.clone(),
                 streaming: request.stream,
-                compaction: request.compact,
+                compaction: request.compact.then(|| {
+                    context.identity_headers.compaction_trigger(
+                        request.compaction_body.as_ref().unwrap_or(&Value::Null),
+                    )
+                }),
                 endpoint: context.endpoint.clone(),
                 client_transport: context.endpoint.as_ref().map(|_| {
                     if context.websocket {
@@ -556,6 +610,7 @@ async fn start_inner(
                     }
                     .into()
                 }),
+                original_reasoning_effort,
                 reasoning_effort: request.reasoning["effort"].as_str().map(str::to_owned),
                 service_tier: request.service_tier.clone(),
                 user_agent: context.user_agent.clone(),
@@ -638,23 +693,33 @@ async fn start_inner(
         control.set_authorization(state.operations.clone(), access.clone());
         control.bind_account(account, &request.model);
     }
-    if let Err(error) = state.operations.record_upstream_transport(
-        lease.request_id(),
-        if request.compact { "http" } else { "native" },
-    ) {
+    let transport = if request.compact {
+        state.operations.record_direct_transport(
+            lease.request_id(),
+            "http",
+            "客户端压缩通过远程压缩接口执行",
+        )
+    } else {
+        state
+            .operations
+            .record_upstream_transport(lease.request_id(), "native")
+    };
+    if let Err(error) = transport {
         return lease.complete(Err(error));
     }
     let id = lease.request_id().to_string();
     // A replay does not renew the old route. Only an accepted response may
     // republish the matching input fingerprints on the new account.
     if replay.is_none()
-        && let Err(error) =
-            state
-                .responses
-                .renew(&access, &request.model, &history, &current_binding)
+        && let Err(error) = state
+            .responses
+            .renew(&access, &request.model, &keys, &current_binding)
     {
         return lease.complete(Err(error));
     }
+    // The parsed transcript is immutable after admission. Reuse its sorted,
+    // deduplicated fingerprints and hash only subsequent steering additions.
+    let mut input = HistoryInput::new(keys, replay);
     if let Err(error) = state
         .operations
         .record_parameter_handling(lease.request_id(), &request.parameter_handling)
@@ -689,16 +754,24 @@ async fn start_inner(
             let mut terminal = None;
             let mut sequence = 0;
             let mut access_error = None;
-            while let Some(mut event) = native_rx.recv().await {
+            // One monitor for this request, including silent generation and a
+            // backpressured client. Check revocation before forwarding each event.
+            let revoked = state.operations.active_route_lost(&job, None);
+            tokio::pin!(revoked);
+            loop {
+                let mut event = tokio::select! {
+                    biased;
+                    error = &mut revoked => {
+                        access_error = Some(error);
+                        execution_cancel.cancel();
+                        break;
+                    }
+                    event = native_rx.recv() => match event { Some(event) => event, None => break },
+                };
                 if request.compact_endpoint && event["type"] == "response.completed" {
                     event["response"]["object"] = json!("response.compaction");
                 }
                 sequence = event["sequence_number"].as_u64().unwrap_or(sequence) + 1;
-                if let Err(error) = job.revalidate(&state.operations) {
-                    access_error = Some(error);
-                    execution_cancel.cancel();
-                    break;
-                }
                 if compact_sse && compact_id.is_none() {
                     compact_id = event["response"]["id"].as_str()
                         .filter(|id| !id.is_empty() && id.len() <= 512).map(str::to_owned);
@@ -710,7 +783,16 @@ async fn start_inner(
                     terminal = Some(event);
                     continue;
                 }
-                if let Err(error) = send(&tx, event, &cancel).await {
+                let delivery = tokio::select! {
+                    biased;
+                    error = &mut revoked => {
+                        access_error = Some(error);
+                        execution_cancel.cancel();
+                        break;
+                    }
+                    result = send(&tx, event, &cancel) => result,
+                };
+                if let Err(error) = delivery {
                     if error.code == "STREAM_CONSUMER_CLOSED" {
                         cancel.cancel();
                     } else {
@@ -745,12 +827,13 @@ async fn start_inner(
             if let Some(event) = &terminal {
                 let _steer_limits = request.control.as_ref().map(|control| {
                     let (items, limits) = control.take_additions();
+                    if !input.is_mixed_compaction() && !items.is_empty() {
+                        input.encrypted.extend(Store::encrypted_history_keys(&items));
+                    }
                     history.extend(items);
                     limits
                 });
-                if replay.is_none() || completed || incomplete {
-                    let encrypted = compact_inputs.unwrap_or_else(|| Store::encrypted_history_keys(&history));
-                    let input = HistoryInput::new(encrypted, replay);
+                if !input.is_replay() || completed || incomplete {
                     response_error = state.responses
                         .remember_output(&access, input, &event["response"], &current_binding)
                         .err();
@@ -764,7 +847,7 @@ async fn start_inner(
                         ]
                     };
                 }
-                completed_affinity = if crate::native_cache::enabled() {
+                completed_affinity = if crate::native_cache::enabled() || request.control.as_ref().is_some_and(|c| c.output_prefix() != 0) {
                     None
                 } else {
                     affinity::completed(&request, &history, &event["response"])
@@ -772,12 +855,14 @@ async fn start_inner(
                 if response_error.is_none() {
                     if let Some(cache) = &cache {
                         response_error = cache
-                            .save_bound(
+                            .save_with_prefix(
                                 &access,
                                 history,
                                 &event["response"],
                                 Some(current_binding),
                                 None,
+                                request.control.as_ref().map_or(0, |c| c.output_prefix()),
+                                context.native_handoff.pending_tool(),
                             )
                             .err();
                     }
@@ -803,7 +888,7 @@ async fn start_inner(
         {
             lease.retry_after = error.retry_after;
         }
-        let settled = lease.finish_observed(&result, response_error.as_ref(), notice.as_ref());
+        let settled = lease.finish_observed(&result, response_error.as_ref(), notice.as_ref(), context.native_execution.get());
         if settled.is_ok() && response_error.is_none() && result.error().is_none() {
             if let Some(digest) = completed_affinity {
                 state.operations.remember_soft_affinity(

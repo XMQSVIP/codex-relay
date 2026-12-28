@@ -6,14 +6,10 @@ import { api } from './api';
 
 export function ClearRequestRecords({
   token,
-  active,
-  queued,
   disabled,
   onCleared,
 }: {
   token: string;
-  active: number;
-  queued: number;
   disabled?: boolean;
   onCleared: (deleted: number) => void;
 }) {
@@ -24,9 +20,8 @@ export function ClearRequestRecords({
   const description = useId();
   const [pending, setPending] = useState(false);
   const notify = useToast();
-  const busy = active > 0 || queued > 0;
   const clear = async () => {
-    if (pending || busy || disabled) return;
+    if (pending || disabled) return;
     setPending(true);
     try {
       const result = await api<{ deleted: number }>(
@@ -49,15 +44,16 @@ export function ClearRequestRecords({
       <button
         ref={button}
         type="button"
-        className="button secondary clear-records-button"
+        className="toolbar-icon clear-records-button"
+        aria-label="清空历史记录"
+        title="清空历史记录"
         disabled={disabled || pending}
         onClick={() => {
           dialog.current?.showModal();
           cancelButton.current?.focus();
         }}
       >
-        <Trash2 size={14} aria-hidden="true" />
-        清空所有记录
+        <Trash2 size={17} aria-hidden="true" />
       </button>
       {createPortal(
         <dialog
@@ -71,7 +67,7 @@ export function ClearRequestRecords({
           }}
         >
           <div className="section-heading">
-            <h2 id={heading}>清空所有请求记录？</h2>
+            <h2 id={heading}>清空请求历史记录？</h2>
             <button
               type="button"
               className="toolbar-icon"
@@ -84,15 +80,10 @@ export function ClearRequestRecords({
           </div>
           <div className="dialog-body">
             <p id={description}>
-              将永久删除全部时间、全部分组的请求记录，不受当前筛选条件限制。请求图表和 Token
-              用量统计也会清零，此操作无法撤销。
+              将永久删除所有分组、所有时间段内已结束的请求记录，不受当前筛选条件限制。请求图表和
+              Token 用量统计会同步更新。此操作无法撤销。
             </p>
-            <p>账户、API Key 和调度设置保持不变。清空后，新请求会继续记录。</p>
-            {busy ? (
-              <p role="status">
-                当前有 {active} 个执行中、{queued} 个排队请求，请先等待结束或取消。
-              </p>
-            ) : null}
+            <p>执行中和排队中的请求会保留，结束后正常记录。账户、API Key 和调度设置保持不变。</p>
 
             <div className="row-actions">
               <button
@@ -108,10 +99,10 @@ export function ClearRequestRecords({
               <button
                 type="button"
                 className="button danger"
-                disabled={disabled || pending || busy}
+                disabled={disabled || pending}
                 onClick={() => void clear()}
               >
-                {pending ? '正在清空…' : '确认清空全部记录'}
+                {pending ? '正在清空…' : '确认清空历史记录'}
               </button>
             </div>
           </div>

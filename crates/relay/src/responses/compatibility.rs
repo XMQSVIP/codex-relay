@@ -3,8 +3,8 @@ use super::invalid;
 use crate::error::Result;
 use serde_json::{Value, json};
 
-// Native owns these IDs. Unknown spelling variants can otherwise be echoed as
-// custom strings in both the outgoing turn header and Responses body.
+// Local parsing for usage and legacy cache matching only. apply_turn builds
+// an independent allowlisted object, never forwarding this map.
 fn native_identity_field(key: &str) -> bool {
     let mut name = key.trim().to_ascii_lowercase();
     name.retain(|c| !matches!(c, '-' | '_'));
@@ -142,9 +142,9 @@ pub(super) fn diagnose(v: &Value) -> Vec<Value> {
             "client_metadata".into(),
             "adapted",
             if crate::native_cache::enabled() {
-                "提取本地会话身份；仅映射 x-codex-turn-metadata 中非保留的字符串字段到原生 turn"
+                "提取本地会话身份；仅向原生轮次传递 request_kind=turn，不转发自定义标签"
             } else {
-                "仅映射 x-codex-turn-metadata 中非保留的字符串字段"
+                "仅向原生轮次传递 request_kind=turn，不转发自定义标签"
             },
         );
     }
@@ -243,6 +243,12 @@ pub(super) fn tools(value: &mut Value) -> Result<()> {
         .as_array_mut()
         .ok_or_else(|| invalid("tools 必须是数组。"))?;
     for tool in list {
+        if matches!(
+            tool["type"].as_str(),
+            Some("web_search_preview" | "web_search_preview_2025_03_11")
+        ) {
+            tool["type"] = json!("web_search");
+        }
         match tool["type"].as_str() {
             Some("function") => {
                 // Native dynamic functions have no strict-mode switch. Preserve
@@ -322,6 +328,12 @@ pub(super) fn normalize(mut value: Value) -> Result<Value> {
             "service_tier",
         ],
     )?;
+    if matches!(
+        value["tool_choice"]["type"].as_str(),
+        Some("web_search_preview" | "web_search_preview_2025_03_11")
+    ) {
+        value["tool_choice"]["type"] = json!("web_search");
+    }
     if !super::tool_policy::supported(&value["tool_choice"]) {
         value["tool_choice"] = json!("auto");
     }

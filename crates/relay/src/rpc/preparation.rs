@@ -30,6 +30,15 @@ impl Default for Preparation {
 }
 
 impl Rpc {
+    // Speculative work must never queue behind real thread starts.
+    pub(super) fn try_start_permit(&self) -> Result<SemaphorePermit<'_>> {
+        self.inner
+            .preparation
+            .starts
+            .try_acquire()
+            .map_err(|_| Error::new("RPC_BACKPRESSURE", "原生线程启动名额已满，跳过预连。"))
+    }
+
     pub(super) async fn start_permit(&self) -> Result<SemaphorePermit<'_>> {
         let closed = || Error::new("RPC_CLOSED", "原生连接已关闭。");
         tokio::select! {

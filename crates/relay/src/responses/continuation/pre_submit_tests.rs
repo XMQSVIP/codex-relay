@@ -52,8 +52,10 @@ async fn queued_invalidation_during_resume_preflight_never_answers_old_callbacks
     if !crate::native_cache::enabled() {
         return;
     }
-    for stage in ["catalog", "settings"] {
+    for stage in ["model/list", "turn/settings/update", "thread/inject_items"] {
         for kind in ["terminal", "delta", "compaction"] {
+            let appended = json!({"type":"message","role":"developer","content":[{"type":"input_text","text":"updated state"}]});
+            let expected = appended.clone();
             let (client, peer) = tokio::io::duplex(65536);
             let (read, write) = tokio::io::split(client);
             let rpc = Rpc::from_io(read, write);
@@ -69,24 +71,25 @@ async fn queued_invalidation_during_resume_preflight_never_answers_old_callbacks
                     let frame: Value = serde_json::from_str(&line).unwrap();
                     let mut out = Vec::new();
                     match frame["method"].as_str() {
-                        Some("model/list" | "turn/settings/update") => {
-                            assert_eq!(
-                                frame["method"],
-                                if stage == "catalog" {
-                                    "model/list"
-                                } else {
-                                    "turn/settings/update"
-                                }
-                            );
+                        Some("model/list" | "turn/settings/update" | "thread/inject_items") => {
+                            assert_eq!(frame["method"], stage);
                             out.push(match kind {
                                 "terminal" => json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}),
                                 "delta" => json!({"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"turn","itemId":"msg","delta":"unexpected"}}),
                                 _ => json!({"method":"item/started","params":{"threadId":"thread","turnId":"turn","item":{"id":"compact","type":"contextCompaction"}}}),
                             });
-                            let result = if stage == "catalog" {
-                                json!({"data":[{"id":"m","model":"m","serviceTiers":[{"id":"ultrafast"}]}],"nextCursor":null})
-                            } else {
-                                json!({"status":"applied"})
+                            let result = match stage {
+                                "model/list" => {
+                                    json!({"data":[{"id":"m","model":"m","serviceTiers":[{"id":"ultrafast"}]}],"nextCursor":null})
+                                }
+                                "thread/inject_items" => {
+                                    assert_eq!(
+                                        frame["params"],
+                                        json!({"threadId":"thread","items":[expected]})
+                                    );
+                                    json!({})
+                                }
+                                _ => json!({"status":"applied"}),
                             };
                             out.push(json!({"id":frame["id"],"result":result}));
                         }
@@ -149,10 +152,10 @@ async fn queued_invalidation_during_resume_preflight_never_answers_old_callbacks
                 json!({"type":"function_call_output","call_id":"call","output":"result"}),
             ]);
             let mut body = json!({"model":"m","input":history,"tools":tools});
-            if stage == "catalog" {
-                body["service_tier"] = json!("ultrafast");
-            } else {
-                body["reasoning"] = json!({"effort":"high"});
+            match stage {
+                "model/list" => body["service_tier"] = json!("ultrafast"),
+                "thread/inject_items" => body["input"].as_array_mut().unwrap().push(appended),
+                _ => body["reasoning"] = json!({"effort":"high"}),
             }
             let next = Request::parse(body).unwrap();
             let provider = Provider {

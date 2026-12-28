@@ -47,7 +47,7 @@ impl Output {
 
             self.bytes += delta.len();
             self.deltas += 1;
-            self.first.get_or_insert(crate::now_ms());
+            self.record_output();
             out.push(self.event(json!({"type":"response.reasoning_summary_text.delta","item_id":id,"output_index":i,"summary_index":n,"delta":delta})));
         }
         Ok(())

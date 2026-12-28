@@ -60,7 +60,7 @@ export function Accounts({
   const { pending, run } = useAccountActions(token, data.operations, policies, disabled, reload);
   const groups = new Map(data.operations.groups.map((group) => [group.id, group]));
   const pool = data.accounts.filter((account) => account.source !== 'shared-desktop');
-  const { sortedAccounts, move } = useAccountOrder(pool);
+  const { sortedAccounts, move } = useAccountOrder(pool, data.operations, token, reload);
   const term = query.trim().toLocaleLowerCase();
   const scoped = sortedAccounts.filter((account) => {
     const policy = policies.get(account.id);
@@ -295,11 +295,11 @@ export function Accounts({
                 />
                 <span>账户</span>
               </label>
-              <span>周期用量</span>
               <span>订阅</span>
-              <span>所属分组</span>
-              <span>接入状态</span>
+              <span>周期用量</span>
               <span>账户并发</span>
+              <span>所属分组</span>
+              <span>运行状态</span>
               <span>今日 Token</span>
               <span>操作</span>
             </div>
@@ -308,8 +308,6 @@ export function Accounts({
                 const policy = policies.get(account.id);
                 const status = statuses.get(account.id)!;
                 const login = loginStatus(account, policy, status);
-                const recoveryLimit =
-                  policy?.health?.state === 'available' ? policy.health.recoveryConcurrency : null;
                 const metric = metricsById.get(account.id);
                 const desktop = account.source === 'shared-desktop';
                 const ownPending = pending?.id === account.id ? pending.action : null;
@@ -382,6 +380,19 @@ export function Accounts({
                         </div>
                       </div>
                       <div
+                        className="account-control-cell account-subscription-cell"
+                        aria-label={`${account.name}的订阅类型`}
+                      >
+                        <span className="account-column-label">订阅</span>
+                        <AccountSubscription
+                          key={`${account.id}:${policy?.route?.auth}:${policy?.route?.baseUrl}`}
+                          account={account}
+                          policy={policy}
+                          token={token}
+                          reload={reload}
+                        />
+                      </div>
+                      <div
                         className="account-control-cell account-quota-cell"
                         aria-label={`${account.name}的周期用量`}
                       >
@@ -397,19 +408,6 @@ export function Accounts({
                           onQuotaChange={(quota) => onQuotaChange(account.id, quota)}
                         />
                       </div>
-                      <div
-                        className="account-control-cell account-subscription-cell"
-                        aria-label={`${account.name}的订阅类型`}
-                      >
-                        <span className="account-column-label">订阅</span>
-                        <AccountSubscription
-                          key={`${account.id}:${policy?.route?.auth}:${policy?.route?.baseUrl}`}
-                          account={account}
-                          policy={policy}
-                          token={token}
-                          reload={reload}
-                        />
-                      </div>
 
                       <AccountPolicyCells
                         account={account}
@@ -422,28 +420,6 @@ export function Accounts({
                         openTrace={() => setTraceId(account.id)}
                         run={run}
                       />
-                      <div className="account-control-cell account-concurrency-cell">
-                        <span className="account-column-label">账户并发</span>
-                        {policy && !desktop ? (
-                          <>
-                            <strong>
-                              {policy.active}
-                              <span> / {recoveryLimit ?? policy.maxConcurrency}</span>
-                            </strong>
-                            <p>
-                              {policy.queued
-                                ? `${policy.queued} 个请求排队`
-                                : recoveryLimit != null
-                                  ? `恢复中，配置上限 ${policy.maxConcurrency}`
-                                  : policy.active >= policy.maxConcurrency
-                                    ? '并发已满'
-                                    : '可调整上限'}
-                            </p>
-                          </>
-                        ) : (
-                          <p>仅用于调试</p>
-                        )}
-                      </div>
                       <div className="account-control-cell account-usage-cell">
                         <span className="account-column-label">今日 Token</span>
                         <strong>
@@ -548,7 +524,7 @@ export function Accounts({
           <p>
             启用账户即可接收请求。停用后不再接收新请求，当前任务完成后自动停止。
             {data.operations.modelTrace.schedule.enabled
-              ? '已开启自动降智检测，账户启动后会依次发送 3 个请求，消耗上游额度。并发已满时顺延。'
+              ? '已开启自动降智检测，账户启动后会依次发送 3 个请求，消耗上游额度。检测不占用推理并发名额。'
               : null}
           </p>
         </div>

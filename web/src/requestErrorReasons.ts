@@ -74,6 +74,7 @@ const reasons: Record<string, string> = {
   UPSTREAM_CONNECTION_FAILED: '无法连接上游服务',
   UPSTREAM_CONTEXT_LENGTH_EXCEEDED: '对话历史超过模型上下文窗口',
   UPSTREAM_INCOMPLETE: '上游响应未完成',
+  UPSTREAM_INVALID_JSON_SCHEMA: '上游拒绝了输出 JSON Schema',
   UPSTREAM_INVALID_RESPONSE: '上游响应格式有误',
   UPSTREAM_QUOTA_EXHAUSTED: '上游额度已用尽',
   UPSTREAM_RATE_LIMITED: '请求被上游限流',

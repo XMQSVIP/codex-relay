@@ -1,13 +1,9 @@
--- Derived from the validated journal and binding rows. Initialize once in
--- the same transaction as the triggers, including for populated databases.
 CREATE TABLE response_affinity_usage (
     id INTEGER PRIMARY KEY CHECK(id=1),
     entries INTEGER NOT NULL CHECK(entries>=0),
     bytes INTEGER NOT NULL CHECK(bytes>=0)
 );
-INSERT INTO response_affinity_usage
-    SELECT 1,COUNT(*),COALESCE(SUM(length(binding)+length(fingerprint)+160),0)
-    FROM response_affinities;
+INSERT INTO response_affinity_usage VALUES(1,0,0);
 CREATE TRIGGER affinity_insert AFTER INSERT ON response_affinities BEGIN
     UPDATE response_affinity_usage SET entries=entries+1,
         bytes=bytes+length(NEW.binding)+length(NEW.fingerprint)+160 WHERE id=1;

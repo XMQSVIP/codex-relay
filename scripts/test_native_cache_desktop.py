@@ -13,7 +13,8 @@ import urllib.error
 import urllib.request
 
 from probe_native_output_limit import INSTALL, Native
-from native_cache_audit_cases import FALLBACK_CASES, TOOL_CASES
+from native_cache_audit_cases import CODE_MODE_CASES, FALLBACK_CASES, TOOL_CASES
+import native_request_parity
 
 
 def audio_fixture(recording):
@@ -25,7 +26,7 @@ def audio_fixture(recording):
 
 def check_mapped_media(work, group, key, request, model_wire):
     source, target = "gpt-6.3-astra", "gpt-6.1-sol"
-    restricted = request("/api/api-keys", {"name": "only-source", "groupId": group, "models": [source]})["secret"]
+    restricted = request("/api/api-keys", {"name": "only-source", "groupIds": [group], "models": [source]})["secret"]
 
     def catalog(token):
         return {m["id"]: m.get("input_modalities", []) for m in request("/v1/models", key=token)["data"]}
@@ -122,10 +123,137 @@ def check_scoped_forks(native, parent, work, ingress, model_wire):
     return evidence
 
 
-def check_desktop(work, base, key, request, model_wire, first_reasoning=False, case="text"):
+def check_compact_prefix(case, phase, model_wire, records, compact_effort):
+    from test_native_explicit_compaction import CIPHER
+
+    assert len(model_wire) == (8 if compact_effort else 6)
+    previous, compact, resumed = model_wire[3:6]
+    old, sent = previous["body"], compact["body"]
+    windows = 2 if compact_effort else 1
+    assert [r["compactionTrigger"] for r in records if r["action"] == "responses.compact"] == ["auto"] * windows
+    # The fixture returns the same ciphertext on its second compression. Only
+    # the first installs a new summary, regardless of history length or phase.
+    ordered = sorted(records, key=lambda r: r["startedAt"])
+    after = [ordered[i + 1]["nativeExecution"] for i, r in enumerate(ordered) if r["action"] == "responses.compact"]
+    assert all(n and n["thread"] == "rebuilt" for n in after), after
+    assert after[0]["reason"] == "client_compaction", after
+    if windows == 2:
+        assert after[1]["reason"] != "client_compaction", after
+    assert any(i["type"] == "function_call_output" for i in old["input"])
+    assert any(i["type"] == "reasoning" and i.get("encrypted_content") == "synthetic-reasoning-state"
+               for i in old["input"])
+    # The client joins assistant parts before a replay. Verify the original
+    # multipart message on the live thread, then compare the full replay below.
+    live = model_wire[2]["body"] if compact_effort == "rebuild" else old
+    note, = [i for i in live["input"] if i.get("phase") == "commentary"]
+    assert len(note["content"]) == (2 if case == "custom" else 1)
+    assert note["content"][-1]["logprobs"] == []
+    if phase == "mid_turn":
+        assert [i["type"] for i in sent["input"] if i.get("call_id") == "audit-mid"] == [
+            "function_call", "function_call_output"]
+    check_window(previous, compact, resumed, CIPHER)
+    if compact_effort:
+        def effort(body):
+            return body["reasoning"]["effort"], [i["reasoning"]["effort"] for i in body["input"]
+                                                if i["type"] == "configuration_update"]
+
+        assert effort(model_wire[2]["body"]) == ("high", ["xhigh"])
+        rebuilt = compact_effort == "rebuild"
+        assert (model_wire[2]["session"] != previous["session"]) == rebuilt
+        assert effort(old) == (("xhigh", []) if rebuilt else ("high", ["xhigh"]))
+        assert resumed["session"] != previous["session"]
+        assert effort(resumed["body"]) == ("xhigh", [])
+        check_window(*model_wire[5:8], CIPHER)
+    return {"case": case, "auto_compaction": True, "phase": phase, "matched_items": len(old["input"]),
+            "matched_bytes": len(json.dumps(old["input"]).encode()), "windows": windows, "status": "passed"}
+
+
+def check_window(previous, compact, resumed, cipher):
+    old, sent = previous["body"], compact["body"]
+    assert previous["session"] == compact["headers"]["session-id"] == old["prompt_cache_key"]
+    # Correlation values differ for compaction, but the same fields must appear.
+    assert list(old) == list(sent), "native request field order diverged"
+    assert sent["input"][-1]["type"] == "compaction_trigger"
+    # Compare every item, including IDs, arguments, status and per-item attribution.
+    assert old["input"] == sent["input"][:len(old["input"])], "automatic compaction prefix diverged"
+    # Python JSON parsing keeps key order. Compare the complete nested layout,
+    # including schema properties, without printing any message or identifier.
+    for index, (before, after) in enumerate(zip(old["input"], sent["input"])):
+        assert json.dumps(before) == json.dumps(after), f"serialization order diverged at item {index}"
+    for name in ("model", "tools", "tool_choice", "parallel_tool_calls", "reasoning", "store", "stream",
+                 "include", "service_tier", "prompt_cache_key", "prompt_cache_options", "text", "instructions"):
+        assert json.dumps(old.get(name)) == json.dumps(sent.get(name)), name
+    assert sum(i.get("encrypted_content") == cipher for i in resumed["body"]["input"]) == 1
+
+
+def interruption_history():
+    # Cross 1,024 history items while keeping tool identities within the
+    # separate bounded cache. Each old custom call needs its native pair of IDs.
+    meta = "internal_chat_message_metadata_passthrough"
+    stamp = {"turn_id": "01a00000-0000-7000-8000-000000000001", "create_time": 1234567890.5}
+    history = [{"type": "message", "role": "user", "id": "msg_previous",
+                "content": [{"type": "input_text", "text": "archived task"}],
+                meta: {**stamp, "content_item_kinds": ["unknown"]}}]
+    for i in range(337):
+        history.extend([
+            {"type": "custom_tool_call", "name": "exec", "namespace": "functions", "status": "completed",
+             "id": f"ctc_prior_{i}", "call_id": f"prior_{i}", "input": 'text("sample")', meta: stamp},
+            {"type": "custom_tool_call_output", "id": f"ctco_prior_{i}", "call_id": f"prior_{i}", meta: stamp,
+             "output": [{"type": "input_text", "text": "header"}, {"type": "input_text", "text": "simulated"}]},
+        ])
+    history.extend({"type": "reasoning", "id": f"rs_prior_{i}", "summary": [], "content": None,
+                    "encrypted_content": f"fixture-{i}", meta: {"turn_id": stamp["turn_id"]}} for i in range(395))
+    return history
+
+
+def interrupt_before_compaction(body, headers, base, key, request, interrupted, prior):
+    if any(item["type"] in ("compaction", "context_compaction") for item in body["input"]):
+        return
+    items = body["input"]
+    start = next(i for i, item in enumerate(items) if "concurrency-desktop" in str(item))
+    items[start:start] = prior
+    result = next((i for i, item in enumerate(items) if item.get("call_id") == "call_stop"
+                   and item["type"] == "custom_tool_call_output"), None)
+    if result is None:
+        return
+    if not interrupted:
+        # Keep the desktop identity headers when dropping only this SSE stream.
+        call = urllib.request.Request(base + "/v1/responses", data=json.dumps(body).encode(),
+                                      headers={**headers, "Authorization": "Bearer " + key})
+        try:
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(call, timeout=15) as stream:
+                assert any(b"UNFINISHED_PARTIAL" in line for line in stream)
+            deadline = time.monotonic() + 15
+            while request("/api/operations")["active"]:
+                assert time.monotonic() < deadline, "interrupted request did not release its lease"
+                time.sleep(.05)
+        finally:
+            for row in interrupted:
+                if "release" in row:
+                    row.pop("release").set()
+    items.insert(result + 1, {**prior[0], "id": "msg_resume", "content": [
+        {"type": "input_text", "text": "concurrency-desktop continue"}]})
+
+
+def check_desktop(work, base, key, request, model_wire, first_reasoning=False, case="text", auto_compact=False,
+                  compact_effort=None, second_key=None, interrupted=None):
     assert base.startswith("http://127.0.0.1:")
+    prior = interruption_history() if interrupted is not None else []
     ingress = []
+    direct = []
     callbacks = []
+    command_state = {"type": "message", "id": "msg_command_state", "role": "developer", "content": [
+        {"type": "input_text", "text": "<command_sessions>running 1000</command_sessions>"}]}
+    # The desktop also sends provenance when its provider accepts it. The
+    # synthetic model provider strips that metadata on outbound requests.
+    command_provenance = {"turn_id": "01a00000-0000-7000-8000-000000000001", "create_time": 1234567890.5,
+                          "content_item_kinds": ["exec.command_sessions"],
+                          "content_item_metadata": [{"provenance": {"type": "harness", "hook": False}}]}
+    mail = [{"type": "agent_message", "id": "agent_mail_1", "author": "/root/worker", "recipient": "/root",
+             "content": [{"type": "input_text", "text": "Synthetic progress"}]},
+            {"type": "agent_message", "id": "agent_mail_2", "author": "/root/worker", "recipient": "/root",
+             "content": [{"type": "input_text", "text": "Synthetic result"},
+                         {"type": "encrypted_content", "encrypted_content": "opaque-worker-result"}]}]
 
     class Proxy(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -136,13 +264,27 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
             assert self.headers.get("Authorization") == "Bearer SYNTHETIC_LIMIT_PROBE"
             data = self.rfile.read(int(self.headers["Content-Length"]))
             body = json.loads(data)
+            if case in native_request_parity.CASES:
+                direct.append(json.loads(data))
             # Controlled wire variants prove native-equivalent settings also
             # match. Response/history cases use the unmodified official client.
-            if case in ("repeated_catalog", "repeated_tool_catalog"):
+            if case == "split_catalog":
+                catalog = body["input"][0]
+                default, *other = catalog["tools"]
+                assert default["name"] == "functions" and len(default["tools"]) > 1
+                body["input"][:1] = [
+                    {**catalog, "tools": [{**default, "tools": default["tools"][:1]}]},
+                    {**catalog, "id": "at_second", "tools": [{**default, "tools": default["tools"][1:]}, *other]},
+                ]
+            if case in ("repeated_catalog", "repeated_tool_catalog", "partial_tool_catalog"):
                 # A client can repeat its full catalog between turns or in front of
                 # a pending tool result. Keep past repetitions in the next request.
                 catalog = body["input"][0]
                 assert catalog["type"] == "additional_tools"
+                if case == "partial_tool_catalog":
+                    group = catalog["tools"][0]
+                    member = next(t for t in group["tools"] if t["name"] == "unused_fixture_tool")
+                    catalog = {**catalog, "tools": [{**group, "tools": [member]}]}
                 expanded = []
                 for index, item in enumerate(body["input"]):
                     if item.get("role") == "assistant" or item["type"] == "function_call":
@@ -154,6 +296,19 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
                 # The installed client may default to false. Send the same two
                 # model calls with each policy and verify both outcomes.
                 body["parallel_tool_calls"] = case == "parallel"
+            elif case == "command_sessions" and ingress:
+                # Preserve the client's world-state append in this and all subsequent histories.
+                index = next(i for i, item in enumerate(body["input"]) if item["type"] == "custom_tool_call_output")
+                body["input"].insert(index + 1, {**command_state,
+                    "internal_chat_message_metadata_passthrough": command_provenance})
+            elif case == "tool_agent_mail" and ingress:
+                index = next(i for i, item in enumerate(body["input"]) if item["type"] == "function_call_output")
+                body["input"][index + 1:index + 1] = mail
+            elif case == "tool_output_defaults" and len(ingress) == 2:
+                for item in body["input"]:
+                    if item["type"] == "function_call_output":
+                        item.setdefault("name", None)
+                        item.setdefault("namespace", None)
             elif case == "compact_replay":
                 # SDKs often omit output-only defaults on input. Preserve IDs,
                 # ciphertext, function arguments and nonempty annotations.
@@ -207,6 +362,8 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
                        if name.lower() not in ("authorization", "host", "content-length", "connection")}
             if case == "scoped_fork":
                 strip_fork_identity(body, headers)
+            if interrupted is not None:
+                interrupt_before_compaction(body, headers, base, key, request, interrupted, prior)
             data = json.dumps(body).encode()
             if case == "identity_header_rotation":
                 headers = {name: value for name, value in headers.items()
@@ -214,7 +371,10 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
                 headers["session-id"] = "cache-route-" + str(len(ingress))
             entry = {"body": body, "headers": headers}
             ingress.append(entry)
-            headers["Authorization"] = "Bearer " + key
+            # Switch fixture keys after the effort update to require fresh
+            # native history injection without modifying the desktop payload.
+            rebuild = compact_effort == "rebuild" and len(ingress) > 3
+            headers["Authorization"] = "Bearer " + (second_key if rebuild else key)
             call = urllib.request.Request(base + self.path, data=data, headers=headers)
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             try:
@@ -257,7 +417,12 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
                 self.send({"id": message["id"], "result": {"contentItems": content, "success": True}})
             return message
 
-    native = Client(root, proxy.server_port, enabled_features=("code_mode_host",) if case == "custom" else ())
+    overrides = ['model_providers.synthetic.name="OpenAI"', 'model_providers.synthetic.capabilities.remote_compaction="v2"',
+                 'model_context_window=372000', 'model_auto_compact_token_limit=334800',
+                 'model_auto_compact_token_limit_scope="total"', 'model_post_turn_compact_threshold_percent=0',
+                 'features.async_compaction=false'] if auto_compact else []
+    native = Client(root, proxy.server_port, enabled_features=("code_mode_host",) if case in CODE_MODE_CASES else (),
+                    config_overrides=overrides)
     try:
         initialized = native.call("initialize", {"clientInfo": INSTALL["nativeClientInfo"],
             "capabilities": {"experimentalApi": True}})
@@ -267,21 +432,35 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
                   "inputSchema": {"type": "object", "properties": {"case": {"type": "string"}}}}]
         if case == "namespace":
             tools = [{"type": "namespace", "name": "audit_ns", "description": "Synthetic namespace", "tools": [{"type": "function", **tools[0]}]}]
-        model = "gpt-6.3-astra" if case in ("persistent", "media") else "gpt-6.1-sol"
+        model = "gpt-6.3-astra" if auto_compact or case in ("persistent", "media") else "gpt-6.1-sol"
         started = native.call("thread/start", {"model": model, "modelProvider": "synthetic",
             "cwd": str(native.cwd), "ephemeral": case != "scoped_fork", "approvalPolicy": "never", "sandbox": "read-only",
-            "baseInstructions": "Answer the synthetic fixture without using tools.", "developerInstructions": "",
+            "baseInstructions": "Answer the synthetic fixture without using tools.",
+            "developerInstructions": "FIXTURE_DEVELOPER" if case == "desktop_context" else "",
             "dynamicTools": tools,
-            "config": {"features.code_mode": {"direct_only_tool_namespaces": ["functions", "audit_ns"]}} if case in TOOL_CASES - {"custom"} else {},
+            "config": {"features.code_mode": {"direct_only_tool_namespaces": ["functions", "audit_ns"]}} if case in TOOL_CASES - CODE_MODE_CASES else {},
             "environments": [], "runtimeWorkspaceRoots": [], "selectedCapabilityRoots": []})
         assert "result" in started, started
         thread = started["result"]["thread"]["id"]
+        if case == "desktop_context":
+            # Harness-looking text is client content, even if identical or
+            # adjacent to a compaction. It cannot be removed by tag matching.
+            instructions = "# AGENTS.md instructions for /client\n<INSTRUCTIONS>FIXTURE_RULE</INSTRUCTIONS>"
+            items = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": instructions}]},
+                     {"type": "context_compaction", "encrypted_content": "synthetic-checkpoint"},
+                     {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "FIXTURE_DEVELOPER"}]}]
+            assert "result" in native.call("thread/inject_items", {"threadId": thread, "items": items})
         if case == "scoped_fork":
             return check_scoped_forks(native, thread, work, ingress, model_wire)
-        turns = 10 if case == "long_text" else 3
+        turns = 4 if auto_compact == "pre_turn" or compact_effort else 10 if case == "long_text" else 3
         prompts = []
         for index in range(turns):
+            if case == "turn_agent_mail" and index == 1:
+                result = native.call("thread/inject_items", {"threadId": thread, "items": mail})
+                assert "result" in result, result
             overrides = {"effort": ["low", "high", "low"][index]} if case in {"turn_effort", "tool_turn_settings"} else {"effort": "low"}
+            if compact_effort:
+                overrides = {"effort": "high" if index == 0 else "xhigh", "serviceTierForTurn": "priority"}
             if case == "persistent":
                 overrides["effort"] = "persistent"
             if case == "turn_model":
@@ -289,6 +468,8 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
             if case in {"turn_tier", "tool_turn_settings"}:
                 overrides["serviceTierForTurn"] = ["priority", "default", "priority"][index]
             prompt = "concurrency-desktop"
+            if auto_compact and index < 3:
+                prompt += " alpha beta gamma delta" * 26500
             if case == "long_text":
                 prompt += f" chapter-{index:02d} " + ("The quick brown fox jumps over the lazy dog. " * 160) + f"end-{index:02d}"
                 prompts.append(prompt)
@@ -321,6 +502,31 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
             else:
                 raise TimeoutError("desktop turn")
         records = request("/api/statistics")["records"]
+        if auto_compact:
+            assert len(callbacks) == (2 if auto_compact == "mid_turn" else 1)
+            events = [json.loads(line) for line in (work / "gateway.log").read_text().splitlines()
+                      if '"event":"compaction_preflight"' in line]
+            assert [event["phase"] for event in events] == ([auto_compact, "pre_turn"] if compact_effort else [auto_compact])
+            for index, event in enumerate(events):
+                assert event["ledgerCheck"]["reason"] == "matched"
+                assert event["filteredInjectedUpdates"] == int(index == 0 and compact_effort == "rebuild")
+                comparison = event["rpcComparison"]
+                assert comparison["checked"] > 0 and comparison["different"] == 0, comparison
+                assert comparison["differentByKind"] == {}
+            if interrupted is not None:
+                assert len(interrupted) == 1
+                assert events[0]["initialInjectedItems"] >= len(prior)
+                assert events[0]["restoredItemIds"] >= 2 * 337
+                assert events[0]["cacheKeySource"] == "native_thread"
+                stopped, = [r for r in records if r["status"] == "cancelled"]
+                assert stopped["nativeExecution"]["reason"] == "reused_tool"
+                old, sent = model_wire[3]["body"], model_wire[4]["body"]
+                assert interrupted[0]["body"]["prompt_cache_key"] == old["prompt_cache_key"]
+                assert "UNFINISHED_PARTIAL" not in json.dumps(sent["input"])
+                result, = [item for item in sent["input"] if item.get("call_id") == "call_stop"
+                           and item["type"] == "function_call_output"]
+                assert any(part["type"] == "input_image" and "detail" not in part for part in result["output"])
+            return check_compact_prefix(case, auto_compact, model_wire, records, compact_effort)
         records = sorted((row for row in records if row["action"] == "responses"), key=lambda row: row["startedAt"])
         preflights = [json.loads(line) for line in (work / "gateway.log").read_text(encoding="utf-8").splitlines()
                       if '"event":"request_preflight"' in line]
@@ -333,6 +539,12 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
         print(json.dumps(evidence), flush=True)
         expected_calls = 4 if case in TOOL_CASES else turns
         assert len(ingress) == len(model_wire) == len(records) == expected_calls, evidence
+        if case in native_request_parity.CASES:
+            if case == "desktop_context":
+                initial = json.dumps(direct[0]["input"])
+                assert "FIXTURE_RULE" in initial and "synthetic-checkpoint" in initial
+                assert initial.count("FIXTURE_DEVELOPER") == 2
+            evidence["compared_requests"] = native_request_parity.compare(direct, model_wire)
         if case == "long_text":
             for index, wire in enumerate(model_wire):
                 items = wire["body"]["input"]
@@ -342,12 +554,13 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
                 assert user_texts == prompts[:index + 1], f"lost, reordered or repeated text at turn {index + 1}"
                 assert sum(item.get("role") == "assistant" for item in items) == index
             evidence.update(exact_user_history=True, text_characters=sum(map(len, prompts)))
-        if case in ("repeated_catalog", "repeated_tool_catalog"):
-            assert sum(item["type"] == "additional_tools" for item in ingress[-1]["body"]["input"]) >= 3
+        if case in ("repeated_catalog", "repeated_tool_catalog", "split_catalog", "partial_tool_catalog"):
+            minimum = 2 if case == "split_catalog" else 3
+            assert sum(item["type"] == "additional_tools" for item in ingress[-1]["body"]["input"]) >= minimum
             counts = [sum(item["type"] == "additional_tools" for item in wire["body"]["input"])
                       for wire in model_wire]
             assert counts == [1] * expected_calls, counts
-            if case == "repeated_tool_catalog":
+            if case in ("repeated_tool_catalog", "partial_tool_catalog"):
                 assert preflights[1]["nativeReuseReason"] == "reused_tool"
             evidence.update(single_tool_catalog=True)
         if case in ("text", "long_text", "media", "namespace", "custom", "function", "parallel"):
@@ -365,7 +578,24 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
                     assert len(environments) == 1, "expected one desktop environment"
                 assert counts[0] == counts[1] > 0, counts
             evidence.update(single_tool_catalog=True, single_environment=True)
-        if case == "compact_replay":
+        if case in ("turn_agent_mail", "tool_agent_mail"):
+            for wire in model_wire[1:]:
+                items = wire["body"]["input"]
+                assert [item for item in items if item["type"] == "agent_message"] == mail
+                if case == "tool_agent_mail":
+                    index = next(i for i, item in enumerate(items) if item["type"] == "function_call_output")
+                    assert items[index + 1:index + 3] == mail
+            evidence.update(mail_preserved=True)
+        if case in ("command_sessions", "tool_agent_mail"):
+            assert records[0]["nativeTurnId"] and records[0]["nativeTurnId"] == records[1]["nativeTurnId"]
+            evidence.update(same_tool_turn=True)
+        if case == "command_sessions":
+            for wire in model_wire[1:]:
+                items = wire["body"]["input"]
+                index = next(i for i, item in enumerate(items) if item["type"] == "function_call_output")
+                assert items[index + 1] == command_state and items.count(command_state) == 1, items[index:]
+            evidence.update(command_state_after_result=True)
+        if case in ("compact_replay", "command_sessions", "tool_agent_mail", "tool_output_defaults"):
             assert [event["nativeReuseReason"] for event in preflights] == [
                 "no_candidate", "reused_tool", "reused_thread", "reused_thread"]
         if case == "persistent":
@@ -459,6 +689,18 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
             evidence.update(status="passed", unsafe_identity_does_not_reuse=True)
             (work / "desktop-result.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")
             return evidence
+        if case == "exec_options":
+            # The original native callback contains a different object. Rebuild
+            # once from the actual client-visible call instead of answering it.
+            call = next(i for i in ingress[1]["body"]["input"] if i["type"] == "custom_tool_call")
+            pragma, source = call["input"].split("\n", 1)
+            assert pragma.startswith("// @exec: ")
+            assert json.loads(pragma.removeprefix("// @exec: ")) == {"yield_time_ms": 10000, "max_output_tokens": 1000}
+            assert source == 'text(await tools.unused_fixture_tool({case:"custom"}));'
+            replay = next(i for i in model_wire[1]["body"]["input"] if i["type"] == "function_call")
+            assert json.loads(replay["arguments"]) == {"input": call["input"]}
+            assert replay["call_id"] == call["call_id"] == "audit-call"
+            evidence.update(pragma_restored=True)
         if case in FALLBACK_CASES:
             assert evidence["reused_threads"] == [False, False] + [True] * (expected_calls - 2), evidence
             assert len({row["nativeThreadId"] for row in records}) == 2, evidence
@@ -481,4 +723,5 @@ def check_desktop(work, base, key, request, model_wire, first_reasoning=False, c
         native.close()
         proxy.shutdown()
         proxy.server_close()
-        (work / "desktop-wire.json").write_text(json.dumps(ingress, indent=2), encoding="utf-8")
+        if not auto_compact:
+            (work / "desktop-wire.json").write_text(json.dumps(ingress, indent=2), encoding="utf-8")

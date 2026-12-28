@@ -23,46 +23,39 @@ pub(super) fn initialize_debug_storage(db: &Connection) -> Result<()> {
 }
 
 pub(super) fn initialize(db: &Connection) -> Result<()> {
-    initialize_core(db)?;
-    db.execute_batch(include_str!("api_keys/schema.sql"))
-        .map_err(storage)?;
-    db.prepare("SELECT key_id,priority,group_id FROM api_key_fallbacks LIMIT 0")
-        .map_err(|_| unsupported())?;
-    db.execute_batch(include_str!("model_trace/schema.sql"))
-        .map_err(storage)?;
-    db.prepare("SELECT id,payload,digest FROM model_trace_bundle LIMIT 0")
-        .map_err(|_| unsupported())?;
-    db.prepare("SELECT id,checked_at,available,error FROM model_trace_update LIMIT 0")
-        .map_err(|_| unsupported())?;
-    db.prepare("SELECT account_id,document FROM account_model_trace LIMIT 0")
-        .map_err(|_| unsupported())?;
-    Ok(())
-}
-
-fn initialize_core(db: &Connection) -> Result<()> {
     let version: u32 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(storage)?;
-    if version > 7 {
+    if version > 8 {
         return Err(Error::new(
             "DATABASE_VERSION",
             "数据库版本高于当前程序，请使用对应的新版本。",
         ));
     }
     let populated: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%')", [], |r|r.get(0)).map_err(storage)?;
-    if !populated {
+    if version == 0 && !populated {
         let tx = db.unchecked_transaction().map_err(storage)?;
         tx.execute_batch(include_str!("schema.sql"))
             .map_err(storage)?;
         tx.execute_batch(include_str!("derived/schema.sql"))
             .map_err(storage)?;
+        tx.execute_batch(include_str!("api_keys/schema.sql"))
+            .map_err(storage)?;
+        tx.execute_batch(include_str!("model_trace/schema.sql"))
+            .map_err(storage)?;
+        tx.execute_batch(include_str!("response_state/schema.sql"))
+            .map_err(storage)?;
+        tx.execute(
+            "INSERT INTO settings(id,document) VALUES(1,?1)",
+            [serde_json::to_string(&super::Settings::default())?],
+        )
+        .map_err(storage)?;
         return tx.commit().map_err(storage);
     }
-    if version != 7 {
+    if version != 8 {
         return Err(unsupported());
     }
     for (table, columns) in [
-        ("settings", "id,document"),
         (
             "requests",
             "id,started_at,finished_at,kind,action,account_id,account_name,group_id,group_name,status,duration_ms,error_code,wait_ms,input_tokens,output_tokens,cached_input_tokens,reasoning_output_tokens,key_id,native_thread_id,native_turn_id,model,response_model,response_service_tier,model_outcome,failure_stage,cleanup_error_code,first_delta_ms,first_response_ms,delivery_status,key_name,reasoning_effort,user_agent,streaming,parameter_handling,scheduling,subagent_kind,service_tier,request_content,response_content,endpoint,client_transport,upstream_transport",
@@ -71,6 +64,10 @@ fn initialize_core(db: &Connection) -> Result<()> {
             "api_keys",
             "id,name,prefix,secret_hash,group_id,models,state,created_at,expires_at,last_authenticated_at,revision,max_concurrency,secret,fast_mode",
         ),
+        ("api_key_fallbacks", "key_id,priority,group_id"),
+        ("model_trace_bundle", "id,payload,digest"),
+        ("model_trace_update", "id,checked_at,available,error"),
+        ("account_model_trace", "account_id,document"),
         ("native_capabilities", "account_id,document"),
         ("account_quotas", "account_id,document"),
         ("account_subscriptions", "account_id,document"),
@@ -79,10 +76,15 @@ fn initialize_core(db: &Connection) -> Result<()> {
             "response_affinities",
             "owner,group_id,model,fingerprint,account,binding,expires",
         ),
+        ("response_scopes", "id,owner,group_id,model"),
+        ("response_routes", "id,account,provider"),
+        ("response_history", "scope,fingerprint,route,expires"),
     ] {
         db.prepare(&format!("SELECT {columns} FROM {table} LIMIT 0"))
             .map_err(|_| unsupported())?;
     }
+    db.query_row("SELECT document FROM settings WHERE id=1", [], |_| Ok(()))
+        .map_err(|_| unsupported())?;
     let obsolete: bool = db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name IN ('audit','account_tasks'))",
@@ -90,40 +92,65 @@ fn initialize_core(db: &Connection) -> Result<()> {
             |r| r.get(0),
         )
         .map_err(storage)?;
-    let triggers: i64=db.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN ('response_key_delete','response_key_revoke')",[],|r|r.get(0)).map_err(storage)?;
-    let missing_secrets: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM api_keys WHERE secret IS NULL OR secret='')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(storage)?;
-    if obsolete || triggers != 2 || missing_secrets {
+    if obsolete {
         return Err(unsupported());
     }
-    let derived: i64 = db.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE
-         (type='table' AND name='response_affinity_usage') OR
-         (type='trigger' AND name IN ('affinity_insert','affinity_delete','affinity_update')) OR
-         (type='index' AND name IN ('response_affinity_lookup','request_inference_usage','request_inference_recent'))",
-        [], |row| row.get(0)
-    ).map_err(storage)?;
-    match derived {
-        0 => {
-            let tx = db.unchecked_transaction().map_err(storage)?;
-            tx.execute_batch(include_str!("derived/schema.sql"))
-                .map_err(storage)?;
-            tx.commit().map_err(storage)?;
+    let mut object = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type=?1 AND name=?2")
+        .map_err(storage)?;
+    for (kind, name) in [
+        ("trigger", "response_key_delete"),
+        ("trigger", "response_key_revoke"),
+        ("trigger", "fallback_key_delete"),
+        ("trigger", "affinity_insert"),
+        ("trigger", "affinity_delete"),
+        ("trigger", "affinity_update"),
+        ("trigger", "scope_insert"),
+        ("trigger", "scope_delete"),
+        ("trigger", "route_insert"),
+        ("trigger", "route_delete"),
+        ("trigger", "history_insert"),
+        ("trigger", "history_delete"),
+        ("trigger", "history_replace"),
+        ("trigger", "history_key_delete"),
+        ("trigger", "history_key_revoke"),
+        ("index", "history_expiry"),
+        ("index", "history_route"),
+        ("index", "fallback_group"),
+        ("index", "response_affinity_lookup"),
+        ("index", "request_inference_usage"),
+        ("index", "request_inference_recent"),
+    ] {
+        if !object.exists([kind, name]).map_err(storage)? {
+            return Err(unsupported());
         }
-        7 => {
-            db.query_row(
-                "SELECT entries,bytes FROM response_affinity_usage WHERE id=1",
-                [],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )
+    }
+    for table in ["response_affinity_usage", "response_history_usage"] {
+        db.query_row(
+            &format!("SELECT entries,bytes FROM {table} WHERE id=1"),
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .map_err(|_| unsupported())?;
+    }
+    let mut keys = db
+        .prepare("SELECT secret,prefix FROM api_keys")
+        .map_err(storage)?;
+    let mut rows = keys.query([]).map_err(storage)?;
+    while let Some(row) = rows.next().map_err(storage)? {
+        let secret = row
+            .get_ref(0)
+            .map_err(storage)?
+            .as_str()
             .map_err(|_| unsupported())?;
+        let prefix = row
+            .get_ref(1)
+            .map_err(storage)?
+            .as_str()
+            .map_err(|_| unsupported())?;
+        if !super::api_keys::valid_stored_key(secret, prefix) {
+            return Err(unsupported());
         }
-        _ => return Err(unsupported()),
     }
     Ok(())
 }
@@ -133,7 +160,7 @@ mod tests {
     use super::*;
     fn current() -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(include_str!("schema.sql")).unwrap();
+        initialize(&db).unwrap();
         db.execute_batch("INSERT INTO requests(id,started_at,kind,action,status) VALUES('old',1,'inference','responses','succeeded');").unwrap();
         db
     }
@@ -147,8 +174,61 @@ mod tests {
         assert_eq!(
             db.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0))
                 .unwrap(),
+            8
+        );
+    }
+
+    #[test]
+    fn older_database_is_rejected_without_updating_the_version_or_data() {
+        let db = current();
+        db.execute_batch("PRAGMA user_version=7;").unwrap();
+        let before = db.total_changes();
+        assert_eq!(initialize(&db).unwrap_err().code, "DATABASE_SCHEMA");
+        assert_eq!(db.total_changes(), before);
+        assert_eq!(
+            db.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0))
+                .unwrap(),
             7
         );
+    }
+
+    #[test]
+    fn incomplete_databases_are_rejected_without_adding_objects() {
+        for mutation in [
+            "DELETE FROM settings;",
+            "DROP TABLE api_key_fallbacks;",
+            "DROP INDEX fallback_group;",
+            "DROP TRIGGER fallback_key_delete;",
+            "DROP TABLE model_trace_bundle;",
+            "DROP TABLE model_trace_update;",
+            "DROP TABLE account_model_trace;",
+            "DROP TABLE response_history;",
+            "DROP INDEX history_route;",
+            "DROP TRIGGER history_replace;",
+            "DELETE FROM response_history_usage;",
+            "DROP TABLE response_affinity_usage; DROP TRIGGER affinity_insert;
+             DROP TRIGGER affinity_delete; DROP TRIGGER affinity_update;
+             DROP INDEX response_affinity_lookup; DROP INDEX request_inference_usage;
+             DROP INDEX request_inference_recent;",
+        ] {
+            let db = current();
+            db.execute_batch(mutation).unwrap();
+            let version = || {
+                db.pragma_query_value::<i64, _>(None, "schema_version", |r| r.get(0))
+                    .unwrap()
+            };
+            let before = version();
+            let changes = db.total_changes();
+            assert_eq!(initialize(&db).unwrap_err().code, "DATABASE_SCHEMA");
+            assert_eq!(version(), before);
+            assert_eq!(db.total_changes(), changes);
+            assert!(
+                db.prepare("SELECT 1 FROM requests WHERE id='old'")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+        }
     }
 
     #[test]
@@ -190,7 +270,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0))
                 .unwrap(),
-            7
+            8
         );
         let record: (String, Option<String>) = db
             .query_row(
@@ -210,13 +290,13 @@ mod tests {
         assert_eq!(
             db.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0))
                 .unwrap(),
-            7
+            8
         );
         assert!(
             db.prepare("SELECT request_content,response_content FROM requests")
                 .is_ok()
         );
-        db.execute_batch("PRAGMA user_version=8;").unwrap();
+        db.execute_batch("PRAGMA user_version=9;").unwrap();
         assert_eq!(initialize(&db).unwrap_err().code, "DATABASE_VERSION");
     }
 

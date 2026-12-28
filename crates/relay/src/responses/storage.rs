@@ -16,7 +16,7 @@ const MAX_ENTRY_BYTES: usize = 96 * 1024 * 1024;
 const MAX_BYTES: usize = 128 * 1024 * 1024;
 type AffinityKey = (Uuid, String, String);
 type Affinities = HashMap<AffinityKey, (Binding, Instant)>;
-#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Binding {
     pub account: Uuid,
     pub model: String,
@@ -29,15 +29,26 @@ pub(super) struct Continuation {
     pub binding: Option<Binding>,
 }
 pub(super) struct Stored {
+    // B steers interleave earlier model outputs and user messages in history.
+    output_prefix: usize,
     owner: Uuid,
     history: Vec<Arc<Vec<Value>>>,
     response: Value,
     expires: Instant,
+    pending_tool: Option<crate::profiles::continuations::PendingTool>,
     bytes: usize,
     binding: Option<Binding>,
     defaults: Option<Value>,
 }
 impl Stored {
+    fn live(&self) -> bool {
+        self.expires > Instant::now()
+            || self
+                .pending_tool
+                .as_ref()
+                .is_some_and(|tool| tool.deadline().is_some())
+    }
+
     // Share only unchanged chunks, not the parent entry: its response and
     // defaults must be releasable on eviction. Normalization can rewrite old
     // tool calls, and compaction can replace the entire history.
@@ -65,10 +76,13 @@ impl Stored {
     // The response already owns its output. Only join the two halves if a
     // client actually asks to replay the transcript.
     fn transcript(&self) -> impl DoubleEndedIterator<Item = &Value> {
-        self.history
-            .iter()
-            .flat_map(|chunk| chunk.iter())
-            .chain(self.response["output"].as_array().into_iter().flatten())
+        self.history.iter().flat_map(|chunk| chunk.iter()).chain(
+            self.response["output"]
+                .as_array()
+                .and_then(|items| items.get(self.output_prefix..))
+                .into_iter()
+                .flatten(),
+        )
     }
 
     pub(super) fn last_configuration(&self) -> Option<&Value> {
@@ -132,6 +146,24 @@ impl Store {
         }
     }
 
+    pub(super) fn pending_tool_deadline(&self) -> Option<tokio::time::Instant> {
+        self.entries
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|stored| stored.pending_tool.as_ref()?.deadline())
+            .max()
+    }
+
+    // Reusing a named lane's slot only releases eviction protection. Its
+    // history can still be addressed by response ID until normal eviction.
+    pub(super) fn unpin_lane(&self, lane: &str) {
+        self.protected
+            .lock()
+            .unwrap()
+            .remove(&format!("stream:{lane}"));
+    }
+
     pub(super) fn pin_latest(&self, lane: Option<&str>, id: &str) {
         let entries = self.entries.lock().unwrap();
         let lane = lane.map_or_else(|| "default".into(), |s| format!("stream:{s}"));
@@ -161,7 +193,11 @@ impl Store {
             ));
         }
         Ok(Self {
-            disk: Some(disk::Disk { ops, budget }),
+            disk: Some(disk::Disk {
+                ops,
+                budget,
+                lookups: Default::default(),
+            }),
             ..Self::default()
         })
     }
@@ -169,17 +205,11 @@ impl Store {
         &self,
         access: &ClientAccess,
         model: &str,
-        history: &[Value],
+        keys: &[String],
         binding: &Binding,
     ) -> Result<()> {
         if let Some(disk) = &self.disk {
-            disk.bindings(
-                access,
-                model,
-                &Self::routing_keys(history),
-                Some(binding),
-                None,
-            )?;
+            disk.bindings(access, model, keys, disk::Read::Renew(binding))?;
         }
         Ok(())
     }
@@ -230,10 +260,10 @@ impl Store {
         connections.push(Arc::downgrade(cache));
         Ok(())
     }
-    fn item_keys(item: &Value) -> Vec<String> {
+    fn item_keys(item: &Value, include_id: bool) -> Vec<String> {
         use sha2::{Digest, Sha256};
         let mut keys = vec![];
-        if let Some(id) = item["id"].as_str() {
+        if include_id && let Some(id) = item["id"].as_str() {
             keys.push(format!("id:{}", hex::encode(Sha256::digest(id.as_bytes()))));
         }
         let opaque = item["encrypted_content"]
@@ -266,14 +296,13 @@ impl Store {
         // An accepted replay retires inline ID hints, not the ownership of
         // server-side references to the original output.
         let reference = !matches!(item["type"].as_str(), None | Some("message" | "reasoning"));
-        let mut keys = Self::item_keys(item);
+        let mut keys = Self::item_keys(item, reference);
         if item["type"] == "item_reference"
             && let Some(id) = keys.first().and_then(|k| k.strip_prefix("id:"))
         {
             keys.push(format!("ref:{id}"));
         }
         keys.into_iter()
-            .filter(move |key| reference || key.starts_with("encrypted:"))
     }
     pub(crate) fn routing_keys(history: &[Value]) -> Vec<String> {
         let mut keys: Vec<_> = history.iter().flat_map(Self::history_keys).collect();
@@ -286,8 +315,7 @@ impl Store {
     pub(crate) fn encrypted_history_keys(history: &[Value]) -> Vec<String> {
         history
             .iter()
-            .flat_map(Self::item_keys)
-            .filter(|key| key.starts_with("encrypted:"))
+            .flat_map(|item| Self::item_keys(item, false))
             .collect()
     }
     pub(super) fn binding_for_history(
@@ -305,7 +333,7 @@ impl Store {
         model: &str,
         keys: &[String],
     ) -> Result<Option<Binding>> {
-        let found = self.bindings_for_keys(access, model, keys)?;
+        let found = self.lookup(access, model, keys, None)?;
         if found.len() > 1 {
             return Err(mismatch());
         }
@@ -317,7 +345,22 @@ impl Store {
         access: &ClientAccess,
         model: &str,
         keys: &[String],
+        first_lookup: bool,
     ) -> Result<HashSet<Binding>> {
+        // A mixed group performs a second validation after admission. Count only
+        // the original routing lookup, never a recheck, a renewal or a prewarm.
+        if first_lookup
+            && !keys.is_empty()
+            && let Some(disk) = &self.disk
+        {
+            let mut hits = vec![false; keys.len()];
+            let bindings = disk.bindings(access, model, keys, disk::Read::Trace(&mut hits))?;
+            disk.lookups.lock().unwrap().count(keys, &hits);
+            if crate::service_log::debug_enabled() {
+                crate::service_log::debug(format_args!("{}", disk::lookup_event(keys, &hits)));
+            }
+            return Ok(bindings);
+        }
         self.lookup(access, model, keys, None)
     }
 
@@ -331,7 +374,12 @@ impl Store {
         mut index: Option<&mut HashMap<String, Binding>>,
     ) -> Result<HashSet<Binding>> {
         if let Some(disk) = &self.disk {
-            return disk.bindings(access, model, keys, None, index);
+            return disk.bindings(
+                access,
+                model,
+                keys,
+                index.map_or(disk::Read::Owners, disk::Read::Index),
+            );
         }
         let mut affinities = self.affinities.lock().unwrap();
         affinities.retain(|_, (_, expiry)| *expiry > Instant::now());
@@ -405,7 +453,7 @@ impl Store {
                     .as_str()
                     .is_some_and(|v| !v.is_empty())
             }) {
-                let fresh = Self::item_keys(item);
+                let fresh = Self::item_keys(item, true);
                 if !fresh
                     .iter()
                     .any(|k| k.starts_with("encrypted:") && inputs.binary_search(k).is_ok())
@@ -414,9 +462,12 @@ impl Store {
                 }
             }
         } else {
-            keys.extend(output.flat_map(Self::item_keys));
+            keys.extend(output.flat_map(|item| Self::item_keys(item, true)));
         }
         if let Some(disk) = &self.disk {
+            // Steers and echoed outputs can repeat already accepted inputs.
+            keys.sort_unstable();
+            keys.dedup();
             return match disk.remember(access, &keys, binding, replay) {
                 Err(error) if error.code == "RESPONSE_STORAGE_FULL" => Ok(()),
                 result => result,
@@ -499,7 +550,7 @@ impl Store {
             );
         }
         let mut entries = self.entries.lock().unwrap();
-        entries.retain(|_, v| v.expires > Instant::now());
+        entries.retain(|_, v| v.live());
         serde_json::json!({"count":entries.len(),"bytes":entries.values().map(|v|v.bytes).sum::<usize>(),"maxCount":128,"maxBytes":MAX_BYTES,"maxEntryBytes":MAX_ENTRY_BYTES,"ttlSeconds":TTL.as_secs(),"persistent":false})
     }
 
@@ -508,7 +559,7 @@ impl Store {
             return Err(missing());
         }
         let mut entries = self.entries.lock().unwrap();
-        entries.retain(|_, v| v.expires > Instant::now());
+        entries.retain(|_, v| v.live());
         let entry = entries
             .get(id)
             .filter(|v| {
@@ -543,7 +594,7 @@ impl Store {
         let mut entries = self.entries.lock().unwrap();
         if !entries.get(id).is_some_and(|e| {
             e.owner == access.key_id
-                && e.expires > Instant::now()
+                && e.live()
                 && access.allows(e.response["model"].as_str().unwrap_or(""))
         }) {
             return Err(missing());
@@ -581,6 +632,19 @@ impl Store {
         binding: Option<Binding>,
         defaults: Option<Value>,
     ) -> Result<()> {
+        self.save_with_prefix(access, history, response, binding, defaults, 0, None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn save_with_prefix(
+        &self,
+        access: &ClientAccess,
+        history: Vec<Value>,
+        response: &Value,
+        binding: Option<Binding>,
+        defaults: Option<Value>,
+        output_prefix: usize,
+        pending_tool: Option<crate::profiles::continuations::PendingTool>,
+    ) -> Result<()> {
         if self.disk.is_some() {
             return Err(Error::new(
                 "INVALID_INPUT",
@@ -601,16 +665,18 @@ impl Store {
                 entry.binding == binding && entry.response["model"] == response["model"]
             });
         let stored = Stored {
+            output_prefix,
             owner: access.key_id,
             history: Stored::history_chunks(history, previous.as_deref()),
             response: response.clone(),
             expires: Instant::now() + TTL,
+            pending_tool,
             bytes,
             binding,
             defaults,
         };
         let mut entries = self.entries.lock().unwrap();
-        entries.retain(|_, v| v.expires > Instant::now());
+        entries.retain(|_, v| v.live());
         let id = response["id"].as_str().ok_or_else(missing)?;
         let mut protected = self.protected.lock().unwrap();
         let mut next_protected = protected.clone();

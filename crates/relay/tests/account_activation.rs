@@ -239,6 +239,98 @@ async fn activation_checks_revisions_and_disabled_state_survives_restart() {
 }
 
 #[tokio::test]
+async fn logout_checks_source_revision_and_activity_before_invalidating_the_route() {
+    let (temp, state, app, id) = setup().await;
+    let path = format!("/api/accounts/{id}/logout");
+    let claims = json!({"exp":4102444800u64,"sub":"logout","https://api.openai.com/auth":{"chatgpt_account_id":"logout"}});
+    let token = format!(
+        "e30.{}.signature",
+        URL_SAFE_NO_PAD.encode(claims.to_string())
+    );
+    state
+        .profiles
+        .import_credentials(id, json!({"accessToken":token}))
+        .await
+        .unwrap();
+    let rev = revision(&state.operations);
+    let (status, _) = post(&app, &path, json!({"revision":rev})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(state.operations.configured_provider(id), Some(provider()));
+    state
+        .profiles
+        .import_credentials(
+            id,
+            json!({"tokens":{"access_token":token,"id_token":token,"refresh_token":"fixture"}}),
+        )
+        .await
+        .unwrap();
+    let home = temp
+        .path()
+        .join("accounts")
+        .join(id.to_string())
+        .join("home");
+    let (status, result) = post(&app, &path, json!({"revision":rev-1})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(result["error"]["code"], "CONFIG_CONFLICT");
+    let request = state
+        .operations
+        .begin(Some(id), None, "inference", "responses", true)
+        .unwrap();
+    let (status, result) = post(&app, &path, json!({"revision":rev})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(result["error"]["code"], "BUSY");
+    request.complete(Ok(())).unwrap();
+    assert_eq!(revision(&state.operations), rev);
+    assert_eq!(state.operations.configured_provider(id), Some(provider()));
+    assert!(home.join("auth.json").exists());
+
+    // Local cleanup remains available with another account at the global limit.
+    let other = state
+        .profiles
+        .create_native_config("desktop")
+        .await
+        .unwrap();
+    state
+        .operations
+        .register_accounts(&[(other.id, other.name)])
+        .unwrap();
+    let (status, _) = post(
+        &app,
+        &format!("/api/accounts/{}/logout", other.id),
+        json!({"revision":revision(&state.operations)}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    state
+        .operations
+        .set_global(revision(&state.operations), 1)
+        .unwrap();
+    let active = state
+        .operations
+        .begin(Some(other.id), None, "inference", "responses", true)
+        .unwrap();
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/accounts/{id}/credentials"))
+                .header("host", "127.0.0.1:4317")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"revision":revision(&state.operations)}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!home.join("auth.json").exists());
+    assert!(state.operations.configured_provider(id).is_none());
+    active.complete(Ok(())).unwrap();
+    assert_eq!(state.operations.snapshot()["active"], 0);
+}
+
+#[tokio::test]
 async fn disabled_accounts_can_import_credentials_without_enabling_the_service() {
     let (_temp, state, app, id) = setup().await;
     assert_eq!(activate(&app, &state, id, false).await.0, StatusCode::OK);

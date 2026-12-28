@@ -129,8 +129,8 @@ export function ConnectionSettings({
             <GlobalLimit draft={draft.capacity} disabled={disabled} />
           </section>
           <QueueSettings operations={ops} draft={draft.queue} disabled={disabled} />
-          <AffinitySettings draft={draft.affinity} disabled={disabled} />
           <RequestRetention value={ops.retentionDays} draft={draft.retention} disabled={disabled} />
+          <AffinitySettings draft={draft.affinity} disabled={disabled} />
           <RequestBodyLimit draft={draft.body} disabled={disabled} />
           <ModelTraceSettings
             config={ops.modelTrace}

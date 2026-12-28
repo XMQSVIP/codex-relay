@@ -1,5 +1,5 @@
 //! Register imported accounts with their requested settings.
-use super::Operations;
+use super::{AccountPolicy, Operations};
 use crate::error::Result;
 use uuid::Uuid;
 impl Operations {
@@ -62,14 +62,14 @@ impl Operations {
             || groups
                 .iter()
                 .any(|id| !next.groups.iter().any(|g| g.id == *id))
-            || !(1..=256).contains(&input.max_concurrency)
+            || !AccountPolicy::valid_concurrency(input.max_concurrency)
         {
             return Err(crate::error::Error::new(
                 "INVALID_INPUT",
                 "导入分组或并发设置无效。",
             ));
         }
-        next.accounts.push(super::AccountPolicy {
+        next.accounts.push(AccountPolicy {
             id,
             name,
             group_ids: groups,

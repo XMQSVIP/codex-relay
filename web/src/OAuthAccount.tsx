@@ -1,10 +1,11 @@
 import { useId, useState } from 'react';
 import type { ReactNode } from 'react';
-import { KeyRound, LogIn, Monitor, Upload, Unplug } from 'lucide-react';
+import { KeyRound, LogIn, Monitor, Upload } from 'lucide-react';
 import { api } from './api';
 import type { Account, AccountPolicy } from './api';
 import { useToast } from './Toast';
 import { AccountCredentialExport } from './AccountCredentialExport';
+import { AccountCredentialExit } from './AccountCredentialExit';
 
 type Group = 'login' | 'credentials';
 type Feedback = { group: Group; message: string; error?: boolean };
@@ -47,26 +48,26 @@ function AccountGroup({
 }
 
 export function OAuthAccount({
-  siwc = false,
-  id,
+  account,
+  revision,
   token,
   policy,
-  credentialSource,
   disabled,
   showLoginOptions,
   loginResult,
   onChange,
 }: {
-  siwc?: boolean;
-  id: string;
+  account: Account;
+  revision: number;
   token: string;
   policy?: AccountPolicy;
-  credentialSource?: Account['credentialSource'];
   disabled: boolean;
   showLoginOptions: boolean;
   loginResult: ReactNode;
   onChange: () => void;
 }) {
+  const { id, credentialSource } = account;
+  const siwc = account.source === 'siwc';
   const prefix = useId();
   const notify = useToast();
   const [document, setDocument] = useState('');
@@ -84,17 +85,11 @@ export function OAuthAccount({
         {feedback.message}
       </p>
     ) : null;
-  const run = async (
-    name: string,
-    path: string,
-    body: unknown,
-    success: string,
-    method?: string,
-  ) => {
+  const run = async (name: string, path: string, body: unknown, success: string) => {
     setPending(name);
     setFeedback(null);
     try {
-      await api(token, `/accounts/${id}/${path}`, body, undefined, method);
+      await api(token, `/accounts/${id}/${path}`, body);
       if (name === 'import') setDocument('');
       notify(success);
       onChange();
@@ -291,30 +286,17 @@ export function OAuthAccount({
             source={credentialSource}
             disabled={busy || !!policy?.queued || !!policy?.deleting}
           />
-          <div className="account-credential-exit">
-            <button
-              type="button"
-              className="text-button"
-              disabled={busy}
-              onClick={() =>
-                void run(
-                  'logout',
-                  'credentials',
-                  {},
-                  '实例凭据已清除，本机桌面登录不受影响。',
-                  'DELETE',
-                )
-              }
-            >
-              <Unplug size={15} aria-hidden="true" />
-              {siwc ? '退出 SIWC' : '退出此实例 / 解除绑定'}
-            </button>
-            <p className="helper">
-              {siwc
-                ? '退出会尝试撤销此会话，保留本机注册。不会影响原生 Codex 登录。'
-                : '仅清除此实例凭据，不会退出本机桌面登录。'}
-            </p>
-          </div>
+          <AccountCredentialExit
+            account={account}
+            revision={revision}
+            token={token}
+            disabled={busy || !!policy?.queued || !!policy?.deleting}
+            onChange={onChange}
+            onCleared={() => {
+              setDocument('');
+              setFeedback(null);
+            }}
+          />
         </AccountGroup>
       ) : null}
     </div>

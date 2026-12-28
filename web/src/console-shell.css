@@ -1,3 +1,8 @@
+.nav-account-warning {
+  display: inline-flex;
+  color: var(--warning);
+}
+
 .sidebar-footer {
   display: flex;
   align-items: center;

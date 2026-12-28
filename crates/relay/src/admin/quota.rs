@@ -293,7 +293,8 @@ pub(super) fn start(state: &Arc<AdminState>) {
                 }
                 // Quota reads use a separate backend and do not reserve inference
                 // capacity. A continuously busy account must still be refreshed.
-                if !refresh_due(&q, now, || state.operations.account_recently_used(id, now.saturating_sub(IDLE_AFTER_MS)).unwrap_or(true)) { continue; }
+                if !refresh_due(&q, now, || state.operations.account_recently_used(id, now.saturating_sub(IDLE_AFTER_MS)).unwrap_or(true))
+                    && !state.profiles.official_refresh_due(id, now, &q).await { continue; }
                 due.push(id);
             }
             use futures_util::StreamExt;

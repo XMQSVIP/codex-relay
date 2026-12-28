@@ -671,7 +671,7 @@ experimental_bearer_token="SYNTHETIC_WIRE_ONLY"
             &base,
             "/api/api-keys",
             &admin_token,
-            json!({"name":"Wire caller","groupId":"00000000-0000-0000-0000-000000000000"}),
+            json!({"name":"Wire caller","groupIds":["00000000-0000-0000-0000-000000000000"]}),
         )
         .await["secret"]
             .as_str()

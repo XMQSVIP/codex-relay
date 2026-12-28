@@ -46,9 +46,6 @@ pub const DESKTOP_ACCOUNT: Uuid = Uuid::from_u128(1);
 pub(super) fn valid_name(name: &str) -> bool {
     !name.trim().is_empty() && name.chars().count() <= 60 && !name.chars().any(char::is_control)
 }
-fn valid_limit(limit: u32) -> bool {
-    (1..=256).contains(&limit)
-}
 
 fn account_groups<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -61,14 +58,12 @@ fn account_groups<'de, D: serde::Deserializer<'de>>(
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Group {
     pub id: Uuid,
     pub name: String,
     pub enabled: bool,
-    #[serde(default)]
     pub models: Vec<String>,
-    #[serde(default)]
     pub denied_models: Vec<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -88,6 +83,12 @@ pub struct AccountPolicy {
     pub disabled_features: Vec<Feature>,
 }
 impl AccountPolicy {
+    pub(super) const MAX_CONCURRENCY: u32 = 30;
+
+    pub(crate) fn valid_concurrency(limit: u32) -> bool {
+        (1..=Self::MAX_CONCURRENCY).contains(&limit)
+    }
+
     pub fn groups(&self) -> &[Uuid] {
         &self.group_ids
     }
@@ -151,20 +152,14 @@ pub struct Settings {
     pub queue_limit: u32,
     pub queue_timeout_seconds: u32,
     pub native_affinity_ttl_hours: u32,
-    #[serde(default = "default_native_affinity_wait_seconds")]
     pub native_affinity_wait_seconds: u32,
     /// Zero selects memory-aware admission for Responses bodies.
-    #[serde(
-        default = "default_request_body_limit_mib",
-        rename = "requestBodyLimitMiB"
-    )]
+    #[serde(rename = "requestBodyLimitMiB")]
     pub request_body_limit_mib: u32,
     pub retention_days: u32,
-    #[serde(default, deserialize_with = "super::model_trace::Schedule::stored")]
+    #[serde(deserialize_with = "super::model_trace::Schedule::stored")]
     pub(crate) model_trace: super::model_trace::Schedule,
-    #[serde(default = "default_trace_auto_update")]
     pub(crate) model_trace_auto_update: bool,
-    #[serde(default = "default_trace_skip_degraded")]
     pub(crate) model_trace_skip_degraded: bool,
     // Set only while an already committed deletion is being reclaimed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,8 +171,51 @@ pub struct Settings {
     )]
     pub model_mappings: Vec<ModelMapping>,
     pub groups: Vec<Group>,
+    // Presentation only. The order of accounts below is used for scheduling.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    account_order: Vec<Uuid>,
     pub accounts: Vec<AccountPolicy>,
 }
+// Compare only inputs to authorization. Display names, concurrency, queue,
+// retention and request size settings cannot revoke an existing grant.
+fn notify_route_changes(
+    old: &Settings,
+    next: &Settings,
+    changes: &tokio::sync::broadcast::Sender<super::RouteChange>,
+) {
+    use super::RouteChange;
+    let groups = next
+        .groups
+        .iter()
+        .map(|g| (g.id, g))
+        .collect::<std::collections::HashMap<_, _>>();
+    for g in &old.groups {
+        if groups.get(&g.id).is_none_or(|n| {
+            g.enabled != n.enabled || g.models != n.models || g.denied_models != n.denied_models
+        }) {
+            let _ = changes.send(RouteChange::Group(g.id));
+        }
+    }
+    let accounts = next
+        .accounts
+        .iter()
+        .map(|a| (a.id, a))
+        .collect::<std::collections::HashMap<_, _>>();
+    for a in &old.accounts {
+        if accounts.get(&a.id).is_none_or(|n| {
+            a.enabled != n.enabled
+                || a.group_ids != n.group_ids
+                || match (&a.route, &n.route) {
+                    (Some(p), Some(q)) => !p.same_route(q),
+                    (None, None) => false,
+                    _ => true,
+                }
+        }) {
+            let _ = changes.send(RouteChange::Account(a.id));
+        }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -202,6 +240,7 @@ impl Default for Settings {
                 denied_models: vec![],
                 enabled: true,
             }],
+            account_order: vec![],
             accounts: vec![],
         }
     }
@@ -248,7 +287,16 @@ impl Operations {
     }
     pub(super) fn save_with_cleanup(
         inner: &mut Inner,
+        next: Settings,
+        revision: u64,
+        cleanup: impl FnOnce(&rusqlite::Connection) -> Result<()>,
+    ) -> Result<()> {
+        Self::commit_settings(inner, next, true, revision, cleanup)
+    }
+    fn commit_settings(
+        inner: &mut Inner,
         mut next: Settings,
+        wake_waiters: bool,
         revision: u64,
         cleanup: impl FnOnce(&rusqlite::Connection) -> Result<()>,
     ) -> Result<()> {
@@ -332,8 +380,13 @@ impl Operations {
         for id in removed_subscriptions {
             inner.runtime.subscriptions.remove(&id);
         }
+        if inner.route_changes.receiver_count() != 0 {
+            notify_route_changes(&inner.settings, &next, &inner.route_changes);
+        }
         inner.settings = next;
-        inner.changed.notify_waiters();
+        if wake_waiters {
+            inner.changed.notify_waiters();
+        }
         Ok(())
     }
 

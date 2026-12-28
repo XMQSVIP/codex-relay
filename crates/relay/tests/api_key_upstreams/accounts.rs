@@ -1,6 +1,62 @@
 use super::*;
 
 #[tokio::test]
+async fn clear_key_preserves_upstream_settings_without_contacting_the_provider() {
+    let f = Fixture::new("ws-first").await;
+    let before = f.upstream.calls.lock().unwrap().len();
+    let path = format!("/api/accounts/{}", f.account);
+    let rev = f.revision();
+    let (status, _) = f
+        .admin(&format!("{path}/logout"), json!({"revision":rev}))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(f.revision(), rev);
+    let response = f
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("{path}/credentials"))
+                .header("host", "127.0.0.1:4317")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"revision":rev}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["remote"],
+        "notRequested"
+    );
+    let account = serde_json::to_value(&f.state.profiles.list().await[0]).unwrap();
+    assert!(account["credentialSource"].is_null());
+    assert_eq!(
+        account["upstream"],
+        json!({"baseUrl":f.base,"transport":"ws-first","hasApiKey":false})
+    );
+    assert!(f.state.operations.snapshot()["accounts"][0]["route"].is_null());
+    let (status, _) = f
+        .admin(
+            &format!("{path}/activation"),
+            json!({"revision":f.revision(),"enabled":true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(f.upstream.calls.lock().unwrap().len(), before);
+    let (status, result) = f.admin(&format!("{path}/upstream"), json!({"revision":f.revision(),"baseUrl":f.base,"apiKey":"replacement","transport":"ws-first"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["hasApiKey"], true);
+    f.activate().await;
+    assert_eq!(
+        f.upstream.calls.lock().unwrap().last().unwrap().1,
+        "Bearer replacement"
+    );
+}
+
+#[tokio::test]
 async fn direct_upstream_routes_and_models_work_through_a_secondary_group() {
     let mut f = Fixture::new("http-sse").await;
     let (status, group) = f
@@ -17,7 +73,7 @@ async fn direct_upstream_routes_and_models_work_through_a_secondary_group() {
         .operations
         .create_api_key(
             serde_json::from_value::<ApiKeyCreate>(
-                json!({"name":"secondary caller","groupId":group["id"]}),
+                json!({"name":"secondary caller","groupIds":[group["id"]]}),
             )
             .unwrap(),
         )

@@ -402,18 +402,84 @@ pub(super) async fn link_desktop_credentials(
 pub(super) async fn logout_credentials(
     State(state): State<Arc<AdminState>>,
     Path(id): Path<uuid::Uuid>,
+    input: Option<Json<RevisionInput>>,
 ) -> Result<Json<Value>> {
-    let _setup = state.account_setup.edit(id).await;
-    if state.profiles.is_siwc(id).await? {
-        state.operations.require_account_idle(id)?;
-        state.operations.invalidate_credentials(id)?;
-        let lease = maintenance_lease(&state, id, "logout_credentials")?;
-        return maintenance_result(lease, state.profiles.siwc_logout(id).await);
-    }
-    require_oauth_profile(&state, id).await?;
-    state.operations.invalidate_credentials(id)?;
-    let lease = maintenance_lease(&state, id, "logout_credentials")?;
-    maintenance_result(lease, state.profiles.logout_credentials(id).await)
+    exit_account(state, id, input.map(|Json(body)| body.revision), false).await
+}
+pub(super) async fn logout_account(
+    State(state): State<Arc<AdminState>>,
+    Path(id): Path<uuid::Uuid>,
+    Json(input): Json<RevisionInput>,
+) -> Result<Json<Value>> {
+    exit_account(state, id, Some(input.revision), true).await
+}
+
+async fn exit_account(
+    state: Arc<AdminState>,
+    id: uuid::Uuid,
+    revision: Option<u64>,
+    revoke: bool,
+) -> Result<Json<Value>> {
+    use crate::profiles::RemoteLogout;
+    // A browser disconnect must not interrupt cleanup after revocation starts.
+    state
+        .tasks
+        .clone()
+        .spawn(async move {
+            let _setup = state.account_setup.edit(id).await;
+            state.profiles.require_no_login(id)?;
+            state.operations.require_account_idle(id)?;
+            let siwc = state.profiles.is_siwc(id).await?;
+            let mut upstream = None;
+            if !revoke && state.profiles.is_api_key(id).await? {
+                if revision.is_none() {
+                    return Err(Error::new(
+                        "INVALID_INPUT",
+                        "清除上游密钥需要当前配置版本。",
+                    ));
+                }
+                let mut config = state.profiles.upstream(id).await?;
+                config.clear_api_key();
+                upstream = Some(config);
+            } else if !revoke {
+                require_oauth_profile(&state, id).await?;
+            } else if siwc {
+                state.profiles.require_siwc_session(id).await?;
+            } else {
+                state.profiles.check_native_logout(id).await?;
+            }
+            let action = if revoke {
+                "logout_account"
+            } else {
+                "logout_credentials"
+            };
+            let lease = maintenance_lease(&state, id, action)?;
+            let mut remote = RemoteLogout::NotRequested;
+            let result = async {
+                state
+                    .operations
+                    .invalidate_for_logout(id, lease.as_ref(), revision)?;
+                state.operations.cancel_proxy_restart(id);
+                state.responses.invalidate_account(id);
+                if let Some(config) = upstream {
+                    state.upstream_connections.invalidate(id).await;
+                    state.profiles.write_upstream(id, &config).await?;
+                } else if !revoke {
+                    state.profiles.logout_credentials(id).await?;
+                } else if siwc {
+                    remote = state.profiles.siwc_logout(id).await?;
+                } else {
+                    remote = state.profiles.logout_native(id).await?;
+                }
+                Ok(())
+            }
+            .await;
+            let Json(mut response) = maintenance_result(lease, result)?;
+            response["remote"] = json!(remote);
+            Ok(Json(response))
+        })
+        .await
+        .map_err(|_| Error::new("SERVICE_SHUTDOWN", "账户退出中断，请刷新后检查登录状态。"))?
 }
 async fn require_oauth_profile(state: &AdminState, id: uuid::Uuid) -> Result<()> {
     if !state.profiles.is_oauth(id).await? {
@@ -543,13 +609,13 @@ mod tests {
             .register_accounts(&[(account.id, account.name)])
             .unwrap();
 
-        // Pause a connection check after it takes setup, then let start reach
+        // Pause a capability check after it takes setup, then let start reach
         // its first wait. The setup owner must still be able to reserve the account.
         let setup = state.account_setup.lock().await;
         let mut starting = Box::pin(start_account(State(state.clone()), Path(account.id)));
         assert!(starting.as_mut().now_or_never().is_none());
         let lease = state
-            .account_lease(account.id, "diagnostic", "connection_test")
+            .account_lease(account.id, "diagnostic", "verify_feature")
             .now_or_never()
             .expect("start must not hold an account lease while waiting for setup")
             .unwrap();

@@ -56,26 +56,20 @@ impl Manager {
             .filter(|old| old != &current);
         let previous = match prior {
             Some(version) => Some(version),
-            None => match read_json::<History>(&history_path)? {
-                Some(history) => [Some(history.current), history.previous]
+            None => read_json::<History>(&history_path)?.and_then(|history| {
+                [Some(history.current), history.previous]
                     .into_iter()
                     .flatten()
-                    .find(|v| v != &current && view.versions.iter().any(|r| &r.version == v)),
-                // Older installs have no activation history. Keep one local fallback.
-                None => view
-                    .versions
-                    .iter()
-                    .filter(|r| r.version != current)
-                    .max_by_key(|r| r.installed_at)
-                    .map(|r| r.version.clone()),
-            },
+                    .find(|v| v != &current && view.versions.iter().any(|r| &r.version == v))
+            }),
         };
         // Queue only releases present at this commit. Never rescan for candidates
         // on a timer: a later cancelled or failed upgrade must remain untouched.
         let retired = view
             .versions
             .into_iter()
-            .filter(|r| r.version != current && Some(&r.version) != previous.as_ref())
+            // Without a known previous activation, don't retire downloaded versions.
+            .filter(|r| r.version != current && previous.as_ref().is_some_and(|v| v != &r.version))
             .map(|r| (r.version, r.installed_at))
             .collect();
         let history = History {

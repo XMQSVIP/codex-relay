@@ -1,6 +1,30 @@
 use super::*;
 
 #[tokio::test]
+async fn compaction_trigger_is_journaled_separately_from_the_route() {
+    for (path, trigger) in [
+        ("/v1/responses", Some("auto")),
+        ("/v1/responses/compact", Some("manual")),
+        ("/v1/responses/compact", None),
+    ] {
+        let f = Fixture::new("http-sse").await;
+        let mut body = json!({"model":"test-model","input":[{"role":"user","content":"hello"}]});
+        if let Some(trigger) = trigger {
+            let turn = json!({"request_kind":"compaction","compaction":{"trigger":trigger},"secret":"not-journaled"});
+            body["client_metadata"] = json!({"x-codex-turn-metadata":turn.to_string()});
+        }
+        let (status, _) = f.json(path, body).await;
+        assert_eq!(status, StatusCode::OK);
+        let stats = f.state.operations.statistics(Default::default()).unwrap();
+        let row = &stats["records"][0];
+        assert_eq!(row["action"], "responses.compact");
+        assert_eq!(row["compactionTrigger"], json!(trigger));
+        assert!(row["scheduling"].get("compactionTrigger").is_none());
+        assert!(!row.to_string().contains("not-journaled"));
+    }
+}
+
+#[tokio::test]
 async fn context_management_and_compaction_preserve_upstream_semantics() {
     for transport in ["http-sse", "ws-first"] {
         for stream in [false, true] {
@@ -85,7 +109,7 @@ async fn response_ownership_retrieval_deletion_and_reload() {
         .operations
         .create_api_key(
             serde_json::from_value::<ApiKeyCreate>(
-                json!({"name":"other caller","groupId":DEFAULT_GROUP}),
+                json!({"name":"other caller","groupIds":[DEFAULT_GROUP]}),
             )
             .unwrap(),
         )
@@ -175,7 +199,7 @@ async fn response_retrieval_preserves_queries_and_safe_headers_without_changing_
         .operations
         .create_api_key(
             serde_json::from_value::<ApiKeyCreate>(
-                json!({"name":"other retrieval caller","groupId":DEFAULT_GROUP}),
+                json!({"name":"other retrieval caller","groupIds":[DEFAULT_GROUP]}),
             )
             .unwrap(),
         )

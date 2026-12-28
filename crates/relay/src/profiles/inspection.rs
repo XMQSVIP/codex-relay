@@ -9,11 +9,6 @@ use crate::{
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) enum RouteCheck {
-    Access,
-    Connection { model: Option<String> },
-}
-
 fn require_idle(backend: &Backend) -> Result<()> {
     // The caller holds the primary slot, preventing new activity leases. Parked
     // tools still own existing leases even though their HTTP request has ended.
@@ -43,8 +38,13 @@ impl Profiles {
         if self.is_api_key(id).await? {
             return Err(Error::new(
                 "INVALID_INPUT",
-                "API Key 账户的能力由上游决定，请使用连接测试。",
+                "API Key 账户的能力由上游决定，请使用测试对话。",
             ));
+        }
+        if let Some(settings) = self.official_settings(id) {
+            return self
+                .official_probe(id, ops, feature, &settings, cancel)
+                .await;
         }
         let oauth = self.is_oauth(id).await?;
         let slot = self.slot(id).await?;
@@ -168,15 +168,16 @@ impl Profiles {
     pub(crate) async fn inspect_route(
         &self,
         id: uuid::Uuid,
-        check: RouteCheck,
         cancel: CancellationToken,
     ) -> Result<(
         crate::provider::Provider,
         crate::operations::NativeCapabilities,
-        Option<crate::execution::ExecutionOutcome>,
     )> {
         if self.is_api_key(id).await? {
-            return self.inspect_upstream(id, check, cancel).await;
+            return self.inspect_upstream(id, cancel).await;
+        }
+        if let Some(settings) = self.official_settings(id) {
+            return self.official_inspect(id, &settings, cancel).await;
         }
         let isolated = self.is_oauth(id).await?;
         let slot = self.slot(id).await?;
@@ -196,11 +197,7 @@ impl Profiles {
         let backend = Arc::new(if siwc {
             let access = self.siwc_access(id).await?;
             let proxy = self.account_proxy(id);
-            let selected = match &check {
-                RouteCheck::Connection { model } => model.as_deref(),
-                _ => None,
-            };
-            Backend::start_siwc(&installation, &cwd, &proxy, &access, selected).await?
+            Backend::start_siwc(&installation, &cwd, &proxy, &access, None).await?
         } else {
             Backend::start_direct_with_proxy(
                 &installation,
@@ -216,11 +213,7 @@ impl Profiles {
             Some(super::warm::Worker::new([0; 32], directory));
         *worker = Some(backend.clone());
         let result: Result<_> = async {
-            let model = match &check {
-                RouteCheck::Access => None,
-                RouteCheck::Connection { model } => model.as_deref(),
-            };
-            let provider = self.read_route_provider(id, &backend, &cwd, model).await?;
+            let provider = self.read_route_provider(id, &backend, &cwd, None).await?;
             let mut caps = crate::operations::runtime::discover(
                 &backend.rpc,
                 &provider,
@@ -233,28 +226,13 @@ impl Profiles {
             if cancel.is_cancelled() {
                 return Err(Error::new("REQUEST_CANCELLED", "接入检查已取消。"));
             }
-            let result = match check {
-                RouteCheck::Access => None,
-                RouteCheck::Connection { .. } => Some(
-                    crate::capability_probe::text_roundtrip(&backend, &provider, &cwd, cancel)
-                        .await,
-                ),
-            };
-            Ok((provider, caps, result))
+            Ok((provider, caps))
         }
         .await;
         let stopped = super::warm::stop_owned(&mut worker).await;
-        let (provider, caps, model) = result?;
-        let outcome = if let Some(model) = model {
-            Some(crate::execution::ExecutionOutcome {
-                model,
-                cleanup_error: stopped.err(),
-            })
-        } else {
-            stopped?;
-            None
-        };
-        Ok((provider, caps, outcome))
+        let route = result?;
+        stopped?;
+        Ok(route)
     }
 }
 
@@ -283,7 +261,7 @@ mod tests {
         let active = backend.response_activity.clone().read_owned().await;
         assert_eq!(
             profiles
-                .inspect_route(account.id, RouteCheck::Access, CancellationToken::new())
+                .inspect_route(account.id, CancellationToken::new())
                 .await
                 .err()
                 .unwrap()
@@ -295,7 +273,7 @@ mod tests {
         let ops = crate::operations::Operations::open(&root.path().join("operations")).unwrap();
         assert_eq!(
             profiles
-                .inspect_route(account.id, RouteCheck::Access, CancellationToken::new())
+                .inspect_route(account.id, CancellationToken::new())
                 .await
                 .err()
                 .unwrap()

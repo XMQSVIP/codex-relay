@@ -5,6 +5,7 @@ import {
   consoleOverviewSchema,
   connectionOperationsSchema,
   accountMetricsSchema,
+  accountOrderSchema,
   clientKeySchema,
   copiedGroupKeySchema,
   groupKeysSchema,
@@ -28,6 +29,7 @@ import {
   nativeAffinitySettingsSchema,
   accountMembershipSchema,
   accountSchema,
+  accountExitSchema,
   accountQuotaSchema,
   statisticsSchema,
   requestPageSchema,
@@ -39,6 +41,7 @@ const cases = <T extends z.ZodType>(schema: T) =>
   z.array(z.object({ name: z.string(), value: schema })).nonempty();
 const corpusSchema = z.object({
   accountMetrics: accountMetricsSchema,
+  orderSaved: accountOrderSchema,
   consoleViews: z.array(consoleOverviewSchema).length(9),
   editedKey: clientKeySchema.omit({ secret: true }),
   copiedGroupKey: copiedGroupKeySchema,
@@ -67,6 +70,7 @@ const corpusSchema = z.object({
   requestContents: cases(requestContentSchema),
   affinitySettings: cases(nativeAffinitySettingsSchema),
   operations: z.object({
+    accountOrder: accountOrderSchema.shape.accountOrder,
     modelMappings: modelMappingsSchema,
     modelTrace: modelTraceSchema,
     accounts: z
@@ -82,6 +86,7 @@ const corpusSchema = z.object({
   }),
   accountBackup: accountBackupSchema,
   accountImport: accountBatchResultSchema,
+  accountExits: cases(accountExitSchema),
   accounts: z.array(accountSchema).min(3),
   quotas: cases(accountQuotaSchema),
   statistics: cases(statisticsSchema),
@@ -98,6 +103,7 @@ if (!result.success) {
   process.exit(1);
 }
 const corpus = result.data;
+assert.deepEqual(corpus.orderSaved.accountOrder, corpus.operations.accountOrder);
 assert.equal(corpus.installationError, null);
 assert.ok(
   corpus.accounts.some((account) => account.source === 'siwc' && !account.credentialSource),
@@ -155,6 +161,26 @@ assert.ok(
   ),
 );
 assert.ok(corpus.requestPage.records.some((record) => record.originalModel === null));
+const nativeRow = corpus.requestPage.records.find(
+  (record) => record.originalModel === 'client-alias',
+);
+assert.equal(nativeRow?.originalReasoningEffort, 'none');
+assert.equal(nativeRow?.reasoningEffort, 'low');
+assert.deepEqual(nativeRow?.nativeExecution, {
+  thread: 'rebuilt',
+  reason: 'history_shortened_after_compaction',
+  autoCompaction: false,
+  compactionUnfinished: true,
+  rebuild: { historyItems: 24, injectedItems: 23, hasAudio: true, hasImages: false },
+});
+assert.equal(nativeRow?.scheduling, null);
+assert.equal(nativeRow?.directReason, null);
+assert.equal(nativeRow?.compactionTrigger, null);
+const directRow = corpus.requestPage.records.find((record) => record.upstreamTransport === 'http');
+assert.equal(directRow?.directReason, 'API Key 账户使用上游直连');
+assert.equal(directRow?.compactionTrigger, 'auto');
+assert.equal(directRow?.scheduling, null);
+assert.ok(corpus.requestPage.records.some((record) => record.nativeExecution === null));
 assert.deepEqual(
   new Set(
     corpus.statistics.flatMap((row) =>

@@ -163,6 +163,20 @@ pub(crate) struct ResolvedProxy {
     bypass: String,
 }
 impl ResolvedProxy {
+    pub(crate) fn official_proxy(&self) -> Option<&str> {
+        let url = if self.https.is_empty() {
+            &self.all
+        } else {
+            &self.https
+        };
+        // Apply the same bypass matcher as reqwest without reading process-global proxies.
+        let target = axum::http::Uri::from_static("https://chatgpt.com/");
+        let bypass = hyper_util::client::proxy::matcher::Matcher::builder()
+            .https("http://localhost")
+            .no(self.bypass.clone())
+            .build();
+        (!url.is_empty() && bypass.intercept(&target).is_some()).then_some(url)
+    }
     /// Report only connection endpoints; inherited proxy URLs may contain credentials.
     fn public_view(&self) -> serde_json::Value {
         if self.bypass.split(',').any(|value| value.trim() == "*") {

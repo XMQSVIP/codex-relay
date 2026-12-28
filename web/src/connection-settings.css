@@ -3,6 +3,7 @@
 }
 
 .connection-settings-content {
+  container: connection / inline-size;
   display: grid;
   gap: 16px;
   min-width: 0;
@@ -23,7 +24,7 @@
 
 .connection-save-bar {
   position: sticky;
-  top: 66px;
+  top: var(--topbar-height);
   z-index: 5;
   background: var(--surface);
   border-radius: 8px 8px 0 0;
@@ -48,11 +49,6 @@
 }
 .connection-settings-sections :is(input, select, button) {
   scroll-margin-top: 72px;
-}
-@media (max-width: 760px) {
-  .connection-save-bar {
-    top: 62px;
-  }
 }
 @media (max-width: 640px) {
   .settings-panel-header.connection-save-bar {
@@ -265,6 +261,30 @@
   border-left: 0;
 }
 
+@container connection (min-width: 1000px) {
+  .connection-settings-sections {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .connection-setting-card.model-mappings {
+    grid-column: 3;
+    grid-row: 1 / span 3;
+    border-left: 1px solid var(--line);
+  }
+
+  /* Let the first two columns set the height, even with many mappings. */
+  .mapping-editor {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    contain: size;
+  }
+
+  .mapping-editor .mapping-list {
+    max-height: none;
+  }
+}
+
 @media (max-width: 999px) {
   .connection-settings-sections {
     grid-template-columns: minmax(0, 1fr);
@@ -326,6 +346,7 @@
   }
 }
 .mapping-editor {
+  container-type: inline-size;
   min-width: 0;
 }
 .mapping-list {
@@ -376,7 +397,7 @@
   flex-wrap: wrap;
   margin-top: 8px;
 }
-@media (max-width: 560px) {
+@container (max-width: 340px) {
   .mapping-row {
     grid-template-columns: minmax(0, 1fr) 44px;
     gap: 8px;

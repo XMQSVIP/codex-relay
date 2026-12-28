@@ -52,9 +52,9 @@ export function loginStatus(
     };
   if (account.source === 'api-key')
     return {
-      label: 'API Key',
+      label: account.upstream?.hasApiKey ? 'API Key' : '待补填 API 密钥',
       detail: account.upstream?.baseUrl ?? '直接连接上游',
-      tone: access?.tone === 'critical' ? 'neutral' : 'success',
+      tone: !account.upstream?.hasApiKey || access?.tone === 'critical' ? 'neutral' : 'success',
     };
   if (account.source === 'native-config')
     return {
@@ -80,7 +80,7 @@ export function loginStatus(
 function runtimeStatus(account: Account, policy?: AccountPolicy): Status {
   if (account.source === 'api-key')
     return {
-      label: policy?.active ? '请求执行中' : '直连就绪',
+      label: policy?.active ? '请求执行中' : account.upstream?.hasApiKey ? '直连就绪' : '待配置',
       detail: account.upstream?.transport === 'ws-first' ? 'WS 优先' : 'HTTP / SSE',
       tone: 'neutral',
     };

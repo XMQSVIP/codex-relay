@@ -4,7 +4,7 @@
 
 ## 环境
 
-需要 Xcode Command Line Tools、Rust stable（含 rustfmt / Clippy）、Node.js 24 和 pnpm 10.30.3。原生账户使用官方 Codex：自动模式检测已安装的官方应用包，无需启动桌面。独立模式只需指定支持 `app-server` 的 Codex 可执行文件。仅使用 API Key 直连账户时无需准备原生安装。
+需要 Xcode Command Line Tools、Git、CMake、Rust stable（含 rustfmt / Clippy）、Node.js 24 和 pnpm 10.30.3。原生账户使用官方 Codex：自动模式检测已安装的官方应用包，无需启动桌面。独立模式只需指定支持 `app-server` 的 Codex 可执行文件。仅使用 [B 方案](../experiments/official-transport/README.md)或 API Key 直连时无需准备原生安装。
 
 自动模式优先复用已校验的安装缓存。首次使用或升级后先检查 `/Applications` 和 `~/Applications`，再通过 Spotlight 查找标识为 `com.openai.codex` 的应用包。根据 Info.plist 定位主程序，校验应用包和内置后端的签名。
 
@@ -46,7 +46,7 @@ pnpm start
 ## OAuth 与网络
 
 1. 在“账户管理”点击“添加账户”，选择“使用本机 Codex”；检测成功后确认名称和分组，点击“连接并启用”。独立模式先在“系统设置 → 环境与诊断 → 原生运行环境”校验并保存 Codex 路径。
-2. 在账户列表或详情检查“启用账户”状态；首次启用只读取认证与配置并预热实例，不发送模型推理请求。“测试连接”为可选诊断，会消耗用量，测试模型不会限制客户端模型选择。
+2. 在账户列表或详情检查“启用账户”状态；首次启用只读取认证与配置并预热实例，不发送模型推理请求。
 3. 给账户所在分组创建客户端 API Key，使用 `http://127.0.0.1:4317/v1` 或 `ws://127.0.0.1:4317/v1/native`。
 
 桥仅调用官方 `getAuthStatus(includeToken=true, refreshToken=false)` 读取桌面 AT，再通过 `account/login/start(chatgptAuthTokens)` 注入独立推理进程。绑定文件只保存身份、模式与代次，不保存桌面 AT/RT；刷新仍由原生后端负责。没有退出、改写或删除个人桌面登录。

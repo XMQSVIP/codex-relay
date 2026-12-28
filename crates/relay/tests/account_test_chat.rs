@@ -122,9 +122,17 @@ async fn chat_is_bound_to_selected_account_and_never_journals_content() {
     let invalid_effort = call(&app, &path, json!({"model":"test-model","reasoningEffort":"invalid","messages":[{"role":"user","content":"hi"}]}), true).await;
     assert_eq!(invalid_effort.status(), StatusCode::BAD_REQUEST);
     assert!(captured.lock().unwrap().is_empty());
+    let ops = &state.operations;
+    ops.set_global(ops.snapshot()["revision"].as_u64().unwrap(), 1)
+        .unwrap();
+    let other = ops.begin(None, None, "diagnostic", "check", true).unwrap();
     let response = call(&app, &path, body, true).await;
     assert_eq!(response.headers()["cache-control"], "no-store");
-    let stream = text(response).await;
+    let stream = tokio::time::timeout(Duration::from_secs(5), text(response))
+        .await
+        .unwrap();
+    assert_eq!(ops.snapshot()["active"], 1);
+    other.complete(Ok(())).unwrap();
     assert!(stream.contains("PRIVATE_REPLY"), "{stream}");
     assert!(stream.contains("\"type\":\"done\""), "{stream}");
     assert!(stream.contains("\"totalTokens\":7"));
@@ -193,9 +201,18 @@ async fn chat_is_bound_to_selected_account_and_never_journals_content() {
     })
     .await
     .unwrap();
+    let chat_running = || {
+        ops.statistics(Default::default()).unwrap()["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["action"] == "chat_test" && row["status"] == "running")
+    };
+    assert!(chat_running());
+    assert_eq!(ops.snapshot()["active"], 0);
     drop(response);
     tokio::time::timeout(Duration::from_secs(5), async {
-        while state.operations.snapshot()["active"] != 0 {
+        while chat_running() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })

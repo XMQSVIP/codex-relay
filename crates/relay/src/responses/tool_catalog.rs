@@ -20,6 +20,29 @@ pub(super) use history::{native_history, native_history_with_catalog};
 pub(super) use registration::{functions, is_custom, parse_owned, resolve};
 
 pub(super) const SEARCH_NAME: &str = "__relay_tool_search";
+
+// Match the client contract from core/src/tools/code_mode/execute_spec.rs.
+// An unrelated custom tool called exec need not accept a JavaScript pragma.
+pub(super) fn accepts_exec_pragma(tools: &[Value]) -> bool {
+    const GRAMMAR: &str = r#"start: pragma_source | plain_source
+pragma_source: PRAGMA_LINE NEWLINE SOURCE
+plain_source: SOURCE
+
+PRAGMA_LINE: /[ \t]*\/\/ @exec:[^\r\n]*/
+NEWLINE: /\r?\n/
+SOURCE: /[\s\S]+/"#;
+    tools.iter().any(|group| {
+        group["type"] == "namespace"
+            && group["name"] == "functions"
+            && group["tools"].as_array().is_some_and(|members| {
+                members.iter().any(|tool| {
+                    registration::code_mode_exec(tool)
+                        && tool["format"]["definition"].as_str().map(str::trim) == Some(GRAMMAR)
+                })
+            })
+    })
+}
+
 const DEFERRED_NAMESPACE: &str = "relay_deferred";
 const NATIVE_NAMESPACE_DESCRIPTION_CHARS: usize = 1024;
 
@@ -140,7 +163,7 @@ fn native_declarations(tools: &[Value]) -> Vec<Value> {
     result
 }
 fn declarations(tools: &[Value], top_level: bool) -> Vec<Value> {
-    functions(tools)
+    functions(tools, None)
         .into_iter()
         .map(|mut tool| {
             if let Some(name) = tool["name"].as_str() {

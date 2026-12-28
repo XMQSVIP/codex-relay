@@ -208,14 +208,22 @@ pub(super) fn exhausted(inner: &mut Inner, id: Uuid, provider: &crate::provider:
     }
 }
 
+pub(super) fn probe_due(q: &QuotaSnapshot) -> Option<u64> {
+    if !q.verified {
+        return None;
+    }
+    Some(
+        q.retry_at?
+            .max(q.probe_at.saturating_add(PROBE_INTERVAL_MS)),
+    )
+}
+
 pub(super) fn available(inner: &Inner, account: &AccountPolicy) -> bool {
     let Some(q) = current(inner, account).filter(|q| q.blocked) else {
         return true;
     };
     let now = crate::now_ms();
-    q.verified
-        && q.retry_at.is_some_and(|t| t <= now)
-        && now.saturating_sub(q.probe_at) >= PROBE_INTERVAL_MS
+    probe_due(q).is_some_and(|t| t <= now)
         && !inner.active.values().any(|a| {
             a.account
                 .and_then(|id| inner.runtime.quotas.get(&id))
@@ -1346,7 +1354,7 @@ mod tests {
             let (_dir, ops, id, p) = fixture();
             let key = ops
                 .create_api_key(
-                    serde_json::from_value(json!({"name":"caller","groupId":DEFAULT_GROUP}))
+                    serde_json::from_value(json!({"name":"caller","groupIds":[DEFAULT_GROUP]}))
                         .unwrap(),
                 )
                 .unwrap();

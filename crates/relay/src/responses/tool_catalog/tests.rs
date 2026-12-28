@@ -404,6 +404,49 @@ fn desktop_input() -> Value {
 }
 
 #[test]
+fn code_mode_exec_scopes_pragma_to_input_before_the_nested_tool_catalog() {
+    use crate::responses::Request;
+    let source = "- Accepts raw JavaScript source text, not JSON, quoted strings, or markdown code fences.\n- // @exec: {\"yield_time_ms\": 10000, \"max_output_tokens\": 1000}";
+    let tail = "nested tool documentation\n".repeat(800);
+    let grammar = r#"PRAGMA_LINE: /[ \t]*\/\/ @exec:[^\r\n]*/"#;
+    let exec = json!({"type":"custom","name":"exec","description":format!("{source}\n{tail}"),
+        "format":{"type":"grammar","syntax":"lark","definition":grammar}});
+    let catalog = json!({"type":"additional_tools","role":"developer","tools":[
+        {"type":"namespace","name":"functions","description":"","tools":[exec]},
+        {"type":"namespace","name":"other","description":"","tools":[exec]}
+    ]});
+    let message = json!({"role":"user","content":"run"});
+    let fixed = Request::parse(json!({"model":"m","input":[catalog,message]})).unwrap();
+    let standard = Request::parse(json!({"model":"m","input":[message,catalog,message]})).unwrap();
+    let dynamic = fixed.dynamic_tools();
+    let description = dynamic[0]["description"].as_str().unwrap();
+    let prefix = description.split_once(&tail).unwrap().0;
+    assert!(prefix.contains(r#"{"input":"..."}"#));
+    assert!(!prefix.contains("not JSON"));
+    let example = prefix
+        .lines()
+        .find(|line| line.starts_with(r#"{"input":"// @exec:"#))
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(example).unwrap(),
+        json!({"input":"// @exec: {\"yield_time_ms\": 10000, \"max_output_tokens\": 1000}\ntext(42)"})
+    );
+    assert!(description.contains(grammar));
+    assert!(dynamic[1]["description"].as_str().unwrap().contains(source));
+    assert_eq!(
+        standard.dynamic_tools()[0]["tools"][0]["description"],
+        description
+    );
+    let history = standard.native_input(&standard.input, None);
+    assert_eq!(
+        history[1]["tools"][0]["tools"][0]["description"],
+        description
+    );
+    assert_eq!(fixed.input[0]["tools"][0]["tools"][0], exec);
+    assert_eq!(fixed.tools[0]["tools"][0], exec);
+}
+
+#[test]
 fn isolated_desktop_uses_one_catalog_and_strict_callback_identities() {
     use crate::responses::{Request, continuation};
     let request = Request::parse(json!({"model":"m","input":desktop_input()})).unwrap();
@@ -461,6 +504,54 @@ fn isolated_desktop_uses_one_catalog_and_strict_callback_identities() {
     assert_eq!(projected[2]["call_id"], "call");
     assert_eq!(next.native_input(&history, Some(2)), projected[1..]);
     assert_eq!(history[2]["namespace"], "collaboration");
+}
+
+#[test]
+fn only_identical_desktop_members_can_be_reconstructed_from_a_fixed_catalog() {
+    use crate::responses::Request;
+    let original = desktop_input();
+    let parse = |input: Value| Request::parse(json!({"model":"m","input":input})).unwrap();
+    let mut a = original[0].clone();
+    a["tools"].as_array_mut().unwrap().truncate(1);
+    a["tools"][0]["tools"].as_array_mut().unwrap().truncate(1);
+    let mut b = original[0].clone();
+    b["id"] = json!("catalog-b");
+    b["tools"][0]["tools"].as_array_mut().unwrap().remove(0);
+    let first = parse(original.clone());
+    let mut suffix = a.clone();
+    suffix["id"] = json!("unchanged-exec");
+    let split = parse(json!([a, b, original[1], suffix, original[1]]));
+    assert!(split.isolated_tools() && split.repeated_catalog(&split.input[3]));
+    assert_eq!(first.dynamic_tools(), split.dynamic_tools());
+    assert_eq!(split.native_input(&split.input, None).len(), 2);
+    assert_eq!(split.native_input(&split.input, Some(3)).len(), 1);
+    assert_eq!(split.input[3]["id"], "unchanged-exec");
+    let mut reordered = original[0].clone();
+    reordered["tools"][0]["tools"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    for mut changed in [a.clone(), b.clone()] {
+        changed["tools"][0]["tools"][0]["description"] = json!("other");
+        let restored = parse(json!([original[0], original[1], changed, original[0]]));
+        assert_eq!(restored.tools, first.tools);
+        assert!(!restored.isolated_tools());
+    }
+    let mut opaque = a.clone();
+    opaque["internal_chat_message_metadata_passthrough"] = json!({"execution":"opaque"});
+    let mut revised = a.clone();
+    revised["tools"][0]["description"] = json!("changed namespace");
+    for history in [
+        json!([a, original[1], b]),
+        json!([a,{"type":"context_compaction","encrypted_content":"checkpoint"},b,original[1]]),
+        json!([original[0], original[1], reordered]),
+        json!([original[0], original[1], opaque]),
+        json!([original[0], original[1], revised]),
+    ] {
+        let r = parse(history);
+        assert!(!r.isolated_tools());
+        assert_eq!(r.native_input(&r.input, None).len(), r.input.len());
+    }
 }
 
 #[test]

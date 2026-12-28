@@ -6,10 +6,14 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use std::{path::Path, process::Stdio, time::Duration};
-use tokio::{
-    process::{Child, Command},
-    sync::Mutex,
-};
+use tokio::{process::Command, sync::Mutex};
+
+mod activity;
+pub(crate) use activity::Lease as ActivityLease;
+mod logs;
+mod process;
+pub(crate) use logs::maintain as maintain_log_directories;
+use process::ProcessGuard;
 
 enum LaunchMode<'a> {
     Normal,
@@ -28,14 +32,13 @@ pub struct Backend {
     pub client_info: crate::installation::NativeClientInfo,
     pub(crate) executable: std::path::PathBuf,
     pub(crate) installation: crate::installation::Installation,
-    child: Mutex<Child>,
-    tree: crate::process_tree::ProcessTree,
+    process: Mutex<ProcessGuard>,
     cached_catalog: bool,
     response_models: std::collections::HashMap<String, crate::native_catalog::ResponseDefaults>,
     pub(crate) response_worker: std::sync::Mutex<Option<crate::profiles::warm::Worker>>,
     // Shared Responses hold a read lease until their thread has stopped. Process
     // teardown takes the write lease, so retiring a worker never kills a sibling.
-    pub(crate) response_activity: std::sync::Arc<tokio::sync::RwLock<()>>,
+    pub(crate) response_activity: activity::ActivityLock,
     pub(crate) siwc_provider: Option<crate::provider::Provider>,
     external_credential: Mutex<Option<[u8; 32]>>,
     pub(crate) auth_cache: crate::oauth::cache::AuthCache,
@@ -369,6 +372,7 @@ impl Backend {
             .current_dir(cwd)
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        let logs = logs::Directory::create(&mut command).await?;
         if matches!(mode, LaunchMode::Private | LaunchMode::Siwc(_)) {
             for override_value in [
                 "history.persistence=\"none\"",
@@ -378,10 +382,6 @@ impl Backend {
             ] {
                 command.args(["-c", override_value]);
             }
-            command.args([
-                "-c",
-                &format!("log_dir={}", serde_json::to_string(&cwd.join("logs"))?),
-            ]);
             command.env("RUST_LOG", "off");
         }
         if auth_reader {
@@ -462,19 +462,14 @@ impl Backend {
         crate::process_tree::ProcessTree::configure(&mut command);
         // Preparation may have overlapped a failed installation check.
         crate::installation::check_worker(installation, None)?;
-        let mut child = command.spawn().map_err(|e| {
+        let child = command.spawn().map_err(|e| {
             crate::desktop_process::io_error("BACKEND_SPAWN", "启动原生 app-server", e)
         })?;
         if let LaunchMode::InstallationProbe { in_use } = &mut mode {
             **in_use = true;
         }
-        let tree = match crate::process_tree::ProcessTree::attach(&child) {
-            Ok(tree) => tree,
-            Err(error) => {
-                let _ = child.kill().await;
-                return Err(error);
-            }
-        };
+        let mut process = ProcessGuard::attach(child, logs).await?;
+        let child = process.child().unwrap();
         let pid = child
             .id()
             .ok_or_else(|| Error::new("BACKEND_START", "原生进程未启动。"))?;
@@ -506,13 +501,9 @@ impl Backend {
         let initialized = match handshake {
             Ok(value) => value,
             Err(error) => {
-                if let LaunchMode::InstallationProbe { in_use } = mode {
-                    if Self::stop_process(&tree, &mut child, &rpc).await.is_ok() {
-                        *in_use = false;
-                    }
-                } else {
-                    rpc.close();
-                    let _ = child.kill().await;
+                let stopped = process.stop(&rpc).await;
+                if let (Ok(()), LaunchMode::InstallationProbe { in_use }) = (stopped, mode) {
+                    *in_use = false;
                 }
                 return Err(error);
             }
@@ -526,8 +517,7 @@ impl Backend {
             client_info,
             installation: installation.clone(),
             executable,
-            child: Mutex::new(child),
-            tree,
+            process: Mutex::new(process),
             cached_catalog: catalog.is_some(),
             response_models: Default::default(),
             response_worker: std::sync::Mutex::new(None),
@@ -555,7 +545,15 @@ impl Backend {
         Ok(credential.identity.clone())
     }
     pub async fn alive(&self) -> bool {
-        let status = self.child.lock().await.try_wait();
+        let Some(status) = self
+            .process
+            .lock()
+            .await
+            .child()
+            .map(|child| child.try_wait())
+        else {
+            return false;
+        };
         match status {
             Ok(None) => !self.rpc.is_closed(),
             Ok(Some(exit)) => {
@@ -580,27 +578,11 @@ impl Backend {
             return Err(Error::new("BACKEND_STOP", "Injected cleanup failure"));
         }
         let _idle = self.response_activity.write().await;
-        let mut child = self.child.lock().await;
-        Self::stop_process(&self.tree, &mut child, &self.rpc).await?;
+        self.process.lock().await.stop(&self.rpc).await?;
         if let Some(worker) = self.response_worker.lock().unwrap().take() {
             worker.close()?;
         }
         Ok(())
-    }
-
-    async fn stop_process(
-        tree: &crate::process_tree::ProcessTree,
-        child: &mut Child,
-        rpc: &Rpc,
-    ) -> Result<()> {
-        tree.terminate()?;
-        rpc.close();
-        if child.try_wait()?.is_none() {
-            tokio::time::timeout(Duration::from_secs(5), child.wait())
-                .await
-                .map_err(|_| Error::new("BACKEND_STOP", "拥有的后端进程未退出。"))??;
-        }
-        tree.wait().await
     }
 
     #[cfg(all(test, any(unix, windows)))]
@@ -620,7 +602,6 @@ impl Backend {
             .kill_on_drop(true);
         crate::process_tree::ProcessTree::configure(&mut command);
         let child = command.spawn().unwrap();
-        let tree = crate::process_tree::ProcessTree::attach(&child).unwrap();
         let (client, peer) = tokio::io::duplex(4096);
         let (read, write) = tokio::io::split(client);
         Self {
@@ -647,8 +628,7 @@ impl Backend {
                 native_client_info: None,
             },
             executable: executable.into(),
-            child: Mutex::new(child),
-            tree,
+            process: Mutex::new(ProcessGuard::test(child)),
             cached_catalog: false,
             response_models: Default::default(),
             response_worker: Default::default(),
@@ -664,8 +644,12 @@ impl Backend {
 
 impl Drop for Backend {
     fn drop(&mut self) {
-        // Capture descendants before Child's kill_on_drop can orphan them.
-        let _ = self.tree.terminate();
+        let worker = self
+            .response_worker
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.process.get_mut().retire(worker.map(|w| w.directory));
         self.rpc.close();
     }
 }

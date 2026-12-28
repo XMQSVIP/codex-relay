@@ -74,7 +74,7 @@ function check(work, codexPath, upgrade) {
   const cases = {
     oauth_accounts: [
       'native_reads_imported_credentials_and_external_auth_stays_in_its_process',
-      'native_access_enables_without_inference_and_diagnostic_failure_preserves_route',
+      'native_access_enables_without_inference_and_failed_refresh_preserves_route',
     ],
     native_direct: [
       'native_owns_model_connection_and_client_executes_dynamic_tool',

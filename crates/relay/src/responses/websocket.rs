@@ -34,7 +34,31 @@ use tokio_tungstenite::{
 use tokio_util::sync::CancellationToken;
 
 type LaneId = Option<String>;
+
+const SOCKET_IDLE: Duration = Duration::from_secs(3600);
+
+// A lane remains busy through delivery of its last event. Only the transition
+// back to no active or queued work starts a new idle period. Pings do not.
+#[derive(Default)]
+struct IdleDeadline(Option<tokio::time::Instant>);
+impl IdleDeadline {
+    fn update(&mut self, busy: bool) {
+        if busy {
+            self.0 = None;
+        } else {
+            self.0
+                .get_or_insert_with(|| tokio::time::Instant::now() + SOCKET_IDLE);
+        }
+    }
+    async fn elapsed(&self) {
+        match self.0 {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending().await,
+        }
+    }
+}
 struct Pending {
+    event_id: Option<Arc<str>>,
     frame: Value,
     bytes: usize,
     limit: RequestLimit,
@@ -43,12 +67,56 @@ struct Pending {
 
 #[derive(Default)]
 struct Lane {
+    last_finished: Option<tokio::time::Instant>,
     queue: VecDeque<Pending>,
     active: Option<(Arc<Control>, Option<String>)>,
 }
 enum Signal {
     Event(LaneId, Value),
-    Done(LaneId),
+    Done(LaneId, Option<Arc<str>>),
+}
+
+// Keep the default lane and the latest replay points for up to 32 named
+// lanes. Only replace a completely drained lane, never an active FIFO.
+fn replaceable_lane(lanes: &HashMap<LaneId, Lane>, id: &LaneId) -> Result<Option<String>> {
+    if id.is_none() || lanes.contains_key(id) || lanes.keys().flatten().count() < 32 {
+        return Ok(None);
+    }
+    let oldest = lanes
+        .iter()
+        .filter(|(name, lane)| name.is_some() && lane.active.is_none() && lane.queue.is_empty())
+        .min_by_key(|(_, lane)| lane.last_finished)
+        .and_then(|(name, _)| name.clone());
+    oldest
+        .map(Some)
+        .ok_or_else(|| super::invalid("单连接最多同时使用 32 个命名 stream_id。"))
+}
+
+#[derive(Default)]
+struct EventIds {
+    seen: HashSet<Arc<str>>,
+    completed: VecDeque<Arc<str>>,
+}
+impl EventIds {
+    const LIMIT: usize = 4096;
+
+    fn reserve(&mut self, id: &str) -> Result<Arc<str>> {
+        if id.len() > 256 || self.seen.contains(id) {
+            return Err(super::invalid("event_id 重复或超过 256 字节。"));
+        }
+        // Completion order matters. One slow lane can outlive thousands of
+        // requests elsewhere and its ID must remain reserved throughout.
+        if self.seen.len() >= Self::LIMIT {
+            let old = self
+                .completed
+                .pop_front()
+                .ok_or_else(|| super::invalid("待处理 event_id 已达到容量上限。"))?;
+            self.seen.remove(&old);
+        }
+        let id = Arc::<str>::from(id);
+        self.seen.insert(id.clone());
+        Ok(id)
+    }
 }
 type Recent = (HashMap<String, (LaneId, Arc<Control>)>, VecDeque<String>);
 
@@ -618,19 +686,23 @@ async fn session(
     let (steering, worker) = steering::SteeringQueue::new(tx.clone(), cancel.clone());
     tasks.spawn(worker);
     let mut queued_bytes = 0usize;
-    let mut event_ids = HashSet::new();
-    let mut check = tokio::time::interval(Duration::from_secs(10));
-    let lifetime = tokio::time::sleep(Duration::from_secs(3600));
-    tokio::pin!(lifetime);
+    let mut event_ids = EventIds::default();
+    let revoked = state.operations.socket_key_lost(owner.key_id);
+    tokio::pin!(revoked);
+    let mut idle = IdleDeadline::default();
     loop {
         // FIFO within a lane; different lanes share the normal admission limits.
+        let mut busy = false;
         for (id, lane) in &mut lanes {
             if lane.active.is_some() {
+                busy = true;
                 continue;
             }
-            let Some(pending) = lane.queue.pop_front() else {
+            let Some(mut pending) = lane.queue.pop_front() else {
                 continue;
             };
+            busy = true;
+            let event_id = pending.event_id.take();
             queued_bytes = queued_bytes.saturating_sub(pending.bytes);
             let access = match state.operations.authenticate_api_key(&key) {
                 Ok(access) if access.key_id == owner.key_id => access,
@@ -670,21 +742,26 @@ async fn session(
                 if let Err(error) = result {
                     let _ = emit(&tx, &id, error_event(error)).await;
                 }
-                let _ = tx.send(Signal::Done(id)).await;
+                let _ = tx.send(Signal::Done(id, event_id)).await;
             });
         }
+        idle.update(busy);
         let outbound = tokio::select! {
             _=cancel.cancelled()=>break,
-            _=&mut lifetime=>break,
-            _=check.tick()=>{
-                if !state.operations.authenticate_api_key(&key).is_ok_and(|a|a.key_id==owner.key_id){break;}
+            _=&mut revoked=>break,
+            _=idle.elapsed()=>{
+                let Some(deadline) = cache.pending_tool_deadline() else {break};
+                // Long or unlimited native waits must not pin a dead socket indefinitely.
+                idle.0 = Some(deadline.min(tokio::time::Instant::now() + SOCKET_IDLE));
                 continue;
             },
             _=tasks.join_next(),if !tasks.is_empty()=>continue,
             signal=rx.recv()=>{
                 match signal {
-                    Some(Signal::Done(id))=>{
+                    Some(Signal::Done(id, event_id))=>{
+                        if let Some(event_id)=event_id {event_ids.completed.push_back(event_id);}
                         if let Some(lane)=lanes.get_mut(&id) {
+                            lane.last_finished = Some(tokio::time::Instant::now());
                             if let Some((control,Some(response)))=lane.active.take() {
                                 recent.1.push_back(response.clone());recent.0.insert(response,(id,control));
                                 while recent.1.len()>128 {if let Some(old)=recent.1.pop_front(){recent.0.remove(&old);}}
@@ -739,21 +816,25 @@ async fn session(
                     state.access.check_user_agent(client_agent.as_deref())?;
                     match frame["type"].as_str() {
                         Some("response.create")=>{
-                            if !lanes.contains_key(&id) && id.is_some() && lanes.keys().filter(|id|id.is_some()).count()>=32 {return Err(super::invalid("单连接最多 32 个命名 stream_id。"));}
+                            let replace = replaceable_lane(&lanes, &id)?;
                             let bytes=text.len();
                             if (queued_bytes != 0 && queued_bytes.saturating_add(bytes)>64*1024*1024) || lanes.values().map(|l|l.queue.len()).sum::<usize>()>=64 {return Err(Error::new("QUEUE_FULL","WebSocket 待处理请求达到容量上限。"));}
-                            if let Some(event_id)=frame["event_id"].as_str(){if event_id.len()>256 || event_ids.len()>=4096 || !event_ids.insert(event_id.to_owned()){return Err(super::invalid("event_id 重复或达到连接容量上限。"));}}
+                            let event_id = frame["event_id"].as_str().map(|key| event_ids.reserve(key)).transpose()?;
+                            if let Some(old) = replace {
+                                cache.unpin_lane(&old);
+                                lanes.remove(&Some(old));
+                            }
                             // Charge each queued frame once. An empty queue can take a single large frame.
                             let lane = lanes.entry(id).or_default();
                             let immediate = lane.active.is_none() && lane.queue.is_empty();
                             let debug = crate::debug_capture::WebSocketRequest::received(&state.operations, text.into(), immediate);
                             queued_bytes += bytes;
-                            lane.queue.push_back(Pending { frame, bytes, limit, debug });
+                            lane.queue.push_back(Pending { event_id, frame, bytes, limit, debug });
                             Ok(None)
                         },
                         Some("response.steer")=>{
                             let (control,response)=lanes.get(&id).and_then(|l|l.active.as_ref()).ok_or_else(||Error::new("RESPONSE_NOT_ACTIVE","该 stream_id 没有进行中的响应。"))?;
-                            if frame["response_id"].as_str().is_some_and(|id|response.as_deref()!=Some(id)){return Err(Error::new("RESPONSE_CHAIN_MISMATCH","追加输入的 response_id 不匹配。"));}
+                            if frame.get("response_id").is_some_and(|v|v.as_str().is_none_or(|id|response.as_deref()!=Some(id))){return Err(Error::new("RESPONSE_CHAIN_MISMATCH","追加输入的 response_id 不匹配。"));}
                             let bytes=if crate::attachments::references(&frame) {
                                 state.files.resolve(&access,&mut frame,&limit)?;
                                 crate::media::json_size(&frame)?
@@ -788,6 +869,64 @@ async fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_idle_named_lanes_can_be_replaced() {
+        let mut lanes = HashMap::from([(None, Lane::default())]);
+        for i in 0..32 {
+            let id = Some(i.to_string());
+            assert_eq!(replaceable_lane(&lanes, &id).unwrap(), None);
+            lanes.insert(
+                id,
+                Lane {
+                    active: Some((Arc::new(Control::default()), None)),
+                    ..Default::default()
+                },
+            );
+        }
+        let next = Some("next".into());
+        assert!(replaceable_lane(&lanes, &next).is_err());
+        assert_eq!(replaceable_lane(&lanes, &Some("2".into())).unwrap(), None);
+        lanes.get_mut(&Some("7".into())).unwrap().active = None;
+        assert_eq!(replaceable_lane(&lanes, &next).unwrap(), Some("7".into()));
+    }
+
+    #[test]
+    fn event_window_never_evicts_inflight_ids_or_advances_on_duplicates() {
+        let mut ids = EventIds::default();
+        let slow = ids.reserve("slow").unwrap();
+        for i in 1..EventIds::LIMIT {
+            let id = ids.reserve(&i.to_string()).unwrap();
+            ids.completed.push_back(id);
+        }
+        assert!(ids.reserve("1").is_err());
+        assert!(ids.reserve(&"x".repeat(257)).is_err());
+        assert!(ids.reserve("1").is_err());
+        let next = ids.reserve("new").unwrap();
+        assert_eq!(ids.seen.len(), EventIds::LIMIT);
+        assert!(ids.reserve(&slow).is_err());
+        assert!(ids.reserve(&next).is_err());
+        assert!(ids.reserve("2").is_err());
+        assert!(ids.reserve("1").is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn websocket_idle_timeout_pauses_during_work_and_restarts_after_delivery() {
+        use futures_util::FutureExt;
+        let mut idle = IdleDeadline::default();
+        idle.update(false);
+        tokio::time::advance(Duration::from_secs(58 * 60)).await;
+        idle.update(true);
+        tokio::time::advance(Duration::from_secs(8 * 60)).await;
+        assert!(idle.elapsed().now_or_never().is_none());
+        idle.update(false);
+        tokio::time::advance(Duration::from_secs(3599)).await;
+        idle.update(false);
+        assert!(idle.elapsed().now_or_never().is_none());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(idle.elapsed().now_or_never().is_some());
+    }
+
     #[tokio::test]
     async fn interrupts_are_scoped_idempotent_and_require_native_acknowledgement() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -817,6 +956,7 @@ mod tests {
         lanes.insert(
             Some("one".into()),
             Lane {
+                last_finished: None,
                 queue: VecDeque::new(),
                 active: Some((control.clone(), Some("resp-one".into()))),
             },

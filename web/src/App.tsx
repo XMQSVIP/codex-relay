@@ -5,7 +5,7 @@ import { useTheme } from './theme';
 import { useConsoleSession } from './useConsoleSession';
 import { useConsoleNavigation } from './navigation';
 import { ConsoleShell } from './ConsoleShell';
-import { StopService } from './StopService';
+import { RestartStatus, StopService, type ServiceAction } from './StopService';
 import { Connect, ConnectHeading } from './Connect';
 import { PasswordLogin } from './AccessSettings';
 import { Accounts } from './Accounts';
@@ -22,7 +22,7 @@ export function App() {
   const notify = useToast();
   const theme = useTheme();
   const { search, navigate } = useConsoleNavigation();
-  const [stopAccepted, setStopAccepted] = useState(false);
+  const [serviceAction, setServiceAction] = useState<ServiceAction | null>(null);
   const params = new URLSearchParams(search);
   const requested = params.get('view');
   const view =
@@ -45,7 +45,11 @@ export function App() {
             : view === 'groups' || view === 'keys'
               ? 'groups'
               : 'accounts';
-  const state = useConsoleSession(stopAccepted, scope, scope === 'accounts' ? selected : null);
+  const state = useConsoleSession(
+    serviceAction !== null,
+    scope,
+    scope === 'accounts' ? selected : null,
+  );
   const { token, session, requiresToken, data, snapshot, connectionError, reload, refresh } = state;
   const account =
     data?.view === 'accounts' ? data.accounts.find((item) => item.id === selected) : undefined;
@@ -76,7 +80,8 @@ export function App() {
       state.setPending('');
     }
   };
-  if (stopAccepted)
+  if (serviceAction === 'restart') return <RestartStatus />;
+  if (serviceAction === 'stop')
     return (
       <main className="connect-screen">
         <section className="connect-panel" role="status">
@@ -138,12 +143,13 @@ export function App() {
         reload={reload}
         logout={requiresToken || session?.passwordEnabled ? () => void logout() : undefined}
         accountCount={snapshot?.accountCount ?? 0}
+        hasEnabledDegradedAccount={snapshot?.operations.hasEnabledDegradedAccount ?? false}
         version={snapshot?.version}
         serviceControl={
           <StopService
             token={token}
             disabled={!snapshot || snapshot.operations.draining || !!state.pending}
-            accepted={() => setStopAccepted(true)}
+            accepted={setServiceAction}
           />
         }
       >

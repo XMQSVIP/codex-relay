@@ -151,6 +151,18 @@ export function CapabilityStatus({
     </div>
   );
 }
+function lookupRate({ checked, matched }: { checked: number; matched: number }) {
+  return checked
+    ? matched + '/' + checked + '（' + ((matched / checked) * 100).toFixed(1) + '%）'
+    : '暂无查询';
+}
+
+function bindingSize(bytes: number) {
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KiB';
+  return (bytes / 1048576).toFixed(1) + ' MiB';
+}
+
 export function StorageStatus({
   operations,
 }: {
@@ -162,19 +174,32 @@ export function StorageStatus({
     <details className="storage-status">
       <summary>
         <span>续聊账户绑定</span>
-        <span>{'error' in s ? '读取失败' : `${s.count} 个指纹`}</span>
+        <span>
+          {'error' in s
+            ? '读取失败'
+            : s.sessionCount + ' 个原生会话 · ' + s.historyCount + ' 个历史指纹'}
+        </span>
         <ChevronDown size={14} aria-hidden="true" />
       </summary>
       {'error' in s ? (
         <p className="field-error">暂时无法读取账户绑定状态。</p>
       ) : (
-        <p className="helper">
-          绑定元数据已用 {(s.bytes / 1048576).toFixed(1)} / {(s.maxBytes / 1048576).toFixed(0)}{' '}
-          MiB，有效续聊后保留 {Math.round(s.ttlSeconds / 86400)} 天，重启后仍可识别原账户。
-        </p>
+        <>
+          <p className="helper">
+            绑定元数据已用 {bindingSize(s.bytes)} / {bindingSize(s.maxBytes)}，另有{' '}
+            {s.count - s.historyCount} 条上游响应和搜索绑定。有效续聊后保留{' '}
+            {Math.round(s.ttlSeconds / 86400)} 天，重启后仍可识别原账户。
+          </p>
+          <p className="helper">本次启动以来的指纹命中率（命中数 / 查询数）</p>
+          <ul className="binding-hits">
+            <li>加密内容 {lookupRate(s.lookups.encrypted)}</li>
+            <li>条目 ID {lookupRate(s.lookups.itemId)}</li>
+            <li>引用别名 {lookupRate(s.lookups.reference)}</li>
+          </ul>
+        </>
       )}
       <p className="helper">
-        仅保存续聊所需的账户绑定指纹，聊天正文不写入本地数据库。临时上下文随连接结束释放，聊天记录由客户端管理。
+        原生会话数仅统计有独立标识的内存绑定，重启后清零。续聊绑定只保存路由信息和指纹，聊天正文不写入本地数据库。
       </p>
     </details>
   );

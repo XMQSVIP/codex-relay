@@ -5,6 +5,7 @@ use crate::{
     rpc::{Rpc, notifications},
 };
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use tokio::sync::broadcast;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -49,11 +50,12 @@ impl TurnGuard {
     // Keep the original receiver through active execution, parking and Drop.
     // Re-subscribing here would discard a completion already queued for this turn.
     pub(super) async fn cleanup(&mut self) -> bool {
-        self.cleanup_observed(|_, _, _| false).await.is_some()
+        self.cleanup_observed(None, |_, _, _| false).await.is_some()
     }
 
     pub(super) async fn cleanup_observed(
         &mut self,
+        context: Option<&mut super::reuse::Context>,
         observe: impl FnMut(&str, &str, &Value) -> bool,
     ) -> Option<Terminal> {
         if self.completed {
@@ -65,6 +67,7 @@ impl TurnGuard {
             &self.turn,
             self.events.as_mut().unwrap(),
             &mut self.completed,
+            context,
             observe,
         )
         .await
@@ -75,10 +78,9 @@ impl TurnGuard {
     pub fn disarm(&mut self) -> Option<crate::profiles::warm::Activity> {
         self.owner.take()
     }
-}
-impl Drop for TurnGuard {
-    fn drop(&mut self) {
-        if let Some(owner) = self.owner.take() {
+
+    fn start_cleanup(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.owner.take().map(|owner| {
             let rpc = self.rpc.clone();
             let thread = self.thread.clone();
             let turn = self.turn.clone();
@@ -98,8 +100,13 @@ impl Drop for TurnGuard {
                 if !clean {
                     owner.retire();
                 }
-            });
-        }
+            })
+        })
+    }
+}
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        drop(self.start_cleanup());
     }
 }
 
@@ -110,6 +117,17 @@ pub(crate) struct Waiting {
 }
 
 impl Waiting {
+    pub(crate) fn wake_parked(&self, signal: &std::sync::Arc<tokio::sync::Notify>) {
+        self.guard.events.as_ref().unwrap().wake_parked(signal);
+    }
+
+    // Spawn first so cancellation of the monitor cannot strand a lease.
+    pub(crate) async fn release_parked(mut self) {
+        if let Some(task) = self.guard.start_cleanup() {
+            let _ = task.await;
+        }
+    }
+
     pub(crate) fn new(guard: TurnGuard) -> Self {
         Self {
             guard,
@@ -177,9 +195,9 @@ impl Waiting {
 
     /// A parked turn may emit status notifications, but cannot change context or
     /// generate more output before the next request owns it. Check at claim as
-    /// well as in the expiry task, so claiming cannot race the periodic check.
+    /// well as on notifications, so a claim cannot race the parked monitor.
     pub(crate) fn unchanged(&mut self) -> bool {
-        if self.invalidated || self.guard.completed {
+        if self.invalidated || self.guard.completed || self.guard.rpc.is_closed() {
             return false;
         }
         loop {
@@ -232,7 +250,7 @@ pub(crate) struct Continuation {
     pub preconnect: Option<crate::profiles::resources::Template>,
     /// Only set before the first thread/start write, never on an unknown RPC outcome.
     pub cancelled_before_start: bool,
-    /// A text-only terminal was verified before releasing the native guard.
+    /// The response history was verified before releasing the native guard.
     /// Only client loss may keep this session, under strict prefix matching.
     pub can_recover_disconnect: bool,
     /// Claimed waiting turn. Preparation must validate the whole result batch
@@ -260,7 +278,16 @@ pub(crate) async fn interrupt(
     events: &mut notifications::Receiver,
 ) -> bool {
     let mut completed = false;
-    interrupt_observed(rpc, thread, turn, events, &mut completed, |_, _, _| false).await;
+    interrupt_observed(
+        rpc,
+        thread,
+        turn,
+        events,
+        &mut completed,
+        None,
+        |_, _, _| false,
+    )
+    .await;
     completed
 }
 
@@ -270,6 +297,7 @@ async fn interrupt_observed(
     turn: &str,
     events: &mut notifications::Receiver,
     completed: &mut bool,
+    mut context: Option<&mut super::reuse::Context>,
     mut observe: impl FnMut(&str, &str, &Value) -> bool,
 ) -> Option<Terminal> {
     use tokio::time::{Duration, Instant, timeout_at};
@@ -300,8 +328,16 @@ async fn interrupt_observed(
                 continue;
             },
         };
-        verified = verified && observe(thread, turn, &event);
         let p = &event["params"];
+        // A compaction start disqualifies recovery, but its completion still
+        // belongs in this request's record. Never restore verification here.
+        if let Some(context) = context.as_deref_mut()
+            && p["threadId"] == thread
+            && p["turnId"] == turn
+        {
+            let _ = context.observe(event["method"].as_str().unwrap_or(""), p, false);
+        }
+        verified = verified && observe(thread, turn, &event);
         if event["method"] != "turn/completed" || p["threadId"] != thread || p["turn"]["id"] != turn
         {
             continue;
@@ -402,7 +438,7 @@ fn argument_digest(item: &Value) -> Option<[u8; 32]> {
     let arguments = if item["type"] == "custom_tool_call" {
         json!({"input":item["input"].as_str()?})
     } else {
-        serde_json::from_str::<Value>(item["arguments"].as_str()?).ok()?
+        super::tool_arguments::parse(item["arguments"].as_str()?).ok()?
     };
     crate::profiles::warm::digest(&arguments).ok()
 }
@@ -421,25 +457,117 @@ pub(crate) fn eligible(output: &[Value]) -> bool {
             .all(|v| argument_digest(v).is_some())
 }
 
+pub(super) struct ReplyBatch<'a> {
+    pub answers: Vec<(Value, Value)>,
+    pub trailing: Vec<Cow<'a, Value>>,
+}
+
+// Keep the same descriptive fields as the transcript projection. Pass the
+// original item to inject_items, never discard unknown execution state.
+fn message_provenance(value: &Value) -> bool {
+    value.as_object().is_some_and(|metadata| {
+        metadata.iter().all(|(key, field)| match key.as_str() {
+            "turn_id" => field.is_null() || field.is_string(),
+            "create_time" => field.is_null() || field.is_number(),
+            "content_item_kinds" | "content_item_metadata" => field.is_null() || field.is_array(),
+            _ => false,
+        })
+    })
+}
+
+// Request parsing already checked inline media and the caller's access. Only
+// admit parts that inject_items can carry without rewriting or projecting them.
+pub(super) fn pending_message(item: &Value) -> bool {
+    item["type"] == "message"
+        && matches!(item["role"].as_str(), Some("developer" | "user"))
+        && item.as_object().is_some_and(|fields| {
+            fields.iter().all(|(key, value)| {
+                value.is_null()
+                    || matches!(key.as_str(), "type" | "id" | "role" | "content" | "status")
+                    || (key == "internal_chat_message_metadata_passthrough"
+                        && message_provenance(value))
+            })
+        })
+        && (item["id"].is_null() || item["id"].is_string())
+        && (item["status"].is_null() || item["status"] == "completed")
+        && item["content"].as_array().is_some_and(|parts| {
+            !parts.is_empty()
+                && parts.iter().all(|part| {
+                    let Some(fields) = part.as_object() else {
+                        return false;
+                    };
+                    match part["type"].as_str() {
+                        Some("input_text") => fields.len() == 2 && part["text"].is_string(),
+                        Some("input_audio") if item["role"] == "user" => {
+                            fields.len() == 2 && part["audio_url"].is_string()
+                        }
+                        Some("input_image") if item["role"] == "user" => {
+                            fields.len() == 2 + usize::from(fields.contains_key("detail"))
+                                && part["image_url"].is_string()
+                        }
+                        _ => false,
+                    }
+                })
+        })
+}
+
+fn queued_message(item: &Value) -> bool {
+    pending_message(item)
+        && item["content"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(|part| part["type"] == "input_text"))
+}
+
+// Admission already required distinct mail IDs. Accept a native echo only
+// for that exact envelope, including any opaque content, in its assigned slot.
+pub(super) fn echoed_mail(expected: &Value, actual: &Value) -> bool {
+    expected["type"] == "agent_message"
+        && expected["id"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty() && id.len() <= 256)
+        && expected.as_object().is_some_and(|fields| fields.len() == 5)
+        && actual.as_object().is_some_and(|fields| {
+            fields.iter().all(|(key, value)| {
+                matches!(
+                    key.as_str(),
+                    "type" | "id" | "author" | "recipient" | "content"
+                ) || (key == "internal_chat_message_metadata_passthrough"
+                    && message_provenance(value))
+            })
+        })
+        && ["type", "id", "author", "recipient", "content"]
+            .iter()
+            .all(|&key| !expected[key].is_null() && expected[key] == actual[key])
+}
+
 /// Validate the complete batch before any callback is answered. Supplemental code-mode
 /// notifications keep the full-history compatibility path. Both injected tool
 /// results and DynamicToolCallResponse carry only the image URL on this RPC.
 /// Keep detail in the caller ledger (and digest), never re-encode the image.
-pub(crate) fn replies(
+pub(super) fn replies<'a>(
     request: &Request,
     session: &Session,
-    history: &[Value],
+    history: &'a [Value],
     offset: usize,
-) -> Option<Vec<(Value, Value)>> {
+) -> Option<ReplyBatch<'a>> {
     let mut outputs = std::collections::HashMap::new();
+    let mut trailing = Vec::new();
+    let enabled = crate::native_cache::enabled();
     for item in history.get(offset..)? {
         if request.repeated_catalog(item) {
             continue;
         }
-        if crate::native_cache::enabled() && item["type"] == "configuration_update" {
+        if enabled && item["type"] == "configuration_update" {
             // The resolved effort is applied by turn/settings/update before any
             // callback is answered. Keep controls in history, not in the reply count.
             super::request::configuration_effort(item).ok()?;
+        } else if enabled && (queued_message(item) || item["type"] == "agent_message") {
+            // Pending input is consumed after *all* callbacks. Never move a
+            // message from before or between tool results to the end.
+            if outputs.len() != session.calls.len() {
+                return None;
+            }
+            trailing.push(Cow::Borrowed(item));
         } else {
             let id = item["call_id"].as_str()?;
             if outputs.insert(id, item).is_some() {
@@ -505,7 +633,10 @@ pub(crate) fn replies(
         result["contentItems"] = Value::Array(content);
         replies.push((id, result));
     }
-    Some(replies)
+    Some(ReplyBatch {
+        answers: replies,
+        trailing,
+    })
 }
 
 #[cfg(test)]

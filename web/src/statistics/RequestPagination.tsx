@@ -39,7 +39,9 @@ export function RequestPagination({
         </select>
       </label>
       <span aria-live="polite">
-        第 {displayedPage ?? page} / {Math.max(1, Math.ceil(total / pageSize))} 页 · 共 {total} 条
+        <span className="visually-hidden">第 </span>
+        {displayedPage ?? page} / {Math.max(1, Math.ceil(total / pageSize))}
+        <span className="visually-hidden"> 页 · 共 {total} 条</span>
       </span>
       <button
         className="button secondary"

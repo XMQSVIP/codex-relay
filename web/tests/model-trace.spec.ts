@@ -5,6 +5,8 @@ test('manual probes select the model, remain visible after closing and can be ca
   page,
 }) => {
   const state = await mockConsole(page);
+  state.data.operations.accounts[0].active = state.data.operations.accounts[0].maxConcurrency;
+  state.data.operations.active = state.data.operations.globalLimit;
   state.data.operations.modelTrace.schedule.reasoningEffort = 'xhigh';
   await page.goto('/?view=accounts');
   const probe = page.getByRole('button', { name: '降智检测：本机 Codex' });
@@ -27,10 +29,8 @@ test('manual probes select the model, remain visible after closing and can be ca
   ]);
 });
 
-test('a warning stays schedulable, counts once and survives a failed retest', async ({ page }) => {
-  const state = await mockConsole(page);
-  const policy = state.data.operations.accounts[0];
-  const mismatch = {
+function mismatchedTrace() {
+  return {
     model: 'gpt-6.3-astra',
     reasoningEffort: 'high' as const,
     checkedAt: Date.now(),
@@ -45,6 +45,39 @@ test('a warning stays schedulable, counts once and survives a failed retest', as
       valid: 3,
     },
   };
+}
+
+test('account navigation warns only for enabled accounts with unresolved mismatches', async ({
+  page,
+}) => {
+  await page.clock.install();
+  const state = await mockConsole(page);
+  const policy = state.data.operations.accounts[0];
+  const mismatch = mismatchedTrace();
+  policy.modelTrace!.report = { latest: mismatch, warnings: [mismatch] };
+  await page.goto('/?view=settings&tab=security');
+  const link = page.getByRole('link', { name: /账户管理/ });
+  const warning = link.getByRole('img', { name: '有已启用的账户疑似降智' });
+  await expect(warning).toBeVisible();
+  await expect(link.locator('.nav-count')).toHaveText('3');
+  policy.enabled = false;
+  await page.clock.fastForward(5000);
+  await expect(warning).toHaveCount(0);
+  policy.enabled = true;
+  await page.clock.fastForward(5000);
+  await expect(warning).toBeVisible();
+  await link.click();
+  await expect(page.locator('#account-' + nativeId)).toBeVisible();
+  await expect(warning).toBeVisible();
+  policy.modelTrace!.report = null;
+  await page.clock.fastForward(5000);
+  await expect(warning).toHaveCount(0);
+});
+
+test('a warning stays schedulable, counts once and survives a failed retest', async ({ page }) => {
+  const state = await mockConsole(page);
+  const policy = state.data.operations.accounts[0];
+  const mismatch = mismatchedTrace();
   policy.modelTrace!.report = { latest: mismatch, warnings: [mismatch] };
   await page.setViewportSize({ width: 375, height: 780 });
   await page.goto('/?view=accounts');
@@ -97,7 +130,7 @@ test('startup and timed probes default on, validate the interval and can be disa
   const help = page.getByRole('note', { name: '模型降智检测' });
   await expect(help.locator(cost)).toBeVisible();
   await expect(help).toContainText(
-    /每次账户启动成功会自动检测一次.*有剩余并发名额时可与正常请求同时运行，满载时顺延/,
+    /每次账户启动成功会自动检测一次.*检测不占用账户或全局推理并发名额，满载时也可运行/,
   );
   await page.keyboard.press('Escape');
   await expect(cost).toBeHidden();

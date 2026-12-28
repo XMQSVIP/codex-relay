@@ -4,7 +4,7 @@
 
 ## 从源码运行
 
-需要 Rust 工具链（Windows 使用 MSVC）、Node.js 24 和 pnpm 10.30.3。构建含[可选上游传输](../experiments/official-transport/README.md)的 release 还需要 Git、curl、tar、CMake 和官方源码及 Git 依赖的下载权限。原生账户需要官方 Codex，可使用桌面附带版本或独立可执行文件。在项目根目录逐条执行，确认每条命令成功后再继续：
+需要 Rust 工具链（Windows 使用 MSVC）、Node.js 24 和 pnpm 10.30.3。所有构建均包含[可选上游传输](../experiments/official-transport/README.md)，需要 Git、CMake 和下载依赖的权限。[升级官方传输依赖](../experiments/official-transport/README.md#升级官方依赖)可运行 `pnpm upgrade:codex`，另需 curl。原生账户需要官方 Codex，可使用桌面附带版本或独立可执行文件。在项目根目录逐条执行，确认每条命令成功后再继续：
 
 ```sh
 pnpm install --frozen-lockfile
@@ -14,7 +14,7 @@ pnpm build:release
 pnpm start
 ```
 
-`pnpm start` 使用 release 构建；调试运行可使用 `pnpm start:debug`（普通调试版不含此传输选项）。制作便携包可使用根目录的 `打包便携版.cmd`（Windows）、`打包便携版.command`（macOS）或 `sh ./打包便携版.sh`（Linux，也可运行 `pnpm package:linux`）。环境准备和检查命令见 [Windows 开发说明](WINDOWS-DEVELOPMENT.md)、[macOS 开发说明](MACOS-DEVELOPMENT.md) 与 [Linux 服务器部署](LINUX-SERVER.md)。
+`pnpm start` 使用 release 构建；调试运行可使用 `pnpm start:debug`。制作便携包可使用根目录的 `打包便携版.cmd`（Windows）、`打包便携版.command`（macOS）或 `sh ./打包便携版.sh`（Linux，也可运行 `pnpm package:linux`）。环境准备和检查命令见 [Windows 开发说明](WINDOWS-DEVELOPMENT.md)、[macOS 开发说明](MACOS-DEVELOPMENT.md) 与 [Linux 服务器部署](LINUX-SERVER.md)。
 
 ## 本地入口
 
@@ -169,9 +169,24 @@ node scripts/cargo-with-memory.mjs test --locked --lib rpc::reclamation::
 pnpm test:web native-affinity.spec.ts statistics-usage.spec.ts usage-diagnostics.spec.ts
 python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --affinity-only
 # 合成 ChatGPT 登录和本机配置，需 Node 和项目依赖。两个 Key 分别通过 HTTP 和 WebSocket 请求。
-# 检查共享进程及重启后安装标识稳定、会话独立、客户端设备标识未进入上游请求头和请求体。
+# 检查共享进程及重启后安装标识稳定、会话独立、客户端设备标识和自定义标签未进入上游请求头和请求体。
 python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --device-metadata-only
 python scripts/test_native_cache_audit.py --binary target/debug/codex-relay.exe
+# 官方客户端和模型侧请求体对照，包含 Astra 媒体用例
+python scripts/test_native_cache_audit.py --binary target/debug/codex-relay.exe --compare-requests
+# 需要原生目录提供 GPT-6.3 Astra。模拟上游报告 335128 个输入 Token，触发一次客户端自动压缩。
+# 比较原生生成与 HTTP 压缩的顶层字段顺序、模型选项和历史前缀，覆盖多段回复、推理和工具参数，同时检查缓存键、会话和摘要续聊。
+# 默认在下一轮开始前压缩。mid_turn 在工具回调期间压缩。模拟用量不能衡量真实命中率。
+python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --desktop-cache-only --desktop-case custom --desktop-auto-compact
+python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --desktop-cache-only --desktop-case function --desktop-auto-compact
+python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --desktop-cache-only --desktop-case custom --desktop-auto-compact mid_turn
+python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --desktop-cache-only --desktop-case function --desktop-auto-compact mid_turn
+# 从 high 切换到 xhigh 后连续压缩两次。live 保持首个线程，rebuild 切换本地测试密钥强制重建。
+# 两种情况均比较两个窗口的生成与压缩请求，并检查第二次压缩从 xhigh 开始。也可以换用 function 工具。
+python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --desktop-cache-only --desktop-case custom --desktop-auto-compact mid_turn --desktop-compact-effort live
+python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --desktop-cache-only --desktop-case custom --desktop-auto-compact mid_turn --desktop-compact-effort rebuild
+# 注入长历史，回传带图工具结果后断开 SSE，续聊并触发自动压缩。比对模拟上游收到的完整前缀和缓存键。
+python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --desktop-cache-only --desktop-case custom --desktop-auto-compact mid_turn --desktop-compact-interrupt
 python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --compaction-only
 python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --compaction-only --compaction-position after
 python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --turn-settings-only
@@ -192,7 +207,13 @@ python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe
 python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --desktop-cache-only --desktop-case persistent
 python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --thread-reclamation-only
 python scripts/probe_native_memory_compaction.py
+# 在临时 CODEX_HOME 中检查原生压缩事件及 Hook 能否导出加密条目
+python scripts/probe_native_memory_compaction.py --hooks-only
+# 原版 app-server 的压缩输出与并发隔离检查，需安装 Node 项目依赖
+node scripts/probe_native_compaction_output.mjs
 ```
+
+[压缩输出探测](NATIVE-CACHE-CAPABILITIES.md#仅观察压缩输出的限制)从 `BRIDGE_NATIVE_TEST_CACHE` 指定的目录读取 `launch-config.json`，默认使用仓库的 `.cache`。脚本只在临时测试进程中设置 TRACE，无需给中转站或桌面客户端开启日志。输出按传输方式列出普通回答经过 stderr 的行数 `ordinaryLines`、其中发生在压缩期间的行数 `ordinaryInWindow` 和压缩条目配对结果 `matched`。同一回答可能出现在多行。WebSocket 预热单独计数。
 
 管理台可用 `pnpm test:web account-test-chat.spec.ts key-usage.spec.ts` 检查附件、历史和音频选型。设置 `BRIDGE_TEST_VIDEO` 为本地带音轨的短 H.264 MP4 路径可运行浏览器视频转换用例，测试使用模拟 API。
 
@@ -204,10 +225,11 @@ macOS/Linux 将 `--binary` 改为实际二进制路径，例如 `target/debug/co
 
 百并发验收运行 `python3 scripts/test_account_concurrency.py --binary target/release/codex-relay --capacity`。使用 10 个隔离的合成账户和本地模拟上游，全部 100 个请求同时在途后再放行响应。检查每个请求仅到达一次、逐条回答对应、每账户占用及结束后的活动数和排队数。结果中的 `total_including_barrier_ms` 包含等待全部请求就绪的时间，`delivery_after_release_ms` 从统一放行开始计时，两者都不能作为真实模型首响。
 
-原生固定提示回归通过本机 app-server 和模拟上游捕获两轮独立的 JSON 请求，核对顶层 `instructions` 在初始 developer 上下文只出现一次、当前快照在后、原生线程独立。供应商实际缓存命中需看真实用量。安装 [SDK 测试依赖](RESPONSES-COMPATIBILITY.md) 后，可在 macOS/Linux 运行：
+原生元数据回归检查 SDK 调用方能收到自己的 `metadata`，同时模拟上游收不到自定义身份字段。原生固定提示回归通过本机 app-server 和模拟上游捕获两轮独立的 JSON 请求，核对顶层 `instructions` 在初始 developer 上下文只出现一次、当前快照在后、原生线程独立。供应商实际缓存命中需看真实用量。安装 [SDK 测试依赖](RESPONSES-COMPATIBILITY.md) 后，可在 macOS/Linux 运行：
 
 ```sh
 node scripts/cargo-with-memory.mjs build --locked --bin codex-relay
+python scripts/test_responses_sdk.py --model-host 127.0.0.1 --relay-binary target/debug/codex-relay --codex-path "$(command -v codex)" --metadata-only
 python scripts/test_responses_sdk.py --model-host 127.0.0.1 --relay-binary target/debug/codex-relay --codex-path "$(command -v codex)" --instructions-only
 ```
 

@@ -211,14 +211,13 @@ impl Action {
             }
         }
     }
-    pub fn output(self, call: &str, text: &str, request: &super::Request) -> Result<Value> {
+    pub fn output(self, call: &str, mut args: Value, request: &super::Request) -> Result<Value> {
         let err = || {
             Error::new(
                 "UPSTREAM_INVALID_RESPONSE",
                 "客户端操作参数无效，未交付执行。",
             )
         };
-        let mut args: Value = serde_json::from_str(text).map_err(|_| err())?;
         if self.kind == "video_read" {
             return video::call(request, call, args);
         }
@@ -323,8 +322,15 @@ pub(super) fn validate_result(item: &Value) -> Result<()> {
     Ok(())
 }
 pub(super) fn function_result(item: &Value) -> Value {
+    let mut result = json!({"type":"function_call_output","call_id":item["call_id"]});
+    result["output"] = result_content(item);
+    result
+}
+
+// The callback and its later raw echo must use the same representation.
+pub(super) fn result_content(item: &Value) -> Value {
     let out = &item["output"];
-    let content = match item["type"].as_str() {
+    match item["type"].as_str() {
         Some("video_metadata_call_output" | "video_read_call_output") => video::content(out),
         Some("computer_call_output") => {
             let mut parts = vec![];
@@ -351,8 +357,7 @@ pub(super) fn function_result(item: &Value) -> Value {
             }
             json!(result.to_string())
         }
-    };
-    json!({"type":"function_call_output","call_id":item["call_id"],"output":content})
+    }
 }
 
 #[cfg(test)]

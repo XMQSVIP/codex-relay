@@ -29,6 +29,7 @@ pub(crate) async fn run(
     let binding = Binding {
         pending_request: None,
         native_tools: false,
+        search_options: None,
         account: id,
         model: model.clone(),
         provider: config.provider(),

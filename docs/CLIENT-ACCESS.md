@@ -6,7 +6,7 @@
 
 支持 Responses HTTP JSON/SSE 和 WebSocket、`/responses/compact`、`/responses/{id}` 查询与删除、`/models`、`/alpha/search`、`/images/generations` 以及 JSON/multipart 图片编辑。上游扩展参数、工具定义、响应字段和 HTTP 错误直接保留；不增加 Chat Completions，也不把 API Key 账户用于 `/v1/native`。
 
-`store`、`background`、`previous_response_id` 由上游处理。默认仅为续接保存响应 ID、加密历史指纹与账户的路由绑定；启用[请求原文调试](DEVELOPMENT-CHECKS.md#请求原文调试)后，客户端请求及响应内容还会写入请求记录，供管理员排查。绑定按客户端密钥、分组、模型和上游配置隔离，沿用 30 天保留期及 `BRIDGE_RESPONSE_BINDING_BYTES` 容量预算。上游存储时间仍由上游决定。查询、删除和续聊必须使用原客户端密钥；上游 WS 会话丢失后不会自动补历史或重放。
+`store`、`background`、`previous_response_id` 由上游处理。默认仅为续接保存响应 ID、加密历史指纹与账户的路由绑定；启用[请求原文调试](DEVELOPMENT-CHECKS.md#请求原文调试)后，客户端请求及响应内容还会写入请求记录，供管理员排查。绑定按客户端密钥、分组、模型和上游配置隔离，同一绑定在 1 小时内合并续期，采用 15 天保留期及 `BRIDGE_RESPONSE_BINDING_BYTES` 容量预算。上游存储时间仍由上游决定。查询、删除和续聊必须使用原客户端密钥；上游 WS 会话丢失后不会自动补历史或重放。
 
 HTTP/SSE 模式下，客户端 WS 使用 SSE 事件桥接；WS 优先模式可复用上游 WS 续聊连接。WS 预热 `generate:false` 仅在上游 WS 可用时转发，HTTP 回退不把预热变为计费生成。所有上游连接遵循账户代理配置。响应的 `x-request-id` 为本站请求 ID；上游同名字段通过 `x-upstream-request-id` 保留。
 
@@ -28,7 +28,7 @@ HTTP/SSE 模式下，客户端 WS 使用 SSE 事件桥接；WS 优先模式可�
 
 创建和编辑时用 `groupIds` 提交完整、有序、非空且不重复的分组 ID。新增授权只能选择启用的分组，已暂停的可保留。首项为首选分组，对应响应中的 `groupId`。
 
-编辑时省略两个分组字段可保留授权。单传 `groupId` 会移除全部备用分组，不能与 `groupIds` 同传。仅排序保留持久化响应绑定，移除分组会清除该组的绑定。
+编辑时省略 `groupIds` 可保留授权。只提交一个分组的数组会移除全部备用分组。仅排序保留持久化响应绑定，移除分组会清除该组的绑定。
 
 ### 模型白名单和黑名单
 
@@ -85,6 +85,10 @@ WebSocket 在错误事件的 `status` 字段返回相同状态码。超限的单
 
 生成的完整配置使用 `OpenAI` 自定义提供方和 Responses 协议，通过 `experimental_bearer_token` 直接包含当前密钥；同时包含 `model_reasoning_effort = "max"`、`service_tier = "default"`、`capabilities.remote_compaction = "v2"`、`X-OpenAI-Actor-Authorization = "proxy-managed"`，以及 `features.image_generation = true` 和 `features.goals = true`。`proxy-managed` 是客户端的服务端托管认证标记，实际网关鉴权仍使用当前密钥。显式远程压缩复用原生账户认证，通过 HTTP 收发真实压缩条目，正文仅经过内存；中转站内部原生自动压缩后仍可沿用同一线程。
 
+专用和非专用模板均不设置 `model_context_window`、`model_auto_compact_token_limit` 或 `model_auto_compact_token_limit_scope`。每位用户可以保留自己的窗口和压缩策略，未设置时沿用客户端的模型默认值。合并配置不会清除已有阈值。客户端发起的自动或手动远程压缩走 V2，结果由客户端安装。
+
+A 方案的独立 OAuth 账户使用官方默认目录时，服务端 app-server 按各模型声明的最大窗口设置内部默认值，减少早于客户端的压缩。客户端配置不会传给服务端线程。服务端仍可独立触发压缩，模型实际容量也不会因此扩大。详见[客户端优先压缩](NATIVE-CACHE-CAPABILITIES.md#客户端优先压缩)。
+
 默认开启“加速新会话（中转专用）”。**需要沿用本机 ChatGPT 登录时，请在复制配置前取消勾选。** 默认使用 HTTP/SSE，勾选“启用 WebSocket”后，Codex 使用同一 Base URL 下的 `/v1/responses` WebSocket。预览框可滚动查看完整内容，复制不会截断。
 
 同时启用中转专用模式和 WebSocket 时，生成的 `[features]` 包含 `interrupt_on_cancel = true`。支持该实验选项的客户端和模型在点停止时可发出明确的中断请求，便于 A 方案校验后复用线程。该设置影响整个客户端，旧配置不会自动更新。恢复非专用客户端时请一并移除或还原此项。普通断流会立即触发取消。若中转站能确认原生终态，重连时提交完整历史和新消息也有机会复用线程，详见[中断与续聊边界](NATIVE-CACHE-CAPABILITIES.md#能力对照)。
@@ -131,15 +135,18 @@ model_catalog_json = "models.json"
 
 点击“批量导入”选择备份文件或粘贴 JSON，每批支持 1–1000 个密钥。备份保留密钥自己的白名单和黑名单。导入后还受目标分组当前名单限制。默认保留全部授权分组及其优先级。迁移时若指定一个已启用的目标分组，新导入的密钥只授权该组。原分组不存在时须选择目标分组，系统不会自动扩大密钥访问范围。暂停和过期状态会保留；新导入记录分配新的内部 ID，原密钥内容不变。
 
+从其他平台迁移时，按下方版本 1 的 JSON 结构填写备份。每项的 `secret` 填原始密钥，不带 `Bearer `。密钥无需固定前缀，长度为 16–512 个字符（含末尾填充），允许英文字母、数字及 `-._~+/`，`=` 只能作为末尾填充。密钥区分大小写，不接受空格或换行。请使用随机生成的高强度密钥。
+
 以完整密钥去重，已存在的密钥（含已撤销记录）和文件内重复项自动跳过，不覆盖已有配置。整个批次通过校验后才提交；格式、分组或容量校验失败时整批回滚。连接中断后可重新导入以核对结果。记录总数上限为 1000。
 
-管理接口：`GET /api/api-keys/export` 返回 `{ "version": 1, "keys": [...] }`；`POST /api/api-keys/import` 接收 `{ "backup": <备份对象>, "groupId": <可选目标分组 UUID> }`，返回 `imported`、`skipped` 数量。备份用 `groupId` 保存首选分组，用 `fallbackGroupIds` 按顺序保存备用分组，无备用分组时省略后者。单项包含 `name`、`secret`、`groupId`、`models`、可选的 `deniedModels`、`state`（`active` / `paused`）、`createdAt`（毫秒）、`expiresAt`（毫秒或 null）、`maxConcurrency` 和必填的 `fastMode`（布尔值）；缺少必填字段时拒绝导入。接口使用管理认证，不接受客户端密钥；响应禁止缓存。
+管理接口：`GET /api/api-keys/export` 返回 `{ "version": 1, "keys": [...] }`；`POST /api/api-keys/import` 接收 `{ "backup": <备份对象>, "groupId": <可选目标分组 UUID> }`，返回 `imported`、`skipped` 数量。备份用 `groupId` 保存首选分组，用 `fallbackGroupIds` 按顺序保存备用分组，无备用分组时省略后者。单项包含 `name`、`secret`、`groupId`、`models`、`deniedModels`（无限制时为 `[]`）、`state`（`active` / `paused`）、`createdAt`（毫秒）、`expiresAt`（毫秒或 null）、`maxConcurrency` 和必填的 `fastMode`（布尔值）；缺少必填字段时拒绝导入。接口使用管理认证，不接受客户端密钥；响应禁止缓存。
 
 ## 权限和生命周期
 
-- 新密钥共 46 个字符，由 `cr_` 和 43 个不带填充的 Base64URL 字符组成。原有 72 位 `cr_live_` 密钥仍可使用、备份和导入。列表只显示首尾，使用复制按钮获取完整密钥。
-- Key 默认长期有效。在列表的“状态”列关闭开关可暂停密钥，重新打开即可恢复。已过期的密钥显示到期状态。列表中的编辑按钮打开弹窗，可一次修改名称、所属分组、模型范围、并发和强制快速模式。删除后密钥立即失效，历史请求统计保留。删除确认绑定当时的密钥版本。期间若其他管理员修改了密钥，请先核对新设置并重新确认。
-- 模型授权、分组状态、实例路由与 Key 状态在准入时复核，会话期间每 10 秒复核。
+- 系统新建的密钥共 46 个字符，由 `cr_` 和 43 个不带填充的 Base64URL 字符组成。列表只显示首尾，使用复制按钮获取完整密钥。
+- 管理台创建的 Key 长期有效，创建和编辑表单均无有效期选项。通过创建 API 指定 `expiresInDays`（1–365 天）或导入带有 `expiresAt` 的备份时，密钥可以有到期时间。在列表的“状态”列关闭开关可暂停密钥，重新打开即可恢复。已过期的密钥显示到期状态。列表中的编辑按钮打开弹窗，可一次修改名称、所属分组、模型范围、并发和强制快速模式。删除后密钥立即失效，历史请求统计保留。删除确认绑定当时的密钥版本。期间若其他管理员修改了密钥，请先核对新设置并重新确认。
+- 准入时复核模型授权、分组状态、实例路由与 Key 状态。运行中的原生请求收到相关权限变更通知时立即复核，静默期间每 30 秒复核一次。密钥已设置到期时间时，复核最迟安排在到期时。
+- API Key 直连从建立上游连接前开始监听调用方密钥的授权变化。即使上游还没有返回响应头，暂停、撤销或删除密钥后，中转站也会停止等待，释放本地并发额度。上游已收到的请求可能继续执行，中转站不会自动重发。
 - 同一 Key 改分组后，新请求按新分组准入和结算；原账户与模型仍获授权时，存活的原生线程、工具回调和 Responses WebSocket 连接历史可以继续使用。已有在途请求按原准入分组记账，改分组后的 `response.steer` 不能向该旧轮次追加输入。持久化的响应绑定及独立搜索会话仍按各自的分组作用域校验，详见 [保存与生命周期](RESPONSES.md#保存容量与生命周期)。
 - 密钥在本机 SQLite 保存明文以便管理界面复制，鉴权使用摘要。不要共享 data 目录或运行数据库。
 - 只接收单一 Authorization Bearer 头，不接受 URL 参数或 Cookie 凭据。

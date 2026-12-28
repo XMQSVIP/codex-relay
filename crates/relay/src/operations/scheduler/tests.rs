@@ -75,7 +75,7 @@ fn remember(
             access,
             &RoutingRequest {
                 model: model.into(),
-                soft_affinity: Some(digest),
+                soft_affinity: Some(SoftAffinity::Model(digest)),
                 ..request()
             },
             account,
@@ -148,9 +148,8 @@ fn load_quota_and_unknown_expired_data_are_normalized() {
         super::super::Active {
             account: Some(Uuid::from_u128(10)),
             group: Some(DEFAULT_GROUP),
-            limited: true,
+            slot: Some(crate::operations::admission::Slot::Shared),
             key_id: None,
-            exclusive: false,
             stale_proxy: false,
         },
     );
@@ -328,7 +327,7 @@ async fn affinity_is_scoped_expiring_and_preserves_the_available_home() {
     let provider = ops.configured_provider(a).unwrap();
     remember(&ops, &access, "m", digest, a, &provider);
     let r = RoutingRequest {
-        soft_affinity: Some(digest),
+        soft_affinity: Some(SoftAffinity::Model(digest)),
         ..request()
     };
     {
@@ -337,7 +336,7 @@ async fn affinity_is_scoped_expiring_and_preserves_the_available_home() {
         assert_eq!(selected(&inner, &access, &r).1.mode, "softAffinity");
         assert!(inner.runtime.scheduling.ordinary.is_empty());
         let mut other = r.clone();
-        other.soft_affinity = Some([8; 32]);
+        other.soft_affinity = Some(SoftAffinity::Model([8; 32]));
         assert_eq!(selected(&inner, &access, &other).1.affinity, "notFound");
         quota(&mut inner, 0, 99.0);
         quota(&mut inner, 1, 0.0);
@@ -354,14 +353,14 @@ async fn affinity_is_scoped_expiring_and_preserves_the_available_home() {
             .runtime
             .scheduling
             .affinities
-            .get_mut(&AffinityKey::new(&access, "m", digest))
+            .get_mut(&AffinityKey::model(&access, "m", digest))
             .unwrap()
             .expires = Instant::now();
         assert_eq!(selected(&inner, &access, &r).1.affinity, "expired");
     }
     remember(&ops, &access, "m", digest, a, &provider);
     let home_expires = ops.inner.lock().unwrap().runtime.scheduling.affinities
-        [&AffinityKey::new(&access, "m", digest)]
+        [&AffinityKey::model(&access, "m", digest)]
         .expires;
     // With the wait disabled, busy accounts still spill over immediately.
     ops.set_native_affinity(ops.snapshot()["revision"].as_u64().unwrap(), 24, 0)
@@ -402,7 +401,7 @@ async fn affinity_is_scoped_expiring_and_preserves_the_available_home() {
             "spillover must return to its original home"
         );
         assert!(
-            inner.runtime.scheduling.affinities[&AffinityKey::new(&access, "m", digest)].expires
+            inner.runtime.scheduling.affinities[&AffinityKey::model(&access, "m", digest)].expires
                 > home_expires,
             "spillover admission must renew the home binding"
         );
@@ -410,7 +409,7 @@ async fn affinity_is_scoped_expiring_and_preserves_the_available_home() {
         remember(&ops, &access, "m", digest, a, &provider);
         assert!(
             ops.inner.lock().unwrap().runtime.scheduling.affinities
-                [&AffinityKey::new(&access, "m", digest)]
+                [&AffinityKey::model(&access, "m", digest)]
                 .expires
                 > home_expires
         );
@@ -426,7 +425,7 @@ async fn affinity_is_scoped_expiring_and_preserves_the_available_home() {
     remember(&ops, &access, "m", [9; 32], a, &provider);
     remember(&ops, &access, "m", [9; 32], a, &provider);
     let ambiguous = RoutingRequest {
-        soft_affinity: Some([9; 32]),
+        soft_affinity: Some(SoftAffinity::Model([9; 32])),
         ..r
     };
     assert_eq!(
@@ -461,7 +460,7 @@ fn capability_rank_precedes_score_and_affinity_and_unknown_is_available() {
     remember(&ops, &access, "m", [1; 32], a, &provider);
     let r = RoutingRequest {
         features: vec![Feature::ImageInput],
-        soft_affinity: Some([1; 32]),
+        soft_affinity: Some(SoftAffinity::Model([1; 32])),
         ..request()
     };
     let mut inner = ops.inner.lock().unwrap();
@@ -553,7 +552,7 @@ fn caches_are_bounded_and_route_changes_invalidate_records() {
                 .runtime
                 .scheduling
                 .affinities
-                .contains_key(&AffinityKey::new(&access, "m", [0; 32]))
+                .contains_key(&AffinityKey::model(&access, "m", [0; 32]))
         );
     }
     {

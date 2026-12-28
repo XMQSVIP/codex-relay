@@ -72,7 +72,7 @@ impl Fixture {
         ops.finish_proxy_switch(account, generation, Ok(()));
         ops.set_inference_route(account, revision(), Some(provider))
             .unwrap();
-        let key = ops.create_api_key(serde_json::from_value(json!({"name":"tester","groupId":crate::operations::DEFAULT_GROUP,"models":[MODEL]})).unwrap()).unwrap().secret;
+        let key = ops.create_api_key(serde_json::from_value(json!({"name":"tester","groupIds":[crate::operations::DEFAULT_GROUP],"models":[MODEL]})).unwrap()).unwrap().secret;
         let app = router(state.clone(), dir.path().join("web"));
         let (tx, seen) = mpsc::channel(16);
         let turns = tx.clone();
@@ -108,6 +108,7 @@ impl Fixture {
                 match mode.as_str() {
                     "limited" => (StatusCode::TOO_MANY_REQUESTS, [("retry-after","45")],"sensitive").into_response(),
                     "deny" => (StatusCode::FORBIDDEN,"sensitive upstream text").into_response(),
+                    "bad-tier" => (StatusCode::BAD_REQUEST,Json(json!({"error":{"code":"unsupported_value","param":"service_tier","message":"sensitive upstream text"}}))).into_response(),
                     "redirect" => axum::response::Redirect::temporary("/v1/responses").into_response(),
                     "invalid" => Json(json!({"output":[{"type":"compaction"}]})).into_response(),
                     "hang" => std::future::pending().await,
@@ -128,12 +129,12 @@ impl Fixture {
             _dir: dir,
         }
     }
-    async fn call(&self, compact: bool, mut body: Value) -> Value {
+    async fn post(&self, compact: bool, mut body: Value) -> axum::response::Response {
         body["model"] = json!(MODEL);
         body["prompt_cache_key"] = json!(THREAD);
-        body["client_metadata"] = json!({"thread_id":THREAD});
+        body["client_metadata"]["thread_id"] = json!(THREAD);
         body["store"] = json!(false);
-        let result = tokio::time::timeout(
+        tokio::time::timeout(
             Duration::from_secs(30),
             self.app.clone().oneshot(
                 Request::post(if compact {
@@ -150,7 +151,10 @@ impl Fixture {
         )
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+    }
+    async fn call(&self, compact: bool, body: Value) -> Value {
+        let result = self.post(compact, body).await;
         let bytes = to_bytes(result.into_body(), 1024 * 1024).await.unwrap();
         serde_json::from_slice(&bytes).unwrap()
     }
@@ -207,12 +211,85 @@ async fn cold_compaction_and_trigger_use_only_plan_auth_and_no_native_controls()
 }
 
 #[tokio::test]
+async fn native_compaction_normalizes_forced_and_explicit_fast_before_sending() {
+    let mut f = Fixture::new().await;
+    let ops = &f.state.operations;
+    let key = ops.authenticate_api_key(&f.key).unwrap().key_id;
+    for forced in [false, true] {
+        if forced {
+            ops.update_api_key(
+                key,
+                serde_json::from_value(json!({"revision":1,"fastMode":true})).unwrap(),
+            )
+            .unwrap();
+        }
+        for endpoint in [true, false] {
+            let mut input = vec![json!({"role":"user","content":"test"})];
+            if !endpoint {
+                input.push(json!({"type":"compaction_trigger"}));
+            }
+            let tier = if forced { "default" } else { "fast" };
+            let result = f
+                .call(endpoint, json!({"input":input,"service_tier":tier}))
+                .await;
+            assert_eq!(result["output"], compact_output(), "{result}");
+            assert_eq!(f.seen.try_recv().unwrap().1["service_tier"], "priority");
+            assert!(f.seen.try_recv().is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn automatic_compaction_sse_reports_the_rejection_once_with_the_request_id() {
+    let mut f = Fixture::new().await;
+    let turn =
+        json!({"request_kind":"compaction","compaction":{"trigger":"auto","phase":"mid_turn"}});
+    let response = f
+        .post(
+            false,
+            json!({
+                "instructions":"bad-tier", "input":[{"role":"user","content":"test"}],
+                "service_tier":"fast", "stream":true,
+                "client_metadata":{"x-codex-turn-metadata":turn.to_string()}
+            }),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let id = response.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let stream = std::str::from_utf8(&bytes).unwrap();
+    assert!(!stream.contains("sensitive"));
+    let failures: Vec<Value> = stream
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .filter(|event| event["type"] == "response.failed")
+        .collect();
+    assert_eq!(failures.len(), 1, "{stream}");
+    let error = &failures[0]["response"]["error"];
+    assert_eq!(error["code"], "UPSTREAM_REQUEST_REJECTED");
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains(&id)
+            && message.contains("service_tier")
+            && message.contains("unsupported_value"),
+        "{message}"
+    );
+    assert_eq!(f.seen.try_recv().unwrap().1["service_tier"], "priority");
+    assert!(f.seen.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn rejections_and_incomplete_compactions_never_retry_or_fall_back() {
     let mut f = Fixture::new().await;
     for (mode, code) in [
         ("invalid", "UPSTREAM_INVALID_RESPONSE"),
         ("redirect", "UPSTREAM_REQUEST_FAILED"),
         ("deny", "UPSTREAM_PERMISSION_DENIED"),
+        ("bad-tier", "UPSTREAM_REQUEST_REJECTED"),
     ] {
         let result = f
             .call(
@@ -221,6 +298,10 @@ async fn rejections_and_incomplete_compactions_never_retry_or_fall_back() {
             )
             .await;
         assert_eq!(result["error"]["code"], code, "{result}");
+        if mode == "bad-tier" {
+            let message = result["error"]["message"].as_str().unwrap();
+            assert!(message.contains("service_tier") && message.contains("unsupported_value"));
+        }
         assert!(!result.to_string().contains("sensitive"));
         assert_eq!(f.seen.try_recv().unwrap().1["instructions"], mode);
         assert!(f.seen.try_recv().is_err());
@@ -459,7 +540,6 @@ async fn siwc_b_in_process_limits() {
 #[tokio::test]
 #[ignore = "Requires the B transport overlay; uses loopback fixtures only"]
 async fn siwc_b_in_process() {
-    use crate::profiles::RouteCheck;
     let mut f = Fixture::new().await;
     let p = &f.state.profiles;
     let settings = p.transport_settings(None).await.unwrap();
@@ -471,11 +551,10 @@ async fn siwc_b_in_process() {
             .any(|a| a["id"] == json!(f.account))
     );
     p.transport_settings(Some(serde_json::from_value(json!({"enabled":true,"accountIds":[f.account],"revision":0,"mode":"ws","userAgent":"Example/2.0"})).unwrap())).await.unwrap();
-    let (provider, caps, test) = p
-        .inspect_route(f.account, RouteCheck::Access, CancellationToken::new())
+    let (provider, caps) = p
+        .inspect_route(f.account, CancellationToken::new())
         .await
         .unwrap();
-    assert!(test.is_none());
     assert_eq!(provider.model, MODEL);
     assert!(provider.is_siwc());
     assert_eq!(f.catalogs.load(Ordering::SeqCst), 1);

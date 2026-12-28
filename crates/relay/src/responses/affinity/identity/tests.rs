@@ -1,6 +1,52 @@
 use super::*;
 use serde_json::json;
 
+#[test]
+fn compaction_trigger_requires_consistent_per_request_metadata() {
+    use CompactionTrigger::*;
+    let turn =
+        |details: Value| json!({"request_kind":"compaction","compaction":details}).to_string();
+    let body = |raw: String| json!({"client_metadata":{"x-codex-turn-metadata":raw}});
+    let auto =
+        turn(json!({"trigger":"auto","reason":"context_window_exceeded","phase":"mid_turn"}));
+    let manual = body(turn(json!({"trigger":"manual","reason":"user_requested"})));
+    let mut headers = HeaderMap::new();
+    headers.insert("x-codex-turn-metadata", auto.parse().unwrap());
+    let http = Headers::parse(&headers);
+    assert_eq!(http.compaction_trigger(&Value::Null), Auto);
+    assert_eq!(http.compaction_trigger(&body(auto.clone())), Auto);
+    assert_eq!(http.compaction_trigger(&manual), Unknown);
+    headers.insert("upgrade", "websocket".parse().unwrap());
+    let ws = Headers::parse(&headers);
+    assert_eq!(ws.compaction_trigger(&Value::Null), Unknown);
+    assert_eq!(ws.compaction_trigger(&manual), Manual);
+    for reason in ["context_limit", "context_window_exceeded"] {
+        let request = body(turn(json!({"reason":reason})));
+        assert_eq!(ws.compaction_trigger(&request), Auto);
+        assert_eq!(ws.compaction_metadata(&request).1, json!({"reason":reason}));
+    }
+    assert_eq!(http.compaction_metadata(&manual).1, json!({}));
+    assert_eq!(ws.compaction_metadata(&Value::Null).1, json!({}));
+    for raw in [
+        "{".to_owned(),
+        " ".repeat(16 * 1024) + &auto,
+        turn(json!({"trigger":"other"})),
+        turn(json!({"trigger":"manual","reason":"context_window_exceeded"})),
+        turn(json!({"trigger":"manual","reason":"context_limit"})),
+        json!({"request_kind":"turn","compaction":{"trigger":"manual"}}).to_string(),
+    ] {
+        let request = body(raw);
+        assert_eq!(ws.compaction_trigger(&request), Unknown);
+        assert_eq!(ws.compaction_metadata(&request).1, json!({}));
+    }
+    headers.remove("upgrade");
+    headers.append("x-codex-turn-metadata", auto.parse().unwrap());
+    assert_eq!(
+        Headers::parse(&headers).compaction_trigger(&body(auto)),
+        Unknown
+    );
+}
+
 fn digest(value: &str) -> Option<Digest> {
     crate::profiles::warm::digest(&value).ok()
 }
@@ -233,6 +279,10 @@ fn scoped_fork_is_stable_but_cannot_claim_named_or_sibling_threads() {
     let mut body = stripped_fork(CHILD, &turn);
     let fork = parse(&body);
     assert!(fork.reusable && fork.scoped_fork && fork.issue.is_none());
+    assert!(matches!(
+        super::super::session_hint(fork),
+        Some(crate::operations::SoftAffinity::Model(_))
+    ));
     assert_eq!(fork.parent, digest(PARENT));
     assert!(fork.own.is_some());
     turn["turn_id"] = json!("next");

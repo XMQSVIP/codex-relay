@@ -1,4 +1,78 @@
 use super::*;
+
+#[test]
+fn native_activity_can_precede_delivery_without_advancing_the_output_clock() {
+    let request =
+        Request::parse(json!({"model":"m","input":"test","tools":[{"type":"web_search"}]}))
+            .unwrap();
+    for params in [
+        json!({"item":{"type":"reasoning","id":"rs","summary":[]}}),
+        json!({"item":{"type":"agentMessage","id":"msg","text":""}}),
+        json!({"item":{"type":"webSearch","id":"ws","query":"test"}}),
+        json!({"itemId":"rs","delta":"private"}),
+    ] {
+        let mut output = Output::new(&request);
+        let before = crate::now_ms();
+        output.model_started_at = Some(before - 10);
+        let idle = output.last_progress_at;
+        let method = if params.get("item").is_some() {
+            "item/started"
+        } else {
+            "item/reasoning/textDelta"
+        };
+        let mut event = json!({"method":method,"params":params});
+        event["params"]["turnId"] = json!("turn");
+        event["params"]["startedAtMs"] = json!(1);
+        assert!(output.consume(&event, &request).unwrap().is_empty());
+        let summary = output.summary("thread", "turn").unwrap();
+        assert!(summary.model_first_response_ms().unwrap() >= 10);
+        assert!(summary.first_delta_at.is_none());
+        assert_eq!(output.last_progress_at, idle);
+        assert_eq!(summary.delta_count, 0);
+        assert!(output.items().is_empty());
+
+        // Pin the first observation to verify later events cannot replace it.
+        output.first_model_activity = Some(before - 5);
+        output.consume(&event, &request).unwrap();
+        let text = json!({"method":"item/agentMessage/delta","params":{"turnId":"turn","itemId":"msg","delta":"ok"}});
+        output.consume(&text, &request).unwrap();
+        let summary = output.summary("thread", "turn").unwrap();
+        assert_eq!(summary.model_first_response_ms(), Some(5));
+        assert!(summary.first_delta_at.unwrap() >= before);
+    }
+}
+
+#[test]
+fn local_events_and_empty_deltas_are_not_model_activity() {
+    let request = Request::parse(json!({"model":"m","input":"test"})).unwrap();
+    let mut output = Output::new(&request);
+    output.model_started_at = Some(1);
+    for kind in [
+        "userMessage",
+        "contextCompaction",
+        "functionCallOutput",
+        "webSearch",
+        "dynamicToolCall",
+    ] {
+        output.consume(&json!({"method":"item/started","params":{"turnId":"turn","item":{"id":"x","type":kind}}}), &request).unwrap();
+    }
+    for event in [
+        json!({"method":"turn/started","params":{"turnId":"turn"}}),
+        json!({"method":"item/started","params":{"item":{"id":"x","type":"reasoning"}}}),
+        json!({"method":"item/reasoning/textDelta","params":{"turnId":"turn","itemId":"rs","delta":""}}),
+        json!({"method":"item/reasoning/summaryPartAdded","params":{"turnId":"turn","itemId":"rs"}}),
+    ] {
+        output.consume(&event, &request).unwrap();
+    }
+    assert_eq!(
+        output
+            .summary("t", "turn")
+            .unwrap()
+            .model_first_response_ms(),
+        None
+    );
+}
+
 #[test]
 fn tool_only_responses_record_first_output_without_text() {
     let request = Request::parse(json!({"model":"m","input":"test","tools":[
@@ -14,7 +88,7 @@ fn tool_only_responses_record_first_output_without_text() {
         json!({"type":"function_call","id":"adapted","call_id":"call","name":"exec","arguments":"{\"input\":\"run\"}"}),
         json!({"type":"function_call","id":"search","call_id":"call","name":super::super::tool_catalog::SEARCH_NAME,"arguments":"{}"}),
         json!({"type":"tool_search_call","id":"search","call_id":"call","execution":"client","arguments":{}}),
-        json!({"type":"tool_search_output","id":"search_output","tools":[]}),
+        json!({"type":"tool_search_output","id":"search_output","execution":"server","tools":[]}),
         json!({"type":"web_search_call","id":"web","status":"completed"}),
     ] {
         let mut output = Output::new(&request);
@@ -27,6 +101,7 @@ fn tool_only_responses_record_first_output_without_text() {
                 .is_none()
         );
         let before = crate::now_ms();
+        output.model_started_at = Some(before);
         let event = json!({"method":"rawResponseItem/completed","params":{"item":item}});
         let events = output.consume(&event, &request).unwrap();
         assert!(!events.is_empty());
@@ -35,6 +110,10 @@ fn tool_only_responses_record_first_output_without_text() {
             .first_delta_at
             .expect("tool output must have a timestamp");
         assert!((before..=crate::now_ms()).contains(&first));
+        assert_eq!(
+            summary.model_first_response_ms(),
+            Some((first - before) as i64)
+        );
         assert_eq!(summary.delta_count, 0);
         assert_eq!(output.completed().unwrap()["type"], "response.completed");
 
@@ -202,6 +281,20 @@ fn incomplete_items_and_opaque_metadata_are_never_reported_as_success() {
     assert_eq!(output.summary("t", "turn").unwrap().outcome, "incomplete");
 }
 #[test]
+fn native_service_tier_is_not_confirmed_by_thread_settings_or_usage() {
+    let request = Request::parse(json!({"model":"m","input":"hi","service_tier":"fast"})).unwrap();
+    let mut output = Output::new(&request);
+    let settings = json!({"method":"thread/settings/updated","params":{
+        "threadId":"t","threadSettings":{"serviceTier":"priority"}
+    }});
+    output.consume(&settings, &request).unwrap();
+    output.consume(&step("r", 10), &request).unwrap();
+    let summary = output.summary("t", "turn").unwrap();
+    assert!(summary.usage.is_some());
+    assert!(summary.response_service_tier.is_none());
+}
+
+#[test]
 fn response_model_requires_an_explicit_native_report() {
     let request = json_request();
     let mut output = Output::new(&request);
@@ -266,7 +359,11 @@ fn json_mode_buffers_partial_text_and_validates_before_emission() {
     let request = json_request();
     let mut output = Output::new(&request);
     let mut events = output.created();
-    assert!(output.consume(&json!({"method":"item/agentMessage/delta","params":{"itemId":"m_final_answer","delta":"{\"ok\":"}}), &request).unwrap().is_empty());
+    output.model_started_at = Some(crate::now_ms());
+    assert!(output.consume(&json!({"method":"item/agentMessage/delta","params":{"turnId":"turn","itemId":"m_final_answer","delta":"{\"ok\":"}}), &request).unwrap().is_empty());
+    let partial = output.summary("thread", "turn").unwrap();
+    assert!(partial.model_first_response_ms().is_some());
+    assert!(partial.first_delta_at.is_none());
     assert!(
         output
             .consume(&message("Working on it", "commentary"), &request)
@@ -493,6 +590,255 @@ fn omitted_functions_namespace_restores_desktop_exec_and_history() {
 }
 
 #[test]
+fn desktop_exec_after_compaction_preserves_unambiguous_input() {
+    let mut request = Request::parse(
+        json!({"model":"m","client_metadata":{"request_kind":"turn"},"input":[
+            {"type":"additional_tools","role":"developer","tools":[
+                {"type":"namespace","name":"functions","description":"Desktop","tools":[
+                    {"type":"custom","name":"exec","format":{"type":"text"}}
+                ]}
+            ]},
+            {"role":"user","content":"run"}
+        ]}),
+    )
+    .unwrap();
+    request.request_id = Some(uuid::Uuid::new_v4());
+    assert!(
+        request.dynamic_tools()[0]["description"]
+            .as_str()
+            .unwrap()
+            .contains(r#"{"input":"..."}"#)
+    );
+    let source = "  // @exec: {\"yield_time_ms\": 500}\ntext(\"中文\");\n";
+    for (args, retain) in [
+        (json!({"input":source}), true),
+        (json!({"code":source}), false),
+        (json!(source), false),
+    ] {
+        let mut output = Output::new(&request);
+        for method in ["item/started", "item/completed"] {
+            let event = json!({"method":method,"params":{"turnId":"turn",
+                "item":{"type":"contextCompaction","id":"compact"}}});
+            output.consume(&event, &request).unwrap();
+        }
+        let event = json!({"method":"rawResponseItem/completed","params":{"item":{
+            "type":"function_call","name":"exec","arguments":args.to_string(),
+            "call_id":"call","id":"fc_original"
+        }}});
+        let events = output.consume(&event, &request).unwrap();
+        assert!(output.has_calls());
+        assert_eq!(output.can_retain_tools(), retain);
+        let item = &output.items()[0];
+        assert_eq!(item["type"], "custom_tool_call");
+        assert_eq!(item["namespace"], "functions");
+        assert_eq!(item["name"], "exec");
+        assert_eq!(item["call_id"], "call");
+        assert_eq!(item["input"], source);
+        assert_eq!(events[1]["delta"], source);
+        assert_eq!(events[2]["input"], source);
+        assert_eq!(events[3]["item"], *item);
+        let native = request.native_input(output.items(), None);
+        assert_eq!(native[0]["arguments"], json!({"input":source}).to_string());
+        assert_eq!(native[0]["call_id"], "call");
+        assert!(native[0].get("id").is_none());
+        assert_eq!(output.completed().unwrap()["type"], "response.completed");
+    }
+}
+
+#[test]
+fn desktop_exec_options_require_the_declared_grammar_and_unambiguous_safe_integers() {
+    let grammar = r#"start: pragma_source | plain_source
+pragma_source: PRAGMA_LINE NEWLINE SOURCE
+plain_source: SOURCE
+
+PRAGMA_LINE: /[ \t]*\/\/ @exec:[^\r\n]*/
+NEWLINE: /\r?\n/
+SOURCE: /[\s\S]+/"#;
+    let request = |ns: &str, definition: &str| {
+        Request::parse(json!({"model":"m","input":"test", "tools":[
+        {"type":"namespace","name":ns,"description":"","tools":[{"type":"custom","name":"exec",
+         "description":"JavaScript yield_time_ms max_output_tokens", "format":{"type":"grammar","syntax":"lark","definition":definition}}]}
+    ]})).unwrap()
+    };
+    let desktop = request("functions", grammar);
+    let event = |args: Value| {
+        json!({"method":"rawResponseItem/completed","params":{"item":{
+            "type":"function_call","id":"fc_source","call_id":"client_call","name":"exec","arguments":args.to_string()
+        }}})
+    };
+    let source = "  text('中文');\r\n";
+    for options in [
+        json!({"yield_time_ms":0}),
+        json!({"max_output_tokens":9007199254740991_u64}),
+        json!({"yield_time_ms":7,"max_output_tokens":0}),
+    ] {
+        let mut args = options.clone();
+        args["input"] = json!(source);
+        let mut output = Output::new(&desktop);
+        let events = output.consume(&event(args), &desktop).unwrap();
+        let call = &output.items()[0];
+        let (directive, body) = call["input"].as_str().unwrap().split_once('\n').unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(directive.strip_prefix("// @exec: ").unwrap()).unwrap(),
+            options
+        );
+        assert_eq!(body, source);
+        assert_eq!(call["call_id"], "client_call");
+        assert_eq!(events[1]["delta"], call["input"]);
+        assert_eq!(events[2]["input"], call["input"]);
+        assert!(output.rejected_exec.is_none() && !output.can_retain_tools());
+    }
+    let reject = |r: &Request, frame: Value| {
+        let mut out = Output::new(r);
+        let err = out.consume(&frame, r).unwrap_err();
+        assert_eq!(err.code, "UPSTREAM_INVALID_RESPONSE");
+        assert!(!out.has_calls() && out.items().is_empty());
+    };
+    for arg in [
+        json!(-1),
+        json!(9007199254740992_u64),
+        json!(1.5),
+        json!("10"),
+        Value::Null,
+        json!(false),
+    ] {
+        reject(&desktop, event(json!({"input":source,"yield_time_ms":arg})));
+    }
+    for args in [
+        json!({"input":"  // @exec: {}\ntext(1)","max_output_tokens":9}),
+        json!({"input":"  ","yield_time_ms":3}),
+        json!({"input":source,"yield_time_ms":3,"cmd":"PRIVATE"}),
+        json!({"input":source,"max_output_tokens":1,"code":"text(2)"}),
+    ] {
+        reject(&desktop, event(args));
+    }
+    let fixture = event(json!({"input":source,"yield_time_ms":10}));
+    reject(&request("functions", "start: /@exec:.*/"), fixture.clone());
+    let mut other = fixture.clone();
+    other["params"]["item"]["namespace"] = json!("other");
+    reject(&request("other", grammar), other);
+    for (key, value) in [
+        ("status", "incomplete"),
+        ("encrypted_function_args", "sealed"),
+        ("encrypted_content", "sealed"),
+        (
+            "arguments",
+            r#"{"input":"a","yield_time_ms":1,"yield_time_ms":2}"#,
+        ),
+    ] {
+        let mut frame = fixture.clone();
+        frame["params"]["item"][key] = json!(value);
+        reject(&desktop, frame);
+    }
+}
+
+#[test]
+fn duplicate_fields_only_identify_a_rejected_registered_exec_callback() {
+    let request = Request::parse(json!({"model":"m","input":"run","tools":[
+        {"type":"namespace","name":"functions","description":"Desktop","tools":[
+            {"type":"custom","name":"exec"},{"type":"custom","name":"other"}
+        ]},
+        {"type":"namespace","name":"elsewhere","description":"Other","tools":[
+            {"type":"custom","name":"exec"}
+        ]}
+    ]}))
+    .unwrap();
+    let duplicate = r#"{"input":"first","input":"last"}"#;
+    for (ns, name, args, eligible) in [
+        ("functions", "exec", duplicate, true),
+        ("functions", "other", duplicate, false),
+        ("elsewhere", "exec", duplicate, false),
+        ("functions", "exec", r#"{"input":"a","input":"b""#, false),
+        ("functions", "exec", r#"[{"input":"a","input":"b"}]"#, false),
+    ] {
+        let event = json!({"method":"rawResponseItem/completed","params":{"item":{
+            "type":"function_call","namespace":ns,"name":name,"call_id":"bad","arguments":args
+        }}});
+        let mut output = Output::new(&request);
+        let error = output.consume(&event, &request).unwrap_err();
+        assert!(error.message.contains("重复字段"));
+        assert!(!output.has_calls() && output.items().is_empty());
+        assert_eq!(
+            output.rejected_exec.is_some(),
+            eligible,
+            "{ns}.{name} {args}"
+        );
+    }
+}
+
+#[test]
+fn desktop_exec_rejects_ambiguous_or_unusable_arguments_before_delivery() {
+    let mut request = Request::parse(json!({"model":"m","input":"run","tools":[
+        {"type":"namespace","name":"functions","description":"Desktop","tools":[
+            {"type":"custom","name":"exec"},{"type":"custom","name":"other"}
+        ]},
+        {"type":"namespace","name":"elsewhere","description":"Other","tools":[
+            {"type":"custom","name":"exec"}
+        ]}
+    ]}))
+    .unwrap();
+    request.request_id = Some(uuid::Uuid::new_v4());
+    for (ns, name, args, reason) in [
+        ("functions", "exec", r#"{"input":"PRIVATE""#, "有效的 JSON"),
+        ("functions", "exec", r#"{"PRIVATE":"value"}"#, "缺少 input"),
+        ("functions", "exec", r#"{"cmd":"PRIVATE"}"#, "缺少 input"),
+        (
+            "functions",
+            "exec",
+            r#"{"input":["PRIVATE"]}"#,
+            "input 必须是字符串",
+        ),
+        (
+            "functions",
+            "exec",
+            r#"{"input":null,"code":"PRIVATE"}"#,
+            "code 必须",
+        ),
+        (
+            "functions",
+            "exec",
+            r#"{"code":"a","code":"PRIVATE"}"#,
+            "重复",
+        ),
+        (
+            "functions",
+            "exec",
+            r#"{"input":"a","cmd":"PRIVATE"}"#,
+            "input 必须是唯一字段",
+        ),
+        (
+            "functions",
+            "exec",
+            r#"{"code":"PRIVATE","extra":1}"#,
+            "code 必须",
+        ),
+        ("functions", "exec", r#"{"code":42}"#, "code 必须"),
+        ("functions", "other", r#"{"code":"PRIVATE"}"#, "缺少 input"),
+        ("elsewhere", "exec", r#"{"code":"PRIVATE"}"#, "缺少 input"),
+        ("elsewhere", "exec", r#""PRIVATE""#, "包含 input"),
+    ] {
+        let mut output = Output::new(&request);
+        let event = json!({"method":"rawResponseItem/completed","params":{"item":{
+            "type":"function_call","name":name,"namespace":ns,"arguments":args,
+            "call_id":"call","id":"fc_original"
+        }}});
+        let err = output.consume(&event, &request).unwrap_err();
+        assert_eq!(err.code, "UPSTREAM_INVALID_RESPONSE");
+        assert!(err.message.contains(reason), "{err}");
+        assert!(err.message.contains(&format!("{ns}.{name}")));
+        assert!(!err.message.contains("PRIVATE"));
+        assert!(!output.has_calls());
+        assert!(output.items().is_empty());
+        let summary = output.summary("thread", "turn").unwrap();
+        assert_eq!(summary.text_bytes, 0);
+        assert!(summary.first_delta_at.is_none());
+        let failed = output.failed(&err);
+        assert_eq!(failed["response"]["error"]["message"], err.message);
+        assert!(!failed.to_string().contains("PRIVATE"));
+    }
+}
+
+#[test]
 fn custom_tool_calls_restore_freeform_json_and_sse_payloads() {
     let request = Request::parse(json!({"model":"m","input":[
         {"type":"additional_tools","role":"developer","tools":[{"type":"custom","name":"exec"}]},
@@ -541,12 +887,116 @@ fn custom_tool_calls_restore_freeform_json_and_sse_payloads() {
 }
 
 #[test]
+fn parsed_tool_arguments_never_choose_between_duplicate_fields() {
+    let request = Request::parse(json!({"model":"m","input":"test","tools":[
+        {"type":"custom","name":"custom_text"},
+        {"type":"function","name":"strict_echo","strict":true,"parameters":{"type":"object"}},
+        {"type":"function","name":"raw_echo"},
+        {"type":"shell"},
+        {"type":"tool_search","execution":"client"}
+    ]}))
+    .unwrap();
+    for (name, args) in [
+        ("custom_text", r#"{"input":"first","\u0069nput":"PRIVATE"}"#),
+        ("strict_echo", r#"{"nested":[{"x":false,"x":"PRIVATE"}]}"#),
+        (
+            "__relay_client_shell",
+            r#"{"action":{"commands":["first"],"commands":["PRIVATE"]}}"#,
+        ),
+        (
+            "__relay_tool_search",
+            r#"{"query":"first","query":"PRIVATE"}"#,
+        ),
+    ] {
+        let mut event = json!({"method":"rawResponseItem/completed","params":{"item":{
+            "type":"function_call","name":name,"arguments":args,"call_id":"call"
+        }}});
+        let mut output = Output::new(&request);
+        let err = output.consume(&event, &request).unwrap_err();
+        assert_eq!(err.code, "UPSTREAM_INVALID_RESPONSE");
+        assert!(err.message.contains("重复"), "{name}: {err}");
+        assert!(!err.message.contains("PRIVATE"));
+        assert!(!output.has_calls() && output.items().is_empty());
+        // A non-strict client function owns its raw argument text, even if malformed.
+        event["params"]["item"]["name"] = json!("raw_echo");
+        let mut raw = Output::new(&request);
+        raw.consume(&event, &request).unwrap();
+        assert_eq!(raw.items()[0]["arguments"], args);
+        assert!(!raw.can_retain_tools());
+    }
+}
+
+#[test]
+fn raw_and_translated_tool_search_fail_before_delivering_unreplayable_arguments() {
+    let request = Request::parse(json!({"model":"m","input":"test",
+        "tools":[{"type":"tool_search","execution":"client"}]}))
+    .unwrap();
+    for item in [
+        json!({"type":"tool_search_call","execution":"client","call_id":"c","arguments":["PRIVATE"]}),
+        json!({"type":"tool_search_call","execution":"unknown","call_id":"c","arguments":{}}),
+        json!({"type":"tool_search_output","execution":"client","tools":[]}),
+        json!({"type":"tool_search_output","execution":"server","tools":"PRIVATE"}),
+        json!({"type":"tool_search_output","execution":"server","tools":[{"type":"PRIVATE"}]}),
+        json!({"type":"function_call","name":"__relay_tool_search","call_id":"c","arguments":"[\"PRIVATE\"]"}),
+        json!({"type":"function_call","name":"__relay_tool_search","call_id":"c","arguments":"PRIVATE"}),
+    ] {
+        let mut output = Output::new(&request);
+        let event = json!({"method":"rawResponseItem/completed","params":{"item":item}});
+        let err = output.consume(&event, &request).unwrap_err();
+        assert!(err.message.contains("tool_search"), "{err}");
+        assert!(!err.message.contains("PRIVATE"));
+        assert!(output.items().is_empty() && !output.has_calls());
+        assert!(
+            output
+                .summary("t", "turn")
+                .unwrap()
+                .first_delta_at
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn tool_adaptation_never_promotes_failed_or_pending_calls_to_completed() {
+    let request = Request::parse(json!({"model":"m","input":"test","tools":[
+        {"type":"function","name":"echo"},{"type":"custom","name":"custom_text"},
+        {"type":"tool_search","execution":"client"},{"type":"shell"}
+    ]}))
+    .unwrap();
+    for mut item in [
+        json!({"type":"function_call","name":"echo","arguments":"{}"}),
+        json!({"type":"custom_tool_call","name":"custom_text","input":"PRIVATE"}),
+        json!({"type":"function_call","name":"__relay_client_shell","arguments":r#"{"action":{"commands":["PRIVATE"]}}"#}),
+        json!({"type":"function_call","name":"__relay_tool_search","arguments":"{}"}),
+        json!({"type":"tool_search_call","execution":"client","arguments":{}}),
+    ] {
+        item["call_id"] = json!("call");
+        for status in ["failed", "in_progress", "cancelled"] {
+            item["status"] = json!(status);
+            let event = json!({"method":"rawResponseItem/completed","params":{"item":item}});
+            let mut output = Output::new(&request);
+            let err = output.consume(&event, &request).unwrap_err();
+            assert_eq!(err.code, "UPSTREAM_INVALID_RESPONSE");
+            assert!(err.message.contains("status") && !err.message.contains("PRIVATE"));
+            assert!(output.items().is_empty() && !output.has_calls());
+        }
+    }
+    let event = json!({"method":"rawResponseItem/completed","params":{"item":{
+        "type":"function_call","name":"__relay_tool_search","call_id":"s","arguments":"{}","status":"incomplete"
+    }}});
+    let mut output = Output::new(&request);
+    let events = output.consume(&event, &request).unwrap();
+    assert_eq!(events.last().unwrap()["item"]["status"], "incomplete");
+    assert_eq!(output.completed().unwrap()["type"], "response.incomplete");
+}
+
+#[test]
 fn translated_tool_search_uses_a_typed_item_id_and_keeps_the_callback_id() {
     let request = Request::parse(json!({"model":"m","input":"search",
         "tools":[{"type":"tool_search","execution":"client"}]}))
     .unwrap();
     let raw = json!({"type":"function_call","id":"fc_search","call_id":"call_search",
-        "name":super::super::tool_catalog::SEARCH_NAME,"arguments":"{}"});
+        "name":super::super::tool_catalog::SEARCH_NAME,"arguments":"{}","encrypted_content":"opaque"});
     let mut output = Output::new(&request);
     let events = output
         .consume(
@@ -559,6 +1009,7 @@ fn translated_tool_search_uses_a_typed_item_id_and_keeps_the_callback_id() {
     assert_eq!(item["type"], "tool_search_call");
     assert!(item["id"].as_str().unwrap().starts_with("tsc_"));
     assert_eq!(item["call_id"], "call_search");
+    assert_eq!(item["encrypted_content"], "opaque");
     assert!(events.iter().all(|event| event["item"]["id"] == item["id"]));
 }
 
@@ -774,7 +1225,7 @@ fn snapshot(total: u64) -> Value {
 }
 
 #[test]
-fn codex_turn_reports_the_latest_model_step_without_changing_accounting() {
+fn native_compaction_never_resets_the_client_history_boundary() {
     let events = [
         compact("item/started", "pre"),
         step("compact", 250000),
@@ -790,6 +1241,8 @@ fn codex_turn_reports_the_latest_model_step_without_changing_accounting() {
     let total = output.summary("t", "turn").unwrap().usage.unwrap();
     assert_eq!(total.input_tokens, 577530);
     assert_eq!(total.cached_input_tokens, Some(30));
+    assert!(output.completed().unwrap()["response"]["usage"].is_null());
+    let mut output = usage_output("turn", &events[4..]);
     assert_eq!(
         output.completed().unwrap()["response"]["usage"],
         json!({
@@ -816,21 +1269,17 @@ fn codex_turn_reports_the_latest_model_step_without_changing_accounting() {
 }
 
 #[test]
-fn codex_post_compaction_requires_a_confirmed_context_estimate() {
+fn codex_post_compaction_snapshot_only_describes_native_history() {
     let mut unscoped = snapshot(200);
     unscoped["params"]["turnId"] = Value::Null;
     let mut raw = snapshot(200);
     raw["params"]["tokenUsage"]["last"]["inputTokens"] = json!(200);
-    for (update, end, expected) in [
-        (
-            snapshot(200),
-            "post",
-            json!({"input_tokens":200,"output_tokens":0,"total_tokens":200}),
-        ),
-        (snapshot(200), "other", Value::Null),
-        (unscoped, "post", Value::Null),
-        (raw, "post", Value::Null),
-        (snapshot(u64::MAX), "post", Value::Null),
+    for (update, end) in [
+        (snapshot(200), "post"),
+        (snapshot(200), "other"),
+        (unscoped, "post"),
+        (raw, "post"),
+        (snapshot(u64::MAX), "post"),
     ] {
         let mut output = usage_output(
             "turn",
@@ -852,7 +1301,7 @@ fn codex_post_compaction_requires_a_confirmed_context_estimate() {
                 .total_tokens,
             20006
         );
-        assert_eq!(output.completed().unwrap()["response"]["usage"], expected);
+        assert!(output.completed().unwrap()["response"]["usage"].is_null());
     }
 }
 

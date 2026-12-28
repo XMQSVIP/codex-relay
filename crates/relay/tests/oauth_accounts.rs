@@ -480,7 +480,7 @@ async fn admin_import_does_not_return_secrets_and_old_route_requires_reenable() 
 
 #[tokio::test]
 #[ignore = "Requires BRIDGE_NATIVE_INSTALLATION; synthetic credentials only, no model inference"]
-async fn native_access_enables_without_inference_and_diagnostic_failure_preserves_route() {
+async fn native_access_enables_without_inference_and_failed_refresh_preserves_route() {
     use std::{process::Stdio, time::Duration};
     let temp = tempfile::tempdir().unwrap();
     std::fs::create_dir(temp.path().join(".cache")).unwrap();
@@ -568,7 +568,7 @@ async fn native_access_enables_without_inference_and_diagnostic_failure_preserve
         overview["accounts"][0]["pid"].is_null(),
         "Metadata worker must be reaped"
     );
-    // Expiry is synthetic; the diagnostic must fail before any upstream model call.
+    // A refresh with expired credentials must not replace the active route.
     oauth::save(
         &home.join("bridge-token.json"),
         &json!({"accessToken":jwt("synthetic-access",1)}),
@@ -576,13 +576,13 @@ async fn native_access_enables_without_inference_and_diagnostic_failure_preserve
     .await
     .unwrap();
     // Enabling also schedules a maintenance lease. Retry only an admission
-    // rejection, never a submitted diagnostic. A busy account proves nothing
+    // rejection, never a submitted refresh. A busy account proves nothing
     // about the expired credential.
     let error = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             let response = client
-                .post(format!("{base}/api/accounts/{id}/connection-test"))
-                .json(&json!({"model":"client-selected-other-model"}))
+                .post(format!("{base}/api/accounts/{id}/route"))
+                .json(&json!({"revision":enabled["revision"],"enabled":true}))
                 .send()
                 .await
                 .unwrap();
@@ -614,7 +614,7 @@ async fn native_access_enables_without_inference_and_diagnostic_failure_preserve
         }
     })
     .await
-    .expect("maintenance or diagnostic lease not released");
+    .expect("maintenance or refresh lease not released");
     assert_eq!(after["revision"], enabled["revision"]);
     assert_eq!(
         after["accounts"][0]["route"],

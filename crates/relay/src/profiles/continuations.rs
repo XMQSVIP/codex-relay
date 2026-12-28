@@ -8,20 +8,41 @@ use crate::{
 };
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+// Between HTTP requests the relay cannot distinguish a running client tool
+// from an abandoned one. This backstop is independent of model output timeouts.
+fn tool_wait_limit(value: Option<&str>) -> Result<Option<Duration>> {
+    let Some(value) = value else {
+        return Ok(Some(Duration::from_secs(2 * 60 * 60)));
+    };
+    let seconds = value.parse::<u64>().map_err(|_| {
+        Error::new(
+            "NATIVE_CACHE_CONFIG",
+            "BRIDGE_NATIVE_TOOL_WAIT_SECS 必须是非负整数秒，0 表示不按时间回收。",
+        )
+    })?;
+    Ok((seconds != 0).then(|| Duration::from_secs(seconds)))
+}
+
+type CloseHint = ([u8; 32], Instant, &'static str);
+
 #[derive(Default)]
 pub(crate) struct Store {
+    max_wait: Option<Duration>,
     claims: tokio::sync::Notify,
     entries: Mutex<HashMap<Uuid, Arc<Entry>>>,
+    // Diagnostic only. Bounded, single-use hints survive replacement of a dead host.
+    closed: Mutex<VecDeque<CloseHint>>,
     runtime: Mutex<Option<crate::installation::Installation>>,
 }
 #[derive(Default)]
@@ -53,13 +74,38 @@ pub(crate) struct Entry {
     pub pid: u32,
     pub(super) key: [u8; 32],
     created: Instant,
-    expires: Instant,
+    max_wait: Option<Duration>,
     cancel: CancellationToken,
     claimed: AtomicBool,
     published: AtomicBool,
     waiting: Mutex<Option<Waiting>>,
     backend: std::sync::Weak<crate::backend::Backend>,
-    changed: tokio::sync::Notify,
+    changed: Arc<tokio::sync::Notify>,
+    pressure: AtomicBool,
+}
+
+impl Entry {
+    fn cancel_for_pressure(&self) {
+        self.pressure.store(true, Ordering::Release);
+        self.cancel.cancel();
+    }
+
+    fn expired(&self) -> bool {
+        self.max_wait
+            .is_some_and(|limit| self.created.elapsed() >= limit)
+    }
+
+    // Recheck after hashing the transcript. A cache hint never claims a turn,
+    // answers a callback or extends the waiting deadline.
+    pub(super) fn can_hint_compaction(&self) -> bool {
+        self.waiting.try_lock().is_ok_and(|mut waiting| {
+            self.published.load(Ordering::Acquire)
+                && !self.claimed.load(Ordering::Acquire)
+                && !self.cancel.is_cancelled()
+                && !self.expired()
+                && waiting.as_mut().is_some_and(Waiting::unchanged)
+        })
+    }
 }
 
 #[derive(Default)]
@@ -83,7 +129,23 @@ impl Drop for Ticket {
         }
     }
 }
+// A connection cache must not own a turn or prolong its lifetime.
+pub(crate) struct PendingTool(std::sync::Weak<Entry>);
+impl PendingTool {
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        let entry = self.0.upgrade()?;
+        if entry.claimed.load(Ordering::Acquire) || entry.cancel.is_cancelled() || entry.expired() {
+            return None;
+        }
+        entry.created.checked_add(entry.max_wait?)
+    }
+}
 impl Handoff {
+    pub(crate) fn pending_tool(&self) -> Option<PendingTool> {
+        let ticket = self.0.lock().unwrap();
+        Some(PendingTool(Arc::downgrade(&ticket.as_ref()?.entry)))
+    }
+
     pub fn publish(&self) {
         if let Some(t) = self.0.lock().unwrap().as_ref() {
             t.entry.published.store(true, Ordering::Release);
@@ -106,6 +168,60 @@ impl Drop for Claim {
     }
 }
 impl Store {
+    fn record_close(&self, key: [u8; 32], reason: &'static str) {
+        let mut closed = self.closed.lock().unwrap();
+        closed.retain(|(id, _, _)| *id != key);
+        closed.push_front((key, Instant::now(), reason));
+        closed.truncate(1024);
+    }
+
+    pub(super) fn close_reason(
+        &self,
+        key: impl FnOnce() -> Option<[u8; 32]>,
+    ) -> Option<&'static str> {
+        {
+            let mut closed = self.closed.lock().unwrap();
+            while closed
+                .back()
+                .is_some_and(|(_, at, _)| at.elapsed() >= Duration::from_secs(300))
+            {
+                closed.pop_back();
+            }
+            if closed.is_empty() {
+                return None;
+            }
+        }
+        // Never hash large histories while holding a shared lock.
+        let key = key()?;
+        let mut closed = self.closed.lock().unwrap();
+        let index = closed.iter().position(|(id, _, _)| *id == key)?;
+        let (_, _, reason) = closed.remove(index)?;
+        Some(reason)
+    }
+
+    pub(super) fn configured() -> Result<Self> {
+        let mut store = Self::default();
+        if crate::native_cache::enabled() {
+            store.max_wait = tool_wait_limit(
+                std::env::var("BRIDGE_NATIVE_TOOL_WAIT_SECS")
+                    .ok()
+                    .as_deref(),
+            )?;
+        }
+        Ok(store)
+    }
+
+    // The caller supplies only IDs retained by compatible workers on this route.
+    // Do not acquire this lock while holding a worker lock (claim uses the reverse order).
+    pub(super) fn compaction_entries(&self, account: Uuid, ids: &[Uuid]) -> Vec<Arc<Entry>> {
+        let entries = self.entries.lock().unwrap();
+        ids.iter()
+            .filter_map(|id| entries.get(id))
+            .filter(|e| e.account == account && !e.session.calls.is_empty())
+            .cloned()
+            .collect()
+    }
+
     pub(super) fn set_runtime(&self, installation: &crate::installation::Installation) {
         let mut current = self.runtime.lock().unwrap();
         if current.as_ref() != Some(installation) {
@@ -115,6 +231,14 @@ impl Store {
 
     pub(super) fn cancel_oldest(&self, account: Uuid) -> Result<()> {
         let entries = self.entries.lock().unwrap();
+        // Cancellation starts asynchronous interruption and thread unload.
+        // The entry remains visible until both finish, even if the requester
+        // that triggered pressure is dropped while selecting a slot.
+        if entries.values().any(|e| {
+            e.account == account && !e.claimed.load(Ordering::Acquire) && e.cancel.is_cancelled()
+        }) {
+            return Ok(());
+        }
         if let Some(old) = entries
             .values()
             .filter(|e| {
@@ -139,7 +263,7 @@ impl Store {
                     "旧版实例仍有工具回调等待完成，当前账户没有空闲进程槽位。",
                 ));
             }
-            old.cancel.cancel();
+            old.cancel_for_pressure();
         }
         Ok(())
     }
@@ -160,7 +284,7 @@ impl Store {
             .collect();
         for entry in entries {
             if !entry.cancel.is_cancelled()
-                && entry.expires > Instant::now()
+                && !entry.expired()
                 && matcher.accepts(&entry.session)?
                 && let Some(backend) = entry.backend.upgrade()
                 && matches_host(&backend, &entry.key)?
@@ -185,10 +309,7 @@ impl Store {
         if entry.claimed.load(Ordering::Acquire) {
             return Err(busy());
         }
-        if entry.cancel.is_cancelled()
-            || entry.expires <= Instant::now()
-            || !entries.contains_key(&entry.id)
-        {
+        if entry.cancel.is_cancelled() || entry.expired() || !entries.contains_key(&entry.id) {
             return Ok(None);
         }
         if !entry.published.load(Ordering::Acquire) || entry.claimed.load(Ordering::Acquire) {
@@ -201,7 +322,7 @@ impl Store {
         let mut state = entry.waiting.lock().unwrap();
         // Delivery failure and account cancellation do not take the book lock.
         // Recheck after waiting for the checker to release ownership of Waiting.
-        if entry.cancel.is_cancelled() || entry.expires <= Instant::now() {
+        if entry.cancel.is_cancelled() || entry.expired() {
             return Ok(None);
         }
         if state.as_mut().is_none_or(|waiting| !waiting.unchanged()) {
@@ -217,7 +338,7 @@ impl Store {
         {
             worker.retained.remove(&entry.id);
         }
-        entry.changed.notify_waiters();
+        entry.changed.notify_one();
         Ok(waiting.map(|waiting| {
             (
                 waiting,
@@ -230,12 +351,14 @@ impl Store {
     }
     fn remove(&self, entry: &Entry) {
         self.entries.lock().unwrap().remove(&entry.id);
-        if let Some(backend) = entry.backend.upgrade()
-            && let Some(worker) = backend.response_worker.lock().unwrap().as_mut()
-        {
-            worker.retained.remove(&entry.id);
+        if let Some(backend) = entry.backend.upgrade() {
+            if let Some(worker) = backend.response_worker.lock().unwrap().as_mut() {
+                worker.retained.remove(&entry.id);
+            }
+            // The lease can drop before the cancellation leaves the book.
+            backend.response_activity.notify_change();
         }
-        entry.changed.notify_waiters();
+        entry.changed.notify_one();
     }
 }
 
@@ -263,7 +386,7 @@ fn make_room(entries: &HashMap<Uuid, Arc<Entry>>, account: Uuid) {
             .filter(|e| account_count < 32 || e.account == account)
             .min_by_key(|e| e.created)
     {
-        old.cancel.cancel();
+        old.cancel_for_pressure();
     }
 }
 
@@ -374,9 +497,11 @@ impl Profiles {
             .expect("shared native lifetime")
             .backend
             .clone();
-        let expires = Instant::now() + Duration::from_secs(300);
+        let rpc = backend.rpc.clone();
         let cancel = CancellationToken::new();
         let registration = self.register_retained(account, cancel.clone())?;
+        let changed = Arc::new(tokio::sync::Notify::new());
+        waiting.wake_parked(&changed);
         let entry = Arc::new(Entry {
             id: Uuid::new_v4(),
             account,
@@ -384,14 +509,16 @@ impl Profiles {
             pid: backend.pid,
             key,
             created: Instant::now(),
-            expires,
+            max_wait: self.continuations.max_wait,
             cancel,
             claimed: AtomicBool::new(false),
             published: AtomicBool::new(false),
             waiting: Mutex::new(Some(waiting)),
             backend: Arc::downgrade(&backend),
-            changed: Default::default(),
+            changed,
+            pressure: AtomicBool::new(false),
         });
+        let mut pressure;
         {
             let mut entries = self.continuations.entries.lock().unwrap();
             make_room(&entries, account);
@@ -400,11 +527,15 @@ impl Profiles {
                     entry.cancel.cancel();
                 }
                 worker.retained.insert(entry.id, entry.cancel.clone());
+                pressure = worker.resources.watch_pressure();
             } else {
                 entry.cancel.cancel();
+                pressure = tokio::sync::watch::channel(()).1;
             }
             entries.insert(entry.id, entry.clone());
         }
+        // Handoff retains its read lease but changes pressure eligibility.
+        backend.response_activity.notify_change();
         *handoff.0.lock().unwrap() = Some(Ticket {
             entry: entry.clone(),
             completed: false,
@@ -413,15 +544,28 @@ impl Profiles {
         let ops: Option<Arc<Operations>> = self.proxy_settings.clone();
         tokio::spawn(async move {
             let _registration = registration;
-            let mut checks = tokio::time::interval(Duration::from_millis(250));
-            loop {
-                tokio::select! {
-                    _=entry.cancel.cancelled()=>break,
-                    _=entry.changed.notified()=>{},
-                    _=checks.tick()=>{},
+            let revoked = async {
+                if let Some(ops) = &ops {
+                    ops.retained_route_lost(account, access.key_id, &provider, &model)
+                        .await;
+                } else {
+                    std::future::pending::<()>().await;
                 }
+            };
+            let expiry = async {
+                if let Some(deadline) = entry.max_wait.and_then(|d| entry.created.checked_add(d)) {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::pin!(revoked, expiry);
+            let reason = loop {
                 if entry.claimed.load(Ordering::Acquire) {
                     return;
+                }
+                if rpc.is_closed() {
+                    break Some("tool_wait_disconnected");
                 }
                 if entry.backend.upgrade().is_some_and(|backend| {
                     backend
@@ -431,28 +575,27 @@ impl Profiles {
                         .as_ref()
                         .is_some_and(|worker| worker.resources.expire_waiter(&entry.session.thread))
                 }) {
-                    break;
+                    break Some("tool_wait_evicted");
                 }
-                if Instant::now() >= entry.expires
-                    || ops.as_ref().is_some_and(|ops| {
-                        ops.check_retained_inference_route(
-                            account,
-                            access.key_id,
-                            &provider,
-                            &model,
-                        )
-                        .is_err()
-                    })
+                if entry
+                    .waiting
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .is_none_or(|w| !w.unchanged())
                 {
-                    break;
+                    break rpc.is_closed().then_some("tool_wait_disconnected");
                 }
-                let mut state = entry.waiting.lock().unwrap();
-                if let Some(waiting) = state.as_mut() {
-                    if !waiting.unchanged() {
-                        break;
-                    }
+                tokio::select! {
+                    biased;
+                    _ = rpc.closed() => break Some("tool_wait_disconnected"),
+                    _ = entry.cancel.cancelled() => break entry.pressure.load(Ordering::Acquire).then_some("tool_wait_evicted"),
+                    _ = &mut expiry => break Some("tool_wait_expired"),
+                    _ = &mut revoked => break None,
+                    _ = entry.changed.notified() => {},
+                    result = pressure.changed() => if result.is_err() { break None; },
                 }
-            }
+            };
             // Claim and expiry serialize through the book lock. A claimed request owns
             // the turn guard and is cancelled by its own account registration.
             let waiting = {
@@ -463,8 +606,15 @@ impl Profiles {
                 entry.cancel.cancel();
                 entry.waiting.lock().unwrap().take()
             };
+            if let Some(reason) = reason
+                && let Some(key) = entry.session.closed_tool_key(account, &provider)
+            {
+                store.record_close(key, reason);
+            }
+            if let Some(waiting) = waiting {
+                waiting.release_parked().await;
+            }
             store.remove(&entry);
-            drop(waiting); // TurnGuard confirms interruption while retaining the process lease.
         });
         Ok(())
     }
@@ -500,13 +650,14 @@ mod tests {
             pid: 1,
             key: [0; 32],
             created: Instant::now(),
-            expires: Instant::now() + Duration::from_secs(300),
+            max_wait: tool_wait_limit(None).unwrap(),
             cancel: CancellationToken::new(),
             claimed: AtomicBool::new(false),
             published: AtomicBool::new(false),
             waiting: Mutex::new(None),
             backend: Default::default(),
             changed: Default::default(),
+            pressure: AtomicBool::new(false),
         })
     }
     #[test]
@@ -557,7 +708,7 @@ mod tests {
         entry.cancel.cancel();
         entry.claimed.store(false, Ordering::Release);
         assert!(store.claim(&entry).unwrap().is_none());
-        assert!(entry.expires > Instant::now());
+        assert!(!entry.expired());
     }
 
     #[tokio::test]
@@ -736,22 +887,169 @@ mod tests {
         );
     }
 
-    #[test]
-    fn expiration_cannot_be_extended_by_an_invalid_claim() {
+    #[tokio::test(start_paused = true)]
+    async fn slot_pressure_waits_for_the_previous_cleanup_per_account() {
+        let store = Store::default();
+        let first = entry();
+        let other = entry();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let mut next = entry();
+        Arc::get_mut(&mut next).unwrap().account = first.account;
+        for pending in [&first, &other, &next] {
+            store
+                .entries
+                .lock()
+                .unwrap()
+                .insert(pending.id, pending.clone());
+        }
+        store.cancel_oldest(first.account).unwrap();
+        assert!(first.cancel.is_cancelled());
+        assert!(first.pressure.load(Ordering::Acquire));
+        store.cancel_oldest(first.account).unwrap();
+        assert!(!next.cancel.is_cancelled());
+        assert!(!other.cancel.is_cancelled());
+        store.cancel_oldest(other.account).unwrap();
+        assert!(other.cancel.is_cancelled());
+        store.remove(&first);
+        store.cancel_oldest(first.account).unwrap();
+        assert!(next.cancel.is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tool_close_hints_only_explain_one_recent_matching_batch() {
+        let store = Store::default();
+        assert_eq!(
+            store.close_reason(|| panic!("no history digest needed")),
+            None
+        );
+        store.record_close([1; 32], "tool_wait_expired");
+        assert_eq!(store.close_reason(|| Some([2; 32])), None);
+        assert_eq!(
+            store.close_reason(|| Some([1; 32])),
+            Some("tool_wait_expired")
+        );
+        assert_eq!(store.close_reason(|| Some([1; 32])), None);
+        store.record_close([1; 32], "tool_wait_disconnected");
+        tokio::time::advance(Duration::from_secs(300)).await;
+        assert_eq!(store.close_reason(|| Some([1; 32])), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn websocket_extension_follows_only_a_live_finite_tool_wait() {
+        let waiting = entry();
+        let handoff = Handoff(Mutex::new(Some(Ticket {
+            entry: waiting.clone(),
+            completed: false,
+        })));
+        let pending = handoff.pending_tool().unwrap();
+        handoff.publish();
+        handoff.finish(true);
+        assert_eq!(Arc::strong_count(&waiting), 1);
+        let deadline = waiting.created + Duration::from_secs(7200);
+        tokio::time::advance(Duration::from_secs(3601)).await;
+        assert_eq!(pending.deadline(), Some(deadline));
+        waiting.claimed.store(true, Ordering::Release);
+        assert_eq!(pending.deadline(), None);
+        waiting.claimed.store(false, Ordering::Release);
+        tokio::time::advance(Duration::from_secs(3599)).await;
+        assert_eq!(pending.deadline(), None);
+        let mut unlimited = entry();
+        Arc::get_mut(&mut unlimited).unwrap().max_wait = None;
+        assert_eq!(PendingTool(Arc::downgrade(&unlimited)).deadline(), None);
+        let revoked = entry();
+        let reference = PendingTool(Arc::downgrade(&revoked));
+        revoked.cancel.cancel();
+        assert_eq!(reference.deadline(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiration_cannot_be_extended_by_an_invalid_claim() {
         let store = Arc::new(Store::default());
-        let mut expired = entry();
-        Arc::get_mut(&mut expired).unwrap().expires = Instant::now() - Duration::from_secs(1);
+        let expired = entry();
+        tokio::time::advance(Duration::from_secs(7199)).await;
+        assert!(!expired.expired());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(expired.expired());
         store
             .entries
             .lock()
             .unwrap()
             .insert(expired.id, expired.clone());
-        let deadline = expired.expires;
         for _ in 0..2 {
             assert!(store.claim(&expired).unwrap().is_none());
+            assert!(expired.expired());
         }
-        assert_eq!(expired.expires, deadline);
         assert!(!expired.claimed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn tool_wait_configuration_distinguishes_no_limit_from_invalid_values() {
+        assert_eq!(
+            tool_wait_limit(None).unwrap(),
+            Some(Duration::from_secs(7200))
+        );
+        assert_eq!(tool_wait_limit(Some("0")).unwrap(), None);
+        assert_eq!(
+            tool_wait_limit(Some("15")).unwrap(),
+            Some(Duration::from_secs(15))
+        );
+        for value in ["", "-1", "1.5", "never", "18446744073709551616"] {
+            assert_eq!(
+                tool_wait_limit(Some(value)).unwrap_err().code,
+                "NATIVE_CACHE_CONFIG"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_callbacks_still_require_a_live_rpc_and_single_claim() {
+        for (limit, seconds, disconnected) in [
+            (None, 476, false),
+            (Some("0"), 86_400, false),
+            (Some("0"), 86_400, true),
+        ] {
+            let store = Arc::new(Store::default());
+            let mut entry = entry();
+            Arc::get_mut(&mut entry).unwrap().max_wait = tool_wait_limit(limit).unwrap();
+            let (client, _peer) = tokio::io::duplex(1024);
+            let (read, write) = tokio::io::split(client);
+            let rpc = crate::rpc::Rpc::from_io(read, write);
+            // Keep the notification channel open even on RPC loss.
+            let (_events, receiver) = crate::rpc::notifications::channel(8);
+            *entry.waiting.lock().unwrap() = Some(Waiting::new(
+                crate::responses::continuation::TurnGuard::new(
+                    rpc.clone(),
+                    "t".into(),
+                    "turn".into(),
+                    receiver,
+                    None,
+                ),
+            ));
+            store
+                .entries
+                .lock()
+                .unwrap()
+                .insert(entry.id, entry.clone());
+            entry.published.store(true, Ordering::Release);
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            assert!(entry.can_hint_compaction());
+            if disconnected {
+                rpc.close();
+                assert!(!entry.can_hint_compaction());
+                assert!(store.claim(&entry).unwrap().is_none());
+                assert!(entry.cancel.is_cancelled());
+            } else {
+                let (waiting, claim) = store.claim(&entry).unwrap().unwrap();
+                assert_eq!(waiting.guard.turn, "turn");
+                assert_eq!(
+                    store.claim(&entry).err().unwrap().code,
+                    "RESPONSE_CONTINUATION_BUSY"
+                );
+                drop(claim);
+                assert!(store.entries.lock().unwrap().is_empty());
+                rpc.close();
+            }
+        }
     }
 
     #[tokio::test]
@@ -776,13 +1074,18 @@ mod tests {
             .lock()
             .unwrap()
             .insert(entry.id, entry.clone());
+        assert!(!entry.can_hint_compaction());
         entry.published.store(true, Ordering::Release);
+        assert!(entry.can_hint_compaction());
+        assert!(entry.waiting.lock().unwrap().is_some());
+        assert!(!entry.claimed.load(Ordering::Acquire));
         events
             .send(
                 json!({"method":"item/started","params":{"threadId":"t","turnId":"turn",
             "item":{"id":"compact","type":"contextCompaction"}}}),
             )
             .unwrap();
+        assert!(!entry.can_hint_compaction());
         assert!(store.claim(&entry).unwrap().is_none());
         assert!(entry.cancel.is_cancelled());
         assert!(!entry.claimed.load(Ordering::Acquire));

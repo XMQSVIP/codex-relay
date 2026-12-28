@@ -36,7 +36,7 @@ async fn setup() -> (tempfile::TempDir, Arc<AdminState>, String) {
         .await
         .unwrap();
     assert_eq!(enabled.status(), StatusCode::OK);
-    let key=state.operations.create_api_key(serde_json::from_value::<ApiKeyCreate>(json!({"name":"network","groupId":DEFAULT_GROUP,"models":["a"],"expiresInDays":1,"maxConcurrency":1})).unwrap()).unwrap();
+    let key=state.operations.create_api_key(serde_json::from_value::<ApiKeyCreate>(json!({"name":"network","groupIds":[DEFAULT_GROUP],"models":["a"],"expiresInDays":1,"maxConcurrency":1})).unwrap()).unwrap();
     (temp, state, key.secret)
 }
 fn policy() -> AccessPolicy {

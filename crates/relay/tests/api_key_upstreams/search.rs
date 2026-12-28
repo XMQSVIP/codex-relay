@@ -57,7 +57,10 @@ async fn standalone_search_preserves_protocol_credentials_and_records_every_outc
         .find(|r| r["id"] == id)
         .unwrap();
     assert_eq!(row["action"], "web.search");
+    assert_eq!(row["upstreamTransport"], "http");
+    assert_eq!(row["directReason"], "API Key 账户使用上游直连");
     assert_eq!(row["status"], "succeeded");
+    assert!(row["inputTokens"].is_null() && row["outputTokens"].is_null());
     assert!(!records.to_string().contains("PRIVATE_QUERY"));
     let continued = json!({"id":"search-session","model":"test-model","commands":{"open":[{"ref_id":"turn0search0"}]},"input":[{"encrypted_content":"OPAQUE_SEARCH"}]});
     assert_eq!(
@@ -151,7 +154,7 @@ async fn standalone_search_preserves_protocol_credentials_and_records_every_outc
         .operations
         .create_api_key(
             serde_json::from_value::<ApiKeyCreate>(
-                json!({"name":"other search caller","groupId":DEFAULT_GROUP}),
+                json!({"name":"other search caller","groupIds":[DEFAULT_GROUP]}),
             )
             .unwrap(),
         )
@@ -173,6 +176,38 @@ async fn standalone_search_preserves_protocol_credentials_and_records_every_outc
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn standalone_search_records_confirmed_usage_even_on_failure() {
+    let f = Fixture::new("ws-first").await;
+    for (mode, status) in [("usage", 200), ("usage-error", 400), ("usage-invalid", 502)] {
+        let body = json!({"id":mode,"model":"test-model","commands":{"test_mode":mode}});
+        let response = f
+            .request(
+                "POST",
+                "/v1/alpha/search",
+                body.to_string(),
+                "application/json",
+            )
+            .await;
+        assert_eq!(response.status().as_u16(), status);
+        let id = response.headers()["x-request-id"].to_str().unwrap();
+        let records = f.state.operations.statistics(Default::default()).unwrap();
+        let row = records["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap();
+        assert_eq!(
+            row["status"],
+            if status == 200 { "succeeded" } else { "failed" }
+        );
+        assert_eq!(row["inputTokens"], 12);
+        assert_eq!(row["outputTokens"], 4);
+        assert_eq!(row["cachedInputTokens"], 3);
+    }
 }
 
 #[tokio::test]

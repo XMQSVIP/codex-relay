@@ -11,6 +11,11 @@ WorkingDirectory=/opt/codex-relay
 Environment=HOME=/opt/codex-relay
 EnvironmentFile=-/etc/codex-relay.env
 ExecStart=/opt/codex-relay/start-linux.sh --require-admin-token
+Environment=BRIDGE_SYSTEMD_RESTART=1
+# Restart only after the old service has finished cleanup. Never retry a failed cleanup.
+SuccessExitStatus=75
+RestartForceExitStatus=75
+RestartPreventExitStatus=76
 Restart=on-failure
 RestartSec=5
 # SIGTERM reaches the relay first, allowing it to drain requests and stop workers.

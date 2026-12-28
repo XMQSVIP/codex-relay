@@ -1,6 +1,8 @@
 //! Explicit remote compaction. In-memory payloads; native auth or standalone SIWC.
 mod host;
+mod native;
 mod plan;
+mod rebuild;
 pub(super) mod transport;
 
 use super::Profiles;
@@ -37,6 +39,7 @@ impl Profiles {
         history: &[Value],
         outgoing: mpsc::Sender<Value>,
         cancel: CancellationToken,
+        context: Option<&crate::execution::RequestContext>,
     ) -> ExecutionOutcome {
         let siwc = if job.provider.is_siwc() {
             tokio::select! {
@@ -50,7 +53,6 @@ impl Profiles {
         } else {
             None
         };
-        let mut body = payload(request, history);
         let location = if let Some(settings) = &self.proxy_settings {
             tokio::select! {
                 _ = cancel.cancelled() => return ExecutionOutcome::failed(Error::new("REQUEST_CANCELLED", "压缩请求已取消。")),
@@ -59,24 +61,73 @@ impl Profiles {
         } else {
             None
         };
-        let (auth, hint) = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return ExecutionOutcome::failed(Error::new("REQUEST_CANCELLED", "压缩请求已取消。")),
-            host = self.compaction_host(job, request, history, location.as_ref(), siwc.as_ref()) => match host {
-                Ok(host) => host,
+        let official = if siwc.is_some() {
+            None
+        } else {
+            match super::oauth::official::settings_for(self, job).await {
+                Ok(settings) => settings,
                 Err(error) => return ExecutionOutcome::failed(error),
             }
         };
+        let mut check = crate::responses::reuse::CompactionCheck::default();
+        let (auth, hint) = if official.is_some()
+            || (siwc.is_some() && self.official_settings(job.account).is_some())
+        {
+            (None, None)
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return ExecutionOutcome::failed(Error::new("REQUEST_CANCELLED", "压缩请求已取消。")),
+                host = self.compaction_host(job, request, history, location.as_ref(), siwc.as_ref(), &mut check) => match host {
+                    Ok(host) => host,
+                    Err(error) => return ExecutionOutcome::failed(error),
+                }
+            }
+        };
+        let mut body = payload(request, history);
+        if official.is_some() {
+            super::oauth::official::repair_compaction(&mut body.options, history);
+        }
+        let projected = official.is_some()
+            && super::oauth::official::project_compaction(request, history, &mut body.options);
+        // Only advertise Lite when the verified native layout was actually
+        // produced. A matching cache key alone does not guarantee that.
+        let mut lite = false;
+        let mut aligned = None;
+        let mut filtered_updates = 0;
         if let Some(matched) = &hint {
             if let Some(effort) = &matched.inherited_effort {
                 body.options["reasoning"]["effort"] = json!(effort);
             }
-            if let Some(input) = request.matched_compaction_input(
-                history,
-                &mut body.options,
-                matched.use_responses_lite,
-            ) {
+            let projected_input = if siwc.is_none() {
+                request
+                    .compaction_projection(
+                        history,
+                        &mut body.options,
+                        matched.use_responses_lite,
+                        matched.injected_items(),
+                        matched.injected_effort(),
+                    )
+                    .map(|mut projection| {
+                        filtered_updates = projection.filtered_updates;
+                        aligned = Some(matched.align_prefix(
+                            history,
+                            &mut projection.input,
+                            projection.live_start,
+                        ));
+                        projection.input
+                    })
+            } else {
+                request.matched_compaction_input(
+                    history,
+                    &mut body.options,
+                    matched.use_responses_lite,
+                    0,
+                )
+            };
+            if let Some(input) = projected_input {
                 body.input = input;
+                lite = matched.use_responses_lite;
             }
         }
         if let Some(location) = location {
@@ -99,33 +150,147 @@ impl Profiles {
         let mut observed = None;
         let observation = &mut observed;
         let cancellation = cancel.clone();
-        let send = |client: reqwest::Client, url: url::Url, headers| async move {
+        let native_transport = official.is_none();
+        let send = |client: reqwest::Client,
+                    url: url::Url,
+                    headers,
+                    target: Option<super::oauth::official::CompactTarget>| async move {
+            let connection = match &target {
+                Some(target) if projected && body.unchanged_input(history) => {
+                    target.checkout(self, job, request, history, &body.options)?
+                }
+                _ => None,
+            };
+            let scope = target.map(|t| t.scope);
+            let window = scope.as_ref().and_then(|s| s.context_window.clone());
             let headers = transport::prepare(
                 job,
                 request,
                 &mut body.options,
                 headers,
-                transport::native_scope(request, hint.map(|h| h.thread)),
+                scope.or_else(|| transport::native_scope(request, hint.as_ref().map(|h| h.thread))),
+                lite,
+                context.map(|c| &c.identity_headers),
             )?;
-            // One POST only. An interrupted/unknown result must never be replayed.
-            let response = client
-                .post(url)
-                .headers(headers)
-                .json(&body)
+            if native_transport && crate::service_log::enabled(crate::service_log::Level::Info) {
+                let key = body.options["prompt_cache_key"].as_str();
+                let key_source = match key {
+                    None => "absent",
+                    Some(id)
+                        if hint
+                            .as_ref()
+                            .is_some_and(|h| uuid::Uuid::try_parse(id) == Ok(h.thread)) =>
+                    {
+                        "native_thread"
+                    }
+                    Some(_) => "isolated_session",
+                };
+                let (ids, resets) = aligned.unwrap_or_default();
+                let (_, details) = context
+                    .map(|c| &c.identity_headers)
+                    .unwrap_or(&Default::default())
+                    .compaction_metadata(request.compaction_body.as_ref().unwrap_or(&Value::Null));
+                crate::service_log::output(format_args!(
+                    "{}",
+                    json!({
+                        "event":"compaction_preflight", "requestId":job.request_id,
+                        "trigger":details["trigger"],"phase":details["phase"],
+                        "cacheKeySource":key_source, "eligible":request.native_compaction_candidate(),
+                        "matchedHistoryItems":hint.as_ref().map(|h| h.matched_items),
+                        "initialInjectedItems":hint.as_ref().map(|h| h.injected_items()),
+                        "filteredInjectedUpdates":filtered_updates,
+                        "nativeLayout":aligned.is_some(), "responsesLite":lite,
+                        "restoredItemIds":ids, "restoredCommandStates":resets,
+                        "ledgerCheck":check,
+                        "rpcComparison":hint.as_ref().filter(|_|aligned.is_some()).map(|h|h.compare_events(&body.input)),
+                        "wireItems":body.input.len()
+                    })
+                ));
+            }
+            // Commit to one transport before submission. Never retry a WS write
+            // or an unknown result over HTTP. Both paths validate the same summary.
+            let summary = if let Some(mut socket) = connection {
+                let work = async {
+                    socket
+                        .submit(job, ops, request, body.options, &cancellation)
+                        .await?;
+                    let mut collector = Collector::default();
+                    loop {
+                        let item = socket.next().await?;
+                        if let Some((event, sequence, sent)) = collector
+                            .progress(item, Some(&outgoing), &cancellation, observation)
+                            .await?
+                        {
+                            break send_terminal(event, sequence, sent, &outgoing, &cancellation)
+                                .await;
+                        }
+                    }
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(300), work)
+                    .await
+                    .map_err(|_| Error::new("UPSTREAM_TIMEOUT", "上游压缩超时，请求未重放。"))??
+            } else {
+                if !native_transport {
+                    ops.record_direct_transport(
+                        job.request_id,
+                        "http",
+                        "B 方案通过远程压缩接口执行显式压缩",
+                    )?;
+                }
+                let post = client.post(url).headers(headers);
+                let response = if projected {
+                    post.json(&super::oauth::official::CompactBody {
+                        options: &body.options,
+                        input: &body.input,
+                    })
+                } else if aligned.is_some() {
+                    post.json(&native::Native(&body))
+                } else {
+                    post.json(&body)
+                }
                 .timeout(std::time::Duration::from_secs(300))
                 .send()
                 .await
                 .map_err(crate::upstream::http_error)?;
-            read(response, &outgoing, &cancellation, observation).await
-        };
-        let result = match auth {
-            Some(auth) => {
-                self.authenticated_http(job, ops, "responses", auth, cancel, send)
-                    .await
+                read(
+                    response,
+                    &outgoing,
+                    &cancellation,
+                    observation,
+                    job.request_id,
+                )
+                .await?
+            };
+            if let (Some(window), Some(digest)) = (window, summary)
+                && !cancellation.is_cancelled()
+                && job.revalidate(ops).is_ok()
+            {
+                super::oauth::official::remember_compaction(self, job, history, &window, digest);
             }
-            None => {
-                self.standalone_request(job, ops, "responses", cancel, send)
-                    .await
+            Ok(())
+        };
+        let result = if let Some(settings) = official {
+            super::oauth::official::dispatch(
+                self,
+                job,
+                ops,
+                settings,
+                super::oauth::official::Endpoint::Compact(request),
+                cancel,
+                send,
+            )
+            .await
+        } else {
+            let send = |client, url, headers| send(client, url, headers, None);
+            match auth {
+                Some(auth) => {
+                    self.authenticated_http(job, ops, "responses", auth, cancel, send)
+                        .await
+                }
+                None => {
+                    self.standalone_request(job, ops, "responses", cancel, send)
+                        .await
+                }
             }
         };
         finish(observed, result)
@@ -153,6 +318,16 @@ struct Payload<'a> {
     input: Vec<Cow<'a, Value>>,
 }
 
+impl Payload<'_> {
+    // A trigger-only delta cannot represent a rewritten or newly inserted
+    // input, e.g. an account-local time item. Compare borrows without rehashing.
+    fn unchanged_input(&self, history: &[Value]) -> bool {
+        self.input.len()==history.len() && self.input.iter().zip(history).all(|(item,original)| {
+            matches!(item,Cow::Borrowed(value) if std::ptr::eq(*value,original))
+        })
+    }
+}
+
 fn payload<'a>(request: &Request, history: &'a [Value]) -> Payload<'a> {
     let mut body = request.compaction_body.clone().unwrap_or_else(|| json!({}));
     // Local identities/transport controls are not upstream parameters. Keep actual
@@ -170,32 +345,23 @@ fn payload<'a>(request: &Request, history: &'a [Value]) -> Payload<'a> {
             "parallel_tool_calls",
             "reasoning",
             "text",
-            "service_tier",
             "include",
             "max_output_tokens",
-            "metadata",
             "access_programs",
         ]
         .contains(&key.as_str())
     });
     body["model"] = json!(request.model);
+    // compaction_body was captured before the native fast -> priority mapping.
+    // Use the validated tier, just like turn/start and cold prefix rebuilds.
+    if let Some(tier) = &request.service_tier {
+        body["service_tier"] = json!(tier);
+    }
     let mut input: Vec<_> = history
         .iter()
         .filter(|v| request.omitted.keep(v))
         .map(Cow::Borrowed)
         .collect();
-    for item in &mut input {
-        if matches!(
-            item["type"].as_str(),
-            Some("custom_tool_call" | "tool_search_call")
-        ) && item["id"].as_str().is_some_and(|id| id.starts_with("fc_"))
-        {
-            // Earlier translated calls retained the native function ID. These
-            // optional item IDs are invalid for the translated wire type. Keep
-            // call_id and all opaque fields so existing chats can still compact.
-            item.to_mut().as_object_mut().unwrap().remove("id");
-        }
-    }
     if input
         .last()
         .is_none_or(|item| item["type"] != "compaction_trigger")
@@ -254,7 +420,7 @@ fn upstream_failure(value: &Value) -> Error {
 
 // Only a structured code can confirm that the history was too long. Cap both
 // the decoded error body and the time spent waiting for an optional diagnostic.
-async fn rejection(response: reqwest::Response) -> Error {
+async fn rejection(response: reqwest::Response, request_id: uuid::Uuid) -> Error {
     let status = response.status();
     let mut error = crate::upstream::status_error(status);
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -270,22 +436,124 @@ async fn rejection(response: reqwest::Response) -> Error {
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            context_limit(&serde_json::from_slice(&bytes).ok()?)
+            serde_json::from_slice::<Value>(&bytes).ok()
         };
-        if let Ok(Some(limit)) =
-            tokio::time::timeout(std::time::Duration::from_secs(1), diagnostic).await
-        {
+        let body = tokio::time::timeout(std::time::Duration::from_secs(1), diagnostic)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(Value::Null);
+        let (code, param) = rejection_fields(&body);
+        crate::service_log::event!(
+            "{}",
+            json!({
+                "event":"compaction_rejected", "requestId":request_id,
+                "httpStatus":status.as_u16(), "upstreamCode":code, "param":param
+            })
+        );
+        if let Some(limit) = context_limit(&body) {
             return limit;
+        }
+        if let Some(code) = code {
+            error.message.push_str(&format!(" 上游错误码 {code}。"));
+        }
+        if let Some(param) = param {
+            error.message.push_str(&format!(" 涉及参数 {param}。"));
         }
     }
     error
 }
 
+// Neither free-form messages nor arbitrary codes/paths are safe to log. Even
+// an apparently valid parameter name may contain user content or a tool name.
+fn rejection_fields(body: &Value) -> (Option<&str>, Option<&str>) {
+    let error = body.get("error").filter(|e| e.is_object()).unwrap_or(body);
+    let code = error["code"].as_str().filter(|code| {
+        matches!(
+            *code,
+            "context_length_exceeded"
+                | "invalid_request_error"
+                | "invalid_value"
+                | "unsupported_value"
+                | "invalid_type"
+                | "unsupported_parameter"
+                | "invalid_parameter"
+                | "missing_required_parameter"
+                | "unknown_parameter"
+                | "invalid_json_schema"
+                | "invalid_prompt"
+                | "invalid_encrypted_content"
+                | "invalid_service_tier"
+                | "unsupported_service_tier"
+                | "model_not_found"
+                | "string_above_max_length"
+                | "array_above_max_length"
+                | "invalid_image"
+        )
+    });
+    let param = error["param"].as_str().filter(|param| {
+        matches!(
+            *param,
+            "service_tier"
+                | "model"
+                | "input"
+                | "instructions"
+                | "tools"
+                | "tool_choice"
+                | "parallel_tool_calls"
+                | "reasoning"
+                | "reasoning.effort"
+                | "reasoning.summary"
+                | "text"
+                | "text.format"
+                | "text.format.schema"
+                | "include"
+                | "max_output_tokens"
+                | "prompt_cache_key"
+                | "client_metadata"
+                | "stream"
+                | "store"
+                | "access_programs"
+        )
+    });
+    (code, param)
+}
+
 #[derive(Default)]
 struct Collector {
+    sequence: u64,
     items: Vec<Value>,
 }
 impl Collector {
+    // HTTP/SSE and an existing WS share numbering, validation and accounting.
+    // A terminal is returned to the caller before attempting downstream delivery.
+    async fn progress(
+        &mut self,
+        mut event: Value,
+        outgoing: Option<&mpsc::Sender<Value>>,
+        cancel: &CancellationToken,
+        observed: &mut Option<StreamSummary>,
+    ) -> Result<Option<(Value, u64, bool)>> {
+        if let Some(summary) = self.accept(&mut event)? {
+            *observed = Some(summary);
+            // A cold rebuild must not inject a summary different from the one announced by SSE.
+            if outgoing.is_none()
+                && event["type"] == "response.completed"
+                && !self.items.is_empty()
+                && event["response"]["output"].as_array() != Some(&self.items)
+            {
+                return Err(invalid());
+            }
+            let sent = self.items.iter().any(|item| item["type"] == "compaction");
+            return Ok(Some((event, self.sequence, sent)));
+        }
+        event["sequence_number"] = json!(self.sequence);
+        self.sequence += 1;
+        if let Some(outgoing) = outgoing {
+            send_event(event, outgoing, cancel).await?;
+        }
+        Ok(None)
+    }
     fn accept(&mut self, event: &mut Value) -> Result<Option<StreamSummary>> {
         if !event.is_object() {
             return Err(invalid());
@@ -359,9 +627,24 @@ async fn read(
     outgoing: &mpsc::Sender<Value>,
     cancel: &CancellationToken,
     observed: &mut Option<StreamSummary>,
-) -> Result<()> {
+    request_id: uuid::Uuid,
+) -> Result<Option<[u8; 32]>> {
+    let (event, sequence, sent_item) =
+        receive(response, Some(outgoing), cancel, observed, request_id).await?;
+    send_terminal(event, sequence, sent_item, outgoing, cancel).await
+}
+
+// A rebuild consumes the validated HTTP result privately. Only client-initiated
+// requests forward progress, terminal events and the issued summary to Codex.
+async fn receive(
+    response: reqwest::Response,
+    outgoing: Option<&mpsc::Sender<Value>>,
+    cancel: &CancellationToken,
+    observed: &mut Option<StreamSummary>,
+    request_id: uuid::Uuid,
+) -> Result<(Value, u64, bool)> {
     if !response.status().is_success() {
-        return Err(rejection(response).await);
+        return Err(rejection(response, request_id).await);
     }
     let content_type = response
         .headers()
@@ -377,7 +660,7 @@ async fn read(
         let response = serde_json::from_slice::<Value>(&document).map_err(|_| invalid())?;
         let (event, summary) = json_compaction_event(response)?;
         *observed = Some(summary);
-        return send_terminal(event, 0, false, outgoing, cancel).await;
+        return Ok((event, 0, false));
     }
     // The ChatGPT Codex endpoint currently omits Content-Type on some valid
     // streamed compaction responses. Treat an absent header as SSE and still
@@ -388,20 +671,14 @@ async fn read(
     let mut stream = crate::upstream::native_http_chunks(response)?;
     let mut parser = crate::upstream::dispatch::Events::responses();
     let mut collector = Collector::default();
-    let mut sequence = 0;
     while let Some(chunk) = stream.next().await {
-        for mut event in parser.push(&chunk?)? {
-            if let Some(summary) = collector.accept(&mut event)? {
-                *observed = Some(summary);
-                let sent_item = collector
-                    .items
-                    .iter()
-                    .any(|item| item["type"] == "compaction");
-                return send_terminal(event, sequence, sent_item, outgoing, cancel).await;
+        for event in parser.push(&chunk?)? {
+            if let Some(end) = collector
+                .progress(event, outgoing, cancel, observed)
+                .await?
+            {
+                return Ok(end);
             }
-            event["sequence_number"] = json!(sequence);
-            sequence += 1;
-            send_event(event, outgoing, cancel).await?;
         }
     }
     Err(invalid())
@@ -432,7 +709,7 @@ async fn send_terminal(
     sent_item: bool,
     outgoing: &mpsc::Sender<Value>,
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> Result<Option<[u8; 32]>> {
     // Codex installs the encrypted item from output_item.done, even when the
     // upstream returned it only in the completed response or a JSON document.
     if !sent_item
@@ -451,7 +728,15 @@ async fn send_terminal(
         }
     }
     event["sequence_number"] = sequence.into();
-    send_event(event, outgoing, cancel).await
+    let summary = if event["type"] == "response.completed" {
+        event["response"]["output"]
+            .as_array()
+            .and_then(|items| super::oauth::official::summary_digest(items))
+    } else {
+        None
+    };
+    send_event(event, outgoing, cancel).await?;
+    Ok(summary)
 }
 
 async fn send_event(
@@ -472,6 +757,95 @@ async fn send_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_compaction_uses_the_validated_tier_and_a_single_trigger() {
+        for (tier, expected) in [
+            (None, None),
+            (Some("fast"), Some("priority")),
+            (Some("priority"), Some("priority")),
+            (Some("default"), Some("default")),
+            (Some("flex"), Some("flex")),
+            (Some("auto"), Some("auto")),
+            (Some("ultrafast"), Some("ultrafast")),
+        ] {
+            let mut input = json!({"model":"m", "input":[{"role":"user","content":"test"}],
+                "client_metadata":{"x-codex-turn-metadata":json!({"request_kind":"compaction",
+                    "compaction":{"trigger":"auto","phase":"mid_turn"}}).to_string()}});
+            if let Some(tier) = tier {
+                input["service_tier"] = json!(tier);
+            }
+            let request = Request::parse(input).unwrap();
+            assert!(request.compact);
+            let mut body = payload(&request, &request.input);
+            assert_eq!(
+                body.options
+                    .get("service_tier")
+                    .map(|v| v.as_str().unwrap()),
+                expected
+            );
+            // Reconstructing a matched Responses Lite history must not restore the raw alias.
+            body.input = request
+                .matched_compaction_input(&request.input, &mut body.options, true, 0)
+                .unwrap();
+            let sent = serde_json::to_value(body).unwrap();
+            assert_eq!(sent["service_tier"].as_str(), expected);
+            assert_eq!(
+                sent["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|v| v["type"] == "compaction_trigger")
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_compaction_reports_only_known_codes_and_parameters() {
+        for (body, expected_code, expected_param) in [
+            (
+                json!({"error":{"code":"unsupported_value","param":"service_tier","message":"PRIVATE"}}),
+                Some("unsupported_value"),
+                Some("service_tier"),
+            ),
+            (
+                json!({"code":"invalid_value","param":"reasoning.effort","detail":"PRIVATE"}),
+                Some("invalid_value"),
+                Some("reasoning.effort"),
+            ),
+            (
+                json!({"error":{"code":"PRIVATE","param":"tools.PRIVATE","message":"service_tier"}}),
+                None,
+                None,
+            ),
+            (
+                json!({"error":{"code":null,"param":"service_tier","message":"PRIVATE"}}),
+                None,
+                Some("service_tier"),
+            ),
+        ] {
+            assert_eq!(rejection_fields(&body), (expected_code, expected_param));
+            let response = axum::http::Response::builder()
+                .status(400)
+                .header("content-encoding", "zstd")
+                .body(reqwest::Body::from(
+                    zstd::encode_all(body.to_string().as_bytes(), 1).unwrap(),
+                ))
+                .unwrap();
+            let error = rejection(response.into(), uuid::Uuid::nil()).await;
+            assert_eq!(error.code, "UPSTREAM_REQUEST_REJECTED");
+            assert!(error.message.contains("HTTP 400"));
+            assert!(!error.message.contains("PRIVATE"));
+            for field in [expected_code, expected_param].into_iter().flatten() {
+                assert!(error.message.contains(field));
+            }
+            if expected_param.is_none() {
+                assert!(!error.message.contains("service_tier"));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn compressed_json_and_sse_keep_opaque_items_and_reject_invalid_encodings() {
@@ -516,7 +890,14 @@ mod tests {
                 .unwrap();
             let (tx, mut rx) = mpsc::channel(2);
             let mut observed = None;
-            let result = read(http.into(), &tx, &CancellationToken::new(), &mut observed).await;
+            let result = read(
+                http.into(),
+                &tx,
+                &CancellationToken::new(),
+                &mut observed,
+                uuid::Uuid::nil(),
+            )
+            .await;
             if valid {
                 result.unwrap();
                 let done = rx.try_recv().unwrap();
@@ -559,9 +940,15 @@ mod tests {
             let http = reqwest::Response::from(builder.body(reqwest::Body::from(body)).unwrap());
             let (tx, mut rx) = mpsc::channel(8);
             let mut observed = None;
-            read(http, &tx, &CancellationToken::new(), &mut observed)
-                .await
-                .unwrap();
+            read(
+                http,
+                &tx,
+                &CancellationToken::new(),
+                &mut observed,
+                uuid::Uuid::nil(),
+            )
+            .await
+            .unwrap();
             let done = rx.try_recv().unwrap();
             assert_eq!(done["type"], "response.output_item.done");
             assert_eq!(done["item"], response["output"][0]);
@@ -597,7 +984,7 @@ mod tests {
                 .status(status)
                 .body(reqwest::Body::from(document.to_string()))
                 .unwrap();
-            let error = rejection(response.into()).await;
+            let error = rejection(response.into(), uuid::Uuid::nil()).await;
             assert_eq!(error.code, expected);
             assert!(!error.message.contains("PRIVATE"));
         }
@@ -649,9 +1036,15 @@ mod tests {
             );
             let (tx, mut rx) = mpsc::channel(8);
             let mut observed = None;
-            let error = read(http, &tx, &CancellationToken::new(), &mut observed)
-                .await
-                .unwrap_err();
+            let error = read(
+                http,
+                &tx,
+                &CancellationToken::new(),
+                &mut observed,
+                uuid::Uuid::nil(),
+            )
+            .await
+            .unwrap_err();
             assert_eq!(error.retry_after, expected);
             assert!(!error.message.contains("private body"));
             assert!(observed.is_none() && rx.try_recv().is_err());
@@ -670,10 +1063,16 @@ mod tests {
             let (tx, _) = mpsc::channel(8);
             let mut observed = None;
             assert_eq!(
-                read(http, &tx, &CancellationToken::new(), &mut observed)
-                    .await
-                    .unwrap_err()
-                    .code,
+                read(
+                    http,
+                    &tx,
+                    &CancellationToken::new(),
+                    &mut observed,
+                    uuid::Uuid::nil()
+                )
+                .await
+                .unwrap_err()
+                .code,
                 "UPSTREAM_INVALID_RESPONSE",
                 "{content_type}"
             );
@@ -716,28 +1115,24 @@ mod tests {
         assert_eq!(summary.outcome, "completed");
     }
     #[test]
-    fn compaction_omits_only_function_ids_on_previously_translated_calls() {
+    fn compaction_preserves_typed_tool_ids_and_opaque_fields() {
         let request = Request::parse(json!({"model":"m","input":"test"})).unwrap();
         let history = vec![
-            json!({"type":"custom_tool_call","id":"fc_old","call_id":"call_old",
+            json!({"type":"custom_tool_call","id":"ctc_first","call_id":"call_old",
                 "name":"exec","input":"code","encrypted_content":"opaque",
                 "internal_chat_message_metadata_passthrough":{"turn_id":"original"}}),
             json!({"type":"custom_tool_call_output","id":"ctco_old","call_id":"call_old","output":"result"}),
             json!({"type":"custom_tool_call","id":"ctc_valid","call_id":"call_valid","name":"exec","input":"code"}),
-            json!({"type":"tool_search_call","id":"fc_search","execution":"client","call_id":"call_search","arguments":{}}),
             json!({"type":"tool_search_call","id":"tsc_valid","execution":"client","call_id":"call_search_valid","arguments":{}}),
             json!({"type":"function_call","id":"fc_valid","call_id":"call_function","name":"echo","arguments":"{}"}),
             json!({"type":"compaction","id":"cmp_valid","encrypted_content":"opaque_compaction"}),
         ];
         let original = history.clone();
         let body = payload(&request, &history);
-        assert!(matches!(body.input[0], Cow::Owned(_)));
+        assert!(matches!(body.input[0], Cow::Borrowed(_)));
         assert!(matches!(body.input[1], Cow::Borrowed(_)));
         let body = serde_json::to_value(body).unwrap();
         let mut expected = original.clone();
-        for index in [0, 3] {
-            expected[index].as_object_mut().unwrap().remove("id");
-        }
         expected.push(json!({"type":"compaction_trigger"}));
         assert_eq!(body["input"], json!(expected));
         assert_eq!(history, original);
@@ -757,7 +1152,9 @@ mod tests {
         ]})).unwrap();
         let mut body = payload(&request, &request.input);
         let now = chrono::Utc::now();
+        assert!(body.unchanged_input(&request.input));
         align_location(&mut body, &location, now);
+        assert!(!body.unchanged_input(&request.input));
         assert!(matches!(body.input[1], Cow::Borrowed(_)));
         let body = serde_json::to_value(body).unwrap();
         assert_eq!(body["input"][2], location.time_item(now));
@@ -773,13 +1170,16 @@ mod tests {
 
     #[test]
     fn payload_keeps_history_and_options_without_duplicate_trigger_or_local_identity() {
-        let request = Request::parse(json!({"model":"m","input":[{"role":"user","content":"secret"},{"type":"compaction_trigger"}],"thread_id":"local","prompt_cache_key":"routing", "store":true,"parallel_tool_calls":false,"tools":[{"type":"function","name":"f","parameters":{"type":"object"},"strict":true}]})).unwrap();
+        let request = Request::parse(json!({"model":"m","input":[{"role":"user","content":"secret"},{"type":"compaction_trigger"}],"thread_id":"local","prompt_cache_key":"routing", "store":true,"parallel_tool_calls":false,"tools":[{"type":"function","name":"f","parameters":{"type":"object"},"strict":true}],
+            "metadata":{"user_id":"private"}, "client_metadata":{"custom_tag":"private"}})).unwrap();
         let body = serde_json::to_value(payload(&request, &request.input)).unwrap();
         assert_eq!(body["input"], json!(request.input));
         assert_eq!(body["tools"][0]["strict"], true);
         assert_eq!(body["parallel_tool_calls"], false);
         assert_eq!(body["store"], false);
         assert!(body.get("thread_id").is_none() && body.get("prompt_cache_key").is_none());
+        assert!(body.get("metadata").is_none() && body.get("client_metadata").is_none());
+        assert_eq!(request.metadata["user_id"], "private");
         assert_eq!(
             serde_json::to_value(payload(&request, &request.input[..1])).unwrap()["input"],
             body["input"]

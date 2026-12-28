@@ -16,9 +16,9 @@ pub async fn authorize(
     request: Request,
     next: Next,
 ) -> Result<Response> {
-    if state.stop_requested.is_cancelled()
+    if state.service_action.borrow().is_some()
         && request.method() != axum::http::Method::GET
-        && request.uri().path() != "/service/stop"
+        && !matches!(request.uri().path(), "/service/stop" | "/service/restart")
     {
         return Err(Error::new("SERVICE_SHUTDOWN", "中转站正在退出。"));
     }
@@ -65,6 +65,10 @@ pub(super) async fn session(
             "ORIGIN_REJECTED",
             "请求的 Host 或 Origin 不允许。",
         ));
+    }
+    // Reconnect probes must wait for the new service.
+    if state.service_action.borrow().is_some() {
+        return Err(Error::new("SERVICE_SHUTDOWN", "中转站正在退出。"));
     }
     Ok(Json(
         json!({"requiresToken":state.token.is_some(), "passwordEnabled":state.access.enabled(), "authenticated":state.access.authenticated(request.headers()), "allowPublicAccess":state.access.public()}),

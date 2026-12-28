@@ -12,11 +12,14 @@ use tokio_util::sync::CancellationToken;
 
 mod events;
 mod request;
+mod search_refs;
 pub(super) use request::Request;
+use search_refs::References;
 
 pub(super) struct Session {
     thread: String,
     context: Value,
+    references: References,
 }
 
 struct Cleanup {
@@ -37,7 +40,7 @@ fn cancelled() -> Error {
 fn expired() -> Error {
     Error::new(
         "SEARCH_SESSION_EXPIRED",
-        "官方搜索会话已过期或上下文变化；请使用新的 id 重新搜索，不能继续使用旧引用。",
+        "官方搜索会话已过期或上下文变化，请重新提交独立查询，不能继续使用旧引用。",
     )
 }
 
@@ -71,7 +74,7 @@ impl Profiles {
             &json!({"kind":"native-standalone-tools-v1","key":job.access.key_id,"group":job.access.group_id,
             "models":job.access.models,"groupModels":job.access.group_models,"deniedModels":job.access.denied_models,"fast":job.access.fast_mode,"provider":job.provider,"model":model,
             "binary":installation.app_server_sha256,"proxy":proxy,"binding":request.binding,"settings":request.settings,"image":request.image,
-            "imageRequest":request.image.then(uuid::Uuid::new_v4)}),
+            "maxOutputTokens":request.max_output_tokens,"imageRequest":request.image.then(uuid::Uuid::new_v4)}),
         )?;
         let bytes = serde_json::to_vec(&request.input)?.len();
         // Serialize a logical search ID even when concurrent callers change
@@ -93,41 +96,49 @@ impl Profiles {
             gate
         };
         let _session = tokio::select! {_=cancel.cancelled()=>return Err(cancelled()),guard=gate.lock_owned()=>guard};
+        let (bound_native, options) = if let Some(id) = &request.binding {
+            let options = hex::encode(warm::digest(&(
+                &request.settings,
+                request.max_output_tokens,
+            ))?);
+            (
+                crate::upstream::check_native_search(ops, &job.access, id, &options)?,
+                Some(options),
+            )
+        } else {
+            (false, None)
+        };
         let (slot, mut worker) = tokio::select! {
             _=cancel.cancelled()=>return Err(cancelled()),
             selected=self.shared_response_slot(job.account,ops.account_concurrency(job.account)?,&key,bytes,None,&installation,|backend| {
-                Ok(backend.response_worker.lock().unwrap().as_ref().and_then(|s|s.tool_session.as_ref())
-                    .is_some_and(|s|request::context_continues(&s.context,&request.context)))
+                let state = backend.response_worker.lock().unwrap();
+                let Some(session) = state.as_ref().and_then(|s| s.tool_session.as_ref()) else {
+                    return Ok(false);
+                };
+                if !request::context_continues(&session.context, &request.context) {
+                    return Err(expired());
+                }
+                Ok(true)
             })=>selected?,
         };
-        let reuse = worker.as_ref().is_some_and(|backend| {
-            backend
-                .response_worker
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|s| {
-                    s.accepts(&key, bytes)
-                        && s.tool_session.as_ref().is_some_and(|session| {
-                            request::context_continues(&session.context, &request.context)
-                        })
-                })
+        let previous = worker.as_ref().and_then(|backend| {
+            let state = backend.response_worker.lock().unwrap();
+            let state = state.as_ref().filter(|s| s.accepts(&key, bytes))?;
+            Some(state.tool_session.as_ref()?.references.clone())
         });
-        let reuse = reuse && worker.as_ref().unwrap().alive().await;
+        let reuse = previous.is_some() && worker.as_ref().unwrap().alive().await;
         crate::installation::check_worker(
             &installation,
             worker.as_ref().filter(|_| reuse).map(|b| &b.installation),
         )?;
-        let bound_native = request
-            .binding
-            .as_ref()
-            .map(|id| crate::upstream::search_native_mode(ops, &job.access, id))
-            .transpose()?
-            .flatten()
-            == Some(true);
-        if !reuse && (request.references || bound_native) {
-            return Err(expired());
-        }
+        // Check references before replacing a slot or arming cleanup. A stale
+        // reference must not close a still usable replacement session.
+        let references = if reuse {
+            previous.ok_or_else(expired)?
+        } else {
+            References::start(request, bound_native)?
+        };
+        let input = references.input(request)?;
         if !reuse {
             if let Some(old) = worker.as_ref() {
                 crate::installation::check_replacement(&installation).await?;
@@ -208,6 +219,15 @@ impl Profiles {
                     "此提供方未向原版程序声明内置工具能力。",
                 ));
             }
+            if !request.image && request.inherits_search_defaults(&config) {
+                if bound_native {
+                    return Err(expired());
+                }
+                return Err(Error::new(
+                    "NATIVE_SEARCH_DEFAULTS",
+                    "原生账户的搜索偏好会改变请求。",
+                ));
+            }
             if let Some(binding) = &request.binding {
                 crate::upstream::bind_search(
                     ops,
@@ -216,7 +236,7 @@ impl Profiles {
                     job.account,
                     &job.model,
                     &job.provider,
-                    true,
+                    options,
                 )?;
             }
             let digest = warm::digest(
@@ -285,16 +305,17 @@ impl Profiles {
             let quota_identity = credential
                 .as_ref()
                 .map(|c| crate::operations::quota::identity(job.account, Some(c)));
-            let mut params = json!({"threadId":thread,"input":request.input});
+            let mut params = json!({"threadId":thread,"input":input});
             if job.access.fast_mode {
                 params["serviceTier"] = json!("priority");
             }
+            ops.record_upstream_transport(job.request_id, "native")?;
             let started = backend.rpc.request("turn/start", params).await?;
             let turn = started["turn"]["id"]
                 .as_str()
                 .ok_or_else(|| Error::new("NATIVE_TOOL_PROTOCOL", "官方工具轮次没有 ID。"))?
                 .to_owned();
-            let result = {
+            let mut result = {
                 let work = events::collect(
                     &backend.rpc,
                     &thread,
@@ -322,43 +343,41 @@ impl Profiles {
                     }
                 }
             };
-            if result.is_ok() && !request.image {
-                let output_bytes = result
-                    .as_ref()
-                    .ok()
-                    .map(serde_json::to_vec)
-                    .transpose()?
-                    .map_or(0, |bytes| bytes.len());
+            if let Ok(value) = &mut result
+                && !request.image
+            {
+                references.expose(value);
+                let output_bytes = crate::media::json_size(value)?;
+                if output_bytes > crate::images::RESPONSE_LIMIT {
+                    return Err(Error::new(
+                        "PAYLOAD_TOO_LARGE",
+                        "官方搜索结果超过大小限制。",
+                    ));
+                }
                 let mut state = backend.response_worker.lock().unwrap();
                 let state = state.as_mut().unwrap();
                 state.context_bytes = state.context_bytes.saturating_add(output_bytes);
                 state.tool_session = Some(Session {
                     thread,
                     context: request.context.clone(),
+                    references,
                 });
             }
             result
         };
         let result = {
             tokio::pin!(work);
-            let mut checks = tokio::time::interval(std::time::Duration::from_secs(1));
             let timeout = if request.image {
                 crate::images::TIMEOUT
             } else {
                 crate::search::TIMEOUT
             };
-            let deadline = tokio::time::sleep(timeout);
-            tokio::pin!(deadline);
-            loop {
-                tokio::select! {
-                    biased;
-                    _=cancel.cancelled()=>break Err(cancelled()),
-                    _=&mut deadline=>break Err(Error::new("NATIVE_TOOL_TIMEOUT","官方工具执行超时，未重发请求。")),
-                    value=&mut work=>break value,
-                    _=checks.tick()=>{
-                        if let Err(e)=job.revalidate(ops).and_then(|()|job.check_route(ops, &job.provider, model)){break Err(e);}
-                    }
-                }
+            tokio::select! {
+                biased;
+                _=cancel.cancelled()=>Err(cancelled()),
+                _=tokio::time::sleep(timeout)=>Err(Error::new("NATIVE_TOOL_TIMEOUT","官方工具执行超时，未重发请求。")),
+                error=ops.active_route_lost(job, Some(model))=>Err(error),
+                value=&mut work=>value,
             }
         };
         if result.is_ok() && !request.image && !cancel.is_cancelled() {

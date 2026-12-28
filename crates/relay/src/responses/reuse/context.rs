@@ -20,22 +20,23 @@ impl Context {
     // The caller has already verified thread and turn ownership. No native
     // replacement history is read, copied, or injected back into this thread.
     pub fn observe(&mut self, method: &str, params: &Value, pending_calls: bool) -> Result<()> {
-        if method == "thread/compacted" {
-            self.valid &=
-                !pending_calls && params["turnId"].as_str().is_some_and(|id| !id.is_empty());
-            // A deprecated notification cannot finish a canonical item that is
-            // still running. Wait for its matching item/completed notification.
-            if self.pending.is_none() {
-                self.checkpoint = Some(super::digest(&(
-                    self.checkpoint,
-                    params["turnId"].as_str(),
-                ))?);
-            }
-        } else if params["item"]["type"] == "contextCompaction"
-            && matches!(method, "item/started" | "item/completed")
+        if method != "thread/compacted"
+            && !(params["item"]["type"] == "contextCompaction"
+                && matches!(method, "item/started" | "item/completed"))
         {
-            self.valid &=
-                !pending_calls && params["turnId"].as_str().is_some_and(|id| !id.is_empty());
+            return Ok(());
+        }
+        let Some(turn) = params["turnId"].as_str().filter(|id| !id.is_empty()) else {
+            self.valid = false;
+            return Ok(());
+        };
+        self.valid &= !pending_calls;
+        if method == "thread/compacted" {
+            // A deprecated notification cannot finish a pending canonical item.
+            if self.pending.is_none() {
+                self.checkpoint = Some(super::digest(&(self.checkpoint, turn))?);
+            }
+        } else {
             let Some(id) = params["item"]["id"]
                 .as_str()
                 .filter(|id| !id.is_empty() && id.len() <= 256)
@@ -43,7 +44,7 @@ impl Context {
                 self.valid = false;
                 return Ok(());
             };
-            let id = super::digest(&(params["turnId"].as_str(), id))?;
+            let id = super::digest(&(turn, id))?;
             if method == "item/started" {
                 self.valid &= self.pending.is_none();
                 self.pending = Some(id);
@@ -57,10 +58,18 @@ impl Context {
         Ok(())
     }
 
+    pub fn invalidate(&mut self) {
+        self.valid = false;
+    }
+
     pub fn reusable(&self) -> bool {
         self.valid
             && self.pending.is_none()
             && (crate::native_cache::enabled() || self.checkpoint.is_none())
+    }
+
+    pub fn unfinished(&self) -> bool {
+        self.pending.is_some()
     }
 
     pub fn checkpoint(&self) -> Option<[u8; 32]> {
@@ -144,5 +153,10 @@ mod tests {
             .observe("item/completed", &missing_turn, false)
             .unwrap();
         assert!(!context.reusable());
+        assert!(context.checkpoint().is_none());
+        context
+            .observe("thread/compacted", &json!({}), false)
+            .unwrap();
+        assert!(context.checkpoint().is_none());
     }
 }

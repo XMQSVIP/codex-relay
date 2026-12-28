@@ -22,6 +22,8 @@ export type {
   TransportConfig,
   TestChatAttachment,
   AccountBackup,
+  AccountOrder,
+  AccountExit,
   AccountBatchResult,
   ModelCatalog,
 } from '../contracts/admin';
@@ -167,12 +169,12 @@ export interface ProxyStatus {
   error?: { code: string; message: string } | null;
 }
 export interface Operations extends NativeAffinitySettings {
+  accountOrder: Snapshot<'accounts'>['operations']['accountOrder'];
+  hasEnabledDegradedAccount: ConnectionOperations['hasEnabledDegradedAccount'];
   requestBodyLimitMiB: ConnectionOperations['requestBodyLimitMiB'];
   modelMappings: ConnectionOperations['modelMappings'];
   modelTrace: ConnectionOperations['modelTrace'];
-  responseBindings?: { persistent: true; bodiesStored: false } & (
-    { count: number; bytes: number; maxBytes: number; ttlSeconds: number } | { error: string }
-  );
+  responseBindings?: HistoryOperations['responseBindings'];
   revision: number;
   globalLimit: number;
   globalLimitAuto: boolean;

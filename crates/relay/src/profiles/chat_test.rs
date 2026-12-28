@@ -63,6 +63,19 @@ impl Profiles {
                 cleanup_error: None,
             });
         }
+        if let Some(settings) = self.official_settings(id) {
+            return self
+                .official_chat(
+                    id,
+                    &settings,
+                    model,
+                    reasoning_effort,
+                    history,
+                    outgoing,
+                    cancel,
+                )
+                .await;
+        }
         let directory = self.inspection_directory()?;
         let isolated = self.is_oauth(id).await?;
         let home = self.home(id);
