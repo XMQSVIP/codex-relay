@@ -588,6 +588,7 @@ impl Connection<'_> {
         checked(
             self.client
                 .post(format!("{}{path}", base()))
+                .timeout(crate::app_server_proxy::ResolvedProxy::DEFAULT_HTTP_TIMEOUT)
                 .headers(self.headers.clone())
                 .json(v)
                 .send()

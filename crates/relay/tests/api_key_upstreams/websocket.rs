@@ -463,6 +463,8 @@ async fn downstream_websocket_preserves_json_response_outcomes_and_rejects_inval
         ("not json".into(), "error", Some("UPSTREAM_INVALID_RESPONSE")),
         ("[]".into(), "error", Some("UPSTREAM_INVALID_RESPONSE")),
         (json!({"id":"missing_status","output":[]}).to_string(), "error", Some("UPSTREAM_INVALID_RESPONSE")),
+        (json!({"id":"foreground_queued","status":"queued","output":[]}).to_string(), "error", Some("UPSTREAM_INVALID_RESPONSE")),
+        (json!({"id":"foreground_progress","status":"in_progress","output":[]}).to_string(), "error", Some("UPSTREAM_INVALID_RESPONSE")),
         (json!({"id":"json_cancelled","status":"cancelled","output":[]}).to_string(), "error", Some("REQUEST_CANCELLED")),
         (json!({"id":"json_completed","status":"completed","output":[]}).to_string(), "response.completed", None),
         (json!({"id":"json_queued","status":"queued","output":[]}).to_string(), "response.queued", None),
@@ -472,8 +474,9 @@ async fn downstream_websocket_preserves_json_response_outcomes_and_rejects_inval
         *f.upstream.response_override.lock().unwrap() = Some(body.clone());
         let lane = format!("case-{index}");
         let model = format!("json-case-{index}");
+        let background = !body.contains("foreground_");
         socket.send(tokio_tungstenite::tungstenite::Message::Text(
-            json!({"type":"response.create","stream_id":lane,"model":model,"input":"fixture","background":true}).to_string().into()
+            json!({"type":"response.create","stream_id":lane,"model":model,"input":"fixture","background":background}).to_string().into()
         )).await.unwrap();
         let event = tokio::time::timeout(std::time::Duration::from_secs(3), async {
             while let Some(Ok(message)) = socket.next().await {
@@ -907,6 +910,12 @@ async fn error_sse_without_a_terminal_finishes_the_websocket_lane_once() {
     for (model, body, code, status) in [
         ("sse-503", ": unavailable\n\n", "UPSTREAM_UNAVAILABLE", 503),
         (
+            "sse-done",
+            "data: [DONE]\n\n",
+            "UPSTREAM_INVALID_RESPONSE",
+            502,
+        ),
+        (
             "sse-200",
             ": unavailable\n\n",
             "UPSTREAM_INVALID_RESPONSE",
@@ -925,6 +934,9 @@ async fn error_sse_without_a_terminal_finishes_the_websocket_lane_once() {
             200,
         ),
     ] {
+        f.upstream
+            .sse_keep_open
+            .store(model == "sse-done", Ordering::SeqCst);
         *f.upstream.event_override.lock().unwrap() = Some(body.into());
         socket
             .send(Message::Text(
@@ -950,7 +962,7 @@ async fn error_sse_without_a_terminal_finishes_the_websocket_lane_once() {
         }
     }
     let stats = f.state.operations.statistics(Default::default()).unwrap();
-    assert_eq!(stats["summary"]["inferenceFailed"], 3);
+    assert_eq!(stats["summary"]["inferenceFailed"], 4);
     assert_eq!(stats["summary"]["inferenceSucceeded"], 1);
     assert_eq!(f.state.operations.snapshot()["active"], 0);
     assert_eq!(
@@ -961,7 +973,7 @@ async fn error_sse_without_a_terminal_finishes_the_websocket_lane_once() {
             .iter()
             .filter(|(p, _, _)| p.ends_with("/responses"))
             .count(),
-        4
+        5
     );
     socket.close(None).await.unwrap();
     server.abort();

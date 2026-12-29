@@ -25,6 +25,12 @@ impl<'a> ToolEchoes<'a> {
         self.pending.is_empty() && matches!(self.remaining, Some([]))
     }
 
+    // A completion or a raw echo is enough to stop waiting for the RPC
+    // handoff. Reusing a transcript still requires both and the full content.
+    pub(super) fn acknowledged(&self) -> bool {
+        self.pending.values().all(|done| *done)
+    }
+
     pub(super) fn verifiable(&self) -> bool {
         self.remaining.is_some()
     }

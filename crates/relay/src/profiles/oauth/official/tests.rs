@@ -1743,6 +1743,21 @@ async fn submission_deadline_includes_headers_and_ignores_heartbeats_but_allows_
             },
             540,
         ),
+        (
+            TimedSse {
+                headers: 0,
+                delay: 200,
+                pieces: &[
+                    "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\"}}\n\n",
+                    META,
+                    ": ping\n\n",
+                    META,
+                    ": ping\n\n",
+                    DONE,
+                ],
+            },
+            1200,
+        ),
     ] {
         let (tx, _rx) = mpsc::channel(8);
         let mut observed = None;
@@ -1756,7 +1771,7 @@ async fn submission_deadline_includes_headers_and_ignores_heartbeats_but_allows_
         )
         .await;
         assert_eq!(start.elapsed().as_secs(), elapsed);
-        if elapsed == 540 {
+        if matches!(elapsed, 540 | 1200) {
             r.unwrap();
             assert!(observed.is_some());
         } else {
@@ -1794,4 +1809,57 @@ async fn error_frames_extract_advice_before_scrubbing_and_keep_the_http_clock() 
         url: None,
     });
     assert_eq!(failure.retry_seconds(), Some(7));
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_followup_detects_done_without_waiting_for_http_close() {
+    let request = Request::parse(json!({"model":"test-model","input":[
+        {"role":"user","content":"run tool"},
+        {"type":"function_call","name":"echo","call_id":"call","arguments":"{}"},
+        {"type":"function_call_output","call_id":"call","output":"ok"}
+    ]}))
+    .unwrap();
+    const START: &str = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\n";
+    const MARKER: &str = "data: [DO";
+    const END: &str = "NE]\r\n\r\n";
+    const COMPLETE: &str = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\ndata: [DONE]\n\n";
+    const ERROR: &str =
+        "data: {\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"SECRET\"}}\n\n";
+    for (pieces, expected) in [
+        (
+            &[START, MARKER, END] as &'static [&str],
+            Some("UPSTREAM_INVALID_RESPONSE"),
+        ),
+        (&[START, ERROR], Some("UPSTREAM_CONTEXT_LENGTH_EXCEEDED")),
+        (&[START, COMPLETE], None),
+    ] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut observed = None;
+        let fixture = TimedSse {
+            headers: 0,
+            delay: 1,
+            pieces,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            stream(
+                &fixture,
+                codex_client::Request::new(Method::POST, ENDPOINT.into()),
+                &request,
+                &tx,
+                &mut observed,
+            ),
+        )
+        .await
+        .expect("must not wait for EOF or the full idle timeout");
+        assert_eq!(result.as_ref().err().map(|e| e.code.as_str()), expected);
+        assert_eq!(observed.is_some(), expected.is_none());
+        assert_eq!(rx.recv().await.unwrap()["type"], "response.created");
+        if expected.is_none() {
+            assert_eq!(rx.recv().await.unwrap()["type"], "response.completed");
+        } else {
+            assert!(!result.unwrap_err().message.contains("SECRET"));
+        }
+        assert!(rx.try_recv().is_err());
+    }
 }

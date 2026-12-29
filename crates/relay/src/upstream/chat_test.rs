@@ -48,10 +48,11 @@ pub(crate) async fn run(
     let connections = Connections::default();
     let mut transfer = transport::send(
         &config,
-        &proxy.client()?,
+        &connections.client(id, &binding.provider, &proxy).await?,
         || proxy.client(),
         Method::POST,
         "responses",
+        None,
         &headers,
         super::passthrough::Payload::Json(0),
         value,
@@ -117,7 +118,7 @@ pub(crate) async fn run(
     }
     if !sse {
         let response = super::dispatch::parse_document(&document)?;
-        if super::dispatch::json_response_event_type(&response)? == "response.completed" {
+        if super::dispatch::json_response_event_type(&response, false)? == "response.completed" {
             return text
                 .finish(&outgoing, &response, transfer.model_started_at)
                 .await;

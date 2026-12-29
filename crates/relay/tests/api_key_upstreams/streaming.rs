@@ -277,6 +277,118 @@ async fn wrapped_websocket_error_keeps_status_and_only_uses_the_nested_retry_hin
 }
 
 #[tokio::test]
+async fn long_generation_renews_only_on_progress_over_http_ws_and_upgrade_fallback() {
+    use futures_util::StreamExt;
+    use std::time::Duration;
+    for (mode, reject_upgrade, stall) in [
+        ("http-sse", false, false),
+        ("ws-first", false, false),
+        ("ws-first", true, false),
+        ("http-sse", false, true),
+        ("ws-first", false, true),
+    ] {
+        let f = Fixture::new(mode).await;
+        if reject_upgrade {
+            f.upstream.ws_status.store(426, Ordering::SeqCst);
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        *f.upstream.events.lock().unwrap() = Some(rx);
+        tx.send(
+            json!({"type":"response.created","response":{"id":"resp_long","status":"in_progress"}}),
+        )
+        .await
+        .unwrap();
+        let response = f
+            .request(
+                "POST",
+                "/v1/responses",
+                json!({"model":"test-model","stream":true,"input":[
+                    {"role":"user","content":"run tool"},
+                    {"type":"function_call","name":"echo","call_id":"c","arguments":"{}"},
+                    {"type":"function_call_output","call_id":"c","output":"ok"}
+                ]})
+                .to_string(),
+                "application/json",
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        let start = tokio::time::Instant::now();
+        let delta = json!({"type":"response.reasoning_summary_text.delta","delta":"thinking"});
+        for (elapsed, next) in [
+            (0, None),
+            (100, Some(delta.clone())),
+            (1000, Some(delta)),
+            (
+                1000,
+                Some(json!({"type":"response.output_text.delta","delta":"OK"})),
+            ),
+        ] {
+            // Advance only between acknowledged frames so loopback I/O cannot
+            // trigger Tokio's automatic jump to the next idle deadline.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(elapsed)).await;
+            tokio::time::resume();
+            let expected = next
+                .as_ref()
+                .map_or("response.created", |v| v["type"].as_str().unwrap());
+            if let Some(event) = &next {
+                tx.send(event.clone()).await.unwrap();
+            }
+            let frame = tokio::time::timeout(Duration::from_secs(3), body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let frame = String::from_utf8_lossy(&frame);
+            assert!(frame.contains(expected), "{mode}: {frame}");
+        }
+        assert!(start.elapsed() > Duration::from_secs(1800));
+        assert_eq!(f.state.operations.snapshot()["active"], 1);
+        if stall {
+            // Keep the upstream open past the renewed text deadline.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(301)).await;
+            tokio::time::resume();
+        } else {
+            tx.send(json!({"type":"response.completed","response":{"id":"resp_long","status":"completed","output":[],"usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6}}})).await.unwrap();
+            drop(tx);
+        }
+        let mut tail = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(chunk) = body.next().await {
+                tail.extend_from_slice(&chunk.unwrap());
+            }
+        })
+        .await
+        .unwrap();
+        let tail = String::from_utf8_lossy(&tail);
+        let stats = f.state.operations.statistics(Default::default()).unwrap();
+        if stall {
+            assert!(
+                tail.contains("UPSTREAM_TIMEOUT") && tail.contains("300"),
+                "{tail}"
+            );
+            assert_eq!(stats["records"][0]["errorCode"], "UPSTREAM_TIMEOUT");
+        } else {
+            assert!(tail.contains("response.completed"), "{tail}");
+            assert_eq!(stats["summary"]["totalTokens"], 6);
+        }
+        assert_eq!(f.state.operations.snapshot()["active"], 0);
+        assert_eq!(
+            f.upstream
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.0 == "ws" || c.0.ends_with("/responses"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
 async fn stalled_stream_releases_the_lease_without_replay() {
     use futures_util::StreamExt;
     let f = Fixture::new("http-sse").await;
@@ -294,7 +406,11 @@ async fn stalled_stream_releases_the_lease_without_replay() {
     assert!(body.next().await.unwrap().is_ok());
     tokio::time::pause();
     tokio::time::advance(std::time::Duration::from_secs(301)).await;
-    assert!(body.next().await.unwrap().is_err());
+    let failed = body.next().await.unwrap().unwrap();
+    let wire = std::str::from_utf8(&failed).unwrap();
+    assert!(wire.starts_with("event: response.failed\n"));
+    assert!(wire.contains("UPSTREAM_TIMEOUT"));
+    assert!(wire.contains("resp_"));
     assert!(body.next().await.is_none());
     let ops = &f.state.operations;
     assert_eq!(ops.snapshot()["active"], 0);
@@ -310,4 +426,107 @@ async fn stalled_stream_releases_the_lease_without_replay() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn sse_terminal_releases_the_http_slot_even_when_the_provider_never_closes() {
+    use futures_util::StreamExt;
+    let f = Fixture::new("http-sse").await;
+    f.upstream.sse_keep_open.store(true, Ordering::SeqCst);
+    let r = f
+        .request(
+            "POST",
+            "/v1/responses",
+            json!({"model":"test-model","input":"x","stream":true}).to_string(),
+            "application/json",
+        )
+        .await;
+    let mut stream = r.into_body().into_data_stream();
+    let first = stream.next().await.unwrap().unwrap();
+    assert!(
+        std::str::from_utf8(&first)
+            .unwrap()
+            .contains("response.completed")
+    );
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    assert!(stream.next().await.is_none());
+    assert!(start.elapsed() <= std::time::Duration::from_secs(6));
+    assert_eq!(f.state.operations.snapshot()["active"], 0);
+    let stats = f.state.operations.statistics(Default::default()).unwrap();
+    assert_eq!(stats["summary"]["totalTokens"], 6);
+    assert_eq!(stats["records"][0]["status"], "succeeded");
+}
+
+#[tokio::test]
+async fn tool_followup_preserves_complete_streams_and_never_seals_a_partial_frame() {
+    for (tail, success) in [
+        (
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_after_tool\",\"status\":\"completed\",\"output\":[]}}\n\ndata: [DONE]\n\n",
+            true,
+        ),
+        ("data: {\"type\":\"response.output_item.done\"", false),
+        ("", false),
+    ] {
+        let f = Fixture::new("http-sse").await;
+        let input = json!([{"role":"user","content":"run tool"},
+            {"type":"function_call","name":"echo","call_id":"c","arguments":"{}"},
+            {"type":"function_call_output","call_id":"c","output":"ok"}]);
+        let wire = format!(
+            "data: {{\"type\":\"response.created\",\"sequence_number\":8,\"response\":{{\"id\":\"resp_after_tool\"}}}}\n\n{tail}"
+        );
+        *f.upstream.event_override.lock().unwrap() = Some(wire.clone());
+        f.upstream.sse_keep_open.store(success, Ordering::SeqCst);
+        let response = f
+            .request(
+                "POST",
+                "/v1/responses",
+                json!({"model":"test-model","input":input,"stream":true}).to_string(),
+                "application/json",
+            )
+            .await;
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            to_bytes(response.into_body(), 8192),
+        )
+        .await
+        .expect("do not wait for the provider after [DONE]");
+        if success {
+            assert_eq!(body.unwrap(), wire);
+        } else if tail.is_empty() {
+            let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
+            assert!(body.starts_with(&wire));
+            assert_eq!(body.matches("event: response.failed").count(), 1);
+            let last = body
+                .lines()
+                .filter_map(|s| s.strip_prefix("data: "))
+                .next_back()
+                .unwrap();
+            let event: Value = serde_json::from_str(last).unwrap();
+            assert_eq!(event["sequence_number"], 9);
+            assert_eq!(event["response"]["id"], "resp_after_tool");
+            assert_eq!(
+                event["response"]["error"]["code"],
+                "UPSTREAM_INVALID_RESPONSE"
+            );
+        } else {
+            assert!(body.is_err());
+        }
+        assert_eq!(f.state.operations.snapshot()["active"], 0);
+        let stats = f.state.operations.statistics(Default::default()).unwrap();
+        assert_eq!(
+            stats["records"][0]["status"],
+            if success { "succeeded" } else { "failed" }
+        );
+        assert_eq!(
+            f.upstream
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(p, _, _)| p.ends_with("/responses"))
+                .count(),
+            1
+        );
+    }
 }

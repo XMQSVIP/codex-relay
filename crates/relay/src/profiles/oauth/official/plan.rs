@@ -98,7 +98,6 @@ fn post(
     let api = protocol::provider(access.endpoint().to_owned(), access.headers()?);
     let mut req = api.build_request(Method::POST, codex_api::RESPONSES_PATH);
     req.body = Some(RequestBody::EncodedJson(encoded));
-    req.timeout = Some(TIMEOUT);
     req.response_body_limit_bytes = Some(64 * 1024 * 1024);
     req.headers
         .insert(ACCEPT, HeaderValue::from_static("text/event-stream"));

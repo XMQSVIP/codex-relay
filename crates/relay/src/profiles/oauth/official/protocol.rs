@@ -83,7 +83,9 @@ pub(super) fn provider(base_url: String, headers: HeaderMap) -> ApiProvider {
             retry_5xx: false,
             retry_transport: false,
         },
-        stream_idle_timeout: TIMEOUT,
+        // Required by Provider. Our raw HTTP and WS readers apply the phase
+        // deadlines themselves, including during upload and response headers.
+        stream_idle_timeout: crate::upstream::Progress::OUTPUT_IDLE,
     }
 }
 
@@ -202,7 +204,6 @@ impl<'a> Options<'a> {
         // This path only serves the Codex backend with ChatGPT OAuth. Let the
         // pinned transport encode the body and set Content-Encoding together.
         req.compression = codex_client::RequestCompression::Zstd;
-        req.timeout = Some(TIMEOUT);
         req.response_body_limit_bytes = Some(64 * 1024 * 1024);
         req.headers
             .insert(ACCEPT, HeaderValue::from_static("text/event-stream"));

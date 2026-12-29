@@ -10,6 +10,10 @@ pub(crate) struct Frames {
 }
 
 impl Frames {
+    pub(crate) fn at_boundary(&self) -> bool {
+        self.line.is_empty() && self.frame.is_empty()
+    }
+
     pub(crate) fn push(&mut self, bytes: &[u8], limit: usize) -> Result<Vec<Vec<u8>>, ()> {
         let mut frames = Vec::new();
         for &byte in bytes {

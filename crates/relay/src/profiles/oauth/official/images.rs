@@ -40,6 +40,7 @@ pub(in crate::profiles) async fn image(
         ops.record_direct_transport(job.request_id, "http", "账户使用 B 方案直连上游")?;
         let response = client
             .post(req.url)
+            .timeout(crate::app_server_proxy::ResolvedProxy::DEFAULT_HTTP_TIMEOUT)
             .headers(req.headers)
             .header(reqwest::header::CONTENT_TYPE, content_type)
             .body(body)

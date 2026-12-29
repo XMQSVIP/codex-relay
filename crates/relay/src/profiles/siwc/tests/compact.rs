@@ -100,6 +100,18 @@ impl Fixture {
                 }
                 let item = json!({"type":"message","id":"msg_test","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK","annotations":[]}]});
                 let events = [json!({"type":"codex.rate_limits","rate_limits":{"secondary":{"used_percent":11.5,"window_minutes":10080,"reset_at":2000000000}}}),json!({"type":"response.output_item.done","output_index":0,"item":item}),json!({"type":"response.completed","response":{"id":"resp_test","status":"completed","output":[item],"usage":{"input_tokens":2000,"input_tokens_details":{"cached_tokens":512},"output_tokens":5,"total_tokens":2005}}})];
+                if mode == "long-generation" {
+                    use futures_util::StreamExt;
+                    let reasoning = json!({"type":"response.reasoning_summary_text.delta","delta":"progress"});
+                    let frames = futures_util::stream::iter([reasoning.clone(), reasoning, events[2].clone()])
+                        .enumerate().then(|(index, event)| async move {
+                            if index > 0 {
+                                tokio::time::sleep(Duration::from_secs(1000)).await;
+                            }
+                            Ok::<_, std::convert::Infallible>(format!("data: {event}\n\n"))
+                        });
+                    return ([("content-type","text/event-stream")], Body::from_stream(frames)).into_response();
+                }
                 ([("content-type","text/event-stream"),("x-codex-primary-used-percent","35"),("x-codex-primary-window-minutes","300"),("x-codex-primary-reset-at","2000000000")],events.iter().map(|v|format!("data: {v}\n\n")).collect::<String>()).into_response()
             }))
             .route("/v1/responses/compact", post(move |headers: HeaderMap, Json(body):Json<Value>| async move {
@@ -525,6 +537,47 @@ impl Fixture {
         assert!(self.seen.try_recv().is_ok());
         assert!(self.seen.try_recv().is_err());
     }
+}
+
+#[tokio::test]
+async fn siwc_b_in_process_keeps_reasoning_past_thirty_minutes() {
+    use futures_util::StreamExt;
+    let mut f = Fixture::new().await;
+    f.state.profiles.transport_settings(Some(serde_json::from_value(json!({
+        "enabled":true,"accountIds":[f.account],"revision":0,"mode":"sse","userAgent":"Example/2.0"
+    })).unwrap())).await.unwrap();
+    let response = f
+        .post(
+            false,
+            json!({"input":"hello","instructions":"long-generation","stream":true}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let start = tokio::time::Instant::now();
+    for expected in [
+        "response.reasoning_summary_text.delta",
+        "response.reasoning_summary_text.delta",
+        "response.completed",
+    ] {
+        let frame = tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let frame = String::from_utf8_lossy(&frame);
+        assert!(frame.contains(expected), "{frame}");
+        if expected != "response.completed" {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(1001)).await;
+            tokio::time::resume();
+        }
+    }
+    assert!(start.elapsed() > Duration::from_secs(1800));
+    assert!(body.next().await.is_none());
+    assert!(f.seen.try_recv().is_ok());
+    assert!(f.seen.try_recv().is_err());
+    assert_eq!(f.state.operations.snapshot()["active"], 0);
 }
 
 #[tokio::test]

@@ -14,6 +14,7 @@ mod exec_feedback;
 use exec_feedback::Feedback;
 
 const CALLBACK_GRACE: Duration = Duration::from_secs(5);
+const TERMINAL_GRACE: Duration = Duration::from_secs(5);
 
 static OUTPUT_IDLE_TIMEOUT: LazyLock<Option<Duration>> = LazyLock::new(|| {
     output_idle_timeout(
@@ -33,6 +34,7 @@ fn output_idle_timeout(value: Option<&str>) -> Option<Duration> {
 #[derive(Clone, Copy)]
 enum Phase {
     Initial,
+    ToolReply,
     Reasoning,
     Tool,
     Message,
@@ -44,6 +46,11 @@ impl Phase {
     fn observe(self, method: &str, p: &Value) -> Self {
         match (method, p["item"]["type"].as_str()) {
             ("item/started", Some("dynamicToolCall")) => Self::Tool,
+            ("item/started", Some("webSearch" | "imageGeneration" | "contextCompaction"))
+                if matches!(self, Self::ToolReply) =>
+            {
+                Self::Initial
+            }
             ("item/started" | "rawResponseItem/completed", Some("reasoning")) => Self::Reasoning,
             ("item/reasoning/textDelta" | "item/reasoning/summaryTextDelta", _)
                 if p["delta"].as_str().is_some_and(|s| !s.is_empty()) =>
@@ -85,6 +92,7 @@ impl Phase {
     fn label(self) -> &'static str {
         match self {
             Self::Initial => "等待首个有效输出",
+            Self::ToolReply => "等待原生后端确认已提交的客户端工具结果",
             Self::Reasoning => "等待推理后续输出",
             Self::Tool => "等待工具调用完成",
             Self::Message => "等待消息后续输出",
@@ -118,6 +126,9 @@ impl IdleWindow {
         }
         let (start, seconds) = match phase {
             Phase::Initial => (progress, 300),
+            // Collection starts after the entire client result batch has been
+            // submitted. Never charge time spent executing a client tool here.
+            Phase::ToolReply => (progress, 60),
             // Seeing a reasoning marker after an interim message must not buy a second window.
             Phase::Reasoning | Phase::AfterInterimMessage => {
                 (*self.reasoning.get_or_insert_with(Instant::now), 1200)
@@ -129,6 +140,27 @@ impl IdleWindow {
         let limit = Duration::from_secs(seconds);
         (start + limit, limit)
     }
+}
+
+fn inactive(status: &Value) -> bool {
+    matches!(
+        status["type"].as_str(),
+        Some("idle" | "systemError" | "notLoaded")
+    )
+}
+
+// A thread status notification has no turn ID and normally precedes
+// turn/completed. Only investigate a missing terminal after a grace period.
+// A failed read is inconclusive. Never fetch the transcript or start a turn.
+async fn still_inactive(rpc: &Rpc, thread: &str) -> bool {
+    tokio::time::sleep(TERMINAL_GRACE).await;
+    rpc.request_timeout(
+        "thread/read",
+        serde_json::json!({"threadId":thread,"includeTurns":false}),
+        Duration::from_secs(3),
+    )
+    .await
+    .is_ok_and(|v| v["thread"]["id"] == thread && inactive(&v["thread"]["status"]))
 }
 
 // Inspect before Output::interrupted discards unfinished items. No callbacks,
@@ -330,7 +362,14 @@ pub(super) async fn collect(
     } = state;
     transcript.safe = crate::native_cache::enabled() && !request.json_object();
 
-    let mut phase = Phase::Initial;
+    let resumed_tools = matches!(input_echoes, Some(InputEchoes::Tools(_)));
+    let mut phase = if resumed_tools {
+        Phase::ToolReply
+    } else {
+        Phase::Initial
+    };
+    let mut terminal_error: Option<(Instant, Error)> = None;
+    let mut status_check = None;
     let mut window = IdleWindow::default();
     let mut response_boundary = false;
     let mut callback_deadline = None;
@@ -346,16 +385,25 @@ pub(super) async fn collect(
             (Phase::Finishing, "等待原生工具结果")
         } else if !callbacks.is_empty() || output.has_calls() {
             (Phase::Finishing, "等待工具调用响应结束")
+        } else if resumed_tools && matches!(phase, Phase::Initial) {
+            (phase, "等待工具结果回传后的首个有效输出")
         } else {
             (phase, phase.label())
         };
         let (expires, idle_timeout) = window.deadline(output.last_progress_at, effective);
+        let expires = terminal_error
+            .as_ref()
+            .map_or(expires, |(at, _)| expires.min(*at));
         // Shorter phases must take effect immediately. Longer deadlines can
         // be rechecked on wakeup without resetting the timer for each token.
         if expires < idle.deadline() {
             idle.as_mut().reset(expires);
         }
-        let ready = feedback.ready(callbacks)?;
+        let ready = if terminal_error.is_none() {
+            feedback.ready(callbacks)?
+        } else {
+            None
+        };
         let event = tokio::select! {
             // Cancellation can race an already queued terminal event. Observe
             // it first; cleanup still consumes that event to confirm the turn.
@@ -365,6 +413,9 @@ pub(super) async fn collect(
             _ = rpc.closed() => return Err(Error::new("RPC_CLOSED", "原生后端已断开。")),
             _ = &mut idle => {
                 if expires <= Instant::now() {
+                    if let Some((_, error)) = terminal_error {
+                        return Err(error);
+                    }
                     transcript.initial_timeout = matches!(effective, Phase::Initial)
                         && !transcript.saw_output_event;
                     return Err(Error::new("UPSTREAM_TIMEOUT", &format!(
@@ -384,6 +435,19 @@ pub(super) async fn collect(
             } => return feedback.timeout(),
             event = notifications.recv() => {
                 event.map_err(crate::rpc::notifications::stream_error)?
+            }
+            ended = async {
+                match &mut status_check {
+                    Some(check) => check.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                status_check = None;
+                if ended {
+                    return Err(Error::new("UPSTREAM_INVALID_RESPONSE",
+                        "工具结果已提交，原生线程已停止活动，但未收到本轮结束通知。中转站未自动重发请求。"));
+                }
+                continue;
             }
             sent = exec_feedback::answer(rpc, request, ready, outgoing, cancel) => {
                 sent?;
@@ -423,10 +487,47 @@ pub(super) async fn collect(
         if method == "turn/completed" {
             *turn_ended = true;
         }
+        if continuation::turn_failed(&event, thread, turn) {
+            // Keep collecting usage and the authoritative terminal. Repeated
+            // errors must not extend this wait or publish a pending callback.
+            terminal_error.get_or_insert_with(|| {
+                (
+                    Instant::now() + TERMINAL_GRACE,
+                    crate::execution::native_failure(&p["error"]),
+                )
+            });
+            transcript.safe = false;
+            callback_deadline = None;
+            status_check = None;
+        } else if resumed_tools && method == "thread/status/changed" {
+            if p["status"]["type"] == "active" {
+                status_check = None;
+            } else if inactive(&p["status"]) && terminal_error.is_none() && status_check.is_none() {
+                status_check = Some(Box::pin(still_inactive(rpc, thread)));
+            }
+        } else if status_check.is_some()
+            && p["turnId"] == turn
+            && (method.starts_with("item/") || method == "rawResponseItem/completed")
+        {
+            status_check = None;
+        }
         if p["turnId"] == turn {
             phase = phase.observe(method, p);
         }
         native_context.observe(method, p, output.has_calls() || !callbacks.is_empty())?;
+        if let Some((_, error)) = &terminal_error {
+            match method {
+                "turn/completed" if p["turn"]["error"].is_object() => {
+                    return Err(crate::execution::native_failure(&p["turn"]["error"]));
+                }
+                "turn/completed" => return Err(error.clone()),
+                "rawResponse/completed" => {
+                    output.consume(&event, request)?;
+                }
+                _ => {}
+            }
+            continue;
+        }
         if native_context.checkpoint().is_some() {
             transcript.wire_step = None;
         }
@@ -438,6 +539,13 @@ pub(super) async fn collect(
             continue;
         }
         let echo = transcript.observe_echo(input_echoes, &event, turn, output, request)?;
+        if echo
+            && p["turnId"] == turn
+            && matches!(phase, Phase::ToolReply)
+            && matches!(input_echoes, Some(InputEchoes::Tools(tools)) if tools.acknowledged())
+        {
+            phase = Phase::Initial;
+        }
         // The initial turn/start userMessage is not an in-flight turn/steer.
         // Keep observing callbacks and unexpected input as before.
         if request.control.is_some()

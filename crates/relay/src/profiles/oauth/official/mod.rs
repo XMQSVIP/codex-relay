@@ -50,7 +50,6 @@ use uuid::Uuid;
 const ORIGIN: &str = "https://chatgpt.com/backend-api";
 #[cfg(test)]
 const ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
-const TIMEOUT: Duration = Duration::from_secs(1800);
 
 impl crate::admin::AdminState {
     pub(crate) fn start_official_transport(&self) {
@@ -191,7 +190,7 @@ async fn credentials(profiles: &Profiles, job: &RequestJob) -> Result<oauth::Cre
 
 fn client(proxy: &crate::app_server_proxy::ResolvedProxy) -> Result<reqwest::Client> {
     let builder = proxy
-        .negotiating_client_builder()?
+        .streaming_client_builder()?
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never());
     #[cfg(target_os = "macos")]
@@ -486,6 +485,9 @@ async fn stream_with_quota(
                 return Ok(());
             }
         }
+        if parser.ended() {
+            break;
+        }
     }
     Err(invalid())
 }
@@ -658,13 +660,11 @@ pub(in crate::profiles) async fn execute(
             }
         };
         let mut checks = tokio::time::interval(Duration::from_secs(1));
-        let deadline = tokio::time::sleep(TIMEOUT);
-        tokio::pin!(work, deadline);
+        tokio::pin!(work);
         loop {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break Err(Error::new("REQUEST_CANCELLED", "请求已取消。")),
-                _ = &mut deadline => break Err(timeout()),
                 _ = checks.tick(), if job.provider.is_siwc() => {
                     if let Err(e) = profiles.require_private_siwc() { break Err(e); }
                 },

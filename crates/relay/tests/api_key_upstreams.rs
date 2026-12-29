@@ -49,6 +49,7 @@ struct Upstream {
     response_content_type: Mutex<Option<String>>,
     image_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     event_override: Mutex<Option<String>>,
+    events: Mutex<Option<tokio::sync::mpsc::Receiver<Value>>>,
     response_override: Mutex<Option<String>>,
     limit_lookups: AtomicBool,
     sse_layout: Mutex<Option<(String, String)>>,
@@ -200,11 +201,26 @@ async fn http(State(state): State<Arc<Upstream>>, request: Request) -> Response 
         }
         return Json(json!({"output":"search result","encrypted_output":"OPAQUE_SEARCH","results":[{"ref_id":"turn0search0","url":"https://example.com","future_field":true}],"unknown":{"kept":true}})).into_response();
     }
+    if let Some(events) = state.events.lock().unwrap().take() {
+        use futures_util::StreamExt;
+        let frames = tokio_stream::wrappers::ReceiverStream::new(events)
+            .map(|v| Ok::<_, std::convert::Infallible>(format!("data: {v}\n\n")));
+        return (
+            [("content-type", "text/event-stream")],
+            Body::from_stream(frames),
+        )
+            .into_response();
+    }
     if let Some(body) = state.event_override.lock().unwrap().clone() {
         let status = if value["model"] == "sse-503" {
             StatusCode::SERVICE_UNAVAILABLE
         } else {
             StatusCode::OK
+        };
+        let body = if state.sse_keep_open.load(Ordering::SeqCst) {
+            open_event_stream(body)
+        } else {
+            Body::from(body)
         };
         return (status, [("content-type", "text/event-stream")], body).into_response();
     }
@@ -269,13 +285,7 @@ async fn http(State(state): State<Arc<Upstream>>, request: Request) -> Response 
                 ),
             )
         } else if state.sse_keep_open.load(Ordering::SeqCst) {
-            use futures_util::StreamExt;
-            Body::from_stream(
-                futures_util::stream::once(async move {
-                    Ok::<_, std::convert::Infallible>(Bytes::from(body))
-                })
-                .chain(futures_util::stream::pending()),
-            )
+            open_event_stream(body)
         } else {
             Body::from(body)
         };
@@ -290,6 +300,16 @@ async fn http(State(state): State<Arc<Upstream>>, request: Request) -> Response 
     }
     Json(if path.contains("/images/"){json!({"data":[{"b64_json":"aGVsbG8="}],"vendor":true})}else if path.ends_with("/compact"){with_response_tier(&state,json!({"object":"response.compaction","output":[{"type":"compaction","encrypted_content":"opaque"}]}))}else{response}).into_response()
 }
+fn open_event_stream(body: String) -> Body {
+    use futures_util::StreamExt;
+    Body::from_stream(
+        futures_util::stream::once(
+            async move { Ok::<_, std::convert::Infallible>(Bytes::from(body)) },
+        )
+        .chain(futures_util::stream::pending()),
+    )
+}
+
 async fn websocket(State(state): State<Arc<Upstream>>, ws: WebSocketUpgrade) -> Response {
     let gate = state.ws_handshake.lock().unwrap().clone();
     if let Some(gate) = gate {
@@ -307,6 +327,13 @@ async fn websocket(State(state): State<Arc<Upstream>>, ws: WebSocketUpgrade) -> 
             let value:Value=serde_json::from_str(&text).unwrap();
             assert_eq!(value["type"],"response.create");assert!(value.get("stream").is_none());
             state.calls.lock().unwrap().push(("ws".into(),"Bearer upstream-test-secret".into(),Bytes::from(text.to_string())));
+            let events = state.events.lock().unwrap().take();
+            if let Some(mut events) = events {
+                while let Some(event) = events.recv().await {
+                    if socket.send(Message::Text(event.to_string().into())).await.is_err() {return;}
+                }
+                continue;
+            }
             if value["model"]=="disconnect" {break;}
             if matches!(value["input"].as_str(), Some("websocket_connection_limit_reached" | "previous_response_not_found")) {
                 let error=json!({"type":"error","status_code":429,"error":{"code":value["input"]}});

@@ -53,9 +53,9 @@
 
 官方 [model-provider 默认流空闲时限](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/model-provider-info/src/lib.rs#L70-L78) 为 300 秒。主分支 [#69901](https://github.com/openai/codex/pull/69901) 进一步覆盖 HTTP 上传、响应头和首批数据的等待。该变更尚未包含在上述正式版内。
 
-[B 方案](../crates/relay/src/profiles/oauth/official/mod.rs) 和 [API Key 直连](../crates/relay/src/upstream/transport.rs) 共用[进度计时](../crates/relay/src/upstream/progress.rs)。选择 300 秒作为提交至首个有效响应和后续空闲的时限。握手、下游写入及 1800 秒总时限仍单独生效。此处是本地传输策略，未升级官方依赖。
+[B 方案](../crates/relay/src/profiles/oauth/official/mod.rs) 和 [API Key 直连](../crates/relay/src/upstream/transport.rs) 共用[进度计时](../crates/relay/src/upstream/progress.rs)。普通 Responses 生成不设总时长上限。首次有效响应和正文停顿的等待期限为 300 秒，明确推理和工具调用阶段分别为 1200 秒和 600 秒。握手和下游写入仍有独立时限。详见[直连等待与错误处理](RESPONSES.md#直连等待与错误处理)。
 
-[虚拟时间回归](../crates/relay/src/profiles/oauth/official/tests.rs) 覆盖没有响应头、只有头没有正文、心跳、元数据以及长时间持续输出。[直连流测试](../crates/relay/tests/api_key_upstreams/streaming.rs) 检查超时释放和 WS 错误封装。[账户恢复测试](../crates/relay/src/operations/rate_limit/tests.rs) 检查延迟结算、作用范围和恢复时间。
+[虚拟时间回归](../crates/relay/src/profiles/oauth/official/tests.rs) 覆盖没有响应头、只有头没有正文、心跳和元数据。[B 方案本地上游测试](../crates/relay/src/profiles/siwc/tests/compact.rs)和[直连流测试](../crates/relay/tests/api_key_upstreams/streaming.rs)验证持续有进展的生成能超过 30 分钟，直连流测试还检查后续停顿超时和并发释放。[账户恢复测试](../crates/relay/src/operations/rate_limit/tests.rs) 检查延迟结算、作用范围和恢复时间。
 
 ## 5. 覆盖相隔多轮才再次搜索的场景
 

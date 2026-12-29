@@ -39,6 +39,25 @@ pub(crate) fn has_routes(state: &AdminState, access: &ClientAccess) -> bool {
         .any(|s| state.operations.has_api_key_routes(s.group_id))
 }
 impl Raw {
+    fn is_compaction(&self, context: &RequestContext) -> bool {
+        self.path == "responses/compact"
+            || (self.path == "responses"
+                && (crate::responses::metadata_compaction(&self.value, context.identity_headers)
+                    || self.value["input"]
+                        .as_array()
+                        .and_then(|items| items.last())
+                        .is_some_and(|item| item["type"] == "compaction_trigger")))
+    }
+
+    fn total_timeout(&self, context: &RequestContext) -> Option<Duration> {
+        // Only ordinary generation can run indefinitely while making progress.
+        (self.method != Method::POST
+            || self.path != "responses"
+            || self.value["generate"] == false
+            || self.is_compaction(context))
+        .then_some(Duration::from_secs(1800))
+    }
+
     pub(crate) fn admit_native(&mut self, context: &mut RequestContext, lease: Lease) {
         // Native routing rebuilds the fingerprints from its parsed history.
         let origin = std::mem::take(&mut self.history_input).into_replay_origin();
@@ -342,13 +361,7 @@ pub(crate) async fn prepare(
     if !access.allows(model) {
         return Err(Error::new("MODEL_NOT_ALLOWED", "此密钥未授权该模型。"));
     }
-    let compaction = raw.path == "responses/compact"
-        || (raw.path == "responses"
-            && (crate::responses::metadata_compaction(&raw.value, context.identity_headers)
-                || raw.value["input"]
-                    .as_array()
-                    .and_then(|items| items.last())
-                    .is_some_and(|item| item["type"] == "compaction_trigger")));
+    let compaction = raw.is_compaction(context);
     let (pinned, input, group) = bound_account(state, access, &raw.value, model, compaction)?;
     let bound = group.map(|id| access.clone().narrow(id));
     let access = bound.as_ref().unwrap_or(access);
@@ -663,6 +676,7 @@ async fn retrieve(
 pub(crate) struct Events {
     frames: crate::sse::Frames,
     responses: bool,
+    ended: bool,
 }
 impl Events {
     pub(crate) fn responses() -> Self {
@@ -671,7 +685,15 @@ impl Events {
             ..Self::default()
         }
     }
+    // [DONE] ends the transport, but supplies neither a response nor usage.
+    // Drain preceding events first, even when the marker shares their chunk.
+    pub(crate) fn ended(&self) -> bool {
+        self.ended
+    }
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<Vec<Value>> {
+        if self.ended {
+            return Ok(Vec::new());
+        }
         let frames = self
             .frames
             .push(
@@ -696,6 +718,10 @@ impl Events {
                     data.to_mut().push('\n');
                     data.to_mut().push_str(line);
                 }
+                if self.responses && data.trim() == "[DONE]" {
+                    self.ended = true;
+                    break;
+                }
                 if let Ok(mut v) = parse_document(data.as_bytes()) {
                     // Some SSE producers carry the event type only in the
                     // event field. Explicit JSON types always take precedence.
@@ -712,6 +738,9 @@ impl Events {
                         {
                             object.insert("type".into(), name.into());
                         }
+                    }
+                    if self.responses && v.get("type").is_none() && v["error"].is_object() {
+                        v["type"] = json!("error");
                     }
                     out.push(v);
                 }
@@ -785,6 +814,8 @@ pub(crate) async fn forward(
         Err(e) => return crate::client_api::client_error(e),
     };
     let streaming = raw.value["stream"] == true;
+    let background = raw.value["background"] == true;
+    let total_timeout = raw.total_timeout(&context);
     let history_input = std::mem::take(&mut raw.history_input);
     let setup = async {
         state.check_route_loop(&provider.base_url).await?;
@@ -853,6 +884,7 @@ pub(crate) async fn forward(
             || proxy.client(),
             raw.method.clone(),
             path_with_query.as_deref().unwrap_or(&raw.path),
+            total_timeout,
             &raw.headers,
             body,
             raw.value.take(),
@@ -927,6 +959,7 @@ pub(crate) async fn forward(
         path: raw.path,
         method: raw.method,
         aggregate,
+        background,
         failure: aggregate.then_some(failure),
         history_input,
         binding,
@@ -935,7 +968,7 @@ pub(crate) async fn forward(
         cancel,
         _registration: registration,
     };
-    state.tasks.spawn(delivery.run(tx, revoked));
+    state.tasks.spawn(delivery.run(tx, revoked, total_timeout));
     let stream = futures_util::stream::unfold(
         (rx, crate::inference::CancelOnDrop(stream_cancel)),
         |(mut rx, guard)| async move { rx.recv().await.map(|v| (v, (rx, guard))) },
@@ -978,6 +1011,7 @@ struct Delivery {
     path: String,
     method: Method,
     aggregate: bool,
+    background: bool,
     failure: Option<tokio::sync::oneshot::Sender<Error>>,
     history_input: crate::responses::HistoryInput,
     binding: Binding,
@@ -998,7 +1032,7 @@ pub(crate) fn response_terminal(kind: &str) -> bool {
     )
 }
 
-pub(crate) fn json_response_event_type(response: &Value) -> Result<&'static str> {
+pub(crate) fn json_response_event_type(response: &Value, background: bool) -> Result<&'static str> {
     if response["status"] == "failed" {
         return Ok("response.failed");
     }
@@ -1008,8 +1042,12 @@ pub(crate) fn json_response_event_type(response: &Value) -> Result<&'static str>
     match response["status"].as_str() {
         Some("completed") => Ok("response.completed"),
         Some("incomplete") => Ok("response.incomplete"),
-        Some("queued") => Ok("response.queued"),
-        Some("in_progress") => Ok("response.in_progress"),
+        Some("queued") if background => Ok("response.queued"),
+        Some("in_progress") if background => Ok("response.in_progress"),
+        Some("queued" | "in_progress") => Err(Error::new(
+            "UPSTREAM_INVALID_RESPONSE",
+            "上游只返回了进行中状态，前台请求已结束且没有后续事件。中转站未重发请求。",
+        )),
         Some("cancelled") => Err(Error::new("REQUEST_CANCELLED", "上游响应已取消。")),
         _ => Err(Error::new(
             "UPSTREAM_INVALID_RESPONSE",
@@ -1018,11 +1056,56 @@ pub(crate) fn json_response_event_type(response: &Value) -> Result<&'static str>
     }
 }
 
+// Keep only enough information to close a started HTTP event stream on
+// transport failure. Never turn a partial tool call into completed output.
+#[derive(Default)]
+struct StartedStream {
+    id: Option<String>,
+    sequence: u64,
+}
+
+impl StartedStream {
+    fn observe(&mut self, event: &Value) {
+        self.sequence = event["sequence_number"]
+            .as_u64()
+            .unwrap_or(self.sequence)
+            .saturating_add(1);
+        if self.id.is_none()
+            && matches!(
+                event["type"].as_str(),
+                Some("response.created" | "response.in_progress" | "response.queued")
+            )
+        {
+            self.id = event["response"]["id"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 512)
+                .map(str::to_owned);
+        }
+    }
+
+    fn failure(&self, error: &Error) -> Option<Bytes> {
+        let id = self.id.as_ref()?;
+        let message = match error.code.as_str() {
+            "UPSTREAM_TIMEOUT" => error.message.as_str(),
+            "UPSTREAM_CONNECTION_FAILED" => "上游响应连接中断，中转站未重发请求。",
+            "UPSTREAM_INVALID_RESPONSE" => "上游事件流缺少有效终态，中转站未重发请求。",
+            _ => return None,
+        };
+        let event = json!({"type":"response.failed","sequence_number":self.sequence,
+            "response":{"object":"response","id":id,"status":"failed","output":[],"usage":null,
+            "error":{"code":error.code,"message":message}}});
+        Some(Bytes::from(format!(
+            "event: response.failed\ndata: {event}\n\n"
+        )))
+    }
+}
+
 impl Delivery {
     async fn run(
         mut self,
         tx: mpsc::Sender<Result<Bytes>>,
         mut revoked: futures_util::future::BoxFuture<'static, Error>,
+        total_timeout: Option<Duration>,
     ) {
         let status = self.transfer.status;
         let scope = super::QuotaScope::from_headers(&self.transfer.headers);
@@ -1035,6 +1118,14 @@ impl Delivery {
         let aggregate = self.aggregate;
         let responses = self.path == "responses" || self.path.starts_with("responses/");
         let access_only = self.method != Method::POST;
+        let direct_stream = sse
+            && !aggregate
+            && self.path == "responses"
+            && !access_only
+            && !self.context.websocket
+            && status.is_success()
+            && !self.background;
+        let mut started = StartedStream::default();
         let mut parser = if responses {
             Events::responses()
         } else {
@@ -1047,14 +1138,20 @@ impl Delivery {
         let mut complete = false;
         let mut event_error = None;
         let mut notice = None;
-        let deadline = tokio::time::sleep(Duration::from_secs(1800));
-        tokio::pin!(deadline);
+        // Leave a short window for HTTP trailers without holding a model
+        // lease for another full idle interval after a confirmed terminal.
+        let mut trailers = None;
+        let deadline = total_timeout.map(|limit| tokio::time::Instant::now() + limit);
         let result:Result<()>=async {
             loop {
                 let chunk=tokio::select! {
                     biased;
                     _=self.cancel.cancelled()=>return Err(Error::new("REQUEST_CANCELLED","请求已取消。")),
-                    _=&mut deadline=>Some(Err(Error::new("UPSTREAM_TIMEOUT","上游请求超过 30 分钟。"))),
+                    _=async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some()=>Some(Err(Error::new("UPSTREAM_TIMEOUT","上游请求超过 30 分钟。"))),
+                    _=async { tokio::time::sleep_until(trailers.unwrap()).await }, if trailers.is_some()=> {
+                        notice.get_or_insert_with(trailer_error);
+                        break;
+                    }
                     _=tokio::time::sleep_until(self.transfer.progress.deadline)=>Some(Err(self.transfer.progress.timeout())),
                     _=tx.closed()=>return Err(Error::new("STREAM_CONSUMER_CLOSED","客户端已断开。")),
                     error=&mut revoked=>return Err(error),
@@ -1079,6 +1176,7 @@ impl Delivery {
                             continue;
                         }
                         self.transfer.progress.event(&value);
+                        if direct_stream {started.observe(&value);}
                         if first.is_none() && kind.ends_with(".delta") {first=Some(crate::now_ms());}
                         if matches!(kind,"response.failed"|"error") {event_error=Some(scope.response_error(status,&value));}
                         if kind=="response.incomplete" {event_error=Some(Error::new("UPSTREAM_INCOMPLETE","上游响应未完成。"));}
@@ -1088,6 +1186,9 @@ impl Delivery {
                         if response_terminal(kind) || (!responses && matches!(kind,"image_generation.completed"|"image_edit.completed")) {
                             // Capture the model result before any fallible local work.
                             terminal=true;
+                            if responses && !self.context.websocket {
+                                trailers = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                            }
                             let has_response = value["response"].is_object();
                             last=if has_response {value["response"].take()}else{value};
                             if !access_only && has_response && status.is_success() {
@@ -1100,13 +1201,11 @@ impl Delivery {
                     }
                 } else {
                     if !responses && document.len()+chunk.len()>64*1024*1024 {return Err(Error::new("PAYLOAD_TOO_LARGE","上游响应超过 64 MiB。"));}
-                    if !chunk.is_empty() {self.transfer.progress.data();}
+                    self.transfer.progress.data(&chunk);
                     document.extend_from_slice(&chunk);
                 }
                 if !aggregate {send(&tx,Ok(chunk)).await?;}
-                // A downstream WebSocket turn ends at the terminal event. HTTP
-                // clients still receive the complete original stream and trailers.
-                if terminal && self.context.websocket {break;}
+                if parser.ended() || (terminal && self.context.websocket) {break;}
             }
             if !sse {
                 last=match parse_document(&document) {
@@ -1120,7 +1219,7 @@ impl Delivery {
                     Err(_)=>Value::Null,
                 };
                 if status.is_success() && self.method==Method::POST && self.path=="responses" {
-                    if let Err(error)=json_response_event_type(&last) {
+                    if let Err(error)=json_response_event_type(&last, self.background) {
                         complete=true;
                         return Err(error);
                     }
@@ -1166,7 +1265,16 @@ impl Delivery {
         }.await;
         if let Err(error) = &result {
             if !complete {
-                let _ = send(&tx, Err(error.clone())).await;
+                // Do not append events after [DONE], or accidentally seal a
+                // truncated upstream frame by inserting a blank line.
+                let failure =
+                    if direct_stream && !terminal && !parser.ended() && parser.frames.at_boundary()
+                    {
+                        started.failure(error)
+                    } else {
+                        None
+                    };
+                let _ = send(&tx, failure.ok_or_else(|| error.clone())).await;
             }
         }
         if access_only {
@@ -1322,6 +1430,25 @@ pub(crate) async fn send(tx: &mpsc::Sender<Result<Bytes>>, value: Result<Bytes>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_responses_generation_uses_idle_deadlines_alone() {
+        let context = RequestContext::default();
+        let mut raw = Raw::json("responses", json!({"input":"x"})).unwrap();
+        assert_eq!(raw.total_timeout(&context), None);
+        let fixed = Some(Duration::from_secs(1800));
+        raw.value["generate"] = json!(false);
+        assert_eq!(raw.total_timeout(&context), fixed);
+        raw.value = json!({"input":[{"type":"compaction_trigger"}]});
+        assert_eq!(raw.total_timeout(&context), fixed);
+        for path in ["responses/compact", "images/generations", "alpha/search"] {
+            let raw = Raw::json(path, json!({})).unwrap();
+            assert_eq!(raw.total_timeout(&context), fixed);
+        }
+        raw.method = Method::GET;
+        raw.path = "responses/resp_1".into();
+        assert_eq!(raw.total_timeout(&context), fixed);
+    }
 
     #[test]
     fn event_observer_handles_bom_cr_and_split_crlf_without_dispatching_partial_frames() {

@@ -144,7 +144,8 @@ impl Connections {
         // No credentials or permission decisions are cached. Headers are
         // attached to individual requests after current route validation.
         let client = proxy
-            .client_builder()?
+            .streaming_client_builder()?
+            .http1_only()
             .pool_idle_timeout(Duration::from_secs(60))
             .pool_max_idle_per_host(4)
             .retry(reqwest::retry::never())
@@ -361,6 +362,7 @@ pub(super) async fn send(
     handshake_client: impl FnOnce() -> Result<reqwest::Client>,
     method: Method,
     path: &str,
+    total_timeout: Option<Duration>,
     incoming: &HeaderMap,
     mut body: Payload,
     mut value: Value,
@@ -544,11 +546,13 @@ pub(super) async fn send(
     // non-streaming response and we wait for the first response headers.
     drop(value);
     before_send()?;
-    let request = client
+    let mut request = client
         .request(method, config.url(path)?)
         .headers(forwarded)
-        .timeout(Duration::from_secs(1800))
         .body(upload(body));
+    if let Some(limit) = total_timeout {
+        request = request.timeout(limit);
+    }
     let model_started_at = Some(crate::now_ms());
     let progress = super::Progress::new();
     let response = progress.wait(request.send()).await?.map_err(http_error)?;
@@ -822,6 +826,7 @@ mod tests {
                 || Ok(client.clone()),
                 Method::POST,
                 "responses",
+                None,
                 &headers,
                 Payload::Json(0),
                 value,
@@ -995,6 +1000,7 @@ mod tests {
                 || Ok(client.clone()),
                 Method::POST,
                 "responses",
+                None,
                 &headers,
                 Payload::Json(0),
                 value,

@@ -9,12 +9,28 @@ const IDLE: Duration = Duration::from_secs(15);
 struct Progress {
     response: Option<Value>,
     sequence: u64,
+    ended: bool,
 }
 
 impl Progress {
     async fn next(&mut self, rx: &mut mpsc::Receiver<Value>) -> Option<Event> {
+        if self.ended {
+            return None;
+        }
         let mut event = match tokio::time::timeout(IDLE, rx.recv()).await {
-            Ok(value) => value?,
+            Ok(Some(value)) => value,
+            Ok(None) => {
+                // The producer may have lost the final bounded send. Plain EOF
+                // leaves the client guessing whether a tool turn succeeded.
+                let error = super::missing_terminal();
+                if let Some(mut response) = self.response.take() {
+                    response["status"] = json!("failed");
+                    response["error"] = json!(error);
+                    json!({"type":"response.failed","response":response})
+                } else {
+                    json!({"type":"error","code":error.code,"message":error.message,"param":null})
+                }
+            }
             // Codex only resets its idle timer on data events. Before the first
             // response ID we can keep the connection open but cannot invent one.
             Err(_) => match &self.response {
@@ -40,7 +56,7 @@ impl Progress {
                 | "response.incomplete"
                 | "response.cancelled"
                 | "error",
-            ) => self.response = None,
+            ) => self.ended = true,
             _ => {}
         }
         // Sequence numbers describe the actual HTTP wire, including idle events.
@@ -121,6 +137,45 @@ mod tests {
         assert_eq!(end["sequence_number"], 4);
         assert_eq!(end["type"], "response.completed");
         assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn premature_producer_close_emits_one_terminal_and_keeps_the_response_id() {
+        for started in [false, true] {
+            let (tx, rx) = mpsc::channel(2);
+            if started {
+                tx.send(
+                    json!({"type":"response.created","response":{"id":"resp_tool","model":"m"}}),
+                )
+                .await
+                .unwrap();
+            }
+            drop(tx);
+            let mut stream = response(rx, CancelOnDrop(CancellationToken::new()))
+                .into_body()
+                .into_data_stream();
+            if started {
+                assert_eq!(
+                    data(&stream.next().await.unwrap().unwrap())["type"],
+                    "response.created"
+                );
+            }
+            let end = data(&stream.next().await.unwrap().unwrap());
+            assert_eq!(end["sequence_number"], u64::from(started));
+            if started {
+                assert_eq!(end["type"], "response.failed");
+                assert_eq!(end["response"]["id"], "resp_tool");
+                assert_eq!(end["response"]["status"], "failed");
+                assert_eq!(
+                    end["response"]["error"]["code"],
+                    "UPSTREAM_INVALID_RESPONSE"
+                );
+            } else {
+                assert_eq!(end["type"], "error");
+                assert_eq!(end["code"], "UPSTREAM_INVALID_RESPONSE");
+            }
+            assert!(stream.next().await.is_none());
+        }
     }
 
     #[tokio::test(start_paused = true)]

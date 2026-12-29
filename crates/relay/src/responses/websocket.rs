@@ -73,7 +73,7 @@ struct Lane {
 }
 enum Signal {
     Event(LaneId, Value),
-    Done(LaneId, Option<Arc<str>>),
+    Done(LaneId, Option<Arc<str>>, Option<Error>),
 }
 
 // Keep the default lane and the latest replay points for up to 32 named
@@ -435,6 +435,7 @@ async fn execute_inner(
             .as_object_mut()
             .unwrap()
             .insert("stream".into(), json!(true));
+        let background = frame["background"] == true;
         access.apply_fast_mode(&mut frame);
         let mut raw = crate::upstream::dispatch::Raw::json("responses", frame)?;
         let lease = crate::upstream::dispatch::prepare(&state, &access, &context, &mut raw).await?;
@@ -506,7 +507,8 @@ async fn execute_inner(
             } else if !sse {
                 let event = if status.is_success() {
                     let mut value = crate::upstream::dispatch::parse_document(&document)?;
-                    let kind = crate::upstream::dispatch::json_response_event_type(&value)?;
+                    let kind =
+                        crate::upstream::dispatch::json_response_event_type(&value, background)?;
                     if kind == "error" {
                         let mut event = json!({"type":"error"});
                         event["error"] = value["error"].take();
@@ -635,15 +637,26 @@ async fn execute_inner(
         admission,
         ..Default::default()
     };
-    let (mut events, guard, _) = tokio::select! {
+    let (events, guard, _) = tokio::select! {
         _=cancel.cancelled()=>return Ok(()),
         result=super::start(state,access,request,context,Some(cache.clone()),None)=>result?,
     };
     let _guard = guard;
+    forward_events(events, &cache, &tx, &lane, &cancel).await
+}
+
+async fn forward_events(
+    mut events: mpsc::Receiver<Value>,
+    cache: &Store,
+    tx: &mpsc::Sender<Signal>,
+    lane: &LaneId,
+    cancel: &CancellationToken,
+) -> Result<()> {
     loop {
-        let event = tokio::select! {_=cancel.cancelled()=>break,event=events.recv()=>event};
-        let Some(mut event) = event else {
-            break;
+        let mut event = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(()),
+            event = events.recv() => event.ok_or_else(super::missing_terminal)?,
         };
         if matches!(
             event["type"].as_str(),
@@ -654,9 +667,14 @@ async fn execute_inner(
             }
         }
         normalize_error_event(&mut event);
-        emit(&tx, &lane, event).await?;
+        let terminal = crate::upstream::dispatch::response_terminal(
+            event["type"].as_str().unwrap_or_default(),
+        );
+        emit(tx, lane, event).await?;
+        if terminal {
+            return Ok(());
+        }
     }
-    Ok(())
 }
 #[allow(clippy::too_many_arguments)]
 async fn session(
@@ -742,10 +760,9 @@ async fn session(
                 )
                 .await;
                 control.retire();
-                if let Err(error) = result {
-                    let _ = emit(&tx, &id, error_event(error)).await;
-                }
-                let _ = tx.send(Signal::Done(id, event_id)).await;
+                // Deliver failures with the lane completion. A second timed
+                // send on a full queue could otherwise silently lose the error.
+                let _ = tx.send(Signal::Done(id, event_id, result.err())).await;
             });
         }
         idle.update(busy);
@@ -761,16 +778,19 @@ async fn session(
             _=tasks.join_next(),if !tasks.is_empty()=>continue,
             signal=rx.recv()=>{
                 match signal {
-                    Some(Signal::Done(id, event_id))=>{
+                    Some(Signal::Done(id, event_id, error))=>{
                         if let Some(event_id)=event_id {event_ids.completed.push_back(event_id);}
                         if let Some(lane)=lanes.get_mut(&id) {
                             lane.last_finished = Some(tokio::time::Instant::now());
                             if let Some((control,Some(response)))=lane.active.take() {
-                                recent.1.push_back(response.clone());recent.0.insert(response,(id,control));
+                                recent.1.push_back(response.clone());recent.0.insert(response,(id.clone(),control));
                                 while recent.1.len()>128 {if let Some(old)=recent.1.pop_front(){recent.0.remove(&old);}}
                             }
                         }
-                        continue;
+                        let Some(error) = error else {continue};
+                        let mut event=error_event(error);
+                        if let Some(id)=id {event["stream_id"]=json!(id);}
+                        Some(Message::Text(event.to_string().into()))
                     }
                     Some(Signal::Event(id,mut event))=>{
                         if event["type"]=="response.created" {if let Some(Lane{active:Some((_,response)),..})=lanes.get_mut(&id){*response=event["response"]["id"].as_str().map(str::to_owned);}}
@@ -872,6 +892,58 @@ async fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_event_channel_must_end_with_one_terminal_on_its_own_lane() {
+        let cache = Store::default();
+        let lane = Some("tools".to_owned());
+        for kind in [
+            None,
+            Some("response.completed"),
+            Some("response.failed"),
+            Some("response.incomplete"),
+            Some("error"),
+        ] {
+            let (tx, mut signals) = mpsc::channel(4);
+            let (producer, events) = mpsc::channel(4);
+            producer
+                .send(json!({"type":"response.created","response":{"id":"resp_one"}}))
+                .await
+                .unwrap();
+            if let Some(kind) = kind {
+                producer
+                    .send(json!({"type":kind,"code":"UPSTREAM_TIMEOUT","message":"timeout"}))
+                    .await
+                    .unwrap();
+                producer
+                    .send(json!({"type":"response.completed"}))
+                    .await
+                    .unwrap();
+            }
+            drop(producer);
+            let result =
+                forward_events(events, &cache, &tx, &lane, &CancellationToken::new()).await;
+            assert!(
+                matches!(signals.try_recv(), Ok(Signal::Event(id, v)) if id == lane && v["type"] == "response.created")
+            );
+            if let Some(kind) = kind {
+                result.unwrap();
+                let Signal::Event(id, event) = signals.try_recv().unwrap() else {
+                    panic!()
+                };
+                assert_eq!(id, lane);
+                assert_eq!(event["type"], kind);
+                if kind == "error" {
+                    assert_eq!(event["status"], 504);
+                }
+            } else {
+                let error = error_event(result.unwrap_err());
+                assert_eq!(error["code"], "UPSTREAM_INVALID_RESPONSE");
+                assert_eq!(error["status"], 502);
+            }
+            assert!(signals.try_recv().is_err());
+        }
+    }
 
     #[test]
     fn only_idle_named_lanes_can_be_replaced() {

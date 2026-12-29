@@ -7,6 +7,8 @@ use std::sync::{
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+mod tool_resume;
+
 #[test]
 fn media_projection_never_splits_metadata_or_promotes_a_previous_message() {
     use std::borrow::Cow;

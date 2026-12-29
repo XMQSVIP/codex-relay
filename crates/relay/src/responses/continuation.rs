@@ -18,6 +18,17 @@ pub(crate) struct Call {
     pub arguments: [u8; 32],
 }
 
+// Stream errors during native reconnection are advisory. A non-retryable
+// error ends eligibility for new callbacks but cannot confirm cleanup.
+pub(super) fn turn_failed(event: &Value, thread: &str, turn: &str) -> bool {
+    let p = &event["params"];
+    event["method"] == "error"
+        && p["threadId"] == thread
+        && p["turnId"] == turn
+        && p["willRetry"] == false
+        && p["error"].is_object()
+}
+
 /// Owns native lifetime protection, independently of the HTTP request's Lease.
 /// Move the guard into Waiting when yielding tools; dropping an armed guard
 /// interrupts only this turn and holds Activity until cleanup has been attempted.
@@ -170,6 +181,7 @@ impl Waiting {
                         && params["turn"]["id"] == self.guard.turn;
                     self.guard.completed |= completed;
                     if completed
+                        || turn_failed(&event, &self.guard.thread, &self.guard.turn)
                         || method == Some("bridge/callbackRejected")
                         || (same_thread
                             && (method == Some("thread/closed")
@@ -210,22 +222,24 @@ impl Waiting {
                     {
                         self.guard.completed = true;
                     }
-                    if matches!(
-                        method,
-                        Some(
-                            "turn/completed"
-                                | "thread/closed"
-                                | "thread/compacted"
-                                | "item/agentMessage/delta"
-                                | "item/reasoning/summaryTextDelta"
-                                | "item/reasoning/textDelta"
-                                | "rawResponse/completed"
-                                | "rawResponseItem/completed"
-                                | "item/tool/call"
-                                | "bridge/callbackRejected"
+                    if turn_failed(&event, &self.guard.thread, &self.guard.turn)
+                        || matches!(
+                            method,
+                            Some(
+                                "turn/completed"
+                                    | "thread/closed"
+                                    | "thread/compacted"
+                                    | "item/agentMessage/delta"
+                                    | "item/reasoning/summaryTextDelta"
+                                    | "item/reasoning/textDelta"
+                                    | "rawResponse/completed"
+                                    | "rawResponseItem/completed"
+                                    | "item/tool/call"
+                                    | "bridge/callbackRejected"
+                            )
                         )
-                    ) || (matches!(method, Some("item/started" | "item/completed"))
-                        && event["params"]["item"]["type"] == "contextCompaction")
+                        || (matches!(method, Some("item/started" | "item/completed"))
+                            && event["params"]["item"]["type"] == "contextCompaction")
                     {
                         // The background checker releases this lock before
                         // revoking the entry. A racing claim must still see the

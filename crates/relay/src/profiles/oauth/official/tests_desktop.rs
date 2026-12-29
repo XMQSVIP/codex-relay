@@ -201,6 +201,7 @@ fn both_transports_preserve_explicit_controls_without_fabricating_defaults() {
         let options = protocol::Options::new(&resolved);
         let provider = protocol::provider("http://127.0.0.1".into(), Default::default());
         let post = options.post(&provider, &request.input, &turn).unwrap();
+        assert!(post.timeout.is_none());
         let Some(RequestBody::EncodedJson(encoded)) = post.body else {
             panic!("expected encoded JSON")
         };

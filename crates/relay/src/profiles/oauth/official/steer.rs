@@ -378,7 +378,7 @@ async fn write(socket: &mut Connection, frame: String) -> Result<()> {
 enum Reader {
     Ws,
     Sse(
-        codex_client::StreamResponse,
+        Box<codex_client::StreamResponse>,
         crate::upstream::dispatch::Events,
         VecDeque<Value>,
     ),
@@ -412,6 +412,9 @@ impl Reader {
                 Self::Sse(response, parser, queue) => {
                     if let Some(event) = queue.pop_front() {
                         return Ok(event);
+                    }
+                    if parser.ended() {
+                        return Err(invalid());
                     }
                     let bytes = response
                         .bytes
@@ -522,7 +525,7 @@ impl Turn<'_> {
                 }
                 events.quota_scope = crate::upstream::QuotaScope::from_headers(&response.headers);
                 Ok(Reader::Sse(
-                    response,
+                    Box::new(response),
                     crate::upstream::dispatch::Events::responses(),
                     VecDeque::new(),
                 ))

@@ -311,6 +311,48 @@ async fn model_deltas_while_waiting_invalidate_continuation_without_losing_clean
 }
 
 #[tokio::test]
+async fn only_a_definitive_error_on_the_waiting_turn_blocks_the_next_reply() {
+    for mid_batch in [false, true] {
+        let (rpc, _frames) = Rpc::new();
+        let (tx, events) = notifications::channel(8);
+        let mut waiting = Waiting::new(TurnGuard::new(
+            rpc,
+            "thread".into(),
+            "turn".into(),
+            events,
+            None,
+        ));
+        if mid_batch {
+            assert!(waiting.submission_valid());
+        }
+        for (thread, turn, retry) in [
+            ("thread", "turn", json!(true)),
+            ("thread", "turn", Value::Null),
+            ("thread", "other", json!(false)),
+            ("other", "turn", json!(false)),
+            ("thread", "turn", json!(false)),
+        ] {
+            tx.send(
+                json!({"method":"error","params":{"threadId":thread,"turnId":turn,
+                "willRetry":retry,"error":{"codexErrorInfo":"other"}}}),
+            )
+            .unwrap();
+            let failed = thread == "thread" && turn == "turn" && retry == false;
+            let valid = if mid_batch {
+                waiting.submission_valid()
+            } else {
+                waiting.unchanged()
+            };
+            assert_eq!(valid, !failed);
+        }
+        assert!(!waiting.guard.completed);
+        assert!(!waiting.submission_valid());
+        tx.send(json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"failed"}}})).unwrap();
+        assert!(waiting.cleanup().await);
+    }
+}
+
+#[tokio::test]
 async fn tool_results_resume_the_same_turn_and_usage_is_per_response() {
     tool_roundtrip(false, None, false).await;
 }

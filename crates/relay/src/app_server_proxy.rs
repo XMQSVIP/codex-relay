@@ -219,10 +219,17 @@ impl ResolvedProxy {
         Ok(self.negotiating_client_builder()?.http1_only())
     }
     pub(crate) fn negotiating_client_builder(&self) -> Result<reqwest::ClientBuilder> {
+        Ok(self
+            .streaming_client_builder()?
+            .timeout(Self::DEFAULT_HTTP_TIMEOUT))
+    }
+    pub(crate) const DEFAULT_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+    // A per-request timeout can override a client default but cannot disable it.
+    // Streaming callers enforce their own deadlines through the response body.
+    pub(crate) fn streaming_client_builder(&self) -> Result<reqwest::ClientBuilder> {
         let mut builder = reqwest::Client::builder()
             .use_rustls_tls()
             .no_proxy()
-            .timeout(std::time::Duration::from_secs(8))
             .redirect(reqwest::redirect::Policy::none());
         if self.bypass != "*" {
             for (url, kind) in [(&self.http, 0), (&self.https, 1), (&self.all, 2)] {

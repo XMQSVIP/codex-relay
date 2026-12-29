@@ -194,6 +194,7 @@ async fn rpc(conn: &Connection<'_>, headers: &HeaderMap, v: Value) -> Result<req
     checked(
         conn.client
             .post(format!("{}/ps/mcp", base()))
+            .timeout(crate::app_server_proxy::ResolvedProxy::DEFAULT_HTTP_TIMEOUT)
             .headers(headers.clone())
             .json(&v)
             .send()

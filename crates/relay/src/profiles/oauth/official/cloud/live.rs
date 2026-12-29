@@ -79,6 +79,7 @@ pub(super) async fn process(
         let response = conn
             .client
             .post(format!("{}/realtime/calls/{id}/hangup", public_api()))
+            .timeout(crate::app_server_proxy::ResolvedProxy::DEFAULT_HTTP_TIMEOUT)
             .headers(conn.headers.clone())
             .send()
             .await

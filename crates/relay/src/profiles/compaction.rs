@@ -730,6 +730,9 @@ async fn receive(
                 return Ok(end);
             }
         }
+        if parser.ended() {
+            break;
+        }
     }
     Err(invalid())
 }

@@ -417,12 +417,7 @@ async fn respond(
             }
         }
         drop(guard);
-        terminal.unwrap_or_else(|| {
-            crate::client_api::client_error(Error::new(
-                "UPSTREAM_INVALID_RESPONSE",
-                "原生响应没有终态。",
-            ))
-        })
+        terminal.unwrap_or_else(|| crate::client_api::client_error(missing_terminal()))
     };
     response
         .headers_mut()
@@ -434,6 +429,13 @@ async fn respond(
         .headers_mut()
         .insert("x-accel-buffering", "no".parse().unwrap());
     response
+}
+
+fn missing_terminal() -> Error {
+    Error::new(
+        "UPSTREAM_INVALID_RESPONSE",
+        "原生响应流已结束，但未收到结束事件。中转站未自动重发请求。",
+    )
 }
 
 async fn start(
@@ -883,10 +885,7 @@ async fn start_inner(
                     }
                 }
             } else {
-                response_error = Some(Error::new(
-                    "UPSTREAM_INVALID_RESPONSE",
-                    "原生响应没有终态。",
-                ));
+                response_error = Some(missing_terminal());
             }
         }
         // Refuse a revoked route or a conflicting encrypted history even if
@@ -919,6 +918,7 @@ async fn start_inner(
             }
             // Codex parses rate limits and terminal provider codes on response.failed.
             let failed_sse = sse && (request.compact || matches!(e.code.as_str(),
+                "UPSTREAM_TIMEOUT" | "UPSTREAM_INVALID_RESPONSE" | "UPSTREAM_CONNECTION_FAILED" |
                 "UPSTREAM_CONTEXT_LENGTH_EXCEEDED" | "UPSTREAM_QUOTA_EXHAUSTED" | "UPSTREAM_RATE_LIMITED" |
                 "UPSTREAM_SCOPED_QUOTA_EXHAUSTED" |
                 "UPSTREAM_CAPACITY" | "UPSTREAM_POLICY_CAPACITY" | "UPSTREAM_WS_EXPIRED" |
