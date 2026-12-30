@@ -23,12 +23,51 @@ enum LaunchMode<'a> {
     InstallationProbe { in_use: &'a mut bool },
 }
 
+// Snapshot the isolated app-server's identity at initialization. A later worker
+// (or a replacement installation_id file) need not represent the same turn.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct NativeIdentity {
+    pub(crate) ua: reqwest::header::HeaderValue,
+    pub(crate) installation: uuid::Uuid,
+}
+
+impl NativeIdentity {
+    pub(crate) async fn read(home: &Path, ua: &str) -> Option<Self> {
+        let ua = reqwest::header::HeaderValue::from_str(ua.trim()).ok()?;
+        if ua.is_empty() {
+            return None;
+        }
+        let home = home.to_owned();
+        tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            let path = home.join("installation_id");
+            if !home.symlink_metadata().ok()?.is_dir() || !path.symlink_metadata().ok()?.is_file() {
+                return None;
+            }
+            let mut text = String::new();
+            std::fs::File::open(path)
+                .ok()?
+                .take(129)
+                .read_to_string(&mut text)
+                .ok()?;
+            if text.len() > 128 {
+                return None;
+            }
+            let installation = uuid::Uuid::parse_str(text.trim()).ok()?;
+            Some(Self { ua, installation })
+        })
+        .await
+        .ok()?
+    }
+}
+
 pub struct Backend {
     pub rpc: Rpc,
     pub pid: u32,
     pub endpoint: Option<String>,
     pub token: Option<String>,
     pub user_agent: Option<String>,
+    pub(crate) native_identity: Option<NativeIdentity>,
     pub client_info: crate::installation::NativeClientInfo,
     pub(crate) executable: std::path::PathBuf,
     pub(crate) installation: crate::installation::Installation,
@@ -508,12 +547,20 @@ impl Backend {
                 return Err(error);
             }
         };
+        let user_agent = initialized["userAgent"].as_str().map(str::to_owned);
+        let native_identity = match (home, user_agent.as_deref()) {
+            (Some(home), Some(ua)) if isolated && matches!(mode, LaunchMode::Normal) => {
+                NativeIdentity::read(home, ua).await
+            }
+            _ => None,
+        };
         Ok(Self {
             rpc,
             pid,
             endpoint,
             token,
-            user_agent: initialized["userAgent"].as_str().map(str::to_owned),
+            user_agent,
+            native_identity,
             client_info,
             installation: installation.clone(),
             executable,
@@ -610,6 +657,7 @@ impl Backend {
             endpoint: None,
             token: None,
             user_agent: None,
+            native_identity: None,
             client_info: crate::installation::NativeClientInfo {
                 name: "relay-test".into(),
                 title: "Relay test".into(),
@@ -664,6 +712,35 @@ pub async fn unused_port() -> Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_identity_is_read_only_and_bound_to_the_isolated_home() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("installation_id");
+        let read = |ua| NativeIdentity::read(home.path(), ua);
+        assert!(read("Native/1").await.is_none());
+        assert!(!path.exists());
+        std::fs::write(&path, "broken").unwrap();
+        assert!(read("Native/1").await.is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "broken");
+        let id = uuid::Uuid::new_v4();
+        std::fs::write(&path, format!("{id}\n")).unwrap();
+        assert!(read(" ").await.is_none());
+        assert!(read("invalid\nheader").await.is_none());
+        let identity = read("Native/1").await.unwrap();
+        assert_eq!(identity.ua, "Native/1");
+        assert_eq!(identity.installation, id);
+        #[cfg(unix)]
+        {
+            let other = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(path, other.path().join("installation_id")).unwrap();
+            assert!(
+                NativeIdentity::read(other.path(), "Native/1")
+                    .await
+                    .is_none()
+            );
+        }
+    }
 
     #[test]
     fn desktop_environment_replaces_shell_identity_for_native_children() {

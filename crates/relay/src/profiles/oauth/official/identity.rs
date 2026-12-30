@@ -1,7 +1,7 @@
 //! B owns these identifiers. Caller hashes are local lookup keys, never a source
 //! of authority, WebSocket ownership, cached response IDs or upstream metadata.
 use super::{Error, Result, Uuid, pool::Route};
-use crate::responses::affinity::identity::Identity;
+use crate::responses::{PredictionOrigin, PredictionParent, affinity::identity::Identity};
 use codex_protocol::{ContextWindowId, SessionId, ThreadId};
 use serde_json::{Value, json};
 use std::{
@@ -130,6 +130,7 @@ pub(super) struct Turn {
     id: Uuid,
     hint: Option<Digest>,
     explicit: bool,
+    prediction: Option<(PredictionParent, &'static str)>,
     // Filled after checkout. The registry only sees the pre-connection clone.
     state: Option<String>,
 }
@@ -141,6 +142,7 @@ impl Turn {
             id: Uuid::now_v7(),
             hint: None,
             explicit: false,
+            prediction: None,
             state: None,
         }
     }
@@ -245,6 +247,33 @@ impl Turn {
     pub(super) fn id(&self) -> Uuid {
         self.id
     }
+    pub(super) fn prediction_parent(&self) -> Option<PredictionParent> {
+        Some(PredictionParent {
+            thread: Uuid::parse_str(&self.thread()).ok()?,
+            turn: self.id,
+            session: Uuid::parse_str(&self.session()).ok()?,
+            origin: PredictionOrigin::Official(self.thread.window.clone()),
+        })
+    }
+    pub(super) fn prediction(
+        installation: Uuid,
+        parent: PredictionParent,
+        trigger: &'static str,
+    ) -> Self {
+        let mut child = Self::fresh(installation);
+        if let PredictionOrigin::Official(window) = &parent.origin {
+            child.thread.window = window.clone();
+        }
+        child.prediction = Some((parent, trigger));
+        child
+    }
+    // A sample owns its own metadata session. Only cache routing uses the
+    // verified parent's session, as in Codex's session_id_override.
+    pub(super) fn cache_session(&self) -> String {
+        self.prediction
+            .as_ref()
+            .map_or_else(|| self.session(), |(parent, _)| parent.session.to_string())
+    }
     pub(super) fn turn_json(&self) -> String {
         let mut data = json!({
             "installation_id": self.installation,
@@ -258,6 +287,15 @@ impl Turn {
         });
         if self.thread.session == SessionId::from(self.thread.id) {
             data["root_turn_id"] = json!(self.id);
+        }
+        if let Some((parent, trigger)) = &self.prediction {
+            data["history_initialization"] = json!("warm_fork");
+            data["thread_source"] = json!("composer_predictions");
+            data["turn_trigger"] = json!("composer_predictions");
+            data["forked_from_thread_id"] = json!(parent.thread);
+            data["prediction_source_thread_id"] = json!(parent.thread);
+            data["prediction_source_turn_id"] = json!(parent.turn);
+            data["prediction_trigger"] = json!(trigger);
         }
         data.to_string()
     }
@@ -347,6 +385,7 @@ impl Registry {
                 id: Uuid::now_v7(),
                 hint: identity.turn,
                 explicit: true,
+                prediction: None,
                 state: None,
             }
         };

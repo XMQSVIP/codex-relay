@@ -85,6 +85,9 @@ pub(crate) struct Reuse<'a> {
     pub defaults: crate::native_catalog::ResponseDefaults,
 }
 
+pub(crate) fn prediction_history(history: &[Value], output: &[Value]) -> Result<[u8; 32]> {
+    Ok(transcript::fingerprint(history, output, false, false)?.exact)
+}
 fn digest(value: &impl serde::Serialize) -> Result<[u8; 32]> {
     crate::profiles::warm::digest(value)
 }
@@ -252,6 +255,39 @@ impl Session {
     pub(super) fn allow_timeout_retry(&mut self) {
         self.recovery = Some(Recovery::InitialTimeout);
         self.plain_reply = None;
+    }
+
+    // Read-only layout snapshot for a previously authorized prediction.
+    // Never claim a live turn or displace a parked callback.
+    pub(crate) fn prediction_hint(
+        &self,
+        access: &ClientAccess,
+        model: &str,
+        thread: Uuid,
+        client_thread: [u8; 32],
+        prefix: [u8; 32],
+        count: usize,
+    ) -> Option<CompactionHint> {
+        (self.owner == access.key_id
+            && self.compaction_group == access.group_id
+            && self.client_session == Some(client_thread)
+            && self.model == model
+            && self.prefix == prefix
+            && self.count == count
+            && self.calls.is_empty()
+            && self.reusable
+            && self.recovery.is_none()
+            && self.native_checkpoint.is_none()
+            && self.use_responses_lite
+            && self.wire.last_input > 0
+            && Uuid::try_parse(&self.thread) == Ok(thread))
+        .then(|| CompactionHint {
+            thread,
+            wire: self.wire.clone(),
+            matched_items: self.count,
+            use_responses_lite: true,
+            inherited_effort: None,
+        })
     }
 
     /// Return the wire identity and layout only, never a claim on a thread.
@@ -579,6 +615,69 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl CompactionHint {
+        pub(crate) fn test_prediction_layout(request: &Request, history: &[Value]) -> Self {
+            let mut access = ClientAccess {
+                alternatives: vec![],
+                group_models: vec![],
+                denied_models: vec![],
+                fast_mode: false,
+                key_id: Uuid::new_v4(),
+                group_id: Uuid::new_v4(),
+                models: vec![],
+            };
+            let thread = Uuid::new_v4();
+            let mut request = request.clone();
+            request.client_session = Some([1; 32]);
+            let (answer, prior) = history.split_last().unwrap();
+            let mut session = Session::new(
+                thread.to_string(),
+                Default::default(),
+                &access,
+                &request,
+                prior,
+                std::slice::from_ref(answer),
+            )
+            .unwrap();
+            let ledger = prediction_history(history, &[]).unwrap();
+            let hint = |s: &Session, access: &ClientAccess| {
+                s.prediction_hint(
+                    access,
+                    &request.model,
+                    thread,
+                    [1; 32],
+                    ledger,
+                    history.len(),
+                )
+            };
+            session.use_responses_lite = true;
+            assert!(hint(&session, &access).is_none());
+            session.wire.last_input = prior.len();
+            session.wire.injected_items = 1;
+            session.wire.injected_effort = Some("low".into());
+            let layout = hint(&session, &access).unwrap();
+            assert!(
+                session
+                    .prediction_hint(
+                        &access,
+                        &request.model,
+                        thread,
+                        [1; 32],
+                        [0; 32],
+                        history.len()
+                    )
+                    .is_none()
+            );
+            let group = access.group_id;
+            access.group_id = Uuid::new_v4();
+            assert!(hint(&session, &access).is_none());
+            access.group_id = group;
+            access.key_id = Uuid::new_v4();
+            assert!(hint(&session, &access).is_none());
+            layout
+        }
+    }
 
     #[test]
     fn unused_tools_allow_reuse_but_different_sessions_or_catalogs_do_not() {

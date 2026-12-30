@@ -90,11 +90,7 @@ impl Slot {
         Some((saved, age))
     }
 
-    pub(super) async fn get(
-        self: Arc<Self>,
-        tasks: &TaskTracker,
-        fetch: impl Future<Output = Result<Config>> + Send + 'static,
-    ) -> Result<Config> {
+    async fn load(self: &Arc<Self>) {
         // Readers arriving together on restart share just the disk read, so
         // none of them queue behind the eventual stale refresh.
         self.loaded
@@ -108,6 +104,45 @@ impl Slot {
                 *self.saved.lock().unwrap() = saved.map(Arc::new);
             })
             .await;
+    }
+
+    // Reading configuration may tolerate stale data. Authorizing inference
+    // requires a fresh policy for this exact account generation.
+    pub(super) async fn policy(
+        self: Arc<Self>,
+        fetch: impl Future<Output = Result<Config>>,
+    ) -> Result<Config> {
+        self.load().await;
+        let writer = self.retry_at.clone().lock_owned().await;
+        if self.retired.load(Ordering::Acquire) {
+            return Err(unavailable());
+        }
+        if let Some((saved, age)) = self.current()
+            && age < DAY_MS
+        {
+            return Ok(saved.config.clone());
+        }
+        if writer.is_some_and(|t| t > Instant::now()) {
+            return Err(unavailable());
+        }
+        self.refresh(writer, fetch).await
+    }
+
+    // Before a native worker starts there is no identity for a refresh. Do not
+    // put the first authenticated lookup into backoff on a cold cache miss.
+    pub(super) async fn cached(self: Arc<Self>) -> Result<Config> {
+        self.load().await;
+        self.current()
+            .map(|(saved, _)| saved.config.clone())
+            .ok_or_else(unavailable)
+    }
+
+    pub(super) async fn get(
+        self: Arc<Self>,
+        tasks: &TaskTracker,
+        fetch: impl Future<Output = Result<Config>> + Send + 'static,
+    ) -> Result<Config> {
+        self.load().await;
         // A cold reader waits for a concurrent fill. A stale reader never waits
         // for network I/O, even if another request has just started refreshing.
         let writer = match self.retry_at.clone().try_lock_owned() {

@@ -9,7 +9,8 @@ pub(super) fn endpoint(
     ua: HeaderValue,
     turn: &identity::Turn,
 ) -> Result<ApiProvider> {
-    let mut headers = codex_api::build_session_headers(Some(turn.session()), Some(turn.thread()));
+    let mut headers =
+        codex_api::build_session_headers(Some(turn.cache_session()), Some(turn.thread()));
     for (name, value) in [
         ("x-client-request-id", turn.thread()),
         ("x-codex-window-id", turn.window()),
@@ -111,6 +112,8 @@ struct Text<'a> {
 pub(super) struct Options<'a> {
     #[serde(skip)]
     request: &'a Request,
+    #[serde(skip)]
+    native_fork: Option<wire::ForkInput<'a>>,
     model: &'a str,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -147,6 +150,7 @@ impl<'a> Options<'a> {
         let verbosity = request.text["verbosity"].as_str();
         Self {
             request,
+            native_fork: None,
             model: &request.model,
             stream: true,
             service_tier: request.service_tier.as_deref(),
@@ -166,6 +170,93 @@ impl<'a> Options<'a> {
             include: ["reasoning.encrypted_content"],
         }
     }
+    pub(super) fn for_prediction(request: &'a Request) -> Self {
+        let mut options = Self::new(request);
+        // Preserve parent verbosity and authorized service tier. No hosted
+        // operations, caller-defined output schema or active MCP integration.
+        options.tools = std::borrow::Cow::Borrowed(&[]);
+        options.tool_choice = Value::from("none");
+        options.parallel_tool_calls = false;
+        if let Some(text) = options.text.as_mut() {
+            text.format = None;
+            if text.verbosity.is_none() {
+                options.text = None;
+            }
+        }
+        options
+    }
+    pub(super) fn apply_native_fork(
+        &mut self,
+        history: &'a [Value],
+        layout: &crate::responses::reuse::CompactionHint,
+    ) -> bool {
+        if !layout.use_responses_lite || layout.matched_items >= history.len() {
+            return false;
+        }
+        let mut options = serde_json::json!({"reasoning":self.request.reasoning});
+        let Some(mut fork) = self.request.compaction_projection(
+            history,
+            &mut options,
+            true,
+            layout.injected_items(),
+            layout.injected_effort(),
+        ) else {
+            return false;
+        };
+        // The shared projection uses a terminal sentinel while aligning live
+        // offsets. A prediction must never submit a compaction operation.
+        layout.align_prefix(history, &mut fork.input, fork.live_start);
+        if !fork
+            .input
+            .pop()
+            .is_some_and(|last| last["type"] == "compaction_trigger")
+        {
+            return false;
+        }
+        // The projection may rewrite the verified prefix, never the sampling
+        // prompt, MCP notice or final effort update supplied by thread/sample.
+        let pending = &history[layout.matched_items..];
+        if fork.input.len() < pending.len()
+            || !fork
+                .input
+                .iter()
+                .rev()
+                .take(pending.len())
+                .map(|v| v.as_ref())
+                .eq(pending.iter().rev())
+        {
+            return false;
+        }
+        for item in &mut fork.input {
+            if item["type"] == "additional_tools" {
+                item.to_mut().as_object_mut().unwrap().remove("id");
+            } else if item["type"] == "configuration_update" {
+                if !item["reasoning"]["effort"]
+                    .as_str()
+                    .is_some_and(crate::responses::standard_effort)
+                {
+                    return false;
+                }
+            } else if !wire::supported(item) {
+                return false;
+            }
+        }
+        if let Some(reasoning) = &mut self.reasoning
+            && options["reasoning"]["effort"].is_string()
+        {
+            reasoning.effort = Some(options["reasoning"]["effort"].take());
+        }
+        self.native_fork = Some(wire::ForkInput(fork.input));
+        self.instructions = None;
+        true
+    }
+
+    fn input<'b>(&'b self, items: &'b [Value]) -> wire::RequestInput<'b> {
+        match &self.native_fork {
+            Some(fork) => wire::RequestInput::NativeFork(fork),
+            None => wire::RequestInput::Standard(wire::Input(items, Some(self.request))),
+        }
+    }
     pub(super) fn replay_search(&mut self, history: &[Value]) {
         if !history.iter().any(|v| v["type"] == "web_search_call")
             || self.tools.iter().any(|t| t["type"] == "web_search")
@@ -183,8 +274,11 @@ impl<'a> Options<'a> {
         // Session matching uses Options alone. Add correlation data only to
         // the outgoing copy, after resolving the account and connection.
         let mut options = serde_json::to_value(self)?;
+        if self.native_fork.is_some() {
+            options.as_object_mut().unwrap().remove("tools");
+        }
         options["client_metadata"] = metadata(api, turn);
-        options["prompt_cache_key"] = Value::String(turn.session());
+        options["prompt_cache_key"] = Value::String(turn.cache_session());
         Ok(options)
     }
     pub(super) fn post(
@@ -196,7 +290,7 @@ impl<'a> Options<'a> {
         let options = self.request_options(api, turn)?;
         let mut encoded = EncodedJsonBody::encode(&crate::profiles::responses_wire::Body::http(
             &options,
-            wire::Input(input, Some(self.request)),
+            self.input(input),
         ))?;
         encoded.omit_from_logs();
         let mut req = api.build_request(Method::POST, RESPONSES_PATH);
@@ -220,7 +314,7 @@ impl<'a> Options<'a> {
         Ok(serde_json::to_string(
             &crate::profiles::responses_wire::Body::websocket(
                 &options,
-                wire::Input(input, Some(self.request)),
+                self.input(input),
                 previous_response_id,
             ),
         )?)

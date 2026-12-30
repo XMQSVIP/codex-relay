@@ -1,5 +1,5 @@
 //! Collect one response boundary without releasing or transferring the native turn.
-use super::super::{Request, continuation, invalid, send, tool_catalog};
+use super::super::{Request, client_actions, continuation, invalid, send, tool_catalog};
 use super::{PreparedTurn, TurnOutput, input_echoes::InputEchoes};
 use crate::{
     error::{Error, Result},
@@ -15,6 +15,7 @@ use exec_feedback::Feedback;
 
 const CALLBACK_GRACE: Duration = Duration::from_secs(5);
 const TERMINAL_GRACE: Duration = Duration::from_secs(5);
+const TOOL_IDLE_SECS: u64 = 120;
 
 static OUTPUT_IDLE_TIMEOUT: LazyLock<Option<Duration>> = LazyLock::new(|| {
     output_idle_timeout(
@@ -31,11 +32,11 @@ fn output_idle_timeout(value: Option<&str>) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
-#[derive(Clone, Copy)]
 enum Phase {
     Initial,
     ToolReply,
-    Reasoning,
+    Reasoning(Option<String>),
+    AfterReasoning { id: String, since: Instant },
     Tool,
     Message,
     AfterInterimMessage,
@@ -43,19 +44,55 @@ enum Phase {
 }
 
 impl Phase {
-    fn observe(self, method: &str, p: &Value) -> Self {
-        match (method, p["item"]["type"].as_str()) {
+    fn observe(self, method: &str, p: &Value, client_tools: bool) -> Self {
+        let item = &p["item"];
+        match (method, item["type"].as_str()) {
             ("item/started", Some("dynamicToolCall")) => Self::Tool,
+            ("item/started", Some("webSearch" | "imageGeneration" | "contextCompaction"))
+                if matches!(self, Self::AfterReasoning { .. }) =>
+            {
+                Self::Finishing
+            }
             ("item/started", Some("webSearch" | "imageGeneration" | "contextCompaction"))
                 if matches!(self, Self::ToolReply) =>
             {
                 Self::Initial
             }
-            ("item/started" | "rawResponseItem/completed", Some("reasoning")) => Self::Reasoning,
+            ("item/started", Some("reasoning")) => {
+                let id = item["id"]
+                    .as_str()
+                    .filter(|s| client_tools && !s.is_empty() && s.len() <= 256);
+                match &self {
+                    Self::AfterReasoning { id: done, .. } if Some(done.as_str()) == id => self,
+                    // Overlapping or unidentified items are not reliable evidence of a gap.
+                    Self::Reasoning(active) if active.as_deref() != id => Self::Reasoning(None),
+                    _ => Self::Reasoning(id.map(str::to_owned)),
+                }
+            }
+            // app-server can withhold the entire function call (including its
+            // start) until the arguments are complete. Only a matching sealed
+            // reasoning item can end the long wait before that callback arrives.
+            ("rawResponseItem/completed", Some("reasoning")) => match self {
+                Self::Reasoning(Some(id))
+                    if item["id"] == id
+                        && (item["status"].is_null() || item["status"] == "completed") =>
+                {
+                    Self::AfterReasoning {
+                        id,
+                        since: Instant::now(),
+                    }
+                }
+                Self::Reasoning(_) | Self::AfterReasoning { .. } | Self::Tool => self,
+                _ => Self::Reasoning(None),
+            },
             ("item/reasoning/textDelta" | "item/reasoning/summaryTextDelta", _)
                 if p["delta"].as_str().is_some_and(|s| !s.is_empty()) =>
             {
-                Self::Reasoning
+                match self {
+                    Self::Reasoning(Some(ref id)) if p["itemId"] == *id => self,
+                    Self::AfterReasoning { ref id, .. } if p["itemId"] == *id => self,
+                    _ => Self::Reasoning(None),
+                }
             }
             ("item/started", Some("agentMessage")) => Self::Message,
             ("item/agentMessage/delta", _)
@@ -67,7 +104,6 @@ impl Phase {
             ("rawResponseItem/completed", Some("message")) if p["item"]["role"] == "assistant" => {
                 // A finished progress update may precede silent reasoning or a tool call.
                 // Require explicit, non-empty interim output before extending the wait.
-                let item = &p["item"];
                 if matches!(
                     item["phase"].as_str(),
                     Some("commentary" | "partial_answer")
@@ -89,11 +125,12 @@ impl Phase {
         }
     }
 
-    fn label(self) -> &'static str {
+    fn label(&self) -> &'static str {
         match self {
             Self::Initial => "等待首个有效输出",
             Self::ToolReply => "等待原生后端确认已提交的客户端工具结果",
-            Self::Reasoning => "等待推理后续输出",
+            Self::Reasoning(_) => "等待推理后续输出",
+            Self::AfterReasoning { .. } => "推理项已结束，等待下一项输出或完整工具调用",
             Self::Tool => "等待工具调用完成",
             Self::Message => "等待消息后续输出",
             Self::AfterInterimMessage => "等待中间消息后的下一步输出",
@@ -102,8 +139,8 @@ impl Phase {
     }
 }
 
-// Each phase gets its budget once per output gap. Repeated or alternating
-// status events cannot extend the deadline indefinitely.
+// Repeated or alternating status events cannot extend the deadline. A sealed
+// reasoning item starts a separate short wait without resetting the long one.
 #[derive(Default)]
 struct IdleWindow {
     progress: Option<Instant>,
@@ -114,7 +151,7 @@ struct IdleWindow {
 }
 
 impl IdleWindow {
-    fn deadline(&mut self, progress: Instant, phase: Phase) -> (Instant, Duration) {
+    fn deadline(&mut self, progress: Instant, phase: &Phase) -> (Instant, Duration) {
         if let Some(limit) = *OUTPUT_IDLE_TIMEOUT {
             return (progress + limit, limit);
         }
@@ -130,10 +167,11 @@ impl IdleWindow {
             // submitted. Never charge time spent executing a client tool here.
             Phase::ToolReply => (progress, 60),
             // Seeing a reasoning marker after an interim message must not buy a second window.
-            Phase::Reasoning | Phase::AfterInterimMessage => {
+            Phase::Reasoning(_) | Phase::AfterInterimMessage => {
                 (*self.reasoning.get_or_insert_with(Instant::now), 1200)
             }
-            Phase::Tool => (*self.tool.get_or_insert_with(Instant::now), 600),
+            Phase::AfterReasoning { since, .. } => (*since, TOOL_IDLE_SECS),
+            Phase::Tool => (*self.tool.get_or_insert_with(Instant::now), TOOL_IDLE_SECS),
             Phase::Message => (*self.message.get_or_insert_with(Instant::now), 300),
             Phase::Finishing => (*self.finishing.get_or_insert_with(Instant::now), 300),
         };
@@ -363,6 +401,13 @@ pub(super) async fn collect(
     transcript.safe = crate::native_cache::enabled() && !request.json_object();
 
     let resumed_tools = matches!(input_echoes, Some(InputEchoes::Tools(_)));
+    let client_tools = request.tool_choice != "none"
+        && request.tools.iter().any(|tool| {
+            matches!(
+                tool["type"].as_str(),
+                Some("function" | "custom" | "namespace" | "tool_search")
+            ) || client_actions::definition(tool).is_some()
+        });
     let mut phase = if resumed_tools {
         Phase::ToolReply
     } else {
@@ -376,19 +421,19 @@ pub(super) async fn collect(
     for event in output.created() {
         send(outgoing, event, cancel).await?;
     }
-    let idle = tokio::time::sleep_until(window.deadline(output.last_progress_at, phase).0);
+    let idle = tokio::time::sleep_until(window.deadline(output.last_progress_at, &phase).0);
     tokio::pin!(idle);
     loop {
         let (effective, stage) = if native_context.unfinished() {
-            (Phase::Finishing, "等待原生压缩完成")
+            (&Phase::Finishing, "等待原生压缩完成")
         } else if output.has_pending_native_tools() {
-            (Phase::Finishing, "等待原生工具结果")
+            (&Phase::Finishing, "等待原生工具结果")
         } else if !callbacks.is_empty() || output.has_calls() {
-            (Phase::Finishing, "等待工具调用响应结束")
+            (&Phase::Finishing, "等待工具调用响应结束")
         } else if resumed_tools && matches!(phase, Phase::Initial) {
-            (phase, "等待工具结果回传后的首个有效输出")
+            (&phase, "等待工具结果回传后的首个有效输出")
         } else {
-            (phase, phase.label())
+            (&phase, phase.label())
         };
         let (expires, idle_timeout) = window.deadline(output.last_progress_at, effective);
         let expires = terminal_error
@@ -512,7 +557,7 @@ pub(super) async fn collect(
             status_check = None;
         }
         if p["turnId"] == turn {
-            phase = phase.observe(method, p);
+            phase = phase.observe(method, p, client_tools);
         }
         native_context.observe(method, p, output.has_calls() || !callbacks.is_empty())?;
         if let Some((_, error)) = &terminal_error {

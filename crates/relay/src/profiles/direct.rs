@@ -38,6 +38,12 @@ impl Profiles {
                 "API Key 账户须通过直连接口执行。",
             ));
         }
+        if request.is_composer_prediction() {
+            return official::prediction::execute(
+                self, job, ops, request, history, outgoing, cancel,
+            )
+            .await;
+        }
         if !request.compact {
             match official::selected(self, job, ops, request, history).await {
                 Ok(Some(settings)) => {

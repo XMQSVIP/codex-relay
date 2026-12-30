@@ -295,19 +295,22 @@ fn only_assistant_messages_start_the_output_phase() {
         let echo = raw(role);
         for phase in [
             Phase::Initial,
-            Phase::Reasoning,
+            Phase::Reasoning(None),
             Phase::AfterInterimMessage,
             Phase::Tool,
             Phase::Finishing,
         ] {
+            let before = phase.label();
             assert_eq!(
-                phase.observe("rawResponseItem/completed", &echo).label(),
-                phase.label()
+                phase
+                    .observe("rawResponseItem/completed", &echo, true)
+                    .label(),
+                before
             );
         }
     }
     assert!(matches!(
-        Phase::Initial.observe("rawResponseItem/completed", &raw(json!("assistant"))),
+        Phase::Initial.observe("rawResponseItem/completed", &raw(json!("assistant")), true),
         Phase::Message
     ));
 }
@@ -316,20 +319,20 @@ fn only_assistant_messages_start_the_output_phase() {
 async fn interim_message_and_following_reasoning_share_one_idle_window() {
     let mut params = json!({"item":{"type":"message","role":"assistant","phase":"commentary",
         "content":[{"type":"output_text","text":"working"}]}});
-    let observe = |p: &Value| Phase::Message.observe("rawResponseItem/completed", p);
+    let observe = |p: &Value| Phase::Message.observe("rawResponseItem/completed", p, true);
     let phase = observe(&params);
     assert!(matches!(phase, Phase::AfterInterimMessage));
     let mut window = IdleWindow::default();
     let progress = Instant::now();
-    let deadline = window.deadline(progress, phase);
+    let deadline = window.deadline(progress, &phase);
     tokio::time::advance(Duration::from_secs(10)).await;
-    let phase = phase.observe("item/agentMessage/delta", &json!({"delta":""}));
+    let phase = phase.observe("item/agentMessage/delta", &json!({"delta":""}), true);
     assert!(matches!(phase, Phase::AfterInterimMessage));
-    let phase = phase.observe("item/started", &json!({"item":{"type":"reasoning"}}));
-    assert!(matches!(phase, Phase::Reasoning));
-    assert_eq!(window.deadline(progress, phase), deadline);
+    let phase = phase.observe("item/started", &json!({"item":{"type":"reasoning"}}), true);
+    assert!(matches!(phase, Phase::Reasoning(_)));
+    assert_eq!(window.deadline(progress, &phase), deadline);
     assert!(matches!(
-        phase.observe("item/agentMessage/delta", &json!({"delta":"result"})),
+        phase.observe("item/agentMessage/delta", &json!({"delta":"result"}), true),
         Phase::Message
     ));
     params["item"]["status"] = json!("incomplete");
@@ -337,6 +340,61 @@ async fn interim_message_and_following_reasoning_share_one_idle_window() {
     params["item"]["status"] = json!("completed");
     params["item"]["content"][0]["text"] = json!("");
     assert!(matches!(observe(&params), Phase::Message));
+}
+
+#[test]
+fn short_wait_needs_a_matched_reasoning_item_and_client_tools() {
+    let item = |id: &str| json!({"item":{"type":"reasoning","id":id,"summary":[]}});
+    let start = |enabled| Phase::Initial.observe("item/started", &item("rs"), enabled);
+    let done = "rawResponseItem/completed";
+    let mut incomplete = item("rs");
+    incomplete["item"]["status"] = json!("incomplete");
+    for phase in [
+        start(false).observe(done, &item("rs"), false),
+        Phase::Initial.observe(done, &item("rs"), true),
+        start(true).observe(done, &item("different"), true),
+        start(true).observe(done, &incomplete, true),
+        start(true).observe("item/completed", &item("rs"), true),
+        start(true)
+            .observe("item/started", &item("other"), true)
+            .observe(done, &item("other"), true),
+    ] {
+        assert!(matches!(phase, Phase::Reasoning(_)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_reasoning_item_restores_the_original_long_window() {
+    let mut window = IdleWindow::default();
+    let progress = Instant::now();
+    let item = json!({"item":{"type":"reasoning","id":"rs","summary":[]}});
+    let phase = Phase::Initial.observe("item/started", &item, true);
+    let long = window.deadline(progress, &phase);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let phase = phase.observe(
+        "item/reasoning/textDelta",
+        &json!({"itemId":"rs","delta":"private"}),
+        true,
+    );
+    let phase = phase.observe("rawResponseItem/completed", &item, true);
+    assert!(matches!(phase, Phase::AfterReasoning { .. }));
+    let short = window.deadline(progress, &phase);
+    assert_eq!(
+        short.0,
+        progress + OUTPUT_IDLE_TIMEOUT.unwrap_or(Duration::from_secs(130))
+    );
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let phase = phase.observe("item/started", &item, true);
+    let phase = phase.observe(
+        "item/reasoning/summaryTextDelta",
+        &json!({"itemId":"rs","delta":""}),
+        true,
+    );
+    assert_eq!(window.deadline(progress, &phase), short);
+    let next = json!({"item":{"type":"reasoning","id":"next"}});
+    let phase = phase.observe("item/started", &next, true);
+    assert!(matches!(phase, Phase::Reasoning(_)));
+    assert_eq!(window.deadline(progress, &phase), long);
 }
 
 #[test]
@@ -385,7 +443,7 @@ async fn only_output_gaps_limit_native_turns() {
         let expected = match case {
             "silent" => idle,
             "thinking" => OUTPUT_IDLE_TIMEOUT.unwrap_or(step + Duration::from_secs(1200)),
-            "tool_start" => OUTPUT_IDLE_TIMEOUT.unwrap_or(step + Duration::from_secs(600)),
+            "tool_start" => OUTPUT_IDLE_TIMEOUT.unwrap_or(step + Duration::from_secs(120)),
             "summary" | "commentary" | "partial_answer" => {
                 step + OUTPUT_IDLE_TIMEOUT.unwrap_or(Duration::from_secs(1200))
             }

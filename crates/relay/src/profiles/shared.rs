@@ -599,6 +599,9 @@ impl Profiles {
                 {
                     self.preconnect(job.account, &slot, &backend, template);
                 }
+                if oauth && let Ok(summary) = &result && summary.outcome == "completed" {
+                    request.record_native_parent(&backend, summary);
+                }
                 drop(activity);
                 if poisoned {
                     warm::retire(&slot, &backend);

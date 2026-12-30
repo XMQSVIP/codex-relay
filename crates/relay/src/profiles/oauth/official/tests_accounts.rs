@@ -10,6 +10,8 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
+pub(super) const NATIVE_UA: &str =
+    "Codex Desktop/1.2.3-alpha.4 (fixture; arm64) unknown (Codex Desktop; 5.6.7)";
 pub(super) static PREDICTIONS: AtomicUsize = AtomicUsize::new(0);
 static RENEW: AtomicUsize = AtomicUsize::new(0);
 static LOST: AtomicUsize = AtomicUsize::new(0);
@@ -29,7 +31,10 @@ pub(super) fn routes() -> Router {
         assert!(h["authorization"].to_str().unwrap().starts_with("Bearer e30."));
         assert!(uri.query().is_none());
         assert!(!h.contains_key("thread-id"));
-        PREDICTIONS.fetch_add(1,Ordering::SeqCst);
+        if PREDICTIONS.fetch_add(1,Ordering::SeqCst) == 0 {
+            assert_eq!(h[USER_AGENT],NATIVE_UA);
+            assert_eq!(h["originator"],"Codex Desktop");
+        }
         Json(json!({"is_enabled":true,"prompt":"synthetic next message","prompt_version":"fixture-v1","prediction_model":"","prediction_reasoning_effort":"high","unsupported_models":[super::tests_steer::LITE],"live_sample_rate":1.0,"catch_up_sample_rate":0.5,"private_field":"not for clients"}))
     }))
     .route("/wham/usage",get(|h:HeaderMap|async move {

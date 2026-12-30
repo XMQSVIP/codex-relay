@@ -3,11 +3,12 @@
 use super::*;
 use crate::admin::AdminState;
 use crate::operations::{ClientAccess, SoftAffinity};
+use crate::responses::PredictionOrigin;
 mod cache;
 pub(in crate::profiles) use cache::Cache;
 
 #[derive(serde::Deserialize, serde::Serialize, Clone)]
-struct Config {
+pub(in crate::profiles::oauth::official) struct Config {
     is_enabled: bool,
     #[serde(default)]
     prompt: String,
@@ -60,17 +61,74 @@ impl Config {
 }
 
 impl Profiles {
-    async fn fetch_prediction_config(&self, id: Uuid, provider: &Provider) -> Result<Config> {
+    // A standalone config lookup has no verified parent. Only use a consistent
+    // identity from this account's live workers, never a caller-supplied UA.
+    fn prediction_client(&self, id: Uuid) -> Option<crate::backend::NativeIdentity> {
+        let clients = self.runtime_clients.lock().unwrap().get(&id)?.clone();
+        let mut identities = clients
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|backend| !backend.rpc.is_closed())
+            .filter_map(|backend| backend.native_identity.clone());
+        let first = identities.next()?;
+        identities
+            .all(|identity| identity == first)
+            .then_some(first)
+    }
+
+    pub(in crate::profiles::oauth::official) async fn prediction_auth(
+        &self,
+        id: Uuid,
+        provider: &Provider,
+        origin: Option<&PredictionOrigin>,
+    ) -> Result<(
+        Binding,
+        oauth::Credential,
+        HeaderValue,
+        Uuid,
+        crate::app_server_proxy::ResolvedProxy,
+    )> {
         let binding = self.binding(id).await?.ok_or_else(changed)?;
         let credential = oauth::parse(&self.export_credentials(id).await?.ok_or_else(changed)?)?;
         verify(provider, &credential, &binding)?;
-        let ua = if let Some(settings) = self.official_settings(id) {
-            user_agent::get(self, &settings).await?
-        } else {
-            user_agent::default_header()
+        let (ua, installation) = match (self.official_settings(id), origin) {
+            (Some(settings), None | Some(PredictionOrigin::Official(_))) => (
+                user_agent::get(self, &settings).await?,
+                identity::installation(&self.root.join(id.to_string())).await?,
+            ),
+            (None, Some(PredictionOrigin::Native(client))) => {
+                (client.ua.clone(), client.installation)
+            }
+            _ => return Err(unavailable()),
         };
-        let http = client(&self.account_proxy(id).resolved().await?)?;
-        let installation = identity::installation(&self.root.join(id.to_string())).await?;
+        let proxy = self.account_proxy(id).resolved().await?;
+        Ok((binding, credential, ua, installation, proxy))
+    }
+    pub(in crate::profiles::oauth::official) async fn prediction_policy(
+        &self,
+        id: Uuid,
+        provider: &Provider,
+        origin: &PredictionOrigin,
+    ) -> Result<Config> {
+        let scope = self.prediction_scope(id, provider)?;
+        let slot = self.predictions.slot(&self.root, id, scope.clone())?;
+        let config = slot
+            .policy(self.fetch_prediction_config(id, provider, Some(origin)))
+            .await?;
+        if self.prediction_scope(id, provider)? != scope {
+            return Err(unavailable());
+        }
+        Ok(config)
+    }
+    async fn fetch_prediction_config(
+        &self,
+        id: Uuid,
+        provider: &Provider,
+        origin: Option<&PredictionOrigin>,
+    ) -> Result<Config> {
+        let (binding, credential, ua, installation, proxy) =
+            self.prediction_auth(id, provider, origin).await?;
+        let http = client(&proxy)?;
         let api = protocol::authorized(
             &credential,
             ua,
@@ -100,7 +158,11 @@ impl Profiles {
         Ok(config)
     }
 
-    fn prediction_scope(&self, id: Uuid, provider: &Provider) -> Result<String> {
+    pub(in crate::profiles::oauth::official) fn prediction_scope(
+        &self,
+        id: Uuid,
+        provider: &Provider,
+    ) -> Result<String> {
         // The route includes the credential identity, binding mode and login generation.
         let fingerprint = crate::profiles::warm::digest(&(
             id,
@@ -129,6 +191,13 @@ impl AdminState {
         let slot = profiles
             .predictions
             .slot(&profiles.root, id, scope.clone())?;
+        let native = profiles.official_settings(id).is_none();
+        let origin = if native {
+            profiles.prediction_client(id).map(PredictionOrigin::Native)
+        } else {
+            None
+        };
+        let cache_only = native && origin.is_none();
         let cancel = self.shutdown.child_token();
         let registration = profiles.register_inference(id, cancel.clone())?;
         let state = self.clone();
@@ -139,7 +208,7 @@ impl AdminState {
             // Keep the account registration alive if this request returns stale data.
             let _registration = registration;
             let profiles = &state.profiles;
-            let request = profiles.fetch_prediction_config(id, &expected);
+            let request = profiles.fetch_prediction_config(id, &expected, origin.as_ref());
             let value = tokio::select! {
                 biased;
                 _ = stopped.cancelled() => return Err(unavailable()),
@@ -161,7 +230,13 @@ impl AdminState {
         let config = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(unavailable()),
-            result = slot.get(&self.tasks, fetch) => result?,
+            result = async {
+                if cache_only {
+                    slot.cached().await
+                } else {
+                    slot.get(&self.tasks, fetch).await
+                }
+            } => result?,
         };
         // A credential import may have replaced the binding before its new route
         // has been enabled. Do not serve the previous login even on a memory hit.
@@ -201,9 +276,65 @@ impl AdminState {
     }
 }
 
+impl Config {
+    // Accept only the published prompt, or the exact JSON suffix used by the
+    // desktop launcher when the server supplies no structured prompt.
+    pub(in crate::profiles::oauth::official) fn allows_sample(
+        &self,
+        model: &str,
+        trigger: &str,
+        prompt: &str,
+        effort: Option<&str>,
+    ) -> bool {
+        if !self.is_enabled
+            || self.unsupported_models.iter().any(|m| m == model)
+            || self.prediction_model.as_deref().is_some_and(|m| m != model)
+            || self
+                .prediction_reasoning_effort
+                .as_deref()
+                .is_some_and(|e| Some(e) != effort)
+            || (if trigger == "live" {
+                self.live_sample_rate
+            } else {
+                self.catch_up_sample_rate
+            }) == Some(0.0)
+        {
+            return false;
+        }
+        if let Some(schema) = self
+            .prompt_with_schema
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            return prompt == schema;
+        }
+        const FORMAT: &str = concat!(
+            "\n\nReturn only JSON matching this schema: ",
+            r#"{"type":"object","properties":{"suggestion":{"type":["string","null"]}},"required":["suggestion"],"additionalProperties":false}."#
+        );
+        prompt == self.prompt || prompt.strip_suffix(FORMAT) == Some(self.prompt.as_str())
+    }
+}
+
 #[cfg(test)]
 mod validation {
     use super::*;
+    #[test]
+    fn only_trusted_prompt_and_enabled_parameters_are_accepted() {
+        let raw = json!({"is_enabled":true,"prompt":"official","prompt_with_schema":"official schema",
+            "prediction_reasoning_effort":"high","unsupported_models":["blocked"],"live_sample_rate":0.0});
+        let cfg = Config::parse(raw).unwrap();
+        assert!(cfg.allows_sample("m", "catch_up", "official schema", Some("high")));
+        assert!(!cfg.allows_sample("m", "live", "official schema", Some("high")));
+        assert!(!cfg.allows_sample("blocked", "catch_up", "official schema", Some("high")));
+        assert!(!cfg.allows_sample("m", "catch_up", "official schema", Some("low")));
+        assert!(!cfg.allows_sample("m", "catch_up", "different", Some("high")));
+        assert!(
+            !Config::parse(json!({"is_enabled":false}))
+                .unwrap()
+                .allows_sample("m", "catch_up", "", None)
+        );
+    }
     #[test]
     fn only_bounded_valid_settings_are_accepted() {
         assert!(Config::parse(json!({"is_enabled":false,"prompt":null})).is_ok());

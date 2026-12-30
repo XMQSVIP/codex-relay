@@ -23,6 +23,8 @@ async fn stalled_tool_replies_and_missing_terminals_fail_once_without_replaying(
         "partial_ack",
         "silent_after_ack",
         "reasoning",
+        "stalled_after_reasoning",
+        "more_reasoning",
         "raw_only",
         "fatal",
         "fatal_terminal",
@@ -110,7 +112,13 @@ async fn stalled_tool_replies_and_missing_terminals_fail_once_without_replaying(
         );
         let success = matches!(
             case,
-            "reasoning" | "raw_only" | "still_active" | "wrong_thread" | "unsupported" | "race"
+            "reasoning"
+                | "more_reasoning"
+                | "raw_only"
+                | "still_active"
+                | "wrong_thread"
+                | "unsupported"
+                | "race"
         );
         let native = async {
             for id in ["a", "b"] {
@@ -173,6 +181,22 @@ async fn stalled_tool_replies_and_missing_terminals_fail_once_without_replaying(
                     }
                 }
                 "reasoning" => send_frame(&mut write,json!({"method":"item/started","params":{"threadId":"thread","turnId":"turn","item":{"type":"reasoning","id":"rs"}}})).await,
+                "stalled_after_reasoning" | "more_reasoning" => {
+                    // app-server emits both completions, then nothing while the next
+                    // function's arguments are being generated. No dynamicToolCall yet.
+                    let item = json!({"type":"reasoning","id":"rs","summary":[]});
+                    let params = json!({"threadId":"thread","turnId":"turn","item":item});
+                    send_frame(&mut write, json!({"method":"item/started","params":params})).await;
+                    sleep(Duration::from_secs(10)).await;
+                    for method in ["item/completed", "rawResponseItem/completed"] {
+                        send_frame(&mut write, json!({"method":method,"params":params})).await;
+                    }
+                    sleep(Duration::from_secs(5)).await;
+                    send_frame(&mut write, json!({"method":"thread/tokenUsage/updated","params":{"threadId":"thread","turnId":"turn"}})).await;
+                    send_frame(&mut write, json!({"method":"item/started","params":{
+                        "threadId":"thread","turnId":if case == "more_reasoning" {"turn"} else {"other"},
+                        "item":{"type":"reasoning","id":"rs_next"}}})).await;
+                }
                 _ => {
                     send_frame(&mut write,json!({"method":"thread/tokenUsage/updated","params":{"threadId":"thread","turnId":"turn"}})).await;
                     send_frame(&mut write,json!({"method":"item/completed","params":{"threadId":"thread","turnId":"other",
@@ -181,9 +205,13 @@ async fn stalled_tool_replies_and_missing_terminals_fail_once_without_replaying(
             }
             if success {
                 if case != "race" {
-                    let delay = if case == "reasoning" { 1100 } else { 100 };
+                    let delay = if matches!(case, "reasoning" | "more_reasoning") {
+                        1100
+                    } else {
+                        100
+                    };
                     sleep(Duration::from_secs(
-                        override_secs.map_or(delay, |limit| (limit / 2).min(delay)),
+                        override_secs.map_or(delay, |limit| (limit / 3).min(delay)),
                     ))
                     .await;
                 }
@@ -202,6 +230,7 @@ async fn stalled_tool_replies_and_missing_terminals_fail_once_without_replaying(
                 let expected = match case {
                     "missing_ack" | "partial_ack" => override_secs.unwrap_or(60),
                     "silent_after_ack" => override_secs.unwrap_or(300),
+                    "stalled_after_reasoning" => override_secs.unwrap_or(10 + 120),
                     _ => 5,
                 };
                 assert_eq!(start.elapsed().as_secs(), expected, "{case}");
@@ -242,13 +271,24 @@ async fn stalled_tool_replies_and_missing_terminals_fail_once_without_replaying(
             let expected = match case {
                 "idle" => "UPSTREAM_INVALID_RESPONSE",
                 "fatal" | "fatal_terminal" => {
-                    assert_eq!(summary.usage.unwrap().total_tokens, 10);
+                    assert_eq!(summary.usage.as_ref().unwrap().total_tokens, 10);
                     "UPSTREAM_QUOTA_EXHAUSTED"
                 }
                 "cancel" => "REQUEST_CANCELLED",
                 _ => "UPSTREAM_TIMEOUT",
             };
             assert_eq!(summary.error_code.as_deref(), Some(expected), "{case}");
+            if case == "stalled_after_reasoning" {
+                assert!(
+                    summary
+                        .error_message
+                        .as_deref()
+                        .unwrap()
+                        .contains("推理项已结束")
+                );
+                assert!(summary.first_delta_at.is_none());
+                assert!(summary.model_first_response_ms().is_some());
+            }
             assert!(!summary.error_message.unwrap().contains("PRIVATE"));
         }
         rpc.close();

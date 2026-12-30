@@ -49,7 +49,9 @@ use axum::{
 };
 pub(crate) use body::{JsonBody, decode_bounded as decode_body, read_body};
 pub use request::Request;
-pub(crate) use request::{effort_id, standard_effort, valid_effort};
+pub(crate) use request::{
+    PredictionOrigin, PredictionParent, effort_id, standard_effort, valid_effort,
+};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 pub use storage::Store;
@@ -839,6 +841,7 @@ async fn start_inner(
             && result.cleanup_error.is_none();
         let completed = result.model.as_ref().is_ok_and(|s| s.outcome == "completed")
             && terminal.as_ref().is_some_and(|event| event["type"] == "response.completed");
+        let mut prediction_source = None;
         let mut completed_affinity = None;
         if !access_denied && (completed || result.error().is_none() || incomplete) {
             if let Some(event) = &terminal {
@@ -854,6 +857,11 @@ async fn start_inner(
                     response_error = state.responses
                         .remember_output(&access, input, &event["response"], &current_binding)
                         .err();
+                }
+                if completed && !cancel.is_cancelled() {
+                    prediction_source = state.profiles.prediction_source(
+                        &job, &request, &history, &event["response"],
+                    );
                 }
                 if request.compact {
                     history = if request.tools.is_empty() {
@@ -896,6 +904,9 @@ async fn start_inner(
         } else { None };
         let settled = lease.finish_observed(&result, response_error.as_ref(), notice.as_ref(), context.native_execution.get());
         if settled.is_ok() && response_error.is_none() && result.error().is_none() {
+            if let Some(source) = prediction_source {
+                state.profiles.remember_prediction_source(source);
+            }
             if let Some(digest) = completed_affinity {
                 state.operations.remember_soft_affinity(
                     &access,

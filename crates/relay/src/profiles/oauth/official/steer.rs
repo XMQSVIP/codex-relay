@@ -551,7 +551,14 @@ impl Turn<'_> {
         let mut reader = self
             .send(&mut link, &mut events, first, previous, turn, &queue)
             .await?;
-        let mut commands = self.request.steering_channel();
+        // A composer fork can be interrupted, but must never accept a
+        // second input or publish a reusable cursor for the parent.
+        let prediction = self.request.is_composer_prediction();
+        let mut commands = if prediction {
+            None
+        } else {
+            self.request.steering_channel()
+        };
         let mut interrupts = if ws {
             self.request.upstream_interrupts()
         } else {
@@ -698,7 +705,7 @@ impl Turn<'_> {
                         event["sequence_number"] = json!(ledger.sequence);
                     }
                 }
-                let cursor = if ws && !drain.sent && completed && ledger.steps == 0 {
+                let cursor = if ws && !prediction && !drain.sent && completed && ledger.steps == 0 {
                     Some(pool::Cursor::completed(
                         self.history,
                         &event["response"],

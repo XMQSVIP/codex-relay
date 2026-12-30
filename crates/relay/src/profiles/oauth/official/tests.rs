@@ -15,6 +15,7 @@ use std::sync::{
 };
 use tower::ServiceExt;
 
+mod composer;
 static PORT: OnceLock<u16> = OnceLock::new();
 pub(super) fn feed_url() -> String {
     format!("http://127.0.0.1:{}/appcast.xml", PORT.get().unwrap())
@@ -318,13 +319,21 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
     let barriers = sse_steer.clone();
     let upgrade = move |ws: axum::extract::ws::WebSocketUpgrade, headers: HeaderMap| {
         use axum::response::IntoResponse;
+        let handshake: Value =
+            serde_json::from_str(headers["x-codex-turn-metadata"].to_str().unwrap()).unwrap();
+        let native = handshake["installation_id"] == composer::NATIVE_INSTALL;
+        let originator = if native {
+            Some("Codex Desktop")
+        } else {
+            ws_name.as_deref()
+        };
         assert_eq!(
             headers.get_all("originator").iter().count(),
-            usize::from(ws_name.is_some())
+            usize::from(originator.is_some())
         );
         assert_eq!(
             headers.get("originator").map(|v| v.to_str().unwrap()),
-            ws_name.as_deref()
+            originator
         );
         let name = ws_name.clone();
         assert!(!headers.contains_key(identity::TURN_STATE));
@@ -336,15 +345,24 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
         );
         assert_ne!(headers["x-client-request-id"], "private-request");
         assert!(!headers.contains_key("x-codex-installation-id"));
-        assert_eq!(headers[USER_AGENT], ws_ua);
+        assert_eq!(
+            headers[USER_AGENT],
+            if native {
+                super::tests_accounts::NATIVE_UA
+            } else {
+                &ws_ua
+            }
+        );
         assert_eq!(headers[AUTHORIZATION], ws_token);
         assert_eq!(headers["chatgpt-account-id"], "test-account");
-        let handshake: Value =
-            serde_json::from_str(headers["x-codex-turn-metadata"].to_str().unwrap()).unwrap();
-        assert_eq!(
-            headers["session-id"],
-            handshake["session_id"].as_str().unwrap()
-        );
+        let sample = handshake["thread_source"] == "composer_predictions";
+        assert!(!native || sample);
+        if !sample {
+            assert_eq!(
+                headers["session-id"],
+                handshake["session_id"].as_str().unwrap()
+            );
+        }
         assert_eq!(
             headers["thread-id"],
             handshake["thread_id"].as_str().unwrap()
@@ -352,7 +370,11 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
         assert_eq!(headers["openai-beta"], "responses_websockets=2026-02-06");
         // The HTTP rejection and two SSE capacity cases also decline upgrade.
         // Keep the fixture's numbered WS scenarios independent of these cases.
-        let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+        let attempt = if sample {
+            0
+        } else {
+            attempts.fetch_add(1, Ordering::SeqCst)
+        };
         let n = match attempt {
             0..=7 => 0,
             8..=12 => attempt - 3,
@@ -362,6 +384,9 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
         let seen = seen.clone();
         let barriers = barriers.clone();
         async move {
+            if sample {
+                return composer::upgrade(ws, headers, &handshake);
+            }
             match n {
                 0..=4 | 12 => StatusCode::METHOD_NOT_ALLOWED.into_response(),
                 17 | 18 if crate::native_cache::enabled() => {
@@ -473,6 +498,12 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
         let before_compact = before_compact.clone();
         let mock = mock.clone();
         async move {
+            if headers
+                .get("x-codex-turn-metadata")
+                .is_some_and(|h| h.to_str().is_ok_and(|v| v.contains("composer_predictions")))
+            {
+                return composer::reply(&headers, &body);
+            }
             if headers.contains_key("x-codex-beta-features") {
                 let payload: Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(
@@ -556,6 +587,17 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
         StatusCode::FORBIDDEN
     );
     assert_eq!(super::tests_accounts::PREDICTIONS.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        config(&key.secret, "test-model").await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let home = state.profiles.home(id);
+    std::fs::write(home.join("installation_id"), composer::NATIVE_INSTALL).unwrap();
+    let mut backend = crate::backend::Backend::test_backend();
+    backend.native_identity =
+        crate::backend::NativeIdentity::read(&home, super::tests_accounts::NATIVE_UA).await;
+    let backend = Arc::new(backend);
+    state.profiles.track_client(id, &backend);
     let (first, second) = tokio::join!(
         config(&key.secret, "test-model"),
         config(&key.secret, "test-model")
@@ -575,6 +617,18 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
         serde_json::from_slice(&to_bytes(blocked.into_body(), 4096).await.unwrap()).unwrap();
     assert_eq!(body, json!({"is_enabled":false}));
     assert_eq!(super::tests_accounts::PREDICTIONS.load(Ordering::SeqCst), 1);
+    composer::exercise(&state, &job, &app, &key.secret, Some(backend)).await;
+    assert!(
+        !home
+            .parent()
+            .unwrap()
+            .join("official-transport-installation-id")
+            .exists()
+    );
+    assert_eq!(
+        config(&key.secret, "test-model").await.unwrap().status(),
+        StatusCode::OK
+    );
     let input = json!({"enabled":true, "accountIds":[id], "mode":"auto", "userAgent":(setting != "auto").then_some(&setting), "revision":0});
     let req = HttpRequest::post("/api/settings/transport")
         .header("host", "127.0.0.1:4317")
@@ -592,6 +646,7 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
     );
     assert_eq!(super::tests_accounts::PREDICTIONS.load(Ordering::SeqCst), 2);
     let limit = Duration::from_secs(5);
+    composer::exercise(&state, &job, &app, &key.secret, None).await;
     let enhanced = Request::parse(json!({"model":"test-model","input":"test","reasoning":{"effort":"custom_effort"},"service_tier":"ultrafast"})).unwrap();
     let mut catalog_provider = job.provider.clone();
     let catalog = account::catalog::parse(&json!({"models":[{"slug":"test-model", "default_reasoning_level":2048,
@@ -981,14 +1036,16 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
     );
     assert_eq!(
         rows.iter()
-            .filter(|r| r["upstreamTransport"] == "sse" && r["action"] != "images.generations")
+            .filter(|r| r["upstreamTransport"] == "sse"
+                && r["action"] != "images.generations"
+                && r["directReason"] != prediction::REASON)
             .count(),
         9
     );
     assert_eq!(rows.iter().filter(|r| r["outputTokens"] == 1).count(), 8);
     assert_eq!(
         rows.iter()
-            .filter(|r| r["upstreamTransport"] == "ws")
+            .filter(|r| r["upstreamTransport"] == "ws" && r["directReason"] != prediction::REASON)
             .count(),
         15 + compact_trials * 2
     );

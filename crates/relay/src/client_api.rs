@@ -44,6 +44,7 @@ pub(crate) fn client_error_payload(error: &Error) -> (StatusCode, Value) {
         "METHOD_NOT_ALLOWED" => (StatusCode::METHOD_NOT_ALLOWED, "invalid_request_error"),
         "UNSUPPORTED_MEDIA_TYPE" => (StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request_error"),
         "UPSTREAM_PREVIOUS_RESPONSE_NOT_FOUND"
+        | "PREDICTION_SKIPPED"
         | "RESPONSE_CHAIN_MISMATCH"
         | "RESPONSE_NOT_ACTIVE"
         | "RESPONSE_CONTINUATION_BUSY"

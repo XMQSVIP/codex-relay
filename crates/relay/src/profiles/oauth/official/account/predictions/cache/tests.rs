@@ -267,3 +267,30 @@ async fn expired_or_invalid_disk_cache_cannot_rescue_a_failed_cold_fetch() {
         );
     }
 }
+
+#[tokio::test]
+async fn sample_requires_fresh_policy_and_reuses_one_refresh() {
+    let (_dir, _, slot) = setup();
+    seed(&slot, DAY_MS + 1);
+    assert!(
+        slot.clone()
+            .policy(async { Err(unavailable()) })
+            .await
+            .is_err()
+    );
+    assert!(slot.clone().policy(unexpected()).await.is_err());
+    assert_eq!(
+        slot.clone()
+            .get(&TaskTracker::new(), unexpected())
+            .await
+            .unwrap()
+            .prompt,
+        "old"
+    );
+    let (_dir, _, slot) = setup();
+    let (a, b) = tokio::join!(
+        slot.clone().policy(async { Ok(value("new")) }),
+        slot.clone().policy(async { Ok(value("newer")) })
+    );
+    assert_eq!(a.unwrap().prompt, b.unwrap().prompt);
+}

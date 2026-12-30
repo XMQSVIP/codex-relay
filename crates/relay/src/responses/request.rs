@@ -12,12 +12,30 @@ pub(super) struct Connection {
     pub client: CancellationToken,
 }
 
+// Only relay-owned identities may select upstream cache affinity. App-server
+// summary events expose the root thread and turn but not its internal window.
+#[derive(Clone)]
+pub(crate) struct PredictionParent {
+    pub thread: uuid::Uuid,
+    pub turn: uuid::Uuid,
+    pub session: uuid::Uuid,
+    pub origin: PredictionOrigin,
+}
+
+#[derive(Clone)]
+pub(crate) enum PredictionOrigin {
+    Native(crate::backend::NativeIdentity),
+    Official(codex_protocol::ContextWindowId),
+}
+
 #[derive(Clone)]
 pub struct Request {
     // Assigned by the relay after parsing. Never part of the model input or reuse identity.
     pub(super) request_id: Option<uuid::Uuid>,
     pub(crate) body_bytes: usize,
     pub(crate) official_identity: Option<super::affinity::identity::Identity>,
+    // Actual upstream identifiers for the source turn, shared with the delivery pump.
+    pub(crate) official_turn: std::sync::Arc<std::sync::OnceLock<PredictionParent>>,
     pub(crate) official_connection: std::sync::Weak<super::Store>,
     pub(super) original: std::sync::Arc<Value>,
     pub(super) routing_cache_key: Option<[u8; 32]>,
@@ -407,6 +425,7 @@ impl Request {
             original,
             routing_cache_key,
             official_identity: None,
+            official_turn: Default::default(),
             official_connection: Default::default(),
             client_session: None,
             scoped_fork: false,
@@ -653,7 +672,7 @@ impl Request {
     pub fn json_object(&self) -> bool {
         self.text["format"]["type"] == "json_object"
     }
-    pub(super) fn codex_turn(&self) -> bool {
+    pub(crate) fn codex_turn(&self) -> bool {
         self.client_metadata
             .as_ref()
             .is_some_and(|m| m["request_kind"] == "turn")

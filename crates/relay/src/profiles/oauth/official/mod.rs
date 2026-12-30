@@ -14,6 +14,7 @@ pub(in crate::profiles) use wire::CompactBody;
 mod media;
 mod plan;
 mod pool;
+pub(in crate::profiles) mod prediction;
 mod protocol;
 mod timing;
 mod video;
@@ -456,11 +457,17 @@ async fn stream_with_quota(
         .wait(transport.stream(req))
         .await?
         .map_err(upstream_error)?;
-    if !response
-        .headers
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| crate::http_media::is_type(s, "text/event-stream"))
+    // The official prediction endpoint can omit Content-Type on a 200 SSE.
+    // Still require valid event frames and a matching terminal response.
+    let untyped_sample = request.is_composer_prediction()
+        && response.status == reqwest::StatusCode::OK
+        && !response.headers.contains_key("content-type");
+    if !untyped_sample
+        && !response
+            .headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| crate::http_media::is_type(s, "text/event-stream"))
     {
         return Err(invalid());
     }
@@ -540,6 +547,9 @@ pub(in crate::profiles) async fn execute(
             let mut turn =
                 pool.identities
                     .begin(&route, install, request.official_identity, adopted);
+            if let Some(parent) = turn.prediction_parent() {
+                let _ = request.official_turn.set(parent);
+            }
             let api = protocol::endpoint(&credential, ua, &turn)?;
             drop(credential);
             let request = request.with_history(history)?;
@@ -672,6 +682,10 @@ pub(in crate::profiles) async fn execute(
             }
         }
     };
+    finish_stream(observed, result)
+}
+
+fn finish_stream(observed: Option<StreamSummary>, result: Result<()>) -> ExecutionOutcome {
     match observed {
         Some(mut summary) if summary.outcome == "failed" => {
             if let Err(e) = result {

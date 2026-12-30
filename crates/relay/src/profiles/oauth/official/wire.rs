@@ -195,6 +195,45 @@ impl Serialize for PlanInput<'_> {
     }
 }
 
+// A verified Lite prefix has its catalog inline. Only allow the catalog
+// reconstructed from registered client functions and bounded effort updates.
+// All other items use the normal outgoing field allowlist, including media.
+pub(super) struct ForkInput<'a>(pub(super) Vec<std::borrow::Cow<'a, Value>>);
+impl Serialize for ForkInput<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for item in &self.0 {
+            match item["type"].as_str() {
+                Some("additional_tools") => {
+                    seq.serialize_element(&crate::profiles::responses_wire::WireItem(item))?;
+                }
+                Some("configuration_update") => {
+                    let effort = &item["reasoning"]["effort"];
+                    seq.serialize_element(&serde_json::json!({
+                        "type":"configuration_update", "reasoning":{"effort":effort}
+                    }))?;
+                }
+                _ => seq.serialize_element(&Item(item))?,
+            }
+        }
+        seq.end()
+    }
+}
+
+pub(super) enum RequestInput<'a> {
+    Standard(Input<'a>),
+    NativeFork(&'a ForkInput<'a>),
+}
+impl Serialize for RequestInput<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Standard(input) => input.serialize(serializer),
+            Self::NativeFork(input) => input.serialize(serializer),
+        }
+    }
+}
+
 pub(super) struct Input<'a>(
     pub(super) &'a [Value],
     pub(super) Option<&'a crate::responses::Request>,
