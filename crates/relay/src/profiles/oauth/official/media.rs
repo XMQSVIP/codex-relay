@@ -11,8 +11,8 @@ use std::{borrow::Cow, collections::HashMap};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-// (model, use_responses_lite) for models using the unified image budget.
-const ORIGINAL_MODELS: &[(&str, bool)] = include!("original_models.rs");
+// (model, use_responses_lite, supports_reasoning_effort_updates) for models using the unified image budget.
+const ORIGINAL_MODELS: &[(&str, bool, bool)] = include!("original_models.rs");
 // core/src/compact_audio.rs budgets hydrated mono PCM16, independent of the upload size.
 const AUDIO_BYTES: u64 = 64 * 1024 * 1024;
 static PREPARATIONS: Semaphore = Semaphore::const_new(2);
@@ -345,13 +345,19 @@ pub(super) fn has_media(items: &[Value]) -> bool {
 }
 
 pub(super) fn supports_detail(model: &str, part: &Value) -> bool {
-    part["detail"] != "low" || ORIGINAL_MODELS.iter().any(|&(slug, _)| slug == model)
+    part["detail"] != "low" || ORIGINAL_MODELS.iter().any(|&(slug, ..)| slug == model)
 }
 
 pub(super) fn lite(model: &str) -> bool {
     ORIGINAL_MODELS
         .iter()
-        .any(|&(slug, lite)| slug == model && lite)
+        .any(|&(slug, lite, _)| slug == model && lite)
+}
+
+pub(super) fn supports_effort_updates(model: &str) -> bool {
+    ORIGINAL_MODELS
+        .iter()
+        .any(|&(slug, lite, updates)| slug == model && lite && updates)
 }
 
 /// Preserve cumulative audio and size costs on verified continuation.
@@ -397,13 +403,13 @@ pub(super) async fn prepare_from<'a>(
         _=cancel.cancelled()=>return Err(cancelled()),
         p=PREPARATIONS.acquire()=>p.map_err(|_|cancelled())?,
     };
-    let policy = ORIGINAL_MODELS.iter().find(|&&(slug, _)| slug == model);
+    let policy = ORIGINAL_MODELS.iter().find(|&&(slug, ..)| slug == model);
     let stop = cancel.child_token();
     let _guard = stop.clone().drop_guard();
     let mut state = Preparation {
         thread,
         unified: policy.is_some(),
-        lite: policy.is_some_and(|&(_, lite)| lite),
+        lite: policy.is_some_and(|&(_, lite, _)| lite),
         usage,
         resized: HashMap::new(),
         cache_left: RESIZED_CACHE_BYTES,
@@ -461,7 +467,7 @@ mod tests {
             json!({"type":"video_read_call_output","output":{"frames":[{"timestamp_seconds":0,"image_url":FRAME}],"audio":{"start_seconds":0,"audio_url":alias}}}),
         ];
         let token = CancellationToken::new();
-        let legacy = ORIGINAL_MODELS.iter().find(|(_, lite)| !lite).unwrap().0;
+        let legacy = ORIGINAL_MODELS.iter().find(|(_, lite, _)| !lite).unwrap().0;
         let wire = prepare(&input, legacy, "local".into(), &token)
             .await
             .unwrap();
@@ -485,7 +491,7 @@ mod tests {
 
     #[tokio::test]
     async fn lite_omits_the_final_detail_hint_for_messages_tools_and_frames() {
-        let model = ORIGINAL_MODELS.iter().find(|(_, lite)| *lite).unwrap().0;
+        let model = ORIGINAL_MODELS.iter().find(|(_, lite, _)| *lite).unwrap().0;
         let image = json!({"type":"input_image","image_url":FRAME,"detail":"high"});
         let input = vec![
             json!({"type":"message","role":"user","content":[image]}),
@@ -508,7 +514,7 @@ mod tests {
     #[tokio::test]
     async fn verified_images_match_pinned_bytes_and_normalize_hints() {
         let cancel = CancellationToken::new();
-        let lite = ORIGINAL_MODELS.iter().find(|(_, lite)| *lite).unwrap().0;
+        let lite = ORIGINAL_MODELS.iter().find(|(_, lite, _)| *lite).unwrap().0;
         for (format, mime) in [
             (::image::ImageFormat::Png, "image/png"),
             (::image::ImageFormat::Jpeg, "image/jpeg"),
@@ -546,7 +552,7 @@ mod tests {
     #[tokio::test]
     async fn unchanged_media_borrows_the_history_and_a_late_miss_charges_only_once() {
         let cancel = CancellationToken::new();
-        let lite = ORIGINAL_MODELS.iter().find(|(_, lite)| *lite).unwrap().0;
+        let lite = ORIGINAL_MODELS.iter().find(|(_, lite, _)| *lite).unwrap().0;
         crate::media::response_image(FRAME).unwrap();
         let audio = json!({"type":"input_audio","audio_url":WAV});
         let image = json!({"type":"input_image","image_url":FRAME});

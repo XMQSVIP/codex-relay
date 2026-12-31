@@ -193,6 +193,7 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
         async move {
             assert_eq!(headers[AUTHORIZATION], expected);
             assert_eq!(headers["chatgpt-account-id"], "test-account");
+            assert_eq!(headers[ACCEPT], "text/event-stream");
             assert_eq!(headers["content-encoding"], "zstd");
             let decoded = zstd::stream::decode_all(&body[..]).unwrap();
             let body: Value = serde_json::from_slice(&decoded).unwrap();
@@ -218,6 +219,9 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
             match n {
                 0 => {
                     tests_desktop::assert_desktop_wire(&body);
+                    if std::env::var_os("BRIDGE_TEST_DESKTOP_FIXTURES").is_none() {
+                        assert_eq!(body["reasoning"]["effort"], "medium");
+                    }
                     capture.set(body.clone()).unwrap();
                     // The SSE response headers are still pending during this wait.
                     tokio::time::sleep(Duration::from_millis(60)).await;
@@ -252,6 +256,7 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
                     assert!(!body.to_string().contains("file-relay-"));
                 }
                 2 => {
+                    assert_eq!(body["reasoning"]["effort"], "low");
                     reached.notify_one();
                     return std::future::pending().await;
                 }
@@ -289,11 +294,12 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
             .iter()
             .map(|event| format!("data: {event}\n\n"))
             .collect();
-            (
-                StatusCode::OK,
-                [("content-type", "text/event-stream")],
-                data,
-            )
+            let mime = if n == 0 {
+                "application/json"
+            } else {
+                "text/event-stream"
+            };
+            (StatusCode::OK, [("content-type", mime)], data)
         }
     };
     let lookups = Arc::new(AtomicUsize::new(0));
@@ -511,6 +517,19 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
                     "compaction_trigger"
                 );
                 assert_eq!(headers["x-codex-beta-features"], "remote_compaction_v2");
+                if payload["instructions"] == "standalone privacy check" {
+                    assert!(!payload.to_string().contains("private-caller"));
+                    assert_eq!(payload["input"][0]["encrypted_content"], "opaque-message");
+                    assert_eq!(payload["input"][0]["content"][0]["text"], "keep");
+                    assert_eq!(
+                        payload["tools"][0]["parameters"]["properties"]["user_id"]["type"],
+                        "string"
+                    );
+                    assert_eq!(
+                        payload["client_metadata"]["originator"].as_str(),
+                        headers.get("originator").map(|v| v.to_str().unwrap())
+                    );
+                }
                 if payload.to_string().contains("test-input-24688") {
                     let before = before_compact.get().unwrap();
                     let meta = &payload["client_metadata"];
@@ -682,12 +701,22 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
                 checked_at: crate::now_ms(),
                 provider: crate::operations::runtime::fingerprint(&job.provider),
                 stale,
-                models: vec![json!({"id":"test-model","inputModalities":modalities,"serviceTiers":[{"id":"ultrafast"}],"supportedReasoningEfforts":[{"reasoningEffort":"custom_effort"},{"reasoningEffort":2048}]})],
+                installation: "mock-generation".into(),
+                models: vec![json!({"id":"test-model","defaultReasoningEffort":2048,"inputModalities":modalities,"serviceTiers":[{"id":"ultrafast"}],"supportedReasoningEfforts":[{"reasoningEffort":"custom_effort"},{"reasoningEffort":2048}]})],
                 ..Default::default()
             },
         )
         .unwrap();
         assert_eq!(matches!(choose().await, Ok(Some(_))), supported);
+        assert_eq!(
+            ops.transport_default_effort(&job, "mock-generation")
+                .as_deref(),
+            (!stale).then_some("2048")
+        );
+        assert_eq!(
+            ops.transport_default_effort(&job, account::GENERATION),
+            None
+        );
         assert_eq!(catalog_allows(ops, &job, &numeric), !stale);
         assert!(!catalog_allows(ops, &job, &unlisted));
         if !supported {
@@ -701,7 +730,41 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
             !stale
         );
     }
+    for (field, value) in [
+        ("max_output_tokens", json!(64)),
+        ("context_management", json!([{"type":"compaction"}])),
+    ] {
+        let req =
+            Request::parse(json!({"model":"test-model","input":"hello", (field):value})).unwrap();
+        assert!(
+            matches!(selected(&state.profiles, &job, ops, &req, &req.input).await,
+            Err(e) if e.code == "INVALID_INPUT" && e.message.contains(field))
+        );
+    }
+    let empty = Request::parse(json!({"model":"test-model","input":"hello","context_management":[],"max_output_tokens":null})).unwrap();
+    assert!(
+        selected(&state.profiles, &job, ops, &empty, &empty.input)
+            .await
+            .unwrap()
+            .is_some()
+    );
     super::tests_accounts::exercise(&state, &job).await;
+    for default in ["unlisted", "medium"] {
+        ops.publish_capabilities(id, crate::operations::NativeCapabilities {
+            checked_at: crate::now_ms(),
+            provider: crate::operations::runtime::fingerprint(&job.provider),
+            installation: account::GENERATION.into(),
+            models: vec![json!({"id":"test-model", "defaultReasoningEffort":default,
+                "inputModalities":["text","audio","image"], "serviceTiers":[{"id":"ultrafast"}],
+                "supportedReasoningEfforts":[{"reasoningEffort":"medium"},{"reasoningEffort":"high"},{"reasoningEffort":"custom_effort"},{"reasoningEffort":"2048"}]})],
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(
+            ops.transport_default_effort(&job, account::GENERATION)
+                .as_deref(),
+            (default == "medium").then_some("medium")
+        );
+    }
     let upload = HttpRequest::post("/v1/files").header("host","127.0.0.1:4317")
         .header(AUTHORIZATION,format!("Bearer {}",key.secret)).header("content-type","multipart/form-data; boundary=m")
         .body(Body::from("--m\r\nContent-Disposition: form-data; name=\"file\"; filename=\"notes.md\"\r\nContent-Type: text/markdown\r\n\r\n# Document\r\n--m--\r\n")).unwrap();
@@ -719,6 +782,9 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
             json!({"input":"local testing", "model":"test-model", "stream": matches!(n,1|2|6)});
         if n == 0 {
             payload = tests_desktop::desktop("http", false);
+        }
+        if n == 2 {
+            payload["reasoning"] = json!({"effort":"none"});
         }
         if n == 1 {
             payload["reasoning"] = json!({"effort":"low","summary":"none","context":"all_turns"});
@@ -903,6 +969,7 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
     )
     .await
     .unwrap();
+    super::tests_compact::standalone(&app, &key.secret).await;
     let compact_trials = if crate::native_cache::enabled() {
         tokio::time::timeout(limit, super::tests_compact::exercise(&app, &key.secret))
             .await
@@ -976,6 +1043,9 @@ async fn relay_routes_synthetic_oauth_once_and_delivers_sse_and_json() {
         })
         .unwrap();
     let rows = stats["records"].as_array().unwrap();
+    assert!(rows.iter().any(|r| r["action"] == "responses"
+        && r["reasoningEffort"] == "medium"
+        && r["upstreamTransport"] == "sse"));
     assert_eq!(
         rows.iter()
             .filter(|r| r["errorCode"] == "UPSTREAM_POLICY_CAPACITY"
@@ -1321,10 +1391,7 @@ impl HttpTransport for MockSse {
         _: codex_client::Request,
     ) -> std::result::Result<codex_client::StreamResponse, TransportError> {
         let mut headers = HeaderMap::new();
-        headers.insert(
-            "content-type",
-            HeaderValue::from_static("text/event-stream"),
-        );
+        // The Codex gateway can return a 200 stream without Content-Type.
         if let Some(meter) = self.1 {
             headers.insert("x-codex-active-limit", HeaderValue::from_static(meter));
         }
@@ -1338,6 +1405,40 @@ impl HttpTransport for MockSse {
             headers,
             bytes: Box::pin(futures_util::stream::iter(parts)),
         })
+    }
+}
+
+#[tokio::test]
+async fn untyped_responses_require_a_matching_sse_terminal() {
+    let request = Request::parse(json!({"model":"test-model","input":"hi"})).unwrap();
+    for (payload, valid) in [
+        (
+            ": keepalive\r\n\r\ndata: {}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\"}}\n\n",
+            true,
+        ),
+        ("<html>gateway error</html>", false),
+        (
+            r#"{"type":"response.completed","response":{"id":"r"}}"#,
+            false,
+        ),
+        ("data: [DONE]\n\n", false),
+        (
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"a\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"b\"}}\n\n",
+            false,
+        ),
+    ] {
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut observed = None;
+        let req = codex_client::Request::new(Method::POST, ENDPOINT.into());
+        let result = stream(&MockSse(payload, None), req, &request, &tx, &mut observed).await;
+        if valid {
+            result.unwrap();
+            assert_eq!(observed.unwrap().outcome, "completed");
+            assert_eq!(rx.try_recv().unwrap()["type"], "response.completed");
+        } else {
+            assert_eq!(result.unwrap_err().code, "UPSTREAM_INVALID_RESPONSE");
+            assert!(observed.is_none());
+        }
     }
 }
 

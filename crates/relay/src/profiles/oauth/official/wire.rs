@@ -1,7 +1,10 @@
 //! The local transcript is also used for authorization and continuation matching.
 //! Project it only at serialization, without modifying its items or cursor offsets.
+use crate::profiles::outbound::responses::Envelope;
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::Value;
+mod layout;
+pub(in crate::profiles) use layout::Layout;
 
 fn client_tool(tool: &Value) -> bool {
     matches!(tool["type"].as_str(), Some("function" | "custom")) && tool["execution"] != "server"
@@ -53,6 +56,23 @@ fn media(part: &Value) -> bool {
     }
 }
 
+pub(in crate::profiles) fn valid_encryption(item: &Value) -> bool {
+    let args = &item["encrypted_function_args"];
+    let cipher = &item["encrypted_content"];
+    let nonempty = |v: &Value| v.as_str().is_some_and(|s| !s.is_empty());
+    let args_valid = args.is_null()
+        || (item["type"] == "function_call"
+            && args.as_array().is_some_and(|a| a.iter().all(nonempty)));
+    let cipher_valid = cipher.is_null()
+        || (nonempty(cipher)
+            && (carries_cipher(item)
+                || matches!(
+                    item["type"].as_str(),
+                    Some("reasoning" | "compaction" | "context_compaction")
+                )));
+    args_valid && cipher_valid
+}
+
 pub(super) fn supported(item: &Value) -> bool {
     if item["execution"] == "server" {
         return false;
@@ -64,6 +84,19 @@ pub(super) fn supported(item: &Value) -> bool {
         Some("additional_tools") => {
             item["role"] == "developer"
                 && item["tools"].as_array().is_some_and(|v| client_catalog(v))
+        }
+        Some("agent_message") => {
+            item["author"].is_string()
+                && item["recipient"].is_string()
+                && item["content"].as_array().is_some_and(|parts| {
+                    parts.iter().all(|part| match part["type"].as_str() {
+                        Some("input_text") => part["text"].is_string(),
+                        Some("encrypted_content") => part["encrypted_content"]
+                            .as_str()
+                            .is_some_and(|v| !v.is_empty()),
+                        _ => false,
+                    })
+                })
         }
         Some("message") => item["content"].as_array().is_some_and(|parts| {
             parts.iter().all(|part| {
@@ -130,6 +163,22 @@ pub(super) fn supported(item: &Value) -> bool {
     }
 }
 
+// Only variants whose pinned ResponseItem has an opaque payload may forward it.
+fn carries_cipher(item: &Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some(
+            "message"
+                | "function_call"
+                | "custom_tool_call"
+                | "local_shell_call"
+                | "tool_search_call"
+                | "image_generation_call"
+                | "web_search_call"
+        )
+    )
+}
+
 // Only a selector, never arbitrary fields attached to a named choice.
 pub(super) fn choice(choice: &Value) -> Value {
     if choice["type"] == "video_read" {
@@ -189,7 +238,7 @@ impl Serialize for PlanInput<'_> {
             .iter()
             .filter(|i| !control(i) && self.1.omitted.keep(i))
         {
-            seq.serialize_element(&Item(item))?;
+            seq.serialize_element(&Item(item, false))?;
         }
         seq.end()
     }
@@ -214,7 +263,7 @@ impl Serialize for ForkInput<'_> {
                         "type":"configuration_update", "reasoning":{"effort":effort}
                     }))?;
                 }
-                _ => seq.serialize_element(&Item(item))?,
+                _ => seq.serialize_element(&Item(item, false))?,
             }
         }
         seq.end()
@@ -234,20 +283,20 @@ impl Serialize for RequestInput<'_> {
     }
 }
 
-pub(super) struct Input<'a>(
-    pub(super) &'a [Value],
-    pub(super) Option<&'a crate::responses::Request>,
-);
+#[derive(Default)]
+pub(super) struct Input<'a> {
+    pub(super) items: &'a [Value],
+    pub(super) request: Option<&'a crate::responses::Request>,
+    pub(super) layout: Layout<'a>,
+    pub(super) delta: bool,
+}
 impl Serialize for Input<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // with_history resolves the effective tool catalog and reasoning effort.
-        // Keep controls in the local transcript, never submit stale values twice.
-        serializer.collect_seq(
-            self.0
-                .iter()
-                .filter(|i| !control(i) && self.1.is_none_or(|r| r.omitted.keep(i)))
-                .map(Item),
-        )
+        let items = self
+            .items
+            .iter()
+            .filter(|item| self.request.is_none_or(|r| r.omitted.keep(item)));
+        self.layout.write(items, self.delta, serializer)
     }
 }
 
@@ -255,35 +304,40 @@ impl Serialize for Input<'_> {
 pub(in crate::profiles) struct CompactBody<'a> {
     pub(in crate::profiles) options: &'a Value,
     pub(in crate::profiles) input: &'a [std::borrow::Cow<'a, Value>],
+    pub(in crate::profiles) layout: Layout<'a>,
 }
 
 impl Serialize for CompactBody<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        crate::profiles::responses_wire::Body::http(self.options, CompactInput(self.input))
-            .serialize(serializer)
+        crate::profiles::responses_wire::Body::http(
+            self.options,
+            CompactInput(self.input, self.layout),
+        )
+        .serialize(serializer)
     }
 }
-struct CompactInput<'a>(&'a [std::borrow::Cow<'a, Value>]);
+struct CompactInput<'a>(&'a [std::borrow::Cow<'a, Value>], Layout<'a>);
 impl Serialize for CompactInput<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.iter().filter(|i| !control(i)).map(|i| Item(i)))
+        self.1
+            .write(self.0.iter().map(|item| item.as_ref()), false, serializer)
     }
 }
 
-struct Item<'a>(&'a Value);
+struct Item<'a>(&'a Value, bool);
 impl Serialize for Item<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if crate::profiles::responses_wire::has_media(self.0) {
-            return FilteredItem(self.0).serialize(serializer);
+            return FilteredItem(self.0, self.1).serialize(serializer);
         }
         // Even a lossless protocol conversion must not bypass B's field allowlist.
         // Keep a single projected item in memory, never a second transcript.
-        let projected =
-            serde_json::to_value(FilteredItem(self.0)).map_err(serde::ser::Error::custom)?;
+        let projected = serde_json::to_value(FilteredItem(self.0, self.1))
+            .map_err(serde::ser::Error::custom)?;
         crate::profiles::responses_wire::WireItem(&projected).serialize(serializer)
     }
 }
-struct FilteredItem<'a>(&'a Value);
+struct FilteredItem<'a>(&'a Value, bool);
 impl Serialize for FilteredItem<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let item = self.0;
@@ -334,6 +388,7 @@ impl Serialize for FilteredItem<'_> {
                 "max_output_length",
             ],
             Some("message") => &["role", "content", "phase"],
+            Some("agent_message") => &["author", "recipient", "content"],
             Some("image_generation_call") => &["status", "revised_prompt", "result"],
             Some("function_call") => &["call_id", "namespace", "name", "arguments"],
             Some("custom_tool_call") => &["call_id", "namespace", "name", "input"],
@@ -344,6 +399,16 @@ impl Serialize for FilteredItem<'_> {
             _ => return Err(serde::ser::Error::custom("unsupported transport input")),
         };
         map.serialize_entry("type", &item["type"])?;
+        if self.1 && carries_cipher(item) {
+            if let Some(cipher) = item["encrypted_content"].as_str() {
+                map.serialize_entry("encrypted_content", cipher)?;
+            }
+            if item["type"] == "function_call"
+                && let Some(args) = item["encrypted_function_args"].as_array()
+            {
+                map.serialize_entry("encrypted_function_args", args)?;
+            }
+        }
         for &key in fields {
             let Some(value) = item.get(key) else { continue };
             if key == "phase" && !matches!(value.as_str(), Some("commentary" | "final_answer")) {
@@ -364,8 +429,9 @@ impl Serialize for FilteredItem<'_> {
                     item["type"].as_str(),
                     Some("function_call_output" | "custom_tool_call_output")
                 ))
-                || (key == "arguments" && item["type"] == "tool_search_call")
             {
+                map.serialize_entry(key, &Envelope::nested(value))?;
+            } else if key == "arguments" && item["type"] == "tool_search_call" {
                 map.serialize_entry(key, value)?;
             } else if let Some(text) = value.as_str() {
                 map.serialize_entry(key, text)?;

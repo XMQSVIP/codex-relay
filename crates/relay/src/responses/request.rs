@@ -63,6 +63,11 @@ pub struct Request {
     pub parallel_tool_calls: Option<bool>,
     pub reasoning: Value,
     pub(crate) reasoning_context_all_turns: bool,
+    // Retain the original controls separately from the resolved routing view.
+    pub(crate) initial_effort: Option<String>,
+    pub(crate) explicit_reasoning_context: bool,
+    pub(crate) include_encrypted_output: bool,
+    pub(crate) unsupported_generation_limit: Option<&'static str>,
     pub(super) effort_defaulted: bool,
     pub text: Value,
     pub metadata: Value,
@@ -208,6 +213,17 @@ pub(super) fn validate_reasoning_content(value: &Value) -> Result<()> {
 }
 
 impl Request {
+    pub(crate) fn needs_model_effort(&self) -> bool {
+        self.effort_defaulted
+    }
+
+    pub(crate) fn initial_tools(&self) -> &[Value] {
+        &self.top_level_tools
+    }
+
+    pub(crate) fn request_id(&self) -> Option<uuid::Uuid> {
+        self.request_id
+    }
     pub(crate) fn can_steer(&self) -> bool {
         self.control.is_some()
     }
@@ -274,6 +290,23 @@ impl Request {
         // Desktop can keep the initial effort at the top level and append
         // configuration_update items when the user changes it mid-conversation.
         let reasoning_context_all_turns = v["reasoning"]["context"] == "all_turns";
+        let explicit_reasoning_context = !v["reasoning"]["context"].is_null();
+        let include_encrypted_output = v["include"].as_array().is_some_and(|fields| {
+            fields
+                .iter()
+                .any(|field| field == "output.encrypted_content")
+        });
+        let unsupported_generation_limit = if !v["max_output_tokens"].is_null() {
+            Some("max_output_tokens")
+        } else if !v["context_management"].is_null()
+            && !v["context_management"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        {
+            Some("context_management")
+        } else {
+            None
+        };
         let replayable = super::replay::local_options(&v);
         let metadata_compact = super::metadata_compaction(&v, headers);
         let compaction_body = (metadata_compact
@@ -448,6 +481,10 @@ impl Request {
             full_catalog: None,
             tool_choice,
             parallel_tool_calls: v["parallel_tool_calls"].as_bool(),
+            initial_effort: reasoning["effort"].as_str().map(str::to_owned),
+            explicit_reasoning_context,
+            include_encrypted_output,
+            unsupported_generation_limit,
             reasoning,
             reasoning_context_all_turns,
             effort_defaulted: false,

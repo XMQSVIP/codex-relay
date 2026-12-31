@@ -407,6 +407,45 @@ impl Operations {
             })
             .collect()
     }
+    pub(crate) fn transport_default_effort(
+        &self,
+        job: &crate::inference::RequestJob,
+        installation: &str,
+    ) -> Option<String> {
+        let provider = fingerprint(&job.provider);
+        let inner = self.inner.lock().unwrap();
+        let catalog = inner.runtime.catalogs.get(&job.account)?;
+        if catalog.provider != provider
+            || catalog.installation != installation
+            || catalog.error_code.is_some()
+            || catalog.is_stale()
+        {
+            return None;
+        }
+        let model = catalog
+            .models
+            .iter()
+            .find(|m| m["model"] == job.model || m["id"] == job.model)?;
+        let effort = crate::responses::effort_id(&model["defaultReasoningEffort"])?;
+        if effort == "none" {
+            return None;
+        }
+        // Extended and numeric defaults need the same affirmative listing as
+        // explicit values. Do not use a contradicted standard default either.
+        let levels = model["supportedReasoningEfforts"]
+            .as_array()
+            .filter(|a| !a.is_empty());
+        let valid = levels.map_or_else(
+            || crate::responses::standard_effort(&effort),
+            |a| {
+                a.iter().any(|v| {
+                    crate::responses::effort_id(&v["reasoningEffort"]).as_ref() == Some(&effort)
+                })
+            },
+        );
+        valid.then(|| effort.into_owned())
+    }
+
     pub(crate) fn transport_model_options(
         &self,
         account: Uuid,

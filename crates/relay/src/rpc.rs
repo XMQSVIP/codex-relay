@@ -81,6 +81,9 @@ pub(super) struct Inner {
 #[derive(Clone)]
 pub struct Rpc {
     pub(super) inner: Arc<Inner>,
+    // Only set by the owner of a local Responses worker, never by a peer.
+    pub(crate) native_log_dir: Option<Arc<std::path::Path>>,
+    pub(crate) native_progress: Option<native_progress::Monitor>,
 }
 
 pub(super) struct PendingRequest {
@@ -104,6 +107,8 @@ impl Rpc {
         let (events, _) = broadcast::channel(512);
         (
             Self {
+                native_log_dir: None,
+                native_progress: None,
                 inner: Arc::new(Inner {
                     max_bytes,
                     preparation: Default::default(),
@@ -233,6 +238,7 @@ mod dispatch;
 mod host_callbacks;
 pub(crate) mod item_ids;
 mod matching;
+pub(crate) mod native_progress;
 pub(crate) mod notifications;
 pub(crate) mod observation;
 mod preparation;

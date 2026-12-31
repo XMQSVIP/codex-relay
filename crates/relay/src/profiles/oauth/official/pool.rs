@@ -111,7 +111,19 @@ impl Session {
         Ok(Some(Self {
             owner: Some(request.official_connection.clone()),
             compact: None,
-            options: digest(&(request.client_session, turn.scope(), options))?,
+            // Inline histories can share the same merged catalog while starting
+            // with different declarations. Keep the initial catalog and the
+            // effective effort distinct even when the wire baseline is pinned.
+            options: digest(&(
+                request.client_session,
+                turn.scope(),
+                options,
+                request.initial_tools(),
+                &request.initial_effort,
+                &request.reasoning,
+                options.layout.inline(),
+                options.layout.updates,
+            ))?,
         }))
     }
     fn matches(&self, other: &Self) -> bool {
@@ -163,7 +175,16 @@ fn compact_eligible(request: &Request) -> bool {
         })
 }
 fn compact_tag(group: Uuid, request: &Request, window: &str, options: &Value) -> Result<[u8; 32]> {
-    digest(&(group, request.client_session, window, options))
+    digest(&(
+        group,
+        request.client_session,
+        window,
+        options,
+        request.initial_tools(),
+        &request.reasoning,
+        &request.initial_effort,
+        request.reasoning_context_all_turns,
+    ))
 }
 struct IdleSocket {
     route: Route,
@@ -405,6 +426,29 @@ mod tests {
         assert!(!original.matches(&session(&request).unwrap()));
         drop(a);
         assert!(session(&request).is_none());
+    }
+
+    #[test]
+    fn lite_sessions_do_not_match_different_initial_tools_or_effective_efforts() {
+        let owner = Arc::new(Store::default());
+        let turn = identity::Turn::fresh(Uuid::new_v4());
+        let session = |description: &str, level: &str| {
+            let mut request = Request::parse(json!({"model":tests_steer::LITE,
+                "reasoning":{"effort":"low","context":"all_turns"},
+                "tools":[{"type":"function","name":"a","description":description}],
+                "input":[{"role":"user","content":"test"},
+                    {"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"a","description":"final"}]},
+                    {"type":"configuration_update","reasoning":{"effort":level}}]})).unwrap();
+            request.official_connection = Arc::downgrade(&owner);
+            let resolved = request.with_history(&request.input).unwrap();
+            let options = protocol::Options::for_history(&resolved, &request.input);
+            assert!(options.layout.inline() && options.layout.updates);
+            Session::new(&resolved, &options, &turn).unwrap().unwrap()
+        };
+        let first = session("initial", "high");
+        assert!(first.matches(&session("initial", "high")));
+        assert!(!first.matches(&session("other", "high")));
+        assert!(!first.matches(&session("initial", "medium")));
     }
 
     #[tokio::test(start_paused = true)]
@@ -877,3 +921,6 @@ mod lifecycle_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod latency;

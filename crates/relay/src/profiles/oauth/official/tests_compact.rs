@@ -74,6 +74,20 @@ async fn post(app: &Router, secret: &str, payload: &Value) -> String {
     let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
     String::from_utf8(bytes.to_vec()).unwrap()
 }
+pub(super) async fn standalone(app: &Router, secret: &str) {
+    // Match generation's projection of ciphertext and tool schemas even
+    // when the HTTP compaction has no matching generation socket.
+    let body = json!({"model":"test-model", "instructions":"standalone privacy check",
+        "tools":[{"type":"function","name":"lookup", "device_id":"private-caller",
+            "parameters":{"type":"object","properties":{"user_id":{"type":"string"}}}}],
+        "input":[{"role":"user", "id":"private-caller", "encrypted_content":"opaque-message",
+            "agent":{"id":"private-caller"}, "internal_chat_message_metadata_passthrough":{"turn_id":"private-caller"},
+            "content":[{"type":"input_text","text":"keep","annotations":[{"user":"private-caller"}]}]},
+            {"type":"compaction_trigger"}]});
+    let result = post(app, secret, &body).await;
+    assert!(result.contains("cmp_test"), "{result}");
+}
+
 pub(super) async fn exercise(app: &Router, secret: &str) {
     for close in [false, true] {
         let session = Uuid::new_v4().to_string();

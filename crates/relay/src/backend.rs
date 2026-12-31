@@ -498,6 +498,12 @@ impl Backend {
             command.env("CODEX_HOME", home);
         }
         platform::hide(&mut command);
+        let response_worker = catalog.is_some() && matches!(mode, LaunchMode::Normal);
+        if response_worker
+            && std::env::var("BRIDGE_NATIVE_WS_TOOL_DIAGNOSTICS").as_deref() == Ok("1")
+        {
+            crate::rpc::native_progress::configure(&mut command);
+        }
         crate::process_tree::ProcessTree::configure(&mut command);
         // Preparation may have overlapped a failed installation check.
         crate::installation::check_worker(installation, None)?;
@@ -507,12 +513,17 @@ impl Backend {
         if let LaunchMode::InstallationProbe { in_use } = &mut mode {
             **in_use = true;
         }
+        let native_log_dir = response_worker.then(|| std::sync::Arc::from(logs.path()));
         let mut process = ProcessGuard::attach(child, logs).await?;
         let child = process.child().unwrap();
+        let native_progress = child
+            .stderr
+            .take()
+            .map(crate::rpc::native_progress::Monitor::start);
         let pid = child
             .id()
             .ok_or_else(|| Error::new("BACKEND_START", "原生进程未启动。"))?;
-        let rpc = if let (Some(endpoint), Some(token)) = (&endpoint, &token) {
+        let mut rpc = if let (Some(endpoint), Some(token)) = (&endpoint, &token) {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
             loop {
                 if child.try_wait()?.is_some() || tokio::time::Instant::now() > deadline {
@@ -532,6 +543,8 @@ impl Backend {
                 Rpc::from_io_with_limit(reader, writer, crate::rpc::MAX_BYTES)
             }
         };
+        rpc.native_log_dir = native_log_dir;
+        rpc.native_progress = native_progress;
         let handshake = if endpoint.is_some() {
             rpc.initialize(&client_info).await
         } else {

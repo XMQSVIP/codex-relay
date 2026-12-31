@@ -61,9 +61,32 @@ Responses 原生工作进程使用派生的模型目录，将模型自带的 `to
 
 服务日志保持默认 `INFO` 即可。以下事件在 `WARN` 下也会记录，无需开启 `DEBUG` 或请求原文调试。双击启动时，在 `.cache/launcher-<管理端口>.stderr.log` 及其轮换备份中搜索报错里的请求 ID。前台启动时查看标准错误输出。
 
+- `native_function_call_pending` 表示原生进程已看到函数开始事件，中转站在检查时尚未收到完整调用。`requestId` 用于关联请求记录，`ageMs` 是函数开始标记距检查时的毫秒数。它不能证明参数重复或工具已经执行。超时和回退条件见[原生传输与兼容范围](RESPONSES.md#原生传输与兼容范围)。
 - `native_tool_arguments_rejected` 表示参数结构不符合要求，该次工具调用未交付。查看 `requestId`、工具名 `tool`、拒绝原因 `reason` 和参数结构 `shape`。顶层的 `yield_time_ms` 和 `max_output_tokens` 只记录类型。只有一个未知字段或 `input` 外另有一个未知字段时，`unknownFieldType` 会记录该字段的类型。日志不记录参数值或未知字段名。
 - `native_tool_arguments_feedback` 表示校验失败反馈已进入原生发送队列。要确认模型是否纠正，请核对同一请求的最终状态和客户端收到的 `response.output_item.done`，检查是否有新 `call_id` 的 `functions.exec` 自定义调用（`custom_tool_call`）。仅有 `response.completed` 也可能是纯文本回答，不能据此判断工具已执行。
 - `native_tool_arguments_normalized` 表示已识别 `functions.exec` 的替代包装。`shape` 为 `string`、`code` 或 `pragma`，不代表客户端已执行成功。
+
+## A 方案的 WebSocket 工具参数诊断
+
+排查原生工具超时时，可在启动中转站前设置环境变量 `BRIDGE_NATIVE_WS_TOOL_DIAGNOSTICS=1`，默认关闭。它只为 A 方案本机 Responses 工作进程配置限定范围的标准错误跟踪，可能增加日志解析开销。排查结束后移除变量并重新启动服务。不要全局开启 `codex_api::sse::responses=trace`，该目标也会输出完整的 SSE 内容。
+
+启用客户端工具的请求触发中转站分阶段或自定义无输出超时时，在服务日志中按 `requestId` 查找 `native_ws_tool_progress`。这里的 WebSocket 指原生进程到模型的连接，客户端仍可使用 SSE。中转站只汇总本次请求内匹配原生线程和轮次的事件，不转存原生标准错误、参数正文或工具结果。记录不会改变超时时间、工具交付、结算或重试行为。
+
+| 字段 | 含义 |
+| --- | --- |
+| `wsRequestSeen` | 是否观察到关联的 WebSocket 请求事件，不能据此确认请求成功 |
+| `deltaCount`、`firstDeltaAgoMs`、`lastDeltaAgoMs` | 函数参数分片事件数，以及首个和最后一个分片距超时的毫秒数。最后一个分片离超时很近，说明临近超时时仍收到分片 |
+| `argumentsDoneCount`、`lastArgumentsDoneAgoMs` | 参数结束事件数和最后一次距超时的毫秒数。参数结束后仍可能缺少完整调用项或工具回调 |
+
+计数为 `null` 表示没有可归属的 WebSocket 观测记录，包括原生使用 SSE、跟踪格式变化或记录缺失的情况。计数为零表示在已观察到的请求或参数事件中未看到该类事件。跟踪可能丢失或延迟，不能据此断言上游断流。并行工具按请求合计，无法识别具体工具、分片字节数或内容是否重复。
+
+## 工具输入重复告警
+
+B 方案在 HTTP/SSE 和 WebSocket 上分别跟踪每个函数调用的参数增量和每个 custom 调用的输入增量。若请求持续进行，可用中转请求 ID 在服务日志中查找 `official_tool_input_repetition`（WARN）。可结合工具是否最终完成判断是否需要手动停止。模板代码和重复数据也可能触发告警，中转站不会据此中断、重试或改变用量。A 方案的原生工具检查和 API Key 直连不受影响。
+
+从同一调用的首个非空增量起，至少 60 秒、64 个非空增量且累计至少 1 KiB 时才检查。之后有新增量时最多每 5 秒检查一次。按 UTF-8 字节流每 16 字节分块，比较最近至多 256 个完整块的指纹。已在窗口中出现过的块占比达到 85% 时告警。仅包含 ASCII 空白的块计入总数，不算重复。每次上游提交最多同时跟踪 16 个调用、记录 8 条告警，单个调用只提醒一次。无法识别归属的增量仍正常转发。
+
+告警包含 `requestId`、调用类型 `kind`、持续时间 `durationMs`、累计字节数 `inputBytes`、非空增量数 `deltaCount`、窗口字节数 `sampleBytes` 和重复百分比 `repeatedPercent`。不会写出工具名、调用标识、参数、源码或指纹。
 
 ## 自动验证范围
 

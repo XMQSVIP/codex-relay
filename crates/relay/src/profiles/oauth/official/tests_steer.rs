@@ -3,7 +3,7 @@ use super::*;
 use axum::{
     body::{Body, Bytes},
     extract::ws::{Message as Out, WebSocket},
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use futures_util::SinkExt;
 use serde_json::json;
@@ -177,11 +177,16 @@ impl Http {
                     Ok::<_, std::io::Error>(format!("data: {event}\n\n"))
                 }
             });
-        (
-            [("content-type", "text/event-stream")],
-            Body::from_stream(stream),
-        )
-            .into_response()
+        // Both the initial request and the continuation must read their SSE
+        // bodies without relying on an accurate media type.
+        let mut reply = Response::new(Body::from_stream(stream));
+        if count == 1 {
+            reply.headers_mut().insert(
+                reqwest::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+        }
+        reply
     }
 }
 

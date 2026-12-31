@@ -101,8 +101,15 @@ pub(super) async fn connect(
 ) -> Result<(WebSocketConnection, Response), Error> {
     // The upgrade includes bearer credentials. Keep tracing disabled only for this future.
     async {
-        let tls = codex_http_client::build_rustls_client_config_with_custom_ca()
-            .map_err(|e| Error::Io(io::Error::other(e)))?;
+        // Loading platform trust can block the runtime for tens of milliseconds.
+        // Let the SDK coalesce overlapping root reads. Every dial still builds
+        // its own config and reads custom CA policy, with no shared sessions.
+        let tls = tokio::task::spawn_blocking(
+            codex_http_client::build_rustls_client_config_with_custom_ca,
+        )
+        .await
+        .map_err(|e| Error::Io(io::Error::other(e)))?
+        .map_err(|e| Error::Io(io::Error::other(e)))?;
         let stream = open(&request, proxy, &tls).await?;
         let mut config = WebSocketConfig::default();
         config.extensions.permessage_deflate = Some(DeflateConfig::default());

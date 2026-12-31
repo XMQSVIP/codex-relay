@@ -2,6 +2,8 @@
 //! tool arguments, schemas, search references or provider-issued resource IDs.
 use serde_json::Value;
 
+pub(super) mod responses;
+
 // The direct tool endpoints support provider extensions. Match common spelling
 // variants, including multipart names such as metadata[user_id].
 pub(super) fn caller_field(name: &str) -> bool {

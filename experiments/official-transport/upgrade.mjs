@@ -91,15 +91,19 @@ export function modelFlags(models) {
       typeof m.slug !== 'string' ||
       !/^[a-zA-Z0-9._-]+$/.test(m.slug) ||
       typeof m.use_responses_lite !== 'boolean' ||
+      (m.supports_reasoning_effort_updates != null &&
+        typeof m.supports_reasoning_effort_updates !== 'boolean') ||
       flags.has(m.slug)
     )
       throw new Error('官方图片能力目录格式已变化');
-    flags.set(m.slug, m.use_responses_lite);
+    flags.set(m.slug, [m.use_responses_lite, m.supports_reasoning_effort_updates === true]);
   }
   if (!flags.size) throw new Error('缺少官方图片能力');
   return (
     '&[\n' +
-    [...flags].map(([name, lite]) => '    ("' + name + '", ' + lite + '),\n').join('') +
+    [...flags]
+      .map(([name, values]) => '    ("' + name + '", ' + values.join(', ') + '),\n')
+      .join('') +
     ']\n'
   );
 }

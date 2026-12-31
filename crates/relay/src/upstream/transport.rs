@@ -321,6 +321,14 @@ pub(super) fn headers(source: &HeaderMap) -> HeaderMap {
                 "origin",
                 "referer",
                 "forwarded",
+                "x-real-ip",
+                "x-client-ip",
+                "x-original-forwarded-for",
+                "true-client-ip",
+                "cf-connecting-ip",
+                "cf-connecting-ipv6",
+                "fastly-client-ip",
+                "x-envoy-external-address",
             ]
             .contains(&n)
                 && !n.starts_with("sec-")

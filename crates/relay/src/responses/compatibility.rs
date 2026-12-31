@@ -76,6 +76,36 @@ pub(super) fn diagnose(v: &Value) -> Vec<Value> {
             );
             continue;
         }
+        if key == "include"
+            && v[key].as_array().is_some_and(|fields| {
+                fields
+                    .iter()
+                    .any(|field| field == "output.encrypted_content")
+            })
+        {
+            note(
+                key.clone(),
+                "adapted",
+                "B 方案独立 OAuth 可请求加密输出，其他扩展字段不透传",
+            );
+            continue;
+        }
+        if key == "stream_options" {
+            note(
+                key.clone(),
+                "ignored",
+                "原生 RPC 和 B 方案均不透传流式扩展选项，stream 仍独立生效",
+            );
+            continue;
+        }
+        if matches!(key.as_str(), "max_output_tokens" | "context_management") {
+            note(
+                key.clone(),
+                "ignored",
+                "原生 RPC 不支持此参数。B 方案独立 OAuth 生成会拒绝非空限制",
+            );
+            continue;
+        }
         if ![
             "model",
             "input",

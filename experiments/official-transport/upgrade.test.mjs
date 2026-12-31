@@ -124,7 +124,12 @@ test('only known Git dependencies are updated and missing fork pins fail closed'
 
 test('model catalog contains only validated names and capability flags', () => {
   const entry = { slug: 'model-1', use_responses_lite: true, prompt: 'private' };
-  assert.equal(modelFlags([entry]), '&[\n    ("model-1", true),\n]\n');
+  assert.equal(modelFlags([entry]), '&[\n    ("model-1", true, false),\n]\n');
+  assert.equal(
+    modelFlags([{ ...entry, supports_reasoning_effort_updates: true }]),
+    '&[\n    ("model-1", true, true),\n]\n',
+  );
+  assert.throws(() => modelFlags([{ ...entry, supports_reasoning_effort_updates: 1 }]), /格式/);
   assert.throws(() => modelFlags([{ ...entry, slug: 'unsafe"' }]), /格式/);
   assert.throws(() => modelFlags([entry, entry]), /格式/);
   assert.throws(() => modelFlags([]), /缺少/);

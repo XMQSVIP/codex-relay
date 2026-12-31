@@ -80,16 +80,23 @@ pub(super) fn diagnostics(headers: HeaderMap, body: Bytes) -> axum::response::Re
     let decoded = zstd::stream::decode_all(&body[..]).unwrap();
     let req: Value = serde_json::from_slice(&decoded).unwrap();
     assert_eq!(req["model"], "test-model");
+    assert_eq!(headers["accept"], "text/event-stream");
     let input = req["input"].to_string();
     assert!(input.contains("B chat test"));
     let msg =
         json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]});
     let done = json!({"type":"response.completed","response":{"id":"resp_admin","status":"completed","output":[msg],"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}});
-    (
-        [("content-type", "text/event-stream")],
-        format!("data: {done}\n\n"),
-    )
-        .into_response()
+    let delta = json!({"type":"response.output_text.delta","delta":"OK"});
+    let mut data = format!("data: {delta}\n\n");
+    if !input.contains("truncated") {
+        data.push_str(&format!("data: {done}\n\n"));
+    }
+    let mut reply = data.into_response();
+    // Axum sets text/plain for String. Exercise both mislabeled and absent types.
+    if !input.contains("wrong type") {
+        reply.headers_mut().remove("content-type");
+    }
+    reply
 }
 
 pub(super) async fn exercise(state: &Arc<crate::admin::AdminState>, job: &RequestJob) {
@@ -135,20 +142,28 @@ pub(super) async fn exercise(state: &Arc<crate::admin::AdminState>, job: &Reques
             .unwrap(),
         ("nothingToReset".to_owned(), true)
     );
-    let (tx, mut events) = mpsc::channel(8);
-    let chat = profiles
-        .test_chat(
-            id,
-            None,
-            None,
-            vec![json!({"role":"user","content":"B chat test"})],
-            tx,
-            CancellationToken::new(),
-        )
-        .await;
-    assert_eq!(chat.model.unwrap().outcome, "completed");
-    assert_eq!(events.recv().await.unwrap()["type"], "test.ready");
-    assert_eq!(events.recv().await.unwrap()["type"], "response.completed");
+    for case in ["missing type", "wrong type", "truncated"] {
+        let (tx, mut events) = mpsc::channel(8);
+        let chat = profiles
+            .test_chat(
+                id,
+                None,
+                None,
+                vec![json!({"role":"user","content":format!("B chat test {case}")})],
+                tx,
+                CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(events.recv().await.unwrap()["type"], "test.ready");
+        assert_eq!(events.recv().await.unwrap()["delta"], "OK");
+        if case == "truncated" {
+            assert_eq!(chat.model.unwrap_err().code, "UPSTREAM_INVALID_RESPONSE");
+            assert!(events.recv().await.is_none());
+        } else {
+            assert_eq!(chat.model.unwrap().outcome, "completed");
+            assert_eq!(events.recv().await.unwrap()["type"], "response.completed");
+        }
+    }
     profiles
         .refresh_subscription(id, ops, &route, true)
         .await

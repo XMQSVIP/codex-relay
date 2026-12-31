@@ -177,7 +177,8 @@ async fn cold_compaction_and_trigger_use_only_plan_auth_and_no_native_controls()
     let mut f = Fixture::new().await;
     let mut key = None;
     for endpoint in [true, false] {
-        let mut input = vec![json!({"role":"user","content":"remember this"})];
+        let mut input = vec![json!({"role":"user","content":"remember this", "id":THREAD,
+            "agent":{"session_id":THREAD},"internal_chat_message_metadata_passthrough":{"device_id":THREAD}})];
         if !endpoint {
             input.push(json!({"type":"compaction_trigger"}));
         }
@@ -417,7 +418,10 @@ async fn siwc_native_compact_and_continue() {
     assert!(f.seen.try_recv().is_err());
     // Exercise a plan 429 through the native error translation and scheduler.
     f.limited.store(true, Ordering::SeqCst);
-    f.assert_limit(false, "limited").await;
+    // The native turn has already started. Its terminal response.failed uses
+    // the Responses error code rather than the pre-submission HTTP error.
+    f.assert_limit(false, "limited", "rate_limit_exceeded")
+        .await;
     f.state.profiles.stop(f.account).await.unwrap();
 }
 
@@ -506,16 +510,21 @@ async fn siwc_quota_is_passive_and_admin_actions_make_no_upstream_calls() {
 #[tokio::test]
 async fn siwc_compaction_rate_limit_does_not_infer_plan_exhaustion() {
     let mut f = Fixture::new().await;
-    f.assert_limit(true, "limited").await;
+    f.assert_limit(true, "limited", "UPSTREAM_RATE_LIMITED")
+        .await;
 }
 
 impl Fixture {
-    async fn assert_limit(&mut self, compact: bool, mode: &str) {
+    async fn assert_limit(&mut self, compact: bool, mode: &str, expected_code: &str) {
         let before = self.state.operations.quota(self.account).unwrap();
         let result = self
             .call(compact, json!({"input":"hello", "instructions":mode}))
             .await;
-        assert_eq!(result["error"]["code"], "UPSTREAM_RATE_LIMITED", "{result}");
+        assert_eq!(result["error"]["code"], expected_code, "{result}");
+        if expected_code == "rate_limit_exceeded" {
+            assert_eq!(result["object"], "response");
+            assert_eq!(result["status"], "failed");
+        }
         assert!(
             result["error"]["message"]
                 .as_str()
@@ -586,7 +595,7 @@ async fn siwc_b_in_process_limits() {
     for mode in ["limited", "limited_stream"] {
         let mut f = Fixture::new().await;
         f.state.profiles.transport_settings(Some(serde_json::from_value(json!({"enabled":true,"accountIds":[f.account],"revision":0,"mode":"ws","userAgent":"Example/2.0"})).unwrap())).await.unwrap();
-        f.assert_limit(false, mode).await;
+        f.assert_limit(false, mode, "UPSTREAM_RATE_LIMITED").await;
     }
 }
 

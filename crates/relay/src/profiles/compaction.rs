@@ -88,6 +88,33 @@ impl Profiles {
                 Err(error) => return ExecutionOutcome::failed(error),
             }
         };
+        let mut resolved;
+        let request = if official.is_some() {
+            if !history.iter().all(super::oauth::official::valid_encryption) {
+                return ExecutionOutcome::failed(Error::new(
+                    "INVALID_INPUT",
+                    "B 方案压缩历史的加密字段类型无效。",
+                ));
+            }
+            match super::oauth::official::model_default(ops, job, request) {
+                Ok(Some(level)) => {
+                    resolved = request.clone();
+                    let effort = level
+                        .parse::<u64>()
+                        .map(Value::from)
+                        .unwrap_or_else(|_| Value::String(level.clone()));
+                    resolved.reasoning["effort"] = Value::String(level);
+                    if let Some(body) = &mut resolved.compaction_body {
+                        body["reasoning"]["effort"] = effort;
+                    }
+                    &resolved
+                }
+                Ok(None) => request,
+                Err(error) => return ExecutionOutcome::failed(error),
+            }
+        } else {
+            request
+        };
         let mut check = crate::responses::reuse::CompactionCheck::default();
         let (auth, hint) = if official.is_some()
             || (siwc.is_some() && self.official_settings(job.account).is_some())
@@ -107,8 +134,9 @@ impl Profiles {
         if official.is_some() {
             super::oauth::official::repair_compaction(&mut body.options, history);
         }
-        let projected = official.is_some()
-            && super::oauth::official::project_compaction(request, history, &mut body.options);
+        let projected = official.as_ref().and_then(|_| {
+            super::oauth::official::project_compaction(request, history, &mut body.options)
+        });
         // Only advertise Lite when the verified native layout was actually
         // produced. A matching cache key alone does not guarantee that.
         let mut lite = false;
@@ -179,13 +207,19 @@ impl Profiles {
                     headers,
                     target: Option<super::oauth::official::CompactTarget>| async move {
             let connection = match &target {
-                Some(target) if projected && body.unchanged_input(history) => {
+                Some(target) if projected.is_some() && body.unchanged_input(history) => {
                     target.checkout(self, job, request, history, &body.options)?
                 }
                 _ => None,
             };
             let scope = target.map(|t| t.scope);
             let window = scope.as_ref().and_then(|s| s.context_window.clone());
+            if projected.is_some_and(|layout| layout.inline()) {
+                body.options.as_object_mut().unwrap().remove("tools");
+            }
+            if !native_transport {
+                super::outbound::responses::filter_options(&mut body.options);
+            }
             let headers = transport::prepare(
                 job,
                 request,
@@ -226,11 +260,14 @@ impl Profiles {
                     )?;
                 }
                 let post = client.post(url).headers(headers);
-                let http = if projected {
+                let http = if let Some(layout) = projected {
                     post.json(&super::oauth::official::CompactBody {
+                        layout,
                         options: &body.options,
                         input: &body.input,
                     })
+                } else if !native_transport {
+                    post.json(&body.filtered())
                 } else if aligned.is_some() {
                     post.json(&native::Native(&body))
                 } else {
@@ -351,6 +388,25 @@ struct Payload<'a> {
 }
 
 impl Payload<'_> {
+    // A standalone compaction can carry items outside the generation protocol.
+    // Keep the full ledger and opaque data, but never fall back to caller metadata.
+    fn filtered(&self) -> impl serde::Serialize + '_ {
+        #[derive(serde::Serialize)]
+        struct Filtered<'a> {
+            #[serde(flatten)]
+            options: &'a Value,
+            input: Vec<super::outbound::responses::Envelope<'a>>,
+        }
+        Filtered {
+            options: &self.options,
+            input: self
+                .input
+                .iter()
+                .map(|item| super::outbound::responses::Envelope::item(item))
+                .collect(),
+        }
+    }
+
     // A trigger-only delta cannot represent a rewritten or newly inserted
     // input, e.g. an account-local time item. Compare borrows without rehashing.
     fn unchanged_input(&self, history: &[Value]) -> bool {
@@ -693,14 +749,18 @@ async fn receive(
         return Err(rejection(response, request_id).await);
     }
     let quota_scope = crate::upstream::QuotaScope::from_headers(response.headers());
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if crate::http_media::is_type(content_type, "application/json") {
-        let mut document = Vec::new();
-        let mut stream = crate::upstream::native_http_chunks(response)?;
+    let mut stream = crate::upstream::native_http_chunks(response)?;
+    // Remote compaction v2 streams Responses events, while standalone
+    // compaction can return a JSON object. Decide once from the decoded body,
+    // never from a missing or misleading Content-Type or by retrying a POST.
+    let first = loop {
+        let chunk = stream.next().await.ok_or_else(invalid)??;
+        if !chunk.trim_ascii_start().is_empty() {
+            break chunk;
+        }
+    };
+    if first.trim_ascii_start().starts_with(b"{") {
+        let mut document = first.to_vec();
         while let Some(chunk) = stream.next().await {
             document.extend_from_slice(&chunk?);
         }
@@ -709,20 +769,24 @@ async fn receive(
         *observed = Some(summary);
         return Ok((event, 0, false));
     }
-    // The ChatGPT Codex endpoint currently omits Content-Type on some valid
-    // streamed compaction responses. Treat an absent header as SSE and still
-    // reject an explicitly incompatible media type.
-    if !content_type.is_empty() && !crate::http_media::is_type(content_type, "text/event-stream") {
-        return Err(invalid());
-    }
-    let mut stream = crate::upstream::native_http_chunks(response)?;
     let mut parser = crate::upstream::dispatch::Events::responses();
     let mut collector = Collector {
         quota_scope,
         ..Default::default()
     };
+    let mut stream = futures_util::stream::iter([Ok(first)]).chain(stream);
     while let Some(chunk) = stream.next().await {
         for event in parser.push(&chunk?)? {
+            // Match the socket reader: transport metadata, quota messages and
+            // keepalives are not compaction output or progress.
+            match event["type"].as_str() {
+                Some("response.metadata") => continue,
+                Some(kind) if kind == "error" || kind.starts_with("response.") => {}
+                _ if !event["error"].is_null() => {
+                    return Err(upstream_failure(&event, quota_scope));
+                }
+                _ => continue,
+            }
             if let Some(end) = collector
                 .progress(event, outgoing, cancel, observed)
                 .await?
@@ -972,7 +1036,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn response_media_type_variants_preserve_compaction_results() {
+    async fn compaction_uses_the_decoded_body_even_with_missing_or_wrong_media_type() {
         let response = json!({
             "id":"cmp_response", "status":"completed",
             "output":[{"type":"compaction","encrypted_content":"opaque"}],
@@ -982,13 +1046,18 @@ mod tests {
             (Some("Application/JSON; charset=utf-8"), true),
             (Some("Text/Event-Stream"), false),
             (Some("TEXT/EVENT-STREAM ; charset=utf-8"), false),
+            (Some("application/json"), false),
+            (Some("text/plain"), false),
+            (Some("text/event-stream"), true),
+            (None, true),
             (None, false),
         ] {
             let body = if is_json {
                 response.to_string()
             } else {
+                let metadata = json!({"type":"response.metadata","headers":{"private":true}});
                 format!(
-                    "\u{feff}data: {}\r\r",
+                    "\u{feff}data: {{}}\r\rdata: {metadata}\r\rdata: {}\r\r",
                     json!({"type":"response.completed","response":response})
                 )
             };
@@ -996,7 +1065,14 @@ mod tests {
             if let Some(content_type) = content_type {
                 builder = builder.header("content-type", content_type);
             }
-            let http = reqwest::Response::from(builder.body(reqwest::Body::from(body)).unwrap());
+            // Split the SSE BOM across reads or deliver JSON whitespace separately.
+            let prefix = if is_json { " \r\n" } else { "" };
+            let chunks = format!("{prefix}{body}")
+                .into_bytes()
+                .into_iter()
+                .map(|b| Ok::<_, std::io::Error>(vec![b]));
+            let body = reqwest::Body::wrap_stream(futures_util::stream::iter(chunks));
+            let http = reqwest::Response::from(builder.body(body).unwrap());
             let (tx, mut rx) = mpsc::channel(8);
             let mut observed = None;
             read(
@@ -1122,12 +1198,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn incompatible_response_media_type_prefixes_are_rejected() {
-        for content_type in ["text/event-streaming", "application/jsonp"] {
+    async fn invalid_compaction_bodies_do_not_produce_a_summary() {
+        for (content_type, body) in [
+            ("text/event-streaming", "{}"),
+            ("application/jsonp", "{}"),
+            ("text/html", "<html>error</html>"),
+            ("application/json", "data: [DONE]\n\n"),
+            ("text/event-stream", "   "),
+        ] {
             let http = reqwest::Response::from(
                 axum::http::Response::builder()
                     .header("content-type", content_type)
-                    .body(reqwest::Body::from("{}"))
+                    .body(reqwest::Body::from(body))
                     .unwrap(),
             );
             let (tx, _) = mpsc::channel(8);
@@ -1206,6 +1288,39 @@ mod tests {
         expected.push(json!({"type":"compaction_trigger"}));
         assert_eq!(body["input"], json!(expected));
         assert_eq!(history, original);
+    }
+
+    #[test]
+    fn standalone_fallback_preserves_opaque_history_and_filters_caller_fields() {
+        // A context_compaction without a checkpoint is legal in a standalone
+        // ledger but cannot use the ordinary generation projection.
+        let request = Request::parse(json!({"model":"m", "input":[
+            {"type":"context_compaction","id":"private-checkpoint"},
+            {"role":"assistant","content":"answer","id":"private-id","encrypted_content":"opaque",
+             "agent":{"id":"private-agent"},"internal_chat_message_metadata_passthrough":{"turn_id":"private-turn"}},
+            {"type":"function_call","name":"echo","call_id":"c1","arguments":"{}","encrypted_function_args":["opaque-arg"]},
+            {"type":"function_call_output","call_id":"c1","output":"ok"},
+            {"type":"compaction_trigger"}
+        ]})).unwrap();
+        let mut body = payload(&request, &request.input);
+        assert!(
+            crate::profiles::oauth::official::project_compaction(
+                &request,
+                &request.input,
+                &mut body.options
+            )
+            .is_none()
+        );
+        let sent = serde_json::to_value(body.filtered()).unwrap();
+        assert!(!sent.to_string().contains("private-"));
+        assert_eq!(sent["input"][1]["encrypted_content"], "opaque");
+        assert_eq!(
+            sent["input"][2]["encrypted_function_args"],
+            json!(["opaque-arg"])
+        );
+        assert_eq!(sent["input"][3]["call_id"], "c1");
+        assert_eq!(sent["input"][4]["type"], "compaction_trigger");
+        assert_eq!(request.input[1]["id"], "private-id");
     }
 
     #[test]

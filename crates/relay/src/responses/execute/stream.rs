@@ -11,6 +11,7 @@ use tokio::{sync::mpsc, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 mod exec_feedback;
+mod hidden_tool;
 use exec_feedback::Feedback;
 
 const CALLBACK_GRACE: Duration = Duration::from_secs(5);
@@ -408,6 +409,23 @@ pub(super) async fn collect(
                 Some("function" | "custom" | "namespace" | "tool_search")
             ) || client_actions::definition(tool).is_some()
         });
+    let progress = rpc
+        .native_progress
+        .as_ref()
+        .filter(|_| client_tools)
+        .and_then(|monitor| {
+            monitor.watch(thread, turn, prepared.model_started_at, request.request_id?)
+        });
+    let mut probe = if client_tools && OUTPUT_IDLE_TIMEOUT.is_none() {
+        hidden_tool::Probe::new(
+            rpc.native_log_dir.as_deref(),
+            thread,
+            turn,
+            prepared.model_started_at,
+        )
+    } else {
+        None
+    };
     let mut phase = if resumed_tools {
         Phase::ToolReply
     } else {
@@ -463,6 +481,9 @@ pub(super) async fn collect(
                     }
                     transcript.initial_timeout = matches!(effective, Phase::Initial)
                         && !transcript.saw_output_event;
+                    if let Some(progress) = &progress {
+                        progress.report_timeout();
+                    }
                     return Err(Error::new("UPSTREAM_TIMEOUT", &format!(
                         "原生请求连续 {} 秒没有有效输出，已超时。超时阶段为{stage}。中转站未自动重发请求。",
                         idle_timeout.as_secs()
@@ -480,6 +501,27 @@ pub(super) async fn collect(
             } => return feedback.timeout(),
             event = notifications.recv() => {
                 event.map_err(crate::rpc::notifications::stream_error)?
+            }
+            // Cancellation, authoritative RPCs and existing deadlines always win.
+            stalled = async {
+                if let Some(probe) = &mut probe
+                    && let Some(at) = probe.wake(effective, output.last_progress_at)
+                {
+                    tokio::time::sleep_until(at).await;
+                    return probe.check(output.last_progress_at, request.request_id).await;
+                }
+                std::future::pending().await
+            }, if probe.is_some() && terminal_error.is_none() => {
+                if stalled {
+                    transcript.safe = false;
+                    if let Some(progress) = &progress {
+                        progress.report_timeout();
+                    }
+                    return Err(Error::new("UPSTREAM_TIMEOUT", &format!(
+                        "原生程序已开始接收函数调用，连续 {TOOL_IDLE_SECS} 秒未收到完整调用。未交付该调用，中转站未自动重发请求。"
+                    )));
+                }
+                continue;
             }
             ended = async {
                 match &mut status_check {

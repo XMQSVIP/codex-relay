@@ -45,6 +45,7 @@ impl Payload<'_> {
                 "model" | "instructions" | "reasoning" | "tools" | "service_tier"
             )
         });
+        super::super::outbound::responses::filter_options(&mut self.options);
         // A full, unambiguous match can reuse the worker's actual cache scope.
         // Without one, never forward raw caller IDs or a cache key on its own.
         if let Some(scope) = transport::native_scope(request, matched) {
@@ -107,7 +108,7 @@ impl Profiles {
                     .compact_request(&self.account_proxy(job.account))
                     .await?
                     .header("x-client-request-id", job.request_id.to_string())
-                    .json(&body);
+                    .json(&body.filtered());
                 validate()?;
                 if cancel.is_cancelled() {
                     return Err(cancelled());

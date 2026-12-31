@@ -52,6 +52,8 @@ def main():
     parser.add_argument("--thread-reclamation-only", action="store_true")
     parser.add_argument("--explicit-compact-only", action="store_true")
     parser.add_argument("--interrupt-only", action="store_true", help="verify explicit stop vs disconnect and resumed native history")
+    parser.add_argument("--tool-stall-only", action="store_true", help="check hidden argument streams alongside long reasoning (130s)")
+    parser.add_argument("--tool-ws-progress-only", action="store_true", help="check per-turn WebSocket tool diagnostics (30s)")
     parser.add_argument("--compaction-only", action="store_true", help="check native auto-compaction and retained thread/tool ownership")
     parser.add_argument("--compaction-position", choices=("before", "after"), default="before")
     parser.add_argument("--turn-settings-only", action="store_true", help="check native schema, summary, appended instructions and live tool-turn overrides")
@@ -111,6 +113,9 @@ def main():
                 self.end_headers()
                 return
             assert self.headers.get("Authorization") == "Bearer " + expected_token
+            if args.tool_stall_only:
+                from test_native_tool_stall import respond
+                return respond(self, body, tool_wire, lock)
             if args.thread_reclamation_only:
                 from test_native_thread_reclamation import respond
                 return respond(self, body, tool_wire, lock)
@@ -230,6 +235,12 @@ def main():
     expected_token = "SYNTHETIC_CONCURRENCY_ONLY"
     login_config = ''
     auth_config = 'env_key="SYNTHETIC_RELAY_KEY"\n'
+    ws_model = None
+    if args.tool_ws_progress_only:
+        ws_model = subprocess.Popen(["node", str(ROOT / "scripts/test_native_ws_progress.mjs")],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        model_port = int(ws_model.stdout.readline())
+        auth_config += 'supports_websockets=true\nrequest_max_retries=0\nstream_max_retries=0\n'
     if args.device_metadata_only:
         from test_codex_client_startup import synthetic_login
         login = synthetic_login()
@@ -262,6 +273,10 @@ def main():
     base = f"http://127.0.0.1:{port}"
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("CODEX_", "OPENAI_", "CHATGPT_"))}
     env.update(CODEX_HOME=str(home), SYNTHETIC_RELAY_KEY="SYNTHETIC_CONCURRENCY_ONLY", NO_PROXY="127.0.0.1,localhost")
+    if args.tool_stall_only:
+        env.pop("BRIDGE_NATIVE_OUTPUT_IDLE_SECS", None)
+    if args.tool_ws_progress_only:
+        env.update(BRIDGE_NATIVE_WS_TOOL_DIAGNOSTICS="1", BRIDGE_NATIVE_OUTPUT_IDLE_SECS="30", BRIDGE_NATIVE_CACHE_REUSE="1")
     if args.check_cache_expiry:
         env["BRIDGE_NATIVE_TOOL_WAIT_SECS"] = "15"
     elif args.check_long_tool_wait:
@@ -329,9 +344,20 @@ def main():
             raise
         ops = request("/api/operations")
         request(f"/api/accounts/{account_id}/policy", {"revision": ops["revision"], "enabled": True,
-                "groupIds": [GROUP], "maxConcurrency": 2})
+                "groupIds": [GROUP], "maxConcurrency": 3 if args.tool_stall_only or args.tool_ws_progress_only else 2})
         a = request("/api/api-keys", {"name": "user-a", "groupIds": [GROUP]})["secret"]
         b = request("/api/api-keys", {"name": "user-b", "groupIds": [GROUP]})["secret"]
+        if args.tool_ws_progress_only:
+            from test_native_tool_stall import check_ws
+            report["ws_tool_progress"] = check_ws(work, a, b, request)
+            print(json.dumps(report))
+            return
+        if args.tool_stall_only:
+            from test_native_tool_stall import check
+            report["tool_stall"] = check(work, a, b, request, tool_wire)
+            report["synthetic_upstream_requests"] = len(tool_wire)
+            print(json.dumps(report))
+            return
         if args.device_metadata_only:
             from test_native_device_metadata import check
             report["device_metadata"] = check(work, base, account_id, a, b, request, unblock, tool_wire)
@@ -948,6 +974,9 @@ def main():
                 process.wait(timeout=10)
         pool.shutdown(wait=True, cancel_futures=True)
         fixture.shutdown()
+        if ws_model is not None:
+            ws_model.stdin.close()
+            assert ws_model.wait(timeout=5) == 0
         log.close()
         # Only synthetic fixture bodies and session IDs; never live credentials.
         (work / "tool-wire.json").write_text(json.dumps(tool_wire, indent=2, ensure_ascii=False), encoding="utf-8")

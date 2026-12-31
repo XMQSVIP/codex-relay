@@ -16,8 +16,12 @@ fn user_and_tool_media_round_trip_through_pinned_codex_types() {
     ]);
     let history = history.as_array().unwrap();
     assert!(history.iter().all(wire::supported));
-    let projected = serde_json::to_value(wire::Input(history, None)).unwrap();
-    let encoded = serde_json::to_string(&wire::Input(history, None)).unwrap();
+    let input = wire::Input {
+        items: history,
+        ..Default::default()
+    };
+    let projected = serde_json::to_value(&input).unwrap();
+    let encoded = serde_json::to_string(&input).unwrap();
     assert!(!encoded.contains("private-"));
     let official: Vec<codex_protocol::models::ResponseItem> =
         serde_json::from_str(&encoded).unwrap();
@@ -53,7 +57,11 @@ fn generated_image_history_round_trips_without_calling_a_tool() {
             .unwrap()
             .contains(&Feature::ImageInput)
     );
-    let projected = serde_json::to_value(wire::Input(&r.input, None)).unwrap();
+    let projected = serde_json::to_value(wire::Input {
+        items: &r.input,
+        ..Default::default()
+    })
+    .unwrap();
     assert!(projected[0].get("id").is_none());
     let item: codex_protocol::models::ResponseItem =
         serde_json::from_value(projected[0].clone()).unwrap();
@@ -120,7 +128,11 @@ async fn video_tools_are_scoped_and_replay_as_ordered_official_content() {
         json!({"type":"video_read_call_output","call_id":"read","execution":"client","status":"completed","output":{"frames":[{"timestamp_seconds":1,"image_url":FRAME}],"audio":{"start_seconds":1,"audio_url":WAV}}}),
     ];
     assert!(history.iter().all(wire::supported));
-    let input = serde_json::to_value(wire::Input(&history, None)).unwrap();
+    let input = serde_json::to_value(wire::Input {
+        items: &history,
+        ..Default::default()
+    })
+    .unwrap();
     assert_eq!(input[0]["content"][0]["type"], "input_text");
     assert_eq!(input[1]["arguments"], call["arguments"]);
     assert_eq!(input[2]["type"], "function_call_output");

@@ -151,6 +151,25 @@ pub(crate) fn request_snapshot(value: &Value) -> Value {
 }
 
 impl Operations {
+    // Admission precedes the final account/transport choice. Update only the
+    // active request that actually uses the account-specific catalog default.
+    pub(crate) fn record_model_effort(
+        &self,
+        job: &crate::inference::RequestJob,
+        effort: &str,
+    ) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        let result = inner.write_request(
+            "UPDATE requests SET reasoning_effort=?1 WHERE id=?2 AND account_id=?3 AND finished_at IS NULL",
+            params![effort, job.request_id.to_string(), job.account.to_string()],
+        );
+        if result.is_err() {
+            inner.storage_healthy = false;
+        }
+        result.map_err(storage)?;
+        Ok(())
+    }
+
     pub(crate) fn record_upstream_transport(&self, id: Uuid, transport: &str) -> Result<()> {
         self.record_transport(id, transport, None)
     }

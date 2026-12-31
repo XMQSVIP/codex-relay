@@ -179,34 +179,22 @@ where
 
 // Reuse generation options and its history serializer together. Leave
 // unsupported standalone histories and opaque extensions intact.
-pub(in crate::profiles) fn project_compaction(
-    request: &Request,
+pub(in crate::profiles) fn project_compaction<'a>(
+    request: &'a Request,
     history: &[Value],
     options: &mut Value,
-) -> bool {
+) -> Option<wire::Layout<'a>> {
     let history = match history {
         [prefix @ .., last] if last["type"] == "compaction_trigger" => prefix,
         other => other,
     };
-    let compatible = supported_input(request, history)
-        && history.iter().all(|item| {
-            item.get("encrypted_function_args").is_none()
-                && (item.get("encrypted_content").is_none()
-                    || matches!(
-                        item["type"].as_str(),
-                        Some("compaction" | "context_compaction" | "reasoning")
-                    ))
-        });
-    if !compatible {
-        return false;
+    if !supported_input(request, history) {
+        return None;
     }
-    let mut projected = protocol::Options::new(request);
+    let mut projected = protocol::Options::for_history(request, history);
     projected.replay_search(history);
-    let Ok(value) = serde_json::to_value(projected) else {
-        return false;
-    };
-    *options = value;
-    true
+    *options = serde_json::to_value(&projected).ok()?;
+    Some(projected.layout)
 }
 
 pub(in crate::profiles) fn repair_compaction(options: &mut Value, history: &[Value]) {

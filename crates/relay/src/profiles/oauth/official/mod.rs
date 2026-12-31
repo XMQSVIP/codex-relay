@@ -10,13 +10,14 @@ pub(in crate::profiles) use standalone::{
     CompactTarget, Endpoint, dispatch, project_compaction, remember_compaction, repair_compaction,
     settings_for, summary_digest,
 };
-pub(in crate::profiles) use wire::CompactBody;
+pub(in crate::profiles) use wire::{CompactBody, valid_encryption};
 mod media;
 mod plan;
 mod pool;
 pub(in crate::profiles) mod prediction;
 mod protocol;
 mod timing;
+mod tool_repetition;
 mod video;
 mod websocket;
 mod wire;
@@ -76,6 +77,16 @@ pub(in crate::profiles) async fn selected(
     let Some(settings) = settings else {
         return Ok(None);
     };
+    if !job.provider.is_siwc()
+        && let Some(field) = request.unsupported_generation_limit
+    {
+        return Err(Error::new(
+            "INVALID_INPUT",
+            &format!(
+                "B 方案的 Codex OAuth 生成不支持 {field}，未发送请求。请使用支持该参数的 API Key 直连账户。"
+            ),
+        ));
+    }
     if job.provider.is_siwc() {
         profiles.require_private_siwc()?;
         plan::validate(request, history)?;
@@ -138,8 +149,30 @@ fn catalog_allows(ops: &Operations, job: &RequestJob, request: &Request) -> bool
         || ops.transport_model_options(job.account, &job.provider, &job.model, ultra, extension)
 }
 
+// The account is unknown at admission. Only resolve an omitted client effort
+// once the selected transport and the account's catalog generation are known.
+pub(in crate::profiles) fn model_default(
+    ops: &Operations,
+    job: &RequestJob,
+    request: &Request,
+) -> Result<Option<String>> {
+    if !request.needs_model_effort() || job.provider.is_siwc() {
+        return Ok(None);
+    }
+    let effort = ops
+        .transport_default_effort(job, account::GENERATION)
+        .filter(|level| request.reasoning["effort"] != *level);
+    if let Some(level) = &effort {
+        ops.record_model_effort(job, level)?;
+    }
+    Ok(effort)
+}
+
 fn supported(provider: &Provider, request: &Request, history: &[Value]) -> bool {
-    eligible(provider) && !request.compact && supported_input(request, history)
+    eligible(provider)
+        && !request.compact
+        && history.iter().all(valid_encryption)
+        && supported_input(request, history)
 }
 
 fn supported_input(request: &Request, history: &[Value]) -> bool {
@@ -264,6 +297,7 @@ fn sanitize_event(event: &mut Value, response_id: &mut Option<String>) -> Result
 
 struct Events<'a> {
     progress: crate::upstream::Progress,
+    repetition: tool_repetition::Monitor,
     quota_scope: crate::upstream::QuotaScope,
     siwc: bool,
     request: &'a Request,
@@ -279,6 +313,7 @@ impl<'a> Events<'a> {
         Self {
             request,
             progress: crate::upstream::Progress::new(),
+            repetition: Default::default(),
             quota_scope: Default::default(),
             siwc: false,
             started: None,
@@ -292,8 +327,25 @@ impl<'a> Events<'a> {
     // A steer can submit multiple samples on the same admission lease.
     fn submitted(&mut self) {
         self.progress = crate::upstream::Progress::new();
+        self.repetition = Default::default();
         self.quota_scope = Default::default();
         self.started.get_or_insert_with(crate::now_ms);
+    }
+    // Like Codex's ResponsesClient, parse successful streaming requests as SSE
+    // regardless of Content-Type. Only the event reader can confirm completion.
+    async fn open_http(
+        &mut self,
+        transport: &impl HttpTransport,
+        req: codex_client::Request,
+    ) -> Result<codex_client::StreamResponse> {
+        self.submitted();
+        let response = self
+            .progress
+            .wait(transport.stream(req))
+            .await?
+            .map_err(upstream_error)?;
+        self.quota_scope = crate::upstream::QuotaScope::from_headers(&response.headers);
+        Ok(response)
     }
     fn record_output(&mut self, received_at: Option<u64>) {
         self.first_model_activity = self.first_model_activity.or(received_at);
@@ -308,6 +360,15 @@ impl<'a> Events<'a> {
         deliver(outgoing, event).await
     }
     fn observe(&mut self, event: &mut Value, observed: &mut Option<StreamSummary>) -> Result<bool> {
+        // Untyped keepalives are not Responses events. Never let them advance
+        // the deadline, swallow an error or establish a response identity.
+        if event["type"].is_null()
+            && event["error"].is_null()
+            && event["response"].is_null()
+            && event["response_id"].is_null()
+        {
+            return Ok(false);
+        }
         // Read only structured failure details before discarding transport headers.
         let failure = matches!(
             event["type"].as_str(),
@@ -346,6 +407,11 @@ impl<'a> Events<'a> {
         // Do not charge local image decoding or tool projection to the model.
         // Commit the arrival timestamp only once the output is known to be valid.
         let received_at = self.first_model_activity.is_none().then(crate::now_ms);
+        if let Some(warning) = self.repetition.observe(kind, event)
+            && let Some(id) = self.request.request_id()
+        {
+            crate::service_log::event!("{}", warning.record(id));
+        }
         let output = self.first.is_none() && timing::has_content(kind, event);
         if let Some(video) = &mut self.video
             && !video.project(self.request, event)?
@@ -432,6 +498,7 @@ async fn deliver(outgoing: &mpsc::Sender<Value>, event: Value) -> Result<()> {
         .map_err(|_| Error::new("STREAM_CONSUMER_CLOSED", "下游已断开。"))?;
     Ok(())
 }
+
 async fn stream(
     transport: &impl HttpTransport,
     req: codex_client::Request,
@@ -451,27 +518,7 @@ async fn stream_with_quota(
 ) -> Result<()> {
     let mut events = Events::new(request);
     events.siwc = plan.is_some();
-    events.submitted();
-    let mut response = events
-        .progress
-        .wait(transport.stream(req))
-        .await?
-        .map_err(upstream_error)?;
-    // The official prediction endpoint can omit Content-Type on a 200 SSE.
-    // Still require valid event frames and a matching terminal response.
-    let untyped_sample = request.is_composer_prediction()
-        && response.status == reqwest::StatusCode::OK
-        && !response.headers.contains_key("content-type");
-    if !untyped_sample
-        && !response
-            .headers
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| crate::http_media::is_type(s, "text/event-stream"))
-    {
-        return Err(invalid());
-    }
-    events.quota_scope = crate::upstream::QuotaScope::from_headers(&response.headers);
+    let mut response = events.open_http(transport, req).await?;
     if let Some((ops, id, provider)) = plan {
         crate::profiles::siwc::quota::observe(ops, id, provider, &response.headers);
     }
@@ -552,8 +599,11 @@ pub(in crate::profiles) async fn execute(
             }
             let api = protocol::endpoint(&credential, ua, &turn)?;
             drop(credential);
-            let request = request.with_history(history)?;
-            let mut options = protocol::Options::new(&request);
+            let mut request = request.with_history(history)?;
+            if let Some(level) = model_default(ops, job, &request)? {
+                request.reasoning["effort"] = Value::String(level);
+            }
+            let mut options = protocol::Options::for_history(&request, history);
             options.replay_search(history);
             if options.tools.iter().any(|t| t["type"] == "web_search")
                 && let Some(settings) = &profiles.proxy_settings

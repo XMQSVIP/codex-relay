@@ -509,21 +509,7 @@ impl Turn<'_> {
             Link::Http(transport) => {
                 let req = self.options.post(self.api, input, turn)?;
                 Queue::check(self, &queue.features, queue.count > 0)?;
-                events.submitted();
-                let response = events
-                    .progress
-                    .wait(transport.stream(req))
-                    .await?
-                    .map_err(upstream_error)?;
-                if !response
-                    .headers
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|s| crate::http_media::is_type(s, "text/event-stream"))
-                {
-                    return Err(invalid());
-                }
-                events.quota_scope = crate::upstream::QuotaScope::from_headers(&response.headers);
+                let response = events.open_http(*transport, req).await?;
                 Ok(Reader::Sse(
                     Box::new(response),
                     crate::upstream::dispatch::Events::responses(),

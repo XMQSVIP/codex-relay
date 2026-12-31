@@ -114,6 +114,8 @@ pub(super) struct Options<'a> {
     request: &'a Request,
     #[serde(skip)]
     native_fork: Option<wire::ForkInput<'a>>,
+    #[serde(skip)]
+    pub(super) layout: wire::Layout<'a>,
     model: &'a str,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -128,7 +130,7 @@ pub(super) struct Options<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<Text<'a>>,
     store: bool,
-    include: [&'static str; 1],
+    include: &'static [&'static str],
 }
 impl<'a> Options<'a> {
     pub(super) fn new(request: &'a Request) -> Self {
@@ -151,6 +153,7 @@ impl<'a> Options<'a> {
         Self {
             request,
             native_fork: None,
+            layout: Default::default(),
             model: &request.model,
             stream: true,
             service_tier: request.service_tier.as_deref(),
@@ -167,8 +170,29 @@ impl<'a> Options<'a> {
             ),
             text: (format.is_some() || verbosity.is_some()).then_some(Text { format, verbosity }),
             store: false,
-            include: ["reasoning.encrypted_content"],
+            include: &["reasoning.encrypted_content"],
         }
+    }
+    pub(super) fn for_history(request: &'a Request, history: &[Value]) -> Self {
+        let mut options = Self::new(request);
+        if request.include_encrypted_output {
+            options.include = &["reasoning.encrypted_content", "output.encrypted_content"];
+        }
+        let lite = media::lite(&request.model);
+        options.layout = wire::Layout::select(request, history, lite);
+        if lite {
+            // Keep explicit API controls. Only fill missing Lite defaults.
+            options.parallel_tool_calls = request.parallel_tool_calls.unwrap_or(false);
+            if let Some(reasoning) = &mut options.reasoning {
+                if !request.explicit_reasoning_context {
+                    reasoning.context = Some(codex_api::ReasoningContext::AllTurns);
+                }
+                if options.layout.updates {
+                    reasoning.effort = request.initial_effort.clone().map(Value::String);
+                }
+            }
+        }
+        options
     }
     pub(super) fn for_prediction(request: &'a Request) -> Self {
         let mut options = Self::new(request);
@@ -251,10 +275,15 @@ impl<'a> Options<'a> {
         true
     }
 
-    fn input<'b>(&'b self, items: &'b [Value]) -> wire::RequestInput<'b> {
+    fn input<'b>(&'b self, items: &'b [Value], delta: bool) -> wire::RequestInput<'b> {
         match &self.native_fork {
             Some(fork) => wire::RequestInput::NativeFork(fork),
-            None => wire::RequestInput::Standard(wire::Input(items, Some(self.request))),
+            None => wire::RequestInput::Standard(wire::Input {
+                items,
+                request: Some(self.request),
+                layout: self.layout,
+                delta,
+            }),
         }
     }
     pub(super) fn replay_search(&mut self, history: &[Value]) {
@@ -274,9 +303,10 @@ impl<'a> Options<'a> {
         // Session matching uses Options alone. Add correlation data only to
         // the outgoing copy, after resolving the account and connection.
         let mut options = serde_json::to_value(self)?;
-        if self.native_fork.is_some() {
+        if self.native_fork.is_some() || self.layout.inline() {
             options.as_object_mut().unwrap().remove("tools");
         }
+        crate::profiles::outbound::responses::filter_options(&mut options);
         options["client_metadata"] = metadata(api, turn);
         options["prompt_cache_key"] = Value::String(turn.cache_session());
         Ok(options)
@@ -290,7 +320,7 @@ impl<'a> Options<'a> {
         let options = self.request_options(api, turn)?;
         let mut encoded = EncodedJsonBody::encode(&crate::profiles::responses_wire::Body::http(
             &options,
-            self.input(input),
+            self.input(input, false),
         ))?;
         encoded.omit_from_logs();
         let mut req = api.build_request(Method::POST, RESPONSES_PATH);
@@ -314,7 +344,7 @@ impl<'a> Options<'a> {
         Ok(serde_json::to_string(
             &crate::profiles::responses_wire::Body::websocket(
                 &options,
-                self.input(input),
+                self.input(input, previous_response_id.is_some()),
                 previous_response_id,
             ),
         )?)

@@ -38,6 +38,8 @@ with client.responses.stream(model="<模型名>", input="写一段介绍", store
 
 直连路径保留 `context_management`、`include`、`parallel_tool_calls`、`prompt_cache_key`、`max_output_tokens`、`client_metadata` 和工具定义等字段，不应用下文的原生忽略或 custom 函数转换规则。参数是否被接受以及具体效果由上游决定；调用方 Key 的明确策略仍可能覆盖参数，例如开启快速模式时将 `service_tier` 设为 `fast`。保留字段语义不代表 HTTP 字节级透传：入口会解压和重新序列化 JSON，认证使用选中账户的上游密钥，浏览器 Cookie 不转发。
 
+直连会过滤常见的客户端 IP 请求头，包括 `Forwarded`、`X-Forwarded-*`、`X-Real-IP`、`X-Client-IP`、`X-Original-Forwarded-For`、`True-Client-IP`、`CF-Connecting-IP`、`CF-Connecting-IPv6`、`Fastly-Client-IP` 和 `X-Envoy-External-Address`。普通 HTTP 请求仍可传递客户端的 `User-Agent` 和供应商扩展头。自定义字段及正文中的地址和身份信息仍可能发给上游。
+
 默认 HTTP/SSE；WS 优先模式只用于 Responses 生成，`background=true` 使用 HTTP。WS 请求会去除传输控制字段 stream/background 并封装为 response.create；下游 WebSocket 的 type/stream_id/event_id 由桥接层处理。上游明确不支持 WS 握手时可在发送生成请求前回退 HTTP，认证失败、限流或发送后断线不会自动重放。独立 compact 和响应查询/删除始终使用 HTTP。
 
 上游 WebSocket 的一条 JSON 文本消息或 UTF-8 JSON 二进制消息对应一个 SSE 事件。多行 JSON 转换为单行事件，兼容开头的 UTF-8 BOM。上游 HTTP 未给出 Content-Type 时，可从开头 512 字节识别 SSE。JSON 中缺少 `type` 时使用 SSE 的 `event` 名称。中转请求 identity 编码，收到额外的 gzip 压缩时会流式解压，解压结果上限为 64 MiB。
@@ -78,6 +80,8 @@ B 方案和 API Key 直连的普通 Responses 生成**不设请求总时长上�
 
 有效增量会重新计时。心跳、注释、元数据、空增量、重复的进行中状态或同一输出序号的重复开始和结束事件不会续期。握手和下游写入仍有各自的超时。超时会释放请求占用，不自动重发已提交的请求。显式压缩、独立 Images 接口和 `/v1/native` 等操作仍使用各自的时限。
 
+B 方案会对持续重复的函数参数和自定义工具输入记录 `official_tool_input_repetition` 告警。**告警只用于排查**，不改变事件转发、超时、用量或重试行为。即使内容重复，非空增量仍会续期。判断条件和日志字段见[工具输入重复告警](TOOL-PROTOCOL.md#工具输入重复告警)。
+
 SSE 的 `data: [DONE]` 只表示事件流结束。没有收到 Responses 终态时按协议失败处理，无需等待对方断开。API Key 前台 HTTP 流若已收到响应 ID，且在完整事件之间超时或意外断开，中转站会沿用该 ID 补发 `response.failed`。不在半条事件或 `[DONE]` 后拼接新事件，这些情况下直接报告传输错误。部分生成的工具参数不能作为完整调用交付执行。
 
 B 方案在丢弃上游诊断前读取结构化错误。普通 HTTP 错误仅解析不超过 16 KiB 的诊断 JSON。下表列出非流式 HTTP 的返回值，已开始的 SSE 使用失败事件传递错误。带有匹配响应 ID 和有效用量的 `response.failed` 会保留已确认用量，追加请求的用量与已完成的前序轮次合并结算。
@@ -106,7 +110,9 @@ B 方案的上游 WebSocket 空闲满 60 秒或自握手成功起达到 60 分�
 
 支持 `model`、文本 `input`、`instructions`、`stream`、`store`、`previous_response_id`、`metadata`、函数及客户端操作 `tools`、`tool_choice=auto/none/required` 和指定工具、`reasoning.effort/summary`、`text.format=text/json_object/json_schema`、`text.verbosity`、`service_tier`。顶层 `instructions` 映射到 `developerInstructions`，`baseInstructions` 设为空。调用方固定提示在模型输入的初始 `developer` 上下文出现一次，历史 `system` 消息转为 `developer` 并保留其历史位置。原生仍会按策略加入权限、环境和工具上下文，详见兼容说明。
 
-`/v1/responses`（HTTP、SSE、WebSocket）在 `reasoning.effort` 省略或为 `null` 时，先读取可用历史中最后一条 `configuration_update` 的强度。若仍未指定，或指定值为 `none`，原生账户和 API Key 直连均使用 `low`。`reasoning.context: "all_turns"` 仍优先采用历史更新。其他强度、`reasoning.summary` 和 `tool_choice` 不受影响。原生账户的 `/v1/responses/compact` 也使用上述默认强度。例外是 A 方案显式压缩既未指定强度也没有可用的历史更新、且唯一匹配原生线程时，出站请求沿用该线程上一轮的标准推理强度。显式 `none` 仍对应 `low`。请求列表和详情在发生转换时显示 `none → low`，未指定强度时只显示生效值，`disabled` 保持原样。API Key 直连的压缩端点不变。
+`/v1/responses`（HTTP、SSE、WebSocket）优先使用显式的 `reasoning.effort`。强度缺省、为 `null` 或指定 `reasoning.context="all_turns"` 时，优先读取可用历史中最后一条 `configuration_update`。显式 `none` 仍转换为 `low`，`disabled` 保持原样。
+
+若顶层与历史都没有指定强度，B 方案独立 Codex OAuth 的生成和显式压缩使用当前账户、路由和版本一小时内的有效模型目录默认值。缺少可靠默认值时回退 `low`。A 方案、SIWC 和 API Key 直连生成仍默认 `low`。A 方案显式压缩唯一匹配原生线程时，可以继承该线程上一轮的标准强度。API Key 的压缩端点沿用上游语义。
 
 SDK 调用 `responses.create(...)` 时可省略 `stream`，默认读取完整 JSON；需要流式响应时显式传 `stream=True`，或使用 `responses.stream(...)`。流式开关不改变 `reasoning.effort`；`high` 仍原样传给原生后端。请求记录中的“响应类型”保存实际采用的流式/非流式设置，原生 WebSocket 会话记为流式；没有该字段时显示“未知”。
 
@@ -116,7 +122,7 @@ SDK 调用 `responses.create(...)` 时可省略 `stream`，默认读取完整 JS
 
 `json_object` 是适配层模式：保留调用方 instructions，追加 JSON 对象输出指令，在收到完整原生消息后用 JSON 解析器校验。它不等于原生 JSON 解码模式，也不使用上游不接受的宽松 strict Schema。只返回合法 JSON 对象，不剥 Markdown、不改写答案；无效结果返回 `UPSTREAM_INVALID_RESPONSE`。SSE 保留事件协议，但正文在校验通过后整段发送，原生 commentary 不作为 JSON 正文发送；真实函数调用照常返回，调用方提交工具结果后再继续。普通文本和其他 `json_schema` 请求沿用原有流式行为。
 
-`max_output_tokens` 自动忽略：携带该参数不会导致请求被拒绝，也不会限制生成长度、截断回答或修改模型请求。返回的 Response 中 `max_output_tokens` 为 `null`。JSON 与 SSE 均采用此行为，实际输出仍由原生后端及上游模型决定。
+B 方案独立 Codex OAuth 普通生成不支持输出上限和自动压缩阈值。非 `null` 的 `max_output_tokens` 或非空 `context_management` 会在提交上游前返回 `INVALID_INPUT`，错误信息指出字段名。`context_management: []` 可省略。需要这些功能时，请使用支持相应参数的 API Key 直连账户。A 方案和 SIWC 的普通生成忽略这两个字段。
 
 输入可以是字符串，也可以是 user/assistant/system/developer 消息、function_call、function_call_output 和 reasoning 条目的数组。reasoning 历史支持官方的 `content` 数组（`reasoning_text` 或 `text` 内容项）以及 `summary`/`encrypted_content`；这些字段会随历史回放保留。原生工具结果的 output 支持字符串或由 `input_text`、内嵌 `input_image`、内嵌 `input_audio`、`encrypted_content` 组成的有序数组。独立的 `function_call_output` 可以只带非空 `name` 和 `output`，但不能代替待答的 `call_id`。已完成的搜索、生图历史可省略 `id`，已完成的本地终端历史有 `id` 时可省略 `call_id`。回放本地终端条目不执行命令。函数工具声明可带对象类型的 `output_schema`，传给原生 `outputSchema`。视频工具可同时回传画面与音轨，详见[音频与视频工具输入](#音频与视频工具输入)。HTTP 多轮需回传完整历史；同一 WebSocket 连接内也可使用 previous_response_id 加增量输入。顶层 instructions 不自动继承。
 
@@ -175,11 +181,15 @@ Responses HTTP 和 WebSocket 共用 custom 适配：裸工具及 namespace 内�
 
 原生程序返回已完成的助手消息，且带有非空正文和 `phase=commentary` 或 `phase=partial_answer` 标记时，模型还可能继续推理或生成工具调用。此时与后续推理共用一次 1200 秒等待期。开始输出下一条正文后，恢复正文阶段的 300 秒限制。最终答复、未标明阶段的消息和未完成的正文仍按 300 秒处理。
 
-原生程序可能在工具参数全部生成后才通知中转站有工具调用。启用客户端工具时，中转站在同一轮收到 ID 匹配的推理开始事件 `item/started` 和完整的推理项 `rawResponseItem/completed` 后，从该项结束起等待 120 秒。此时下一项可能是正文、另一段推理或工具调用。新一段推理开始时恢复原有推理期限。没有匹配的完成事件、禁用客户端工具或只使用原生搜索和生图时，仍按推理阶段等待。一次生成超大工具参数的过程对中转站可能全程不可见，超过等待期限也会超时。
+原生程序可能在工具参数全部生成后才通知中转站有工具调用。启用客户端工具时，中转站在同一轮收到 ID 匹配的推理开始事件 `item/started` 和完整的推理项 `rawResponseItem/completed` 后，从该项结束起等待 120 秒。此时下一项可能是正文、另一段推理或工具调用。新一段推理开始时恢复原有推理期限。禁用客户端工具或只使用原生搜索和生图时，不启用这段短等待。
+
+启用客户端工具且使用默认分阶段超时时，即使没有匹配的推理结束事件，中转站也会检查尚未生成完整的函数调用。等待首次输出、推理或中间消息后续输出期间，连续 60 秒没有有效输出后，中转站只读检查当前工作进程临时诊断库中该线程的最新记录。只有同一轮、本次请求提交后的函数开始标记连续两次匹配，且调用已等待至少 120 秒、期间没有有效输出时，才会据此中断。原有阶段期限先到时按原期限处理。记录缺失、格式不匹配或读取失败时沿用原有阶段判断。生成超大参数也可能触发该限制，建议拆分调用。
 
 非空文本、推理摘要增量、已校验的工具调用或工具结果会重新计时。原生回显的用户消息和开发者指令不算助手输出，也不会把超时阶段切换为“等待消息后续输出”。在同一段无有效输出的时间内，重复的阶段通知不会刷新期限。SSE 保活、用量更新、空推理摘要和未生成完的函数参数不算有效输出。推理强度设置本身不会延长首次等待时间。
 
 超时信息会标出最近观察到的阶段，例如等待工具调用完成或等待推理后续输出。该信息不包含工具参数，也不能证明工具已执行。超时后中转站请求中断本轮，按失败结算并释放并发，不自动重发。SSE 和 WebSocket 返回 `response.failed`，非流式 HTTP 返回状态为 `failed` 的响应对象，错误码为 `UPSTREAM_TIMEOUT`。中断确认和清理可能另需几秒。
+
+需要确认临近超时时是否仍在接收函数参数分片，可在启动前设置 `BRIDGE_NATIVE_WS_TOOL_DIAGNOSTICS=1`。适用范围和日志读法见 [A 方案的 WebSocket 工具参数诊断](TOOL-PROTOCOL.md#a-方案的-websocket-工具参数诊断)。
 
 启动服务前可通过环境变量 `BRIDGE_NATIVE_OUTPUT_IDLE_SECS` 设置 30–1800 的整数秒数。有效值统一覆盖所有阶段，从开始接收原生事件或上次有效输出起计时，切换阶段不重置。未设置、设为 `0` 或其他无效值时使用分阶段默认值。原生程序与上游的连接仍可能更早超时，是否重连由原生程序及提供方配置决定。此设置不影响 B 方案、API Key 直连、显式压缩、`/v1/native` 或已交给客户端执行的工具等待期。
 
@@ -321,15 +331,15 @@ A 方案通过 HTTP 发送自动或手动压缩时，默认 INFO 级别的服务
 
 真实收益需按相同模型、账户与任务类型对照开关两组的现有统计：对已知缓存用量的请求计算 `Σ cached_input_tokens / Σ input_tokens`，同时比较未缓存输入 Token 总量及请求延迟，并记录未知用量占比。未知缓存用量不按零填充，也不由模拟上游结果推断真实命中率提升；这些验收脚本不消耗真实模型额度。
 
-模型 HTTP/TLS、代理、认证、压缩、重试由原生 app-server 处理；不创建过滤路由，不用中转站 HTTP 库请求模型。HTTP Response ID 与 SSE 事件封装由适配层产生；回答、函数参数、call_id 和用量来自原生事件。函数参数和推理摘要在原生完整条目到达后发出，文本支持增量输出。原生函数之外的宿主工具行为仍受 [原生工具边界](NATIVE-DIRECT.md#工具执行边界) 约束。
+A 方案的模型 HTTP/TLS、代理、认证、压缩、重试由原生 app-server 处理；不创建过滤路由，不用中转站 HTTP 库请求模型。HTTP Response ID 与 SSE 事件封装由适配层产生；回答、函数参数、call_id 和用量来自原生事件。函数参数和推理摘要在原生完整条目到达后发出，文本支持增量输出。原生函数之外的宿主工具行为仍受 [原生工具边界](NATIVE-DIRECT.md#工具执行边界) 约束。
 
-原生适配提供标准 Responses **文本与函数工具子集**，不是官方所有能力的等价实现。未支持的可选参数在原生请求解析时自动忽略，不转发、不执行，也不因这些参数返回 400。例如 `temperature`、`top_p`、`background`、`truncation` 以及未知顶层字段。工具控制参数见下表。`reasoning`、`text`、已知 `text.format` 和已支持工具定义中的未知选项同样移除。除 [Guardian 审批输出](#guardian-审批输出)的原生出站适配外，JSON Schema 内容保持原样。
+A 方案的原生适配提供标准 Responses **文本与函数工具子集**。未支持的可选参数在原生请求解析时自动忽略，不转发、不执行，也不因这些参数返回 400。例如 `temperature`、`top_p`、`background`、`truncation` 以及未知顶层字段。工具控制参数见下表。`reasoning`、`text`、已知 `text.format` 和已支持工具定义中的未知选项同样移除。除 [Guardian 审批输出](#guardian-审批输出)的原生出站适配外，JSON Schema 内容保持原样。
 
 自动忽略仅针对可选控制参数。`model`、`input` 等必需字段，以及已支持参数的类型和值仍需合法；格式无效的媒体、未适配的文件内容、其他工具类型或被明确关闭的能力仍报错，不会悄悄删除用户消息或绕过能力开关。仅提供被忽略的 `prompt`/`conversation` 不能替代 `model`/`input`。返回字段描述实际行为：`background=false`、`truncation=disabled`、`temperature/top_p/max_output_tokens=null`。JSON 与 SSE 采用相同规则。
 
 ## 参数能力边界
 
-下表描述**原生账户适配路径**的参数处理；API Key 直连不应用这张表中的忽略规则，由上游校验和执行。原生路径继续使用 app-server 网络通道，不能将“接受参数”理解成“支持全部官方功能”。
+下表以 A 方案的原生适配为基准，单独列出 B 方案处理不同的参数。API Key 直连由上游校验和执行。
 
 | 参数 | 当前行为 |
 | --- | --- |
@@ -337,7 +347,7 @@ A 方案通过 HTTP 发送自动或手动压缩时，默认 INFO 级别的服务
 | `reasoning.effort/summary`、`text.verbosity` | 原生配置/轮次参数，已覆盖参数映射测试 |
 | 数字 `reasoning.effort` | 顶层或 `configuration_update` 可传无符号 64 位整数或相应十进制字符串。以 `2048` 和 `"2048"` 为例，两者使用同一模型目录标识。A 方案的原生 RPC 使用字符串，B 方案的 HTTP 和 WebSocket 使用数字。生成前检查当前模型是否声明了该档位。显式压缩需要当前账户和路由的有效目录，并按实际生效的强度发送。负数、浮点数和溢出值不能作为数字档位。API Key 直连保留原始表示 |
 | `persistent` 和新增的 `reasoning.effort` | 扩展值限 1–64 个 ASCII 字符，以字母或数字开头，其余可含字母、数字、点、下划线和连字符。原生线路在提交轮次或工具结果前检查当前后端 `model/list` 的 `supportedReasoningEfforts`。模型未声明时返回 `REASONING_EFFORT_UNAVAILABLE`。官方客户端也可发送已展开的持续任务上下文和 `disabled`，中转站保留这种输入，避免重复注入。API Key 直连保留原始参数。模型和账户的实际能力由上游决定 |
-| `reasoning.context: "all_turns"` | 推理强度采用完整历史中最后一条 `configuration_update.reasoning.effort`，没有更新则使用顶层 `effort`，二者均未指定时使用 `low`。请求记录与原生轮次参数采用相同解析规则。普通请求仍优先使用显式顶层 `effort` |
+| `reasoning.context: "all_turns"` | 推理强度采用完整历史中最后一条 `configuration_update.reasoning.effort`，没有更新则使用顶层 `effort`，二者均未指定时遵循[各线路的默认强度规则](#原生账户的参数与工具适配)。普通请求仍优先使用显式顶层 `effort` |
 | `text.format.type=text/json_schema` | 普通输出 / 原生 `outputSchema`。已识别的 [Guardian 审批输出](#guardian-审批输出)还会在交付前校验 |
 | `text.format.type=json_object` | 适配层指令与 JSON 对象校验；不提供逐 token 正文，不伪造原生 JSON mode |
 | `service_tier` | 支持 auto/default/flex/fast/priority/ultrafast；default 使用标准速度、auto 继承原生配置。显式 ultrafast 在发送 turn 或回答工具回调前检查当前原生进程的模型目录；未声明时返回 SERVICE_TIER_UNAVAILABLE，不静默降速。目录声明不代替上游账户授权或实际计费等级 |
@@ -345,13 +355,13 @@ A 方案通过 HTTP 发送自动或手动压缩时，默认 INFO 级别的服务
 | `tools`、`tool_choice` | 支持函数、命名空间、custom、客户端操作、搜索、生图和 input.additional_tools。auto/none 保持原语义。required 校验至少一次调用，指定工具时只注册唯一匹配项，未声明或有歧义时拒绝。未知选择仍回退 auto |
 | `web_search.search_context_size/filters/user_location/external_web_access` | 映射到独立原生线程：搜索上下文 low/medium/high、最多 100 个允许域名、approximate 位置及实时访问布尔值；false 使用 cached，默认 live。账户位置策略优先；参数改变会重建线程，避免继承旧限制。生图工具选项仍未映射 |
 | `parallel_tool_calls` | false 限制每条响应最多一个客户端调用，true 允许多个。true 不向开发者指令追加并行提示，由原生程序决定实际并行调度。Responses Lite 已将该值设为 false 时，Bridge 不再追加串行提示，仍会拒绝交付额外调用。工具为空或禁用时不追加并行或串行提示。开启缓存优化且合并历史后的工具目录为空时，切换此参数不会单独触发线程重建。已声明工具时仍校验该参数，即使 `tool_choice=none` |
-| `include` | 忽略选择列表，不能用它要求额外返回或过滤字段；原生已提供且适配器支持的输出及用于续接的加密推理历史仍保留 |
+| `include` | B 方案独立 OAuth 支持显式请求 `output.encrypted_content`，同时请求 `reasoning.encrypted_content`。A 方案忽略选择列表，保留支持的输出及加密推理历史 |
 | `background`、`truncation` | 忽略，实际为 false / disabled，不提供后台任务或自动截断 |
 | `stream_options` | 忽略；适配层 SSE 当前不生成混淆填充 |
-| `max_output_tokens` | 沿用既有兼容策略：忽略，返回 null；不能限制模型输出 token |
+| `max_output_tokens` | B 方案独立 OAuth 生成拒绝非空值。A 方案和 SIWC 忽略此字段，无法限制生成长度 |
 | `temperature`、`top_p`、`top_logprobs` | 忽略，不控制原生采样 |
 | `prompt`、`conversation` | 原生适配路径忽略，不加载模板或 Conversations |
-| `context_management` | 原生适配路径忽略；API Key 直连路径保留并交给上游处理，见下文 |
+| `context_management` | B 方案独立 OAuth 生成拒绝非空配置。A 方案和 SIWC 忽略。API Key 直连交给上游处理，见下文 |
 | `prompt_cache_key` | 普通原生生成将它用于本地账户亲和及辅助区分分支。[显式压缩](RESPONSES-COMPATIBILITY.md#压缩与终态)默认要求缓存提示与逻辑身份一致。在空闲和待答工具线程中精确匹配唯一线程时沿用其原生缓存键、会话和窗口标识。待答工具须完整配对。共享父会话缓存键的子线程还需核对独立的线程和分支身份。关闭优化时忽略 |
 | `prompt_cache_retention` | 忽略，不能控制原生或上游保留策略；不代表关闭缓存 |
 | `prompt_cache_options`、`prompt_cache_breakpoint` | 原生 app-server 线路在发出 turn 前返回 HTTP 400／`INVALID_INPUT`（WebSocket 返回同码错误事件）。API Key 直连将字段交给上游，是否支持由上游决定 |
@@ -380,7 +390,7 @@ A 方案通过 HTTP 发送自动或手动压缩时，默认 INFO 级别的服务
 
 管理台的“参数兼容说明（N 项）”展示原生适配记录到的参数处理差异，N 是说明条目数，不是失败次数。“已忽略”表示该参数不能控制下游行为；“适配”表示通过转换实现部分语义，不保证与直接调用完全一致。这些说明本身不表示请求失败，也不保证请求成功，需结合请求状态、错误码和客户端工具结果判断。以下解释针对原生路径；API Key 直连没有这些原生过滤提示，也不能据此推断上游一定支持所有字段。
 
-- **附加输出与续聊**：`include` 被忽略不等于删除推理历史；适配器保留原生返回的受支持条目，但不会因为 include 中指定了某项就补出原生未提供的数据。普通 HTTP 续聊仍需客户端回传历史。
+- 适配器保留原生返回的受支持条目，无法补出上游未提供的数据。B 方案的加密输出和 Lite 工具历史见[桌面请求兼容与隐私边界](../experiments/official-transport/README.md#桌面请求兼容与隐私边界)。普通 HTTP 续聊仍需客户端回传历史。
 - **工具并行**：响应回显调用方开关，省略时默认 true。false 时会阻止第二个客户端调用并返回失败。模型漏调必选工具、选择未注册工具或严格参数校验失败时也会报告失败，不自动重放模型请求。客户端应检查响应终态再执行工具。
 - **缓存与速度**：`prompt_cache_key` 用于本地选路及辅助区分分支。实际命中以原生报告的缓存读取 Token 为准，可查看管理台或 `usage.input_tokens_details.cached_tokens`。原生报告的缓存写入量单独返回为同级 `cache_write_tokens`，不计入命中。未报告时保留未知。管理台统计和普通 SDK 的 `usage` 按本次请求中的模型步骤累计。没有新模型输出时，相同响应 ID 和用量的重复完成通知只计一次。执行托管工具后出现新的模型输出时，即使上游复用响应 ID，也累计新步骤的用量。需要显式缓存断点的调用方可选择确认支持该参数的 API Key 直连。用 `node scripts/cargo-with-memory.mjs test --locked --test responses_api --test api_key_upstreams` 验证原生拒绝和直连字段保留，测试使用本地合成上游。
 - **Codex 上下文用量**。A 方案识别到 `request_kind="turn"` 后，在客户端与执行线程历史一致时，成功响应的 `usage` 使用最后一次生成的实际用量。线程内部压缩后，客户端仍持有旧历史。本轮和沿用同一压缩检查点的后续成功响应返回 `usage: null`，避免把较小的线程用量写成整段客户端历史的长度。Codex 可以从上一次可信用量起估算新增历史，达到自身阈值后通过 HTTP 请求压缩。管理台仍累计上游实际报告的压缩和生成用量。失败、未完成、普通 SDK、客户端显式压缩、B 方案和 API Key 直连沿用各自的用量规则。
@@ -398,7 +408,9 @@ A 方案通过 HTTP 发送自动或手动压缩时，默认 INFO 级别的服务
 | 账户执行路径 | 当前行为 | 能否保留上游参数语义 |
 | --- | --- | --- |
 | API Key 直连 | 在原生 `Request::parse` 之前分流；HTTP/SSE、上游 WS 优先及下游 WebSocket 桥接均保留 `context_management`，压缩条目及扩展字段随上游响应返回 | 可以传递该语义；实际阈值计数、触发和压缩由上游实现，仍需上游支持 |
-| ChatGPT/OAuth 等原生账户 | 普通生成通过官方 app-server RPC 执行并忽略该字段，自动压缩由原生配置控制；显式压缩使用账户认证的 HTTP 传输 | 尚无等价参数映射，不能把原生 `model_auto_compact_token_limit` 宣称为该 API 参数的完整支持 |
+| B 方案独立 Codex OAuth | 普通生成拒绝非空配置。客户端可以另行发起显式压缩 | 不支持自动阈值 |
+| A 方案原生账户 | 普通生成通过官方 app-server RPC 执行并忽略该字段，自动压缩由原生配置控制 | 原生 `model_auto_compact_token_limit` 不能完整表达该参数 |
+| SIWC | 普通生成忽略该字段，显式压缩使用独立接口 | 不支持自动阈值 |
 
 需要上游原生语义时，可在“添加账户 → API Key”配置支持该参数的 Responses 服务，并为调用方使用仅包含相应 API Key 账户的分组。混合分组的首次请求仍可能选中原生账户，不能仅靠请求带有 `context_management` 保证走直连。例：
 
@@ -417,7 +429,7 @@ A 方案通过 HTTP 发送自动或手动压缩时，默认 INFO 级别的服务
 
 原生自动压缩后的线程续用验收使用 `python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --compaction-only`；加上 `--compaction-position after` 验证轮次结束后的压缩。安装版 app-server 连接本地模拟上游，验证 Codex 连续两轮不因累计用量重复压缩、管理台统计完整，以及多次压缩后的 JSON/SSE 和 WebSocket 续聊、并行工具回调、线程及缓存身份、压缩后前缀、历史编辑和跨 Key／逻辑线程隔离。配置阈值仅用于隔离测试触发原生压缩，不是对外 `context_management` 参数映射，也不使用模拟缓存数值宣称真实命中率改善。
 
-ChatGPT/OAuth 账户的普通 Responses 生成仍通过 app-server 执行；账户认证的 HTTP 显式压缩是独立路径，不代表普通生成支持直接转发或 `context_management`。请求发出后不自动切换执行路径。
+显式压缩和普通生成的自动阈值是两项独立能力。请求发出后不自动切换执行路径。
 
 原生显式压缩遇到上游 HTTP 429 时，先按结构化错误区分账户额度与专项限制。普通限流时，当前账户按有效的 `Retry-After` 进入冷却，非流式 HTTP 响应也返回以秒计的等待时间。缺失或无效时沿用账户的默认退避。等待期只约束后续请求，已发送的压缩请求不会由中转自动重放。
 

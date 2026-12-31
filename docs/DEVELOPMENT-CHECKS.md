@@ -168,6 +168,10 @@ node scripts/cargo-with-memory.mjs test --locked --lib profiles::resources::
 node scripts/cargo-with-memory.mjs test --locked --lib rpc::reclamation::
 pnpm test:web native-affinity.spec.ts statistics-usage.spec.ts usage-diagnostics.spec.ts
 python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --affinity-only
+# 约 130 秒，需要支持函数开始诊断记录的本机 Codex。验证持续生成不完整参数、正常长推理和并发释放。
+python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --tool-stall-only
+# 约 30 秒，需 Node、项目依赖和支持 WebSocket 跟踪的本机 Codex。隔离验证工具续接、分片、参数结束和静默。
+python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --tool-ws-progress-only
 # 合成 ChatGPT 登录和本机配置，需 Node 和项目依赖。两个 Key 分别通过 HTTP 和 WebSocket 请求。
 # 检查共享进程及重启后安装标识稳定、会话独立、客户端设备标识和自定义标签未进入上游请求头和请求体。
 python scripts/test_account_concurrency.py --binary target/debug/codex-relay.exe --device-metadata-only

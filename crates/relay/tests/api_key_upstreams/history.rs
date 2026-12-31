@@ -240,6 +240,12 @@ async fn response_retrieval_preserves_queries_and_safe_headers_without_changing_
                     .header("authorization", format!("Bearer {}", f.key))
                     .header("accept", accept)
                     .header("x-vendor-retrieval", "preserved")
+                    .header("user-agent", "sample-sdk/1.0")
+                    .header("x-real-ip", "192.0.2.1")
+                    .header("x-forwarded-for", "192.0.2.2")
+                    .header("cf-connecting-ip", "192.0.2.3")
+                    .header("true-client-ip", "192.0.2.4")
+                    .header("x-envoy-external-address", "192.0.2.5")
                     .header("cookie", "local-secret")
                     .header("x-api-key", "client-secret")
                     .header("connection", "x-private-hop")
@@ -264,8 +270,19 @@ async fn response_retrieval_preserves_queries_and_safe_headers_without_changing_
         assert_eq!(last.target, format!("/prefix/v1/responses/{id}?{query}"));
         assert_eq!(last.headers["accept"], accept);
         assert_eq!(last.headers["x-vendor-retrieval"], "preserved");
+        assert_eq!(last.headers["user-agent"], "sample-sdk/1.0");
         assert_eq!(last.headers["authorization"], "Bearer upstream-test-secret");
-        for name in ["cookie", "x-api-key", "connection", "x-private-hop"] {
+        for name in [
+            "cookie",
+            "x-api-key",
+            "connection",
+            "x-private-hop",
+            "x-real-ip",
+            "x-forwarded-for",
+            "cf-connecting-ip",
+            "true-client-ip",
+            "x-envoy-external-address",
+        ] {
             assert!(!last.headers.contains_key(name), "{name}");
         }
     }
